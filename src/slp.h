@@ -63,7 +63,7 @@ typedef enum
 {
     SLP_OP_LOAD,            /* in: i            imm: arr, off */
     SLP_OP_STORE,           /* in: v, i         imm: arr, off */
-    SLP_OP_RETURN,          /* in: v1, [v2] */
+    SLP_OP_RETURN,          /* in: v1, v2 (SLP_NONE if absent) */
     SLP_OP_LOOP_BEGIN,      /* in: n, init...   imm: min, mult
                              * out: index, carried... */
     SLP_OP_LOOP_END,        /* in: next...      imm: loop (its index value)
@@ -137,17 +137,16 @@ typedef enum
 }
 slp_val_kind_t;
 
-/* aux:  INS: index of the defining instruction
- *       ARG: argument index
- *       CONST of type MAIN: index into cst
- * data: CONST of type Z64, N64 or CARRY: the value */
+/* aux: INS: index of the defining instruction
+ *      ARG: argument index
+ *      CONST of type Z64, N64 or CARRY: index into cst64
+ *      CONST of type MAIN: index into cst */
 typedef struct
 {
     uint8_t type;
     uint8_t kind;
     uint16_t _unused;
     uint32_t aux;
-    uint64_t data;
 }
 slp_val_struct;
 
@@ -214,6 +213,10 @@ typedef struct
     slong nr_args;
     slong alloc_args;
 
+    uint64_t * cst64;           /* Z64, N64 and CARRY constants */
+    slong nr_cst64;
+    slong alloc_cst64;
+
     gr_ptr * cst;               /* MAIN constants */
     slong nr_cst;
     slong alloc_cst;
@@ -227,7 +230,7 @@ typedef slp_struct slp_t[1];
 /* Compilation options *******************************************************/
 
 /* Binds the scalar argument val to a compile-time constant; value is the bit
- * pattern, as in slp_val_struct.data.  The program itself is not changed, so
+ * pattern, as in cst64.  The program itself is not changed, so
  * it may be compiled with different bindings. */
 typedef struct
 {
@@ -491,10 +494,11 @@ SLP_INLINE void slp_return(slp_t p, slp_val a)
     slp_ins_ptr ins = p->ins + p->nr_ins;
 
     ins->op = SLP_OP_RETURN;
-    ins->nr_in = 1;
+    ins->nr_in = 2;
     ins->nr_out = 0;
     ins->out0 = SLP_NONE;
     ins->in[0] = a;
+    ins->in[1] = SLP_NONE;
 
     p->nr_ins++;
 }
