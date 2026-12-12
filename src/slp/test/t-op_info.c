@@ -1,0 +1,42 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include "test_helpers.h"
+#include "slp.h"
+
+TEST_FUNCTION_START(slp_op_info, state)
+{
+    slong op;
+
+    for (op = 0; op < SLP_OP_COUNT; op++)
+    {
+        const slp_op_info_struct * info = slp_op_info + op;
+        int variable = (op == SLP_OP_LOOP_BEGIN || op == SLP_OP_LOOP_END);
+
+        if (info->name == NULL)
+            TEST_FUNCTION_FAIL("op %wd has no entry\n", op);
+
+        if (info->types == 0)
+            TEST_FUNCTION_FAIL("%s acts on no type\n", info->name);
+
+        if ((info->types >> SLP_TYPE_COUNT) != 0)
+            TEST_FUNCTION_FAIL("%s has an unknown type bit\n", info->name);
+
+        if (variable != (info->nr_in == SLP_VARIABLE)
+                || variable != (info->nr_out == SLP_VARIABLE))
+            TEST_FUNCTION_FAIL("%s: wrong use of SLP_VARIABLE\n", info->name);
+
+        if (!variable && info->nr_in + info->nr_imm > 4)
+            TEST_FUNCTION_FAIL("%s does not fit in a record\n", info->name);
+    }
+
+    TEST_FUNCTION_END(state);
+}

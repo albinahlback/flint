@@ -294,6 +294,8 @@ set(_BUILD_DIRS
     gr_poly         gr_mpoly        gr_ore_poly     gr_series
     gr_special      gr_dft
 
+    slp
+
     calcium
     fmpz_mpoly_q
     fexpr           fexpr_builtin

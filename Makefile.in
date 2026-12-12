@@ -231,6 +231,8 @@ HEADER_DIRS	:=	\
 		gr_poly		gr_mpoly	gr_ore_poly					\
 		gr_series	gr_special	gr_dft						\
 															\
+		slp													\
+															\
 		calcium												\
 															\
 		fexpr		fexpr_builtin							\
