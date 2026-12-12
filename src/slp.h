@@ -1,0 +1,601 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#ifndef SLP_H
+#define SLP_H
+
+#ifdef SLP_INLINES_C
+#define SLP_INLINE
+#else
+#define SLP_INLINE static inline
+#endif
+
+#include <stdint.h>
+#include "flint.h"
+#include "gr_types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Types *********************************************************************/
+
+/* NOTE: gr_which_structure should be preferred over introducing a new type
+ * slp_type_t, possibly renaming it to `gr_structure`. */
+typedef enum
+{
+    SLP_Z64,        /* signed 64-bit: indices, counters */
+    SLP_N64,        /* limb */
+    SLP_CARRY,      /* 1-bit flag */
+    SLP_MAIN,       /* element of the program's gr context */
+    SLP_TYPE_COUNT,
+    SLP_TYPE_NONE = 0xff
+}
+slp_type_t;
+
+/* Status codes **************************************************************/
+
+#define SLP_SUCCESS             0
+#define SLP_ERR_HANDLE          1   /* invalid or undefined value or array */
+#define SLP_ERR_TYPE            2   /* operand or result type mismatch */
+#define SLP_ERR_SCOPE           3   /* value used outside the loop defining it */
+#define SLP_ERR_LOOP            4   /* bad loop nesting or loop parameters */
+#define SLP_ERR_ARRAY           5   /* bad array use (length, kind, index) */
+#define SLP_ERR_RANGE           6   /* immediate out of range */
+#define SLP_ERR_ARG             7   /* bad argument declaration or binding */
+#define SLP_ERR_FORMAT          8   /* malformed instruction record */
+#define SLP_ERR_UNSUPPORTED     9
+
+/* Operations ****************************************************************/
+
+/* The operand slots of an instruction are its nr_in value inputs followed by
+ * slp_op_nr_imm(op) immediates.  Arguments and constants are not
+ * instructions; they live in the value table. */
+typedef enum
+{
+    SLP_OP_LOAD,            /* in: i            imm: arr, off */
+    SLP_OP_STORE,           /* in: v, i         imm: arr, off */
+    SLP_OP_RETURN,          /* in: v1, [v2] */
+    SLP_OP_LOOP_BEGIN,      /* in: n, init...   imm: min, mult
+                             * out: index, carried... */
+    SLP_OP_LOOP_END,        /* in: next...      imm: loop (its index value)
+                             * out: result... */
+    SLP_OP_SEL,             /* in: c, a, b */
+    SLP_OP_MOVE,            /* (x) -> x */
+
+    SLP_OP_ADD,
+    SLP_OP_SUB,
+    SLP_OP_NEG,
+    SLP_OP_MUL,             /* (a, b) -> a * b */
+    SLP_OP_MULLO,           /* (a, b) -> low half of the product */
+    SLP_OP_MULHI,           /* (a, b) -> high half of the product */
+    SLP_OP_MULFULL,         /* (a, b) -> (hi, lo) */
+    SLP_OP_FMA,             /* (a, b, c) -> a * b + c */
+    SLP_OP_SQR,
+    SLP_OP_SLL,
+    SLP_OP_SLR,
+    SLP_OP_SAR,
+    SLP_OP_NOT,
+    SLP_OP_AND,
+    SLP_OP_OR,
+    SLP_OP_XOR,
+    SLP_OP_MIN,
+    SLP_OP_MAX,
+    SLP_OP_CLZ,
+    SLP_OP_LT,              /* (a, b) -> carry = (a < b) */
+    SLP_OP_ADC,             /* (a, b, cin) -> (s, cout) */
+    SLP_OP_SBB,             /* (a, b, bin) -> (d, bout) */
+    SLP_OP_DIV,             /* (a, b) -> q */
+    SLP_OP_REM,             /* (a, b) -> r */
+    SLP_OP_DIVREM,          /* (a, b) -> (q, r) */
+    SLP_OP_DIVREM_PREINV,   /* (a, b, binv) -> (q, r) */
+    SLP_OP_INV,             /* (a) -> a^-1 */
+
+    SLP_OP_COUNT
+}
+slp_op_t;
+
+/* Instruction records *******************************************************/
+
+/* A 24-byte record.  The outputs are out0, ..., out0 + nr_out - 1.  If the
+ * operand slots fit in in[], they are stored there; otherwise all of them
+ * are stored contiguously in the program's ext array, starting at
+ * ext[in[0]]. */
+typedef struct
+{
+    uint16_t op;
+    uint8_t nr_in;
+    uint8_t nr_out;
+    uint32_t out0;
+    uint32_t in[4];
+}
+slp_ins_t;
+
+typedef slp_ins_t * slp_ins_ptr;
+typedef const slp_ins_t * slp_ins_srcptr;
+
+#define SLP_NONE ((uint32_t) UINT32_MAX)
+
+typedef uint32_t slp_val;
+typedef uint32_t slp_arr;
+
+/* Value table ***************************************************************/
+
+typedef enum
+{
+    SLP_VAL_INS,        /* output of an instruction */
+    SLP_VAL_ARG,        /* scalar argument */
+    SLP_VAL_CONST       /* constant */
+}
+slp_val_kind_t;
+
+/* aux:  INS: index of the defining instruction
+ *       ARG: argument index
+ *       CONST of type MAIN: index into cst
+ * data: CONST of type Z64, N64 or CARRY: the value */
+typedef struct
+{
+    uint8_t type;
+    uint8_t kind;
+    uint16_t _unused;
+    uint32_t aux;
+    uint64_t data;
+}
+slp_val_struct;
+
+/* Arrays and arguments ******************************************************/
+
+typedef enum
+{
+    SLP_ARR_INPUT,
+    SLP_ARR_OUTPUT,
+    SLP_ARR_INPLACE
+}
+slp_arr_kind_t;
+
+typedef struct
+{
+    uint8_t kind;       /* slp_arr_kind_t */
+    uint8_t type;       /* element type */
+    uint16_t _unused;
+    uint32_t arg;       /* argument index */
+    slp_val len;        /* Z64 value, SLP_NONE until set */
+}
+slp_arr_struct;
+
+/* Arguments in ABI order.  idx is the value (scalar) or the array index. */
+typedef struct
+{
+    uint8_t is_array;
+    uint8_t _unused[3];
+    uint32_t idx;
+}
+slp_arg_struct;
+
+/* Loops *********************************************************************/
+
+/* Handle returned by slp_loop_begin.  Carried value k is index + 1 + k. */
+typedef struct
+{
+    slp_val index;
+    uint32_t nr_carried;
+}
+slp_loop;
+
+/* Programs ******************************************************************/
+
+typedef struct
+{
+    slp_ins_t * ins;            /* instruction records */
+    slong nr_ins;
+    slong alloc_ins;
+
+    uint32_t * ext;             /* operand slots not fitting in a record */
+    slong nr_ext;
+    slong alloc_ext;
+
+    slp_val_struct * vals;      /* value table */
+    slong nr_vals;
+    slong alloc_vals;
+
+    slp_arr_struct * arrs;      /* array table */
+    slong nr_arrs;
+    slong alloc_arrs;
+
+    slp_arg_struct * args;      /* argument table, ABI order */
+    slong nr_args;
+    slong alloc_args;
+
+    gr_ptr * cst;               /* MAIN constants */
+    slong nr_cst;
+    slong alloc_cst;
+
+    gr_ctx_ptr ctx;
+}
+slp_struct;
+
+typedef slp_struct slp_t[1];
+
+/* Compilation options *******************************************************/
+
+/* Binds the scalar argument val to a compile-time constant; value is the bit
+ * pattern, as in slp_val_struct.data.  The program itself is not changed, so
+ * it may be compiled with different bindings. */
+typedef struct
+{
+    slp_val val;
+    uint32_t _unused;
+    uint64_t value;
+}
+slp_binding_struct;
+
+typedef struct
+{
+    const slp_binding_struct * bind;
+    slong nr_bind;
+}
+slp_opts_struct;
+
+/* Op information ************************************************************/
+
+#define SLP_VARIABLE 0xff
+
+typedef struct
+{
+    const char * name;
+    uint8_t nr_imm;         /* number of immediate slots */
+    uint8_t nr_in;
+    uint8_t nr_out;
+    uint8_t _unused;
+}
+slp_op_info_struct;
+
+FLINT_DLL extern const slp_op_info_struct slp_op_info[SLP_OP_COUNT];
+
+SLP_INLINE slong slp_op_nr_imm(slp_op_t op) { return slp_op_info[op].nr_imm; }
+
+SLP_INLINE slong slp_ins_nr_slots(slp_ins_srcptr ins)
+{
+    return ins->nr_in + slp_op_nr_imm((slp_op_t) ins->op);
+}
+
+SLP_INLINE uint32_t * slp_ins_slots(slp_t p, slp_ins_ptr ins)
+{
+    return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
+}
+
+SLP_INLINE uint32_t slp_ins_get_slot(const slp_t p, slp_ins_srcptr ins, slong k)
+{
+    return (slp_ins_nr_slots(ins) <= 4) ? ins->in[k] : p->ext[ins->in[0] + k];
+}
+
+/* Reserves nr_slots operand slots for ins, appending to ext if they do not
+ * fit in the record.  Does not check for space in ext. */
+SLP_INLINE uint32_t * _slp_ins_alloc_slots(slp_t p, slp_ins_ptr ins, slong nr_slots)
+{
+    uint32_t * s;
+
+    if (nr_slots <= 4)
+        return ins->in;
+
+    ins->in[0] = p->nr_ext;
+    s = p->ext + p->nr_ext;
+    p->nr_ext += nr_slots;
+    return s;
+}
+
+/* Memory management *********************************************************/
+
+void slp_init(slp_t p, gr_ctx_t ctx);
+void slp_clear(slp_t p);
+
+/* Instructions **************************************************************/
+
+/* These do not check for space; the caller must ensure that ins, vals and
+ * (for loops) ext are large enough. */
+
+#define SLP_OP1(opcode, otype)            \
+    slp_ins_ptr ins = p->ins + p->nr_ins; \
+    slp_val r = p->nr_vals;               \
+                                          \
+    ins->op = opcode;                     \
+    ins->nr_in = 1;                       \
+    ins->nr_out = 1;                      \
+    ins->out0 = r;                        \
+    ins->in[0] = a;                       \
+                                          \
+    p->vals[r].type = otype;              \
+    p->vals[r].kind = SLP_VAL_INS;        \
+    p->vals[r].aux = p->nr_ins;           \
+                                          \
+    p->nr_ins++;                          \
+    p->nr_vals++;                         \
+    return r
+
+#define SLP_OP2(opcode, otype)            \
+    slp_ins_ptr ins = p->ins + p->nr_ins; \
+    slp_val r = p->nr_vals;               \
+                                          \
+    ins->op = opcode;                     \
+    ins->nr_in = 2;                       \
+    ins->nr_out = 1;                      \
+    ins->out0 = r;                        \
+    ins->in[0] = a;                       \
+    ins->in[1] = b;                       \
+                                          \
+    p->vals[r].type = otype;              \
+    p->vals[r].kind = SLP_VAL_INS;        \
+    p->vals[r].aux = p->nr_ins;           \
+                                          \
+    p->nr_ins++;                          \
+    p->nr_vals++;                         \
+    return r
+
+#define SLP_OP3(opcode, otype)            \
+    slp_ins_ptr ins = p->ins + p->nr_ins; \
+    slp_val r = p->nr_vals;               \
+                                          \
+    ins->op = opcode;                     \
+    ins->nr_in = 3;                       \
+    ins->nr_out = 1;                      \
+    ins->out0 = r;                        \
+    ins->in[0] = a;                       \
+    ins->in[1] = b;                       \
+    ins->in[2] = c;                       \
+                                          \
+    p->vals[r].type = otype;              \
+    p->vals[r].kind = SLP_VAL_INS;        \
+    p->vals[r].aux = p->nr_ins;           \
+                                          \
+    p->nr_ins++;                          \
+    p->nr_vals++;                         \
+    return r
+
+#define SLP_OP2_2(opcode, otype0, otype1) \
+    slp_ins_ptr ins = p->ins + p->nr_ins; \
+    slp_val r = p->nr_vals;               \
+                                          \
+    ins->op = opcode;                     \
+    ins->nr_in = 2;                       \
+    ins->nr_out = 2;                      \
+    ins->out0 = r;                        \
+    ins->in[0] = a;                       \
+    ins->in[1] = b;                       \
+                                          \
+    p->vals[r].type = otype0;             \
+    p->vals[r].kind = SLP_VAL_INS;        \
+    p->vals[r].aux = p->nr_ins;           \
+    p->vals[r + 1].type = otype1;         \
+    p->vals[r + 1].kind = SLP_VAL_INS;    \
+    p->vals[r + 1].aux = p->nr_ins;       \
+                                          \
+    p->nr_ins++;                          \
+    p->nr_vals += 2;                      \
+                                          \
+    if (r0 != NULL) *r0 = r;              \
+    if (r1 != NULL) *r1 = r + 1
+
+#define SLP_OP3_2(opcode, otype0, otype1) \
+    slp_ins_ptr ins = p->ins + p->nr_ins; \
+    slp_val r = p->nr_vals;               \
+                                          \
+    ins->op = opcode;                     \
+    ins->nr_in = 3;                       \
+    ins->nr_out = 2;                      \
+    ins->out0 = r;                        \
+    ins->in[0] = a;                       \
+    ins->in[1] = b;                       \
+    ins->in[2] = c;                       \
+                                          \
+    p->vals[r].type = otype0;             \
+    p->vals[r].kind = SLP_VAL_INS;        \
+    p->vals[r].aux = p->nr_ins;           \
+    p->vals[r + 1].type = otype1;         \
+    p->vals[r + 1].kind = SLP_VAL_INS;    \
+    p->vals[r + 1].aux = p->nr_ins;       \
+                                          \
+    p->nr_ins++;                          \
+    p->nr_vals += 2;                      \
+                                          \
+    if (r0 != NULL) *r0 = r;              \
+    if (r1 != NULL) *r1 = r + 1
+
+SLP_INLINE slp_val slp_move(slp_t p, slp_val a) { SLP_OP1(SLP_OP_MOVE, p->vals[a].type); }
+SLP_INLINE slp_val slp_neg (slp_t p, slp_val a) { SLP_OP1(SLP_OP_NEG,  p->vals[a].type); }
+SLP_INLINE slp_val slp_sqr (slp_t p, slp_val a) { SLP_OP1(SLP_OP_SQR,  p->vals[a].type); }
+SLP_INLINE slp_val slp_not (slp_t p, slp_val a) { SLP_OP1(SLP_OP_NOT,  p->vals[a].type); }
+SLP_INLINE slp_val slp_clz (slp_t p, slp_val a) { SLP_OP1(SLP_OP_CLZ,  p->vals[a].type); }
+SLP_INLINE slp_val slp_inv (slp_t p, slp_val a) { SLP_OP1(SLP_OP_INV,  p->vals[a].type); }
+
+SLP_INLINE slp_val slp_add  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_ADD,   p->vals[a].type); }
+SLP_INLINE slp_val slp_sub  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_SUB,   p->vals[a].type); }
+SLP_INLINE slp_val slp_mul  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_MUL,   p->vals[a].type); }
+SLP_INLINE slp_val slp_mullo(slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_MULLO, p->vals[a].type); }
+SLP_INLINE slp_val slp_mulhi(slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_MULHI, p->vals[a].type); }
+SLP_INLINE slp_val slp_sll  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_SLL,   p->vals[a].type); }
+SLP_INLINE slp_val slp_slr  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_SLR,   p->vals[a].type); }
+SLP_INLINE slp_val slp_sar  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_SAR,   p->vals[a].type); }
+SLP_INLINE slp_val slp_and  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_AND,   p->vals[a].type); }
+SLP_INLINE slp_val slp_or   (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_OR,    p->vals[a].type); }
+SLP_INLINE slp_val slp_xor  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_XOR,   p->vals[a].type); }
+SLP_INLINE slp_val slp_min  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_MIN,   p->vals[a].type); }
+SLP_INLINE slp_val slp_max  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_MAX,   p->vals[a].type); }
+SLP_INLINE slp_val slp_lt   (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_LT,    SLP_CARRY);       }
+SLP_INLINE slp_val slp_div  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_DIV,   p->vals[a].type); }
+SLP_INLINE slp_val slp_rem  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_REM,   p->vals[a].type); }
+
+SLP_INLINE slp_val slp_sel(slp_t p, slp_val a, slp_val b, slp_val c) { SLP_OP3(SLP_OP_SEL, p->vals[b].type); }
+SLP_INLINE slp_val slp_fma(slp_t p, slp_val a, slp_val b, slp_val c) { SLP_OP3(SLP_OP_FMA, p->vals[a].type); }
+
+SLP_INLINE void slp_mulfull(slp_t p, slp_val * r0, slp_val * r1, slp_val a, slp_val b) { SLP_OP2_2(SLP_OP_MULFULL, p->vals[a].type, p->vals[a].type); }
+SLP_INLINE void slp_divrem (slp_t p, slp_val * r0, slp_val * r1, slp_val a, slp_val b) { SLP_OP2_2(SLP_OP_DIVREM,  p->vals[a].type, p->vals[a].type); }
+
+SLP_INLINE void slp_adc          (slp_t p, slp_val * r0, slp_val * r1, slp_val a, slp_val b, slp_val c) { SLP_OP3_2(SLP_OP_ADC,           p->vals[a].type, SLP_CARRY);       }
+SLP_INLINE void slp_sbb          (slp_t p, slp_val * r0, slp_val * r1, slp_val a, slp_val b, slp_val c) { SLP_OP3_2(SLP_OP_SBB,           p->vals[a].type, SLP_CARRY);       }
+SLP_INLINE void slp_divrem_preinv(slp_t p, slp_val * r0, slp_val * r1, slp_val a, slp_val b, slp_val c) { SLP_OP3_2(SLP_OP_DIVREM_PREINV, p->vals[a].type, p->vals[a].type); }
+
+#undef SLP_OP1
+#undef SLP_OP2
+#undef SLP_OP3
+#undef SLP_OP2_2
+#undef SLP_OP3_2
+
+SLP_INLINE slp_val slp_load(slp_t p, slp_arr arr, slp_val i, int32_t off)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slp_val r = p->nr_vals;
+
+    ins->op = SLP_OP_LOAD;
+    ins->nr_in = 1;
+    ins->nr_out = 1;
+    ins->out0 = r;
+    ins->in[0] = i;
+    ins->in[1] = arr;
+    ins->in[2] = off;
+
+    p->vals[r].type = p->arrs[arr].type;
+    p->vals[r].kind = SLP_VAL_INS;
+    p->vals[r].aux = p->nr_ins;
+
+    p->nr_ins++;
+    p->nr_vals++;
+    return r;
+}
+
+SLP_INLINE void slp_store(slp_t p, slp_arr arr, slp_val i, int32_t off, slp_val v)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+
+    ins->op = SLP_OP_STORE;
+    ins->nr_in = 2;
+    ins->nr_out = 0;
+    ins->out0 = SLP_NONE;
+    ins->in[0] = v;
+    ins->in[1] = i;
+    ins->in[2] = arr;
+    ins->in[3] = off;
+
+    p->nr_ins++;
+}
+
+SLP_INLINE void slp_return(slp_t p, slp_val a)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+
+    ins->op = SLP_OP_RETURN;
+    ins->nr_in = 1;
+    ins->nr_out = 0;
+    ins->out0 = SLP_NONE;
+    ins->in[0] = a;
+
+    p->nr_ins++;
+}
+
+SLP_INLINE void slp_return2(slp_t p, slp_val a, slp_val b)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+
+    ins->op = SLP_OP_RETURN;
+    ins->nr_in = 2;
+    ins->nr_out = 0;
+    ins->out0 = SLP_NONE;
+    ins->in[0] = a;
+    ins->in[1] = b;
+
+    p->nr_ins++;
+}
+
+/* The index runs over 0, 1, ..., n - 1, where n >= min and mult divides n.
+ * Uses 3 + nr_carried operand slots. */
+SLP_INLINE slp_loop
+slp_loop_begin(slp_t p, slp_val n, int32_t min, int32_t mult,
+        slong nr_carried, const slp_val * init)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slp_val r = p->nr_vals;
+    uint32_t * s;
+    slp_loop l;
+    slong k;
+
+    ins->op = SLP_OP_LOOP_BEGIN;
+    ins->nr_in = 1 + nr_carried;
+    ins->nr_out = 1 + nr_carried;
+    ins->out0 = r;
+
+    s = _slp_ins_alloc_slots(p, ins, 3 + nr_carried);
+    s[0] = n;
+    for (k = 0; k < nr_carried; k++)
+        s[1 + k] = init[k];
+    s[1 + nr_carried] = min;
+    s[2 + nr_carried] = mult;
+
+    p->vals[r].type = SLP_Z64;
+    p->vals[r].kind = SLP_VAL_INS;
+    p->vals[r].aux = p->nr_ins;
+
+    for (k = 0; k < nr_carried; k++)
+    {
+        p->vals[r + 1 + k].type = p->vals[init[k]].type;
+        p->vals[r + 1 + k].kind = SLP_VAL_INS;
+        p->vals[r + 1 + k].aux = p->nr_ins;
+    }
+
+    p->nr_ins++;
+    p->nr_vals += 1 + nr_carried;
+
+    l.index = r;
+    l.nr_carried = nr_carried;
+    return l;
+}
+
+SLP_INLINE slp_val slp_loop_index(slp_loop l) { return l.index; }
+SLP_INLINE slp_val slp_loop_carried(slp_loop l, slong k) { return l.index + 1 + k; }
+
+/* next[k] is the value of carried value k for the next iteration; res[k]
+ * (if res is not NULL) is set to its value after the last iteration.  Uses
+ * 1 + nr_carried operand slots. */
+SLP_INLINE void
+slp_loop_end(slp_t p, slp_loop l, const slp_val * next, slp_val * res)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slong nr_carried = l.nr_carried;
+    slp_val r = (nr_carried != 0) ? p->nr_vals : SLP_NONE;
+    uint32_t * s;
+    slong k;
+
+    ins->op = SLP_OP_LOOP_END;
+    ins->nr_in = nr_carried;
+    ins->nr_out = nr_carried;
+    ins->out0 = r;
+
+    s = _slp_ins_alloc_slots(p, ins, 1 + nr_carried);
+    for (k = 0; k < nr_carried; k++)
+        s[k] = next[k];
+    s[nr_carried] = l.index;
+
+    for (k = 0; k < nr_carried; k++)
+    {
+        p->vals[r + k].type = p->vals[l.index + 1 + k].type;
+        p->vals[r + k].kind = SLP_VAL_INS;
+        p->vals[r + k].aux = p->nr_ins;
+
+        if (res != NULL) res[k] = r + k;
+    }
+
+    p->nr_ins++;
+    p->nr_vals += nr_carried;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
