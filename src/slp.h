@@ -90,7 +90,10 @@ typedef enum
     SLP_OP_MIN,
     SLP_OP_MAX,
     SLP_OP_CLZ,
+    SLP_OP_EQ,              /* (a, b) -> carry = (a == b) */
+    SLP_OP_NE,              /* (a, b) -> carry = (a != b) */
     SLP_OP_LT,              /* (a, b) -> carry = (a < b) */
+    SLP_OP_LE,              /* (a, b) -> carry = (a <= b) */
     SLP_OP_ADC,             /* (a, b, cin) -> (s, cout) */
     SLP_OP_SBB,             /* (a, b, bin) -> (d, bout) */
     SLP_OP_DIV,             /* (a, b) -> q */
@@ -251,13 +254,18 @@ slp_opts_struct;
 
 #define SLP_VARIABLE 0xff
 
+#define SLP_TYPE_MASK(t) (UWORD(1) << (t))
+
+/* types is the set (as SLP_TYPE_MASK bits) of types T the op may act on.
+ * Operands fixed to CARRY or Z64 (carry-in, selector, index, trip count)
+ * are not part of T; the verifier checks them per op. */
 typedef struct
 {
     const char * name;
     uint8_t nr_imm;         /* number of immediate slots */
     uint8_t nr_in;
     uint8_t nr_out;
-    uint8_t _unused;
+    uint8_t types;
 }
 slp_op_info_struct;
 
@@ -431,7 +439,12 @@ SLP_INLINE slp_val slp_or   (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_OR,
 SLP_INLINE slp_val slp_xor  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_XOR,   p->vals[a].type); }
 SLP_INLINE slp_val slp_min  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_MIN,   p->vals[a].type); }
 SLP_INLINE slp_val slp_max  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_MAX,   p->vals[a].type); }
+SLP_INLINE slp_val slp_eq   (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_EQ,    SLP_CARRY);       }
+SLP_INLINE slp_val slp_ne   (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_NE,    SLP_CARRY);       }
 SLP_INLINE slp_val slp_lt   (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_LT,    SLP_CARRY);       }
+SLP_INLINE slp_val slp_le   (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_LE,    SLP_CARRY);       }
+SLP_INLINE slp_val slp_gt   (slp_t p, slp_val a, slp_val b) { return slp_lt(p, b, a);                 }
+SLP_INLINE slp_val slp_ge   (slp_t p, slp_val a, slp_val b) { return slp_le(p, b, a);                 }
 SLP_INLINE slp_val slp_div  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_DIV,   p->vals[a].type); }
 SLP_INLINE slp_val slp_rem  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_REM,   p->vals[a].type); }
 

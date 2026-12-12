@@ -1,0 +1,61 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include "slp.h"
+
+#define Z SLP_TYPE_MASK(SLP_Z64)
+#define N SLP_TYPE_MASK(SLP_N64)
+#define C SLP_TYPE_MASK(SLP_CARRY)
+#define M SLP_TYPE_MASK(SLP_MAIN)
+#define V SLP_VARIABLE
+
+const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
+{
+    /*                          name             imm in out types */
+    [SLP_OP_LOAD]           = { "load",          2, 1, 1, Z | N | M     },
+    [SLP_OP_STORE]          = { "store",         2, 2, 0, Z | N | M     },
+    [SLP_OP_RETURN]         = { "return",        0, 2, 0, Z | N | C     },
+    [SLP_OP_LOOP_BEGIN]     = { "loop_begin",    2, V, V, Z | N | C | M },
+    [SLP_OP_LOOP_END]       = { "loop_end",      1, V, V, Z | N | C | M },
+    [SLP_OP_SEL]            = { "sel",           0, 3, 1, Z | N | C | M },
+    [SLP_OP_MOVE]           = { "move",          0, 1, 1, Z | N | C | M },
+
+    [SLP_OP_ADD]            = { "add",           0, 2, 1, Z | N | M     },
+    [SLP_OP_SUB]            = { "sub",           0, 2, 1, Z | N | M     },
+    [SLP_OP_NEG]            = { "neg",           0, 1, 1, Z | N | M     },
+    [SLP_OP_MUL]            = { "mul",           0, 2, 1, Z | N | M     },
+    [SLP_OP_MULLO]          = { "mullo",         0, 2, 1, N             },
+    [SLP_OP_MULHI]          = { "mulhi",         0, 2, 1, N             },
+    [SLP_OP_MULFULL]        = { "mulfull",       0, 2, 2, N             },
+    [SLP_OP_FMA]            = { "fma",           0, 3, 1, M             },
+    [SLP_OP_SQR]            = { "sqr",           0, 1, 1, Z | N | M     },
+    [SLP_OP_SLL]            = { "sll",           0, 2, 1, Z | N         },
+    [SLP_OP_SLR]            = { "slr",           0, 2, 1, Z | N         },
+    [SLP_OP_SAR]            = { "sar",           0, 2, 1, Z | N         },
+    [SLP_OP_NOT]            = { "not",           0, 1, 1, Z | N | C     },
+    [SLP_OP_AND]            = { "and",           0, 2, 1, Z | N | C     },
+    [SLP_OP_OR]             = { "or",            0, 2, 1, Z | N | C     },
+    [SLP_OP_XOR]            = { "xor",           0, 2, 1, Z | N | C     },
+    [SLP_OP_MIN]            = { "min",           0, 2, 1, Z | N         },
+    [SLP_OP_MAX]            = { "max",           0, 2, 1, Z | N         },
+    [SLP_OP_CLZ]            = { "clz",           0, 1, 1, N             },
+    [SLP_OP_EQ]             = { "eq",            0, 2, 1, Z | N | C | M },
+    [SLP_OP_NE]             = { "ne",            0, 2, 1, Z | N | C | M },
+    [SLP_OP_LT]             = { "lt",            0, 2, 1, Z | N | M     },
+    [SLP_OP_LE]             = { "le",            0, 2, 1, Z | N | M     },
+    [SLP_OP_ADC]            = { "adc",           0, 3, 2, N             },
+    [SLP_OP_SBB]            = { "sbb",           0, 3, 2, N             },
+    [SLP_OP_DIV]            = { "div",           0, 2, 1, Z | N | M     },
+    [SLP_OP_REM]            = { "rem",           0, 2, 1, Z | N | M     },
+    [SLP_OP_DIVREM]         = { "divrem",        0, 2, 2, Z | N | M     },
+    [SLP_OP_DIVREM_PREINV]  = { "divrem_preinv", 0, 3, 2, N | M         },
+    [SLP_OP_INV]            = { "inv",           0, 1, 1, M             },
+};
