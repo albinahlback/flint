@@ -33,12 +33,7 @@ TEST_FUNCTION_START(slp_loop, state)
 
         nr_carried = n_randint(state, 9);
 
-        p->alloc_ins = 4;
-        p->alloc_vals = 64;
-        p->alloc_ext = 64;
-        p->ins = flint_malloc(p->alloc_ins * sizeof(slp_ins_t));
-        p->vals = flint_malloc(p->alloc_vals * sizeof(slp_val_struct));
-        p->ext = flint_malloc(p->alloc_ext * sizeof(uint32_t));
+        slp_fit_length(p, 4, 3 + 3 * nr_carried, 4 + 2 * nr_carried);
 
         /* stand-ins for argument values */
         p->nr_vals = 1 + nr_carried;

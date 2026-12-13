@@ -308,6 +308,10 @@ SLP_INLINE uint32_t * _slp_ins_alloc_slots(slp_t p, slp_ins_ptr ins, slong nr_sl
 void slp_init(slp_t p, gr_ctx_t ctx);
 void slp_clear(slp_t p);
 
+/* Ensures room for nr_ins more instructions, nr_vals more values and nr_ext
+ * more ext slots.  Throws if a count would exceed the 32-bit ids. */
+void slp_fit_length(slp_t p, slong nr_ins, slong nr_vals, slong nr_ext);
+
 /* Instructions **************************************************************/
 
 /* These do not check for space; the caller must ensure that ins, vals and

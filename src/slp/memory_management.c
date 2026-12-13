@@ -46,6 +46,45 @@ slp_init(slp_t p, gr_ctx_t ctx)
     p->ctx = ctx;
 }
 
+/* Ids and offsets are uint32_t with SLP_NONE reserved, so counts are at most
+ * SLP_NONE (and WORD_MAX on 32-bit platforms). */
+#define SLP_MAX_LEN ((slong) FLINT_MIN((ulong) WORD_MAX, (ulong) SLP_NONE))
+
+/* Returns the new allocation for len entries, at least doubling alloc. */
+static slong
+_slp_grow(slong alloc, slong len, const char * name)
+{
+    if (len > SLP_MAX_LEN)
+        flint_throw(FLINT_ERROR, "slp_fit_length: too many %s", name);
+
+    if (alloc <= SLP_MAX_LEN / 2) len = FLINT_MAX(len, 2 * alloc);
+    else len = SLP_MAX_LEN;
+
+    return len;
+}
+
+void
+slp_fit_length(slp_t p, slong nr_ins, slong nr_vals, slong nr_ext)
+{
+    if (p->nr_ins + nr_ins > p->alloc_ins)
+    {
+        p->alloc_ins = _slp_grow(p->alloc_ins, p->nr_ins + nr_ins, "instructions");
+        p->ins = flint_realloc(p->ins, p->alloc_ins * sizeof(slp_ins_t));
+    }
+
+    if (p->nr_vals + nr_vals > p->alloc_vals)
+    {
+        p->alloc_vals = _slp_grow(p->alloc_vals, p->nr_vals + nr_vals, "values");
+        p->vals = flint_realloc(p->vals, p->alloc_vals * sizeof(slp_val_struct));
+    }
+
+    if (p->nr_ext + nr_ext > p->alloc_ext)
+    {
+        p->alloc_ext = _slp_grow(p->alloc_ext, p->nr_ext + nr_ext, "ext slots");
+        p->ext = flint_realloc(p->ext, p->alloc_ext * sizeof(uint32_t));
+    }
+}
+
 void
 slp_clear(slp_t p)
 {

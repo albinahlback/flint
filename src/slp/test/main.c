@@ -11,6 +11,7 @@
 
 /* Include functions *********************************************************/
 
+#include "t-fit_length.c"
 #include "t-loop.c"
 #include "t-op_info.c"
 
@@ -18,6 +19,7 @@
 
 test_struct tests[] =
 {
+    TEST_FUNCTION(slp_fit_length),
     TEST_FUNCTION(slp_loop),
     TEST_FUNCTION(slp_op_info),
 };
