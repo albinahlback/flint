@@ -41,7 +41,7 @@ TEST_FUNCTION_START(slp_loop, state)
         for (k = 0; k < nr_carried; k++)
         {
             init[k] = 1 + k;
-            p->vals[init[k]].type = SLP_N64;
+            p->vals[init[k]].type = SLP_MAIN;
         }
 
         outer = slp_loop_begin(p, n, 1, 1, 0, NULL);
@@ -67,7 +67,7 @@ TEST_FUNCTION_START(slp_loop, state)
             TEST_FUNCTION_FAIL("loop_begin slots, nr_carried = %wd\n", nr_carried);
         for (k = 0; k < nr_carried; k++)
             if (slp_ins_get_slot(p, ins, 1 + k) != init[k]
-                    || p->vals[slp_loop_carried(inner, k)].type != SLP_N64)
+                    || p->vals[slp_loop_carried(inner, k)].type != SLP_MAIN)
                 TEST_FUNCTION_FAIL("loop_begin carried %wd\n", k);
 
         ins = p->ins + 2;
@@ -76,7 +76,7 @@ TEST_FUNCTION_START(slp_loop, state)
             TEST_FUNCTION_FAIL("loop_end slots, nr_carried = %wd\n", nr_carried);
         for (k = 0; k < nr_carried; k++)
             if (slp_ins_get_slot(p, ins, k) != next[k]
-                    || p->vals[res[k]].type != SLP_N64
+                    || p->vals[res[k]].type != SLP_MAIN
                     || p->vals[res[k]].aux != 2)
                 TEST_FUNCTION_FAIL("loop_end carried %wd\n", k);
 

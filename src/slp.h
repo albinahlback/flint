@@ -33,7 +33,6 @@ extern "C" {
 typedef enum
 {
     SLP_Z64,        /* signed 64-bit: indices, counters */
-    SLP_N64,        /* limb */
     SLP_CARRY,      /* 1-bit flag */
     SLP_MAIN,       /* element of the program's gr context */
     SLP_TYPE_COUNT,
@@ -60,10 +59,13 @@ slp_type_t;
  * slp_op_nr_imm(op) immediates.  Arguments and constants are not
  * instructions; they live in the value table.
  *
- * MUL_2EXP and DIV_2EXP take a Z64 count k >= 0.  For Z64 and N64, k < 64,
- * MUL_2EXP wraps and DIV_2EXP rounds towards minus infinity (an arithmetic
- * or logical right shift); for MAIN, they act as gr_mul_2exp_si with k and
- * -k. */
+ * MUL_2EXP and DIV_2EXP take a Z64 count k >= 0.  For Z64, k < 64, MUL_2EXP
+ * wraps and DIV_2EXP rounds towards minus infinity (an arithmetic right
+ * shift); for MAIN, they act as gr_mul_2exp_si with k and -k.
+ *
+ * Limbs are MAIN values over the limb ring Z/2^64Z.  MULLO, MULHI, MULFULL,
+ * CLZ, ADC, SBB, NOT, AND, OR, XOR and RETURN of MAIN values are only valid
+ * there. */
 typedef enum
 {
     SLP_OP_LOAD,            /* in: i            imm: arr, off */
@@ -146,7 +148,7 @@ slp_val_kind_t;
 
 /* aux: INS: index of the defining instruction
  *      ARG: argument index
- *      CONST of type Z64, N64 or CARRY: index into cst64
+ *      CONST of type Z64 or CARRY: index into cst64
  *      CONST of type MAIN: index into cst */
 typedef struct
 {
@@ -220,7 +222,7 @@ typedef struct
     slong nr_args;
     slong alloc_args;
 
-    uint64_t * cst64;           /* Z64, N64 and CARRY constants */
+    uint64_t * cst64;           /* Z64 and CARRY constants */
     slong nr_cst64;
     slong alloc_cst64;
 
@@ -336,7 +338,6 @@ void slp_arr_len(slp_t p, slp_arr arr, slp_val len);
 
 /* These reserve their own space.  slp_const_main copies c. */
 slp_val slp_const_z64(slp_t p, int64_t c);
-slp_val slp_const_n64(slp_t p, uint64_t c);
 slp_val slp_const_carry(slp_t p, int c);
 slp_val slp_const_main(slp_t p, gr_srcptr c);
 

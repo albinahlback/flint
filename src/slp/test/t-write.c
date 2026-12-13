@@ -45,11 +45,13 @@ _check_contains(const char * s, const char * part)
 
 TEST_FUNCTION_START(slp_write, state)
 {
-    /* mpn_addmul_1 */
+    /* mpn_addmul_1; fmpz stands in for the limb ring, which the printer
+       does not need */
     {
         gr_ctx_t ctx;
         slp_t p;
         slp_arr r, a;
+        fmpz_t c0;
         slp_val n, b, zero, nc, i, cy, x, lo, hi, s1, c1, y, s2, c2, t1, t2, res;
         slp_loop l;
 
@@ -57,14 +59,16 @@ TEST_FUNCTION_START(slp_write, state)
         slp_init(p, ctx);
         slp_fit_length(p, 16, 32, 16);
 
-        r = slp_inplace(p, SLP_N64);
-        a = slp_input(p, SLP_N64);
+        r = slp_inplace(p, SLP_MAIN);
+        a = slp_input(p, SLP_MAIN);
         n = slp_scalar(p, SLP_Z64);
-        b = slp_scalar(p, SLP_N64);
+        b = slp_scalar(p, SLP_MAIN);
         slp_arr_len(p, r, n);
         slp_arr_len(p, a, n);
 
-        zero = slp_const_n64(p, 0);
+        fmpz_init(c0);
+        zero = slp_const_main(p, c0);
+        fmpz_clear(c0);
         nc = slp_const_carry(p, 0);
 
         l = slp_loop_begin(p, n, 1, 1, 1, &zero);
@@ -83,8 +87,8 @@ TEST_FUNCTION_START(slp_write, state)
         slp_return(p, res);
 
         if (_check_str(p,
-            "fn (@0: inplace n64[%00], @1: input n64[%00], %00: z64, %01: n64)\n"
-            "    %02 = const n64 0\n"
+            "fn (@0: inplace main[%00], @1: input main[%00], %00: z64, %01: main)\n"
+            "    %02 = const main 0\n"
             "    %03 = const carry 0\n"
             "    %12 = for %04 in 0..%00 (min 1, mult 1) propagate (%05 = %02)\n"
             "    {\n"

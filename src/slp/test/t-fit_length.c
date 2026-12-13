@@ -33,7 +33,7 @@ TEST_FUNCTION_START(slp_fit_length, state)
         /* a stand-in for an argument value */
         slp_fit_length(p, 0, 1, 0);
         a = p->nr_vals++;
-        p->vals[a].type = SLP_N64;
+        p->vals[a].type = SLP_MAIN;
 
         len = n_randint(state, 100);
         nr_expected = 0;

@@ -40,17 +40,16 @@ TEST_FUNCTION_START(slp_declare, state)
         for (ix = 0; ix < nr_decl; ix++)
         {
             fmpz_init(cs[ix]);
-            what[ix] = n_randint(state, 8);
+            what[ix] = n_randint(state, 7);
 
             switch (what[ix])
             {
                 case 0: handle[ix] = slp_scalar(p, SLP_Z64); len = handle[ix]; break;
-                case 1: handle[ix] = slp_input(p, SLP_N64); break;
+                case 1: handle[ix] = slp_input(p, SLP_Z64); break;
                 case 2: handle[ix] = slp_output(p, SLP_MAIN); break;
-                case 3: handle[ix] = slp_inplace(p, SLP_N64); break;
+                case 3: handle[ix] = slp_inplace(p, SLP_MAIN); break;
                 case 4: c64[ix] = n_randtest(state); handle[ix] = slp_const_z64(p, c64[ix]); break;
-                case 5: c64[ix] = n_randtest(state); handle[ix] = slp_const_n64(p, c64[ix]); break;
-                case 6: c64[ix] = n_randint(state, 2); handle[ix] = slp_const_carry(p, 7 * c64[ix]); break;
+                case 5: c64[ix] = n_randint(state, 2); handle[ix] = slp_const_carry(p, 7 * c64[ix]); break;
                 default:
                     /* large enough to live on the heap, so slp_clear must free it */
                     fmpz_randtest(c, state, 200);
@@ -80,7 +79,7 @@ TEST_FUNCTION_START(slp_declare, state)
                 const slp_arr_struct * a = p->arrs + handle[ix];
                 slp_arr_kind_t kind = (what[ix] == 1) ? SLP_ARR_INPUT
                                     : (what[ix] == 2) ? SLP_ARR_OUTPUT : SLP_ARR_INPLACE;
-                slp_type_t type = (what[ix] == 2) ? SLP_MAIN : SLP_N64;
+                slp_type_t type = (what[ix] == 1) ? SLP_Z64 : SLP_MAIN;
 
                 if (handle[ix] != nr_arrs || a->kind != kind || a->type != type
                         || a->arg != nr_args || !p->args[nr_args].is_array
@@ -89,11 +88,10 @@ TEST_FUNCTION_START(slp_declare, state)
                 nr_arrs++;
                 nr_args++;
             }
-            else if (what[ix] <= 6)
+            else if (what[ix] <= 5)
             {
                 const slp_val_struct * v = p->vals + handle[ix];
-                slp_type_t type = (what[ix] == 4) ? SLP_Z64
-                                : (what[ix] == 5) ? SLP_N64 : SLP_CARRY;
+                slp_type_t type = (what[ix] == 4) ? SLP_Z64 : SLP_CARRY;
 
                 if (v->kind != SLP_VAL_CONST || v->type != type || v->aux != nr_cst64
                         || p->cst64[nr_cst64] != c64[ix])

@@ -70,7 +70,6 @@ _write_type(gr_stream_t out, uint8_t type)
     switch (type)
     {
         case SLP_Z64:   return gr_stream_write(out, "z64");
-        case SLP_N64:   return gr_stream_write(out, "n64");
         case SLP_CARRY: return gr_stream_write(out, "carry");
         case SLP_MAIN:  return gr_stream_write(out, "main");
         default:

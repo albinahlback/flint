@@ -33,7 +33,6 @@ _slp_const64(slp_t p, slp_type_t type, uint64_t c)
 }
 
 slp_val slp_const_z64  (slp_t p, int64_t c)  { return _slp_const64(p, SLP_Z64,   c);      }
-slp_val slp_const_n64  (slp_t p, uint64_t c) { return _slp_const64(p, SLP_N64,   c);      }
 slp_val slp_const_carry(slp_t p, int c)      { return _slp_const64(p, SLP_CARRY, c != 0); }
 
 slp_val
