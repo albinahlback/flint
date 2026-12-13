@@ -1,0 +1,233 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include <stdio.h>
+#include <string.h>
+#include "test_helpers.h"
+#include "fmpz.h"
+#include "gr.h"
+#include "slp.h"
+
+/* Returns 1 (after printing both) if p is not written as expected. */
+static int
+_check_str(const slp_t p, const char * expected)
+{
+    char * s;
+    int bad;
+
+    bad = (slp_get_str(&s, p) != GR_SUCCESS || strcmp(s, expected) != 0);
+    if (bad)
+        flint_printf("expected:\n%s\ngot:\n%s\n", expected, s);
+
+    flint_free(s);
+    return bad;
+}
+
+/* Returns 1 (after printing s) if s does not contain part. */
+static int
+_check_contains(const char * s, const char * part)
+{
+    int bad = (strstr(s, part) == NULL);
+
+    if (bad)
+        flint_printf("missing \"%s\" in\n%s\n", part, s);
+
+    return bad;
+}
+
+TEST_FUNCTION_START(slp_write, state)
+{
+    /* mpn_addmul_1 */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_arr r, a;
+        slp_val n, b, zero, nc, i, cy, x, lo, hi, s1, c1, y, s2, c2, t1, t2, res;
+        slp_loop l;
+
+        gr_ctx_init_fmpz(ctx);
+        slp_init(p, ctx);
+        slp_fit_length(p, 16, 32, 16);
+
+        r = slp_inplace(p, SLP_N64);
+        a = slp_input(p, SLP_N64);
+        n = slp_scalar(p, SLP_Z64);
+        b = slp_scalar(p, SLP_N64);
+        slp_arr_len(p, r, n);
+        slp_arr_len(p, a, n);
+
+        zero = slp_const_n64(p, 0);
+        nc = slp_const_carry(p, 0);
+
+        l = slp_loop_begin(p, n, 1, 1, 1, &zero);
+        i = slp_loop_index(l);
+        cy = slp_loop_carried(l, 0);
+
+        x = slp_load(p, a, i, 0);
+        slp_mulfull(p, &lo, &hi, x, b);
+        slp_adc(p, &s1, &c1, lo, cy, nc);
+        y = slp_load(p, r, i, 0);
+        slp_adc(p, &s2, &c2, s1, y, nc);
+        slp_store(p, r, i, 0, s2);
+        slp_adc(p, &t1, NULL, hi, zero, c1);
+        slp_adc(p, &t2, NULL, t1, zero, c2);
+        slp_loop_end(p, l, &t2, &res);
+        slp_return(p, res);
+
+        if (_check_str(p,
+            "fn (@0: inplace n64[%00], @1: input n64[%00], %00: z64, %01: n64)\n"
+            "    %02 = const n64 0\n"
+            "    %03 = const carry 0\n"
+            "    %12 = for %04 in 0..%00 (min 1, mult 1) propagate (%05 = %02)\n"
+            "    {\n"
+            "        %06 = load @1[%04 + 0]\n"
+            "        %07, %08 = mulfull %06, %01\n"
+            "        %09, %0a = adc %07, %05, %03\n"
+            "        %0b = load @0[%04 + 0]\n"
+            "        %0c, %0d = adc %09, %0b, %03\n"
+            "        store @0[%04 + 0], %0c\n"
+            "        %0e, %0f = adc %08, %02, %0a\n"
+            "        %10, %11 = adc %0e, %02, %0d\n"
+            "        next %10\n"
+            "    }\n"
+            "    return %12\n"))
+            TEST_FUNCTION_FAIL("%s\n", "mpn_addmul_1");
+
+        /* slp_fprint writes the same text */
+        {
+            FILE * fp = tmpfile();
+            char * s, buf[1024];
+            size_t len;
+
+            if (fp == NULL)
+                TEST_FUNCTION_FAIL("tmpfile failed\n");
+
+            if (slp_fprint(fp, p) != GR_SUCCESS)
+                TEST_FUNCTION_FAIL("slp_fprint failed\n");
+
+            rewind(fp);
+            len = fread(buf, 1, sizeof(buf) - 1, fp);
+            buf[len] = '\0';
+            fclose(fp);
+
+            slp_get_str(&s, p);
+            if (strcmp(s, buf) != 0)
+                TEST_FUNCTION_FAIL("slp_fprint:\n%s\nslp_get_str:\n%s\n", buf, s);
+            flint_free(s);
+        }
+
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
+    /* nested loops, MAIN constant, negative offset and constant */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_arr x, y;
+        slp_val m, c, k, v, w;
+        slp_loop outer, inner;
+        fmpz_t five;
+
+        gr_ctx_init_fmpz(ctx);
+        slp_init(p, ctx);
+        slp_fit_length(p, 16, 16, 0);
+        fmpz_init_set_ui(five, 5);
+
+        x = slp_input(p, SLP_MAIN);
+        y = slp_output(p, SLP_MAIN);
+        m = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, x, m);
+        slp_arr_len(p, y, m);
+
+        c = slp_const_main(p, five);
+        k = slp_const_z64(p, -3);
+
+        outer = slp_loop_begin(p, m, 1, 2, 0, NULL);
+        inner = slp_loop_begin(p, m, 1, 1, 0, NULL);
+        v = slp_load(p, x, slp_loop_index(inner), -2);
+        w = slp_mul(p, v, c);
+        slp_store(p, y, slp_loop_index(outer), 7, w);
+        slp_loop_end(p, inner, NULL, NULL);
+        slp_loop_end(p, outer, NULL, NULL);
+        slp_return2(p, k, m);
+
+        if (_check_str(p,
+            "fn (@0: input main[%0], @1: output main[%0], %0: z64)\n"
+            "    %1 = const main 5\n"
+            "    %2 = const z64 -3\n"
+            "    for %3 in 0..%0 (min 1, mult 2)\n"
+            "    {\n"
+            "        for %4 in 0..%0 (min 1, mult 1)\n"
+            "        {\n"
+            "            %5 = load @0[%4 - 2]\n"
+            "            %6 = mul %5, %1\n"
+            "            store @1[%3 + 7], %6\n"
+            "        }\n"
+            "    }\n"
+            "    return %2, %0\n"))
+            TEST_FUNCTION_FAIL("%s\n", "nested loops");
+
+        fmpz_clear(five);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
+    /* invalid program: must be printed, not followed */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_val z;
+        slp_loop l;
+        char * s;
+
+        gr_ctx_init_fmpz(ctx);
+        slp_init(p, ctx);
+        slp_fit_length(p, 16, 16, 0);
+
+        z = slp_scalar(p, SLP_Z64);
+
+        slp_neg(p, z);
+        p->ins[0].op = 200;                     /* unknown opcode */
+
+        slp_add(p, z, 0x999);                   /* undefined value */
+
+        l.index = z;                            /* loop_end without loop_begin */
+        l.nr_carried = 0;
+        slp_loop_end(p, l, NULL, NULL);
+
+        slp_loop_begin(p, z, 1, 1, 0, NULL);    /* loop_begin without loop_end */
+
+        p->ins[p->nr_ins].op = SLP_OP_LOOP_BEGIN;   /* ext slots out of range */
+        p->ins[p->nr_ins].nr_in = 5;
+        p->ins[p->nr_ins].nr_out = 0;
+        p->ins[p->nr_ins].in[0] = 1000;
+        p->nr_ins++;
+
+        slp_get_str(&s, p);
+        if (_check_contains(s, "<op 200>"))
+            TEST_FUNCTION_FAIL("%s\n", "unknown opcode");
+        if (_check_contains(s, "add %0, %?999"))
+            TEST_FUNCTION_FAIL("%s\n", "undefined value");
+        if (_check_contains(s, "}  # no matching for"))
+            TEST_FUNCTION_FAIL("%s\n", "unmatched loop_end");
+        if (_check_contains(s, "# not closed"))
+            TEST_FUNCTION_FAIL("%s\n", "unclosed loop_begin");
+        if (_check_contains(s, "<bad ext for op 3>"))
+            TEST_FUNCTION_FAIL("%s\n", "ext out of range");
+        flint_free(s);
+
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
+    TEST_FUNCTION_END(state);
+}

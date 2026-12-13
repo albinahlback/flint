@@ -336,6 +336,17 @@ slp_val slp_const_n64(slp_t p, uint64_t c);
 slp_val slp_const_carry(slp_t p, int c);
 slp_val slp_const_main(slp_t p, gr_srcptr c);
 
+/* Input and output **********************************************************/
+
+/* Writes p as text.  Also works on invalid programs: bad ids, opcodes and
+ * loop nesting are printed as such instead of being followed. */
+int slp_write(gr_stream_t out, const slp_t p);
+#ifdef FLINT_HAVE_FILE
+int slp_fprint(FILE * fp, const slp_t p);
+#endif
+int slp_print(const slp_t p);
+int slp_get_str(char ** s, const slp_t p);
+
 /* Instructions **************************************************************/
 
 /* These do not check for space; the caller must ensure that ins, vals and
