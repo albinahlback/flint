@@ -58,7 +58,12 @@ slp_type_t;
 
 /* The operand slots of an instruction are its nr_in value inputs followed by
  * slp_op_nr_imm(op) immediates.  Arguments and constants are not
- * instructions; they live in the value table. */
+ * instructions; they live in the value table.
+ *
+ * MUL_2EXP and DIV_2EXP take a Z64 count k >= 0.  For Z64 and N64, k < 64,
+ * MUL_2EXP wraps and DIV_2EXP rounds towards minus infinity (an arithmetic
+ * or logical right shift); for MAIN, they act as gr_mul_2exp_si with k and
+ * -k. */
 typedef enum
 {
     SLP_OP_LOAD,            /* in: i            imm: arr, off */
@@ -80,9 +85,8 @@ typedef enum
     SLP_OP_MULFULL,         /* (a, b) -> (lo, hi) */
     SLP_OP_FMA,             /* (a, b, c) -> a * b + c */
     SLP_OP_SQR,
-    SLP_OP_SLL,
-    SLP_OP_SLR,
-    SLP_OP_SAR,
+    SLP_OP_MUL_2EXP,        /* (a, k) -> a * 2^k */
+    SLP_OP_DIV_2EXP,        /* (a, k) -> a / 2^k */
     SLP_OP_NOT,
     SLP_OP_AND,
     SLP_OP_OR,
@@ -470,9 +474,6 @@ SLP_INLINE slp_val slp_sub  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_SUB
 SLP_INLINE slp_val slp_mul  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_MUL,   p->vals[a].type); }
 SLP_INLINE slp_val slp_mullo(slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_MULLO, p->vals[a].type); }
 SLP_INLINE slp_val slp_mulhi(slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_MULHI, p->vals[a].type); }
-SLP_INLINE slp_val slp_sll  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_SLL,   p->vals[a].type); }
-SLP_INLINE slp_val slp_slr  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_SLR,   p->vals[a].type); }
-SLP_INLINE slp_val slp_sar  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_SAR,   p->vals[a].type); }
 SLP_INLINE slp_val slp_and  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_AND,   p->vals[a].type); }
 SLP_INLINE slp_val slp_or   (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_OR,    p->vals[a].type); }
 SLP_INLINE slp_val slp_xor  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_XOR,   p->vals[a].type); }
@@ -486,6 +487,9 @@ SLP_INLINE slp_val slp_gt   (slp_t p, slp_val a, slp_val b) { return slp_lt(p, b
 SLP_INLINE slp_val slp_ge   (slp_t p, slp_val a, slp_val b) { return slp_le(p, b, a);                 }
 SLP_INLINE slp_val slp_div  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_DIV,   p->vals[a].type); }
 SLP_INLINE slp_val slp_rem  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_REM,   p->vals[a].type); }
+
+SLP_INLINE slp_val slp_mul_2exp(slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_MUL_2EXP, p->vals[a].type); }
+SLP_INLINE slp_val slp_div_2exp(slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_DIV_2EXP, p->vals[a].type); }
 
 SLP_INLINE slp_val slp_sel(slp_t p, slp_val a, slp_val b, slp_val c) { SLP_OP3(SLP_OP_SEL, p->vals[b].type); }
 SLP_INLINE slp_val slp_fma(slp_t p, slp_val a, slp_val b, slp_val c) { SLP_OP3(SLP_OP_FMA, p->vals[a].type); }
