@@ -312,6 +312,30 @@ void slp_clear(slp_t p);
  * more ext slots.  Throws if a count would exceed the 32-bit ids. */
 void slp_fit_length(slp_t p, slong nr_ins, slong nr_vals, slong nr_ext);
 
+/* As slp_fit_length, for the tables filled by the declaration functions. */
+void _slp_fit_tables(slp_t p, slong nr_args, slong nr_arrs, slong nr_cst64, slong nr_cst);
+
+/* Arguments *****************************************************************/
+
+/* Arguments appear in the signature in the order they are declared.  These
+ * reserve their own space. */
+slp_val slp_scalar(slp_t p, slp_type_t type);
+slp_arr slp_input(slp_t p, slp_type_t type);
+slp_arr slp_output(slp_t p, slp_type_t type);
+slp_arr slp_inplace(slp_t p, slp_type_t type);
+
+/* Sets the number of elements of arr to the Z64 value len.  Every array must
+ * be given a length. */
+void slp_arr_len(slp_t p, slp_arr arr, slp_val len);
+
+/* Constants *****************************************************************/
+
+/* These reserve their own space.  slp_const_main copies c. */
+slp_val slp_const_z64(slp_t p, int64_t c);
+slp_val slp_const_n64(slp_t p, uint64_t c);
+slp_val slp_const_carry(slp_t p, int c);
+slp_val slp_const_main(slp_t p, gr_srcptr c);
+
 /* Instructions **************************************************************/
 
 /* These do not check for space; the caller must ensure that ins, vals and

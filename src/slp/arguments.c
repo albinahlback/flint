@@ -1,0 +1,70 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include "slp.h"
+
+slp_val
+slp_scalar(slp_t p, slp_type_t type)
+{
+    slp_val r;
+    slp_arg_struct * arg;
+
+    slp_fit_length(p, 0, 1, 0);
+    _slp_fit_tables(p, 1, 0, 0, 0);
+
+    r = p->nr_vals;
+    p->vals[r].type = type;
+    p->vals[r].kind = SLP_VAL_ARG;
+    p->vals[r].aux = p->nr_args;
+
+    arg = p->args + p->nr_args;
+    arg->is_array = 0;
+    arg->idx = r;
+
+    p->nr_vals++;
+    p->nr_args++;
+    return r;
+}
+
+static slp_arr
+_slp_array(slp_t p, slp_type_t type, slp_arr_kind_t kind)
+{
+    slp_arr r;
+    slp_arr_struct * arr;
+    slp_arg_struct * arg;
+
+    _slp_fit_tables(p, 1, 1, 0, 0);
+
+    r = p->nr_arrs;
+    arr = p->arrs + r;
+    arr->kind = kind;
+    arr->type = type;
+    arr->arg = p->nr_args;
+    arr->len = SLP_NONE;
+
+    arg = p->args + p->nr_args;
+    arg->is_array = 1;
+    arg->idx = r;
+
+    p->nr_arrs++;
+    p->nr_args++;
+    return r;
+}
+
+slp_arr slp_input  (slp_t p, slp_type_t type) { return _slp_array(p, type, SLP_ARR_INPUT);   }
+slp_arr slp_output (slp_t p, slp_type_t type) { return _slp_array(p, type, SLP_ARR_OUTPUT);  }
+slp_arr slp_inplace(slp_t p, slp_type_t type) { return _slp_array(p, type, SLP_ARR_INPLACE); }
+
+void
+slp_arr_len(slp_t p, slp_arr arr, slp_val len)
+{
+    p->arrs[arr].len = len;
+}

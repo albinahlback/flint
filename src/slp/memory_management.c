@@ -86,6 +86,34 @@ slp_fit_length(slp_t p, slong nr_ins, slong nr_vals, slong nr_ext)
 }
 
 void
+_slp_fit_tables(slp_t p, slong nr_args, slong nr_arrs, slong nr_cst64, slong nr_cst)
+{
+    if (p->nr_args + nr_args > p->alloc_args)
+    {
+        p->alloc_args = _slp_grow(p->alloc_args, p->nr_args + nr_args, "arguments");
+        p->args = flint_realloc(p->args, p->alloc_args * sizeof(slp_arg_struct));
+    }
+
+    if (p->nr_arrs + nr_arrs > p->alloc_arrs)
+    {
+        p->alloc_arrs = _slp_grow(p->alloc_arrs, p->nr_arrs + nr_arrs, "arrays");
+        p->arrs = flint_realloc(p->arrs, p->alloc_arrs * sizeof(slp_arr_struct));
+    }
+
+    if (p->nr_cst64 + nr_cst64 > p->alloc_cst64)
+    {
+        p->alloc_cst64 = _slp_grow(p->alloc_cst64, p->nr_cst64 + nr_cst64, "constants");
+        p->cst64 = flint_realloc(p->cst64, p->alloc_cst64 * sizeof(uint64_t));
+    }
+
+    if (p->nr_cst + nr_cst > p->alloc_cst)
+    {
+        p->alloc_cst = _slp_grow(p->alloc_cst, p->nr_cst + nr_cst, "constants");
+        p->cst = flint_realloc(p->cst, p->alloc_cst * sizeof(gr_ptr));
+    }
+}
+
+void
 slp_clear(slp_t p)
 {
     slong ix;
