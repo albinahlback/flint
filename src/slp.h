@@ -77,7 +77,7 @@ typedef enum
     SLP_OP_MUL,             /* (a, b) -> a * b */
     SLP_OP_MULLO,           /* (a, b) -> low half of the product */
     SLP_OP_MULHI,           /* (a, b) -> high half of the product */
-    SLP_OP_MULFULL,         /* (a, b) -> (hi, lo) */
+    SLP_OP_MULFULL,         /* (a, b) -> (lo, hi) */
     SLP_OP_FMA,             /* (a, b, c) -> a * b + c */
     SLP_OP_SQR,
     SLP_OP_SLL,
