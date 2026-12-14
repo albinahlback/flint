@@ -10,7 +10,7 @@
 */
 
 #include "gr.h"
-#include "slp.h"
+#include "jit.h"
 
 /* Arena *********************************************************************/
 
@@ -103,6 +103,10 @@ slp_compiler_init(slp_compiler_t c)
     _slp_arena_init(&c->arena);
     slp_init(&c->work, NULL);
     slp_init(&c->tmp, NULL);
+    _slp_mir_init(&c->mir);
+    c->code.data = NULL;
+    c->code.len = 0;
+    c->code.alloc = 0;
 }
 
 void
@@ -111,6 +115,8 @@ slp_compiler_clear(slp_compiler_t c)
     _slp_arena_clear(&c->arena);
     slp_clear(&c->work);
     slp_clear(&c->tmp);
+    _slp_mir_clear(&c->mir);
+    flint_free(c->code.data);
 }
 
 #if FLINT_WANT_ASSERT

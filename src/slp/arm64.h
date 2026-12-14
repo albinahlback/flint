@@ -14,6 +14,8 @@
 
 /* Encoding of arm64 instructions, all on 64-bit registers.  Each function
  * returns the instruction word; operands must be in range (asserted).
+ * Offsets, which are exact multiples of their unit, are taken modulo the
+ * field through unsigned shifts, which is what dividing would give.
  *
  * Registers are numbered 0 to 31, where 31 is xzr, or sp for the base of a
  * load or store and the operands of add and sub with an immediate.  The
@@ -112,6 +114,7 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_STR     UINT32_C(0xf9000000)
 #define A64_LDUR    UINT32_C(0xf8400000)   /* [rn + imm9] */
 #define A64_STUR    UINT32_C(0xf8000000)
+#define A64_LDRW    UINT32_C(0xb9400000)   /* 32 bits, zero-extended: [rn + 4 imm12] */
 #define A64_LDRR    UINT32_C(0xf8606800)   /* [rn + rm], or [rn + 8 rm] */
 #define A64_STRR    UINT32_C(0xf8206800)
 #define A64_LDP     UINT32_C(0xa9400000)   /* [rn + 8 imm7] */
@@ -176,14 +179,55 @@ a64_addsub_imm(uint32_t op, unsigned rd, unsigned rn, unsigned imm, int sh)
     return a64_rr(op, rd, rn) | (uint32_t) sh << 22 | imm << 10;
 }
 
+/* Trailing and leading zeros of x != 0. */
+static inline unsigned
+a64_ctz(uint64_t x)
+{
+#if defined(__GNUC__)
+    return __builtin_ctzll(x);
+#else
+    unsigned k = 0;
+
+    for ( ; !(x & 1); x >>= 1)
+        k++;
+    return k;
+#endif
+}
+
+static inline unsigned
+a64_clz(uint64_t x)
+{
+#if defined(__GNUC__)
+    return __builtin_clzll(x);
+#else
+    unsigned k = 0;
+
+    for ( ; !(x >> 63); x <<= 1)
+        k++;
+    return k;
+#endif
+}
+
+/* Whether x is one run of ones, 1...10...0 shifted left. */
+static inline int
+a64_is_run(uint64_t x)
+{
+    uint64_t y = (x - 1) | x;
+
+    return x != 0 && ((y + 1) & y) == 0;
+}
+
 /* The fields N:immr:imms of a bitmask immediate x, or -1 if x is not one.
  * A bitmask immediate is an element of 2, 4, ..., 64 bits, repeated, which
- * is a rotated run of ones; 0 and all ones are not. */
+ * is a run of ones rotated right by immr; 0 and all ones are not.  This is
+ * LLVM's method: the run starts at the trailing zeros of the element, or,
+ * if it wraps around, the bits above the element are set and the run of
+ * zeros of the result found instead. */
 static inline int32_t
 a64_bitmask(uint64_t x)
 {
-    unsigned size = 64, ones, r;
-    uint64_t mask, e, run;
+    unsigned size = 64, start, ones;
+    uint64_t mask, e;
 
     if (x == 0 || x == UINT64_MAX)
         return -1;
@@ -201,22 +245,29 @@ a64_bitmask(uint64_t x)
 
     mask = (size == 64) ? UINT64_MAX : (UINT64_C(1) << size) - 1;
     e = x & mask;
-    ones = 0;
-    for (run = e; run != 0; run &= run - 1)
-        ones++;
-    run = (UINT64_C(1) << ones) - 1;
 
-    /* e is run rotated right by r: rotating it left by r gives run */
-    for (r = 0; r < size; r++)
+    if (a64_is_run(e))
     {
-        uint64_t y = (r == 0) ? e : (((e << r) | (e >> (size - r))) & mask);
+        start = a64_ctz(e);
+        ones = a64_ctz(~(e >> start));
+    }
+    else
+    {
+        /* the run wraps: the bits outside it, in e with the bits above the
+           element set, must be one run */
+        uint64_t y = e | ~mask;
+        unsigned lead;
 
-        if (y == run)
-            return (int32_t) ((size == 64) << 12 | r << 6
-                       | ((~(2 * size - 1) & 0x3f) | (ones - 1)));
+        if (!a64_is_run(~y))
+            return -1;
+
+        lead = a64_clz(~y);
+        start = 64 - lead;
+        ones = lead + a64_ctz(~y) - (64 - size);
     }
 
-    return -1;
+    return (int32_t) ((size == 64) << 12 | ((size - start) & (size - 1)) << 6
+                      | ((~(2 * size - 1) & 0x3f) | (ones - 1)));
 }
 
 /* op rd, rn, #x for a bitmask immediate x */
@@ -267,6 +318,14 @@ a64_ldst(uint32_t op, unsigned rt, unsigned rn, unsigned off)
     return a64_rr(op, rt, rn) | (off / 8) << 10;
 }
 
+/* ldr wt, [rn + off], off a multiple of 4 below 16384 */
+static inline uint32_t
+a64_ldr_w(unsigned rt, unsigned rn, unsigned off)
+{
+    FLINT_ASSERT(off % 4 == 0 && off < 16384);
+    return a64_rr(A64_LDRW, rt, rn) | (off / 4) << 10;
+}
+
 /* ldur or stur rt, [rn + off], -256 <= off < 256 */
 static inline uint32_t
 a64_ldst_unscaled(uint32_t op, unsigned rt, unsigned rn, int off)
@@ -287,7 +346,7 @@ static inline uint32_t
 a64_ldst_pair(uint32_t op, unsigned rt, unsigned rt2, unsigned rn, int off)
 {
     FLINT_ASSERT(off % 8 == 0 && off >= -512 && off < 512);
-    return a64_rr(op, rt, rn) | a64_reg(rt2) << 10 | ((uint32_t) (off / 8) & 0x7f) << 15;
+    return a64_rr(op, rt, rn) | a64_reg(rt2) << 10 | ((uint32_t) ((uint64_t) (int64_t) off >> 3) & 0x7f) << 15;
 }
 
 /* Branches, with the offset from the branch in bytes. */
@@ -296,7 +355,7 @@ static inline uint32_t
 a64_b(uint32_t op, int64_t off)
 {
     FLINT_ASSERT(off % 4 == 0 && off >= -(INT64_C(1) << 27) && off < (INT64_C(1) << 27));
-    return op | ((uint32_t) (off / 4) & 0x3ffffff);
+    return op | ((uint32_t) ((uint64_t) off >> 2) & 0x3ffffff);
 }
 
 static inline uint32_t
@@ -304,14 +363,14 @@ a64_bcond(a64_cond_t c, int64_t off)
 {
     FLINT_ASSERT(off % 4 == 0 && off >= -(INT64_C(1) << 20) && off < (INT64_C(1) << 20));
     FLINT_ASSERT((unsigned) c < 15);
-    return A64_BCOND | ((uint32_t) (off / 4) & 0x7ffff) << 5 | (uint32_t) c;
+    return A64_BCOND | ((uint32_t) ((uint64_t) off >> 2) & 0x7ffff) << 5 | (uint32_t) c;
 }
 
 static inline uint32_t
 a64_cb(uint32_t op, unsigned rt, int64_t off)
 {
     FLINT_ASSERT(off % 4 == 0 && off >= -(INT64_C(1) << 20) && off < (INT64_C(1) << 20));
-    return op | ((uint32_t) (off / 4) & 0x7ffff) << 5 | a64_reg(rt);
+    return op | ((uint32_t) ((uint64_t) off >> 2) & 0x7ffff) << 5 | a64_reg(rt);
 }
 
 /* tbz or tbnz rt, #bit */
@@ -320,7 +379,7 @@ a64_tb(uint32_t op, unsigned rt, unsigned bit, int64_t off)
 {
     FLINT_ASSERT(bit < 64);
     FLINT_ASSERT(off % 4 == 0 && off >= -(INT64_C(1) << 15) && off < (INT64_C(1) << 15));
-    return op | (bit >> 5) << 31 | (bit & 31) << 19 | ((uint32_t) (off / 4) & 0x3fff) << 5
+    return op | (bit >> 5) << 31 | (bit & 31) << 19 | ((uint32_t) ((uint64_t) off >> 2) & 0x3fff) << 5
               | a64_reg(rt);
 }
 

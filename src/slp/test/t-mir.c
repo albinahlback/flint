@@ -1,0 +1,432 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include "test_helpers.h"
+#include "ulong_extras.h"
+#include "gr.h"
+#include "slp.h"
+#include "../jit.h"
+
+/* A virtual register already in register r. */
+static uint32_t
+_mir_gpr(slp_mir_ptr m, unsigned r)
+{
+    uint32_t v = _slp_mir_vreg(m, SLP_RC_GPR);
+
+    m->vreg[v].reg = r;
+    return v;
+}
+
+static uint32_t
+_mir_flags(slp_mir_ptr m)
+{
+    uint32_t v = _slp_mir_vreg(m, SLP_RC_FLAGS);
+
+    m->vreg[v].reg = 0;
+    return v;
+}
+
+/* Appends op with operands o (defs, then uses). */
+static slp_mins_ptr
+_mir_op(slp_mir_ptr m, unsigned op, slong nr_def, slong nr_use, const uint32_t * o)
+{
+    return _slp_mir_add(m, op, nr_def, nr_use, o);
+}
+
+#define OPS(...) ((const uint32_t []) { __VA_ARGS__ })
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+
+/* Emits m as the native entry, then the boxed entry for p, into f. */
+static int
+_mir_code(slp_code_t f, const slp_mir_struct * m, const slp_t p)
+{
+    slp_buf_struct b = { NULL, 0, 0 };
+    slp_arena_struct a;
+    size_t boxed;
+    int status;
+
+    _slp_arena_init(&a);
+    _slp_arm64_emit(&b, m, &a);
+    boxed = _slp_arm64_boxed(&b, p, 0);
+    status = _slp_code_set(f, b.data, b.len, boxed);
+    _slp_arena_clear(&a);
+    flint_free(b.data);
+    return status;
+}
+
+typedef void (* _mir_boxed_fn)(uint64_t *, void * const *);
+
+#endif
+
+TEST_FUNCTION_START(slp_mir, state)
+{
+    slp_mir_struct m;
+    slp_arena_struct a;
+
+    _slp_mir_init(&m);
+    _slp_arena_init(&a);
+
+    /* emission at an offset, with branches both ways, a callee-saved
+       register and a copy, as words of the encoder, on any host */
+    {
+        slp_buf_struct b = { NULL, 0, 0 };
+        uint32_t x0, x1, f, s, y, l0, l1;
+        uint32_t want[12];
+        slong k, n = 0;
+        slp_mins_ptr x;
+
+        _slp_mir_reset(&m, SLP_ARCH_ARM64);
+        x0 = _mir_gpr(&m, 0);
+        x1 = _mir_gpr(&m, 1);
+        l0 = _slp_mir_label(&m);
+        l1 = _slp_mir_label(&m);
+
+        _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(x0))->imm = 0;
+        _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(x1))->imm = 1;
+        _mir_op(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = l0;
+        f = _mir_flags(&m);
+        _mir_op(&m, A64M_CMP, 1, 2, OPS(f, x0, x1));
+        x = _mir_op(&m, A64M_BCOND, 0, 1, OPS(f));
+        x->cc = A64_EQ;
+        x->aux = l1;
+        s = _mir_gpr(&m, 19);
+        _mir_op(&m, A64M_ADD, 1, 2, OPS(s, x0, x1))->imm = A64_LSL << 8 | 2;
+        y = _mir_gpr(&m, 0);
+        _mir_op(&m, SLP_MIR_COPY, 1, 1, OPS(y, s));
+        _mir_op(&m, A64M_B, 0, 0, NULL)->aux = l0;
+        _mir_op(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = l1;
+        _mir_op(&m, SLP_MIR_RET, 0, 1, OPS(x0));
+
+        want[n++] = a64_addsub_imm(A64_SUBI, A64_SP, A64_SP, 16, 0);
+        want[n++] = a64_ldst(A64_STR, 19, A64_SP, 0);
+        want[n++] = a64_cmp(0, 1);                          /* L0 */
+        want[n++] = a64_bcond(A64_EQ, 16);                  /* to L1 */
+        want[n++] = a64_rrrs(A64_ADD, 19, 0, 1, A64_LSL, 2);
+        want[n++] = a64_mov(0, 19);
+        want[n++] = a64_b(A64_B, -16);                      /* to L0 */
+        want[n++] = a64_ldst(A64_LDR, 19, A64_SP, 0);       /* L1 */
+        want[n++] = a64_addsub_imm(A64_ADDI, A64_SP, A64_SP, 16, 0);
+        want[n++] = a64_ret();
+
+        _slp_buf_fit(&b, 8);
+        _slp_put32(&b, A64_NOP);
+        _slp_put32(&b, A64_NOP);
+        _slp_arm64_emit(&b, &m, &a);
+
+        if (b.len != 8 + 4 * (size_t) n)
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("emitted %wu bytes, expected %wd\n", (ulong) b.len, 8 + 4 * n);
+        }
+        for (k = 0; k < n; k++)
+            if (_slp_get32(&b, 8 + 4 * k) != want[k])
+            {
+                _slp_mir_print(&m);
+                TEST_FUNCTION_FAIL("word %wd: %08x, expected %08x\n", k,
+                        (unsigned) _slp_get32(&b, 8 + 4 * k), (unsigned) want[k]);
+            }
+
+        flint_free(b.data);
+    }
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+    /* native code through the boxed entry, against slp_run: loads and
+       stores, a carry argument and carry chain, two returned words */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_code_t f;
+        slp_val av, cv, x0v, x1v, s, co;
+        slp_arr xa, ra;
+        uint32_t va, vc, vx, vr, l0, l1, f1, f2, s6, c7, t8;
+        slong iter;
+
+        gr_ctx_init_limb(ctx);
+        slp_init(p, ctx);
+        slp_code_init(f);
+        slp_fit_length(p, 16, 16, 0);
+
+        av = slp_scalar(p, SLP_Z64);
+        cv = slp_scalar(p, SLP_CARRY);
+        xa = slp_input(p, SLP_MAIN);
+        ra = slp_output(p, SLP_MAIN);
+        slp_arr_len(p, xa, slp_const_z64(p, 2));
+        slp_arr_len(p, ra, slp_const_z64(p, 1));
+        x0v = slp_load(p, xa, slp_const_z64(p, 0), 0);
+        x1v = slp_load(p, xa, slp_const_z64(p, 1), 0);
+        slp_adc(p, &s, &co, x0v, x1v, cv);
+        slp_store(p, ra, slp_const_z64(p, 0), 0, s);
+        slp_return2(p, slp_add(p, av, av), co);
+
+        {
+            slong where;
+
+            if (slp_verify(&where, p) != SLP_SUCCESS)
+                TEST_FUNCTION_FAIL("invalid program\n");
+        }
+
+        _slp_mir_reset(&m, SLP_ARCH_ARM64);
+        va = _mir_gpr(&m, 0);
+        vc = _mir_gpr(&m, 1);
+        vx = _mir_gpr(&m, 2);
+        vr = _mir_gpr(&m, 3);
+        _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(va))->imm = 0;
+        _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(vc))->imm = 1;
+        _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(vx))->imm = 2;
+        _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(vr))->imm = 3;
+        l0 = _mir_gpr(&m, 4);
+        l1 = _mir_gpr(&m, 5);
+        _mir_op(&m, A64M_LDR, 1, 1, OPS(l0, vx))->imm = 0;
+        _mir_op(&m, A64M_LDR, 1, 1, OPS(l1, vx))->imm = 8;
+        f1 = _mir_flags(&m);
+        _mir_op(&m, A64M_CMPI, 1, 1, OPS(f1, vc))->imm = 1;  /* C = (c >= 1) */
+        f2 = _mir_flags(&m);
+        s6 = _mir_gpr(&m, 6);
+        _mir_op(&m, A64M_ADCS, 2, 3, OPS(s6, f2, l0, l1, f1));
+        _mir_op(&m, A64M_STR, 0, 2, OPS(s6, vr))->imm = 0;
+        c7 = _mir_gpr(&m, 1);
+        _mir_op(&m, A64M_CSET, 1, 1, OPS(c7, f2))->cc = A64_HS;
+        t8 = _mir_gpr(&m, 0);
+        _mir_op(&m, A64M_ADD, 1, 2, OPS(t8, va, va));
+        _mir_op(&m, SLP_MIR_RET, 0, 2, OPS(t8, c7));
+
+        if (_mir_code(f, &m, p) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("cannot set code\n");
+
+        for (iter = 0; iter < 1000; iter++)
+        {
+            int64_t aa = (int64_t) n_randint(state, UWORD(1) << 62) - (WORD(1) << 61);
+            /* an int, any nonzero one meaning 1 (debug mode wants 0 or 1) */
+            int cc = (int) n_randint(state, 4) - 1;
+            ulong x[2], r1[1] = { 0 }, r2[1] = { 1 };
+            uint64_t ret1[2] = { 5, 5 }, ret2[2] = { 7, 7 };
+            void * args1[4] = { &aa, &cc, x, r1 };
+            void * args2[4] = { &aa, &cc, x, r2 };
+
+            x[0] = n_randtest(state);
+            x[1] = n_randtest(state);
+
+            if (slp_run(ret1, p, args1, (cc == 0 || cc == 1) ? SLP_RUN_DEBUG : 0) != GR_SUCCESS)
+                TEST_FUNCTION_FAIL("slp_run failed\n");
+            ((_mir_boxed_fn) f->boxed)(ret2, args2);
+
+            if (ret1[0] != ret2[0] || ret1[1] != ret2[1] || r1[0] != r2[0])
+            {
+                _slp_mir_print(&m);
+                TEST_FUNCTION_FAIL("adc: (%wu, %wu, %wu), expected (%wu, %wu, %wu)\n",
+                        (ulong) ret2[0], (ulong) ret2[1], r2[0],
+                        (ulong) ret1[0], (ulong) ret1[1], r1[0]);
+            }
+        }
+
+        slp_code_clear(f);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
+    /* a carry argument is 0 or 1 in the native entry, whatever nonzero int
+       the boxed entry gets */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_code_t f;
+        uint32_t v;
+        int cc;
+
+        gr_ctx_init_limb(ctx);
+        slp_init(p, ctx);
+        slp_code_init(f);
+        slp_fit_length(p, 4, 4, 0);
+        slp_return2(p, slp_scalar(p, SLP_CARRY), SLP_NONE);
+
+        _slp_mir_reset(&m, SLP_ARCH_ARM64);
+        v = _mir_gpr(&m, 0);
+        _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(v))->imm = 0;
+        _mir_op(&m, SLP_MIR_RET, 0, 1, OPS(v));
+
+        if (_mir_code(f, &m, p) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("cannot set code\n");
+
+        for (cc = -2; cc <= 2; cc++)
+        {
+            uint64_t ret1[2], ret2[2];
+            void * args[1] = { &cc };
+
+            if (slp_run(ret1, p, args, 0) != GR_SUCCESS)
+                TEST_FUNCTION_FAIL("slp_run failed\n");
+            ((_mir_boxed_fn) f->boxed)(ret2, args);
+            if (ret2[0] != ret1[0] || ret2[0] != (cc != 0))
+                TEST_FUNCTION_FAIL("carry %d: %wu, expected %wu\n", cc, (ulong) ret2[0], (ulong) ret1[0]);
+        }
+
+        slp_code_clear(f);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
+    /* ten arguments, two of them on the stack, kept in callee-saved x19,
+       x20 and x30 */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_code_t f;
+        slp_val v[10], t;
+        uint32_t r[10], acc, u, w;
+        slong k, iter;
+
+        gr_ctx_init_limb(ctx);
+        slp_init(p, ctx);
+        slp_code_init(f);
+        slp_fit_length(p, 16, 32, 0);
+
+        for (k = 0; k < 10; k++)
+            v[k] = slp_scalar(p, SLP_Z64);
+        t = v[0];
+        for (k = 1; k < 10; k++)
+            t = slp_add(p, t, v[k]);
+        slp_return2(p, t, SLP_NONE);
+
+        _slp_mir_reset(&m, SLP_ARCH_ARM64);
+        for (k = 0; k < 10; k++)
+        {
+            r[k] = _mir_gpr(&m, (k < 8) ? k : 19 + (k - 8));
+            _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(r[k]))->imm = k;
+        }
+        w = _mir_gpr(&m, 30);
+        _mir_op(&m, A64M_ADD, 1, 2, OPS(w, r[8], r[9]));
+        acc = r[0];
+        for (k = 1; k < 8; k++)
+        {
+            u = _mir_gpr(&m, 0);
+            _mir_op(&m, A64M_ADD, 1, 2, OPS(u, acc, r[k]));
+            acc = u;
+        }
+        u = _mir_gpr(&m, 0);
+        _mir_op(&m, A64M_ADD, 1, 2, OPS(u, acc, w));
+        _mir_op(&m, SLP_MIR_RET, 0, 1, OPS(u));
+
+        if (_mir_code(f, &m, p) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("cannot set code\n");
+
+        for (iter = 0; iter < 100; iter++)
+        {
+            int64_t x[10];
+            void * args[10];
+            uint64_t ret1[2], ret2[2];
+
+            for (k = 0; k < 10; k++)
+            {
+                x[k] = (int64_t) n_randint(state, UWORD(1) << 40) - (WORD(1) << 39);
+                args[k] = x + k;
+            }
+
+            if (slp_run(ret1, p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                TEST_FUNCTION_FAIL("slp_run failed\n");
+            ((_mir_boxed_fn) f->boxed)(ret2, args);
+            if (ret1[0] != ret2[0])
+            {
+                _slp_mir_print(&m);
+                TEST_FUNCTION_FAIL("ten arguments: %wd, expected %wd\n", (slong) ret2[0], (slong) ret1[0]);
+            }
+        }
+
+        slp_code_clear(f);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
+    /* a loop: the sum of an array of length n, for n >= 0 */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_code_t f;
+        slp_val n;
+        slp_arr xa;
+        uint32_t vx, vn, s0, i0, s1, i1, y, fl, l0, l1;
+        slp_mins_ptr x;
+
+        gr_ctx_init_limb(ctx);
+        slp_init(p, ctx);
+        slp_code_init(f);
+
+        /* (only the signature of p is used) */
+        slp_fit_length(p, 4, 4, 0);
+        xa = slp_input(p, SLP_MAIN);
+        n = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, xa, n);
+        slp_return2(p, n, SLP_NONE);
+
+        _slp_mir_reset(&m, SLP_ARCH_ARM64);
+        vx = _mir_gpr(&m, 0);
+        vn = _mir_gpr(&m, 1);
+        _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(vx))->imm = 0;
+        _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(vn))->imm = 1;
+        l0 = _slp_mir_label(&m);
+        l1 = _slp_mir_label(&m);
+        s0 = _mir_gpr(&m, 2);
+        i0 = _mir_gpr(&m, 3);
+        _mir_op(&m, A64M_MOVZ, 1, 0, OPS(s0));
+        _mir_op(&m, A64M_MOVZ, 1, 0, OPS(i0));
+        _mir_op(&m, A64M_CBZ, 0, 1, OPS(vn))->aux = l1;
+        _mir_op(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = l0;
+        y = _mir_gpr(&m, 4);
+        _mir_op(&m, A64M_LDRX, 1, 2, OPS(y, vx, i0));
+        s1 = _mir_gpr(&m, 2);
+        _mir_op(&m, A64M_ADD, 1, 2, OPS(s1, s0, y));
+        i1 = _mir_gpr(&m, 3);
+        _mir_op(&m, A64M_ADDI, 1, 1, OPS(i1, i0))->imm = 1;
+        fl = _mir_flags(&m);
+        _mir_op(&m, A64M_CMP, 1, 2, OPS(fl, i1, vn));
+        x = _mir_op(&m, A64M_BCOND, 0, 1, OPS(fl));
+        x->cc = A64_NE;
+        x->aux = l0;
+        _mir_op(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = l1;
+        y = _mir_gpr(&m, 0);
+        _mir_op(&m, SLP_MIR_COPY, 1, 1, OPS(y, s0));
+        _mir_op(&m, SLP_MIR_RET, 0, 1, OPS(y));
+
+        if (_mir_code(f, &m, p) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("cannot set code\n");
+
+        {
+            ulong x[30], s = 0;
+            int64_t nn;
+            uint64_t ret[2];
+
+            for (nn = 0; nn <= 30; nn++)
+            {
+                void * args[2] = { x, &nn };
+
+                ((_mir_boxed_fn) f->boxed)(ret, args);
+                if (ret[0] != s)
+                {
+                    _slp_mir_print(&m);
+                    TEST_FUNCTION_FAIL("sum of %wd: %wu, expected %wu\n", (slong) nn, (ulong) ret[0], s);
+                }
+                if (nn < 30)
+                    s += x[nn] = n_randtest(state);
+            }
+        }
+
+        slp_code_clear(f);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+#endif
+
+    _slp_arena_clear(&a);
+    _slp_mir_clear(&m);
+
+    TEST_FUNCTION_END(state);
+}
+
+#undef OPS

@@ -544,6 +544,71 @@ void slp_dce(slp_t q, const slp_t p);
  * are; what becomes unused is left to slp_dce. */
 void slp_simplify(slp_t q, const slp_t p);
 
+/* Machine IR ****************************************************************/
+
+/* The program as machine instructions of one target, on virtual registers.
+ * An instruction has nr_def operands it defines, then nr_use it uses, all
+ * virtual registers, at opnd[ins->opnd]; flags are virtual registers too,
+ * of their own class.  op is a pseudo op (SLP_MIR_*) or an op of the
+ * target; cc is a condition code, imm an immediate and aux a label, as the
+ * op says.  A virtual register gets a register of its class (reg) from
+ * register assignment, or before. */
+typedef struct
+{
+    uint16_t op;
+    uint8_t nr_def;
+    uint8_t nr_use;
+    uint8_t cc;
+    uint8_t _unused[3];
+    uint32_t opnd;
+    uint32_t aux;
+    int64_t imm;
+}
+slp_mins_struct;
+
+typedef slp_mins_struct * slp_mins_ptr;
+typedef const slp_mins_struct * slp_mins_srcptr;
+
+typedef struct
+{
+    uint8_t cls;                /* SLP_RC_* */
+    uint8_t reg;                /* SLP_NOREG until assigned */
+    uint8_t pref;               /* preferred register, or SLP_NOREG */
+    uint8_t _unused;
+    uint32_t spill;             /* stack slot, or SLP_NONE */
+}
+slp_vreg_struct;
+
+typedef struct
+{
+    slp_arch_t arch;
+    slp_mins_struct * ins;
+    slong nr_ins;
+    slong alloc_ins;
+    uint32_t * opnd;
+    slong nr_opnd;
+    slong alloc_opnd;
+    slp_vreg_struct * vreg;
+    slong nr_vreg;
+    slong alloc_vreg;
+    slong nr_label;
+}
+slp_mir_struct;
+
+typedef slp_mir_struct * slp_mir_ptr;
+typedef const slp_mir_struct * slp_mir_srcptr;
+
+/* Bytes of machine code being written. */
+typedef struct
+{
+    uint8_t * data;
+    size_t len;
+    size_t alloc;
+}
+slp_buf_struct;
+
+typedef slp_buf_struct * slp_buf_ptr;
+
 /* Compilation ***************************************************************/
 
 /* Scratch memory: allocation bumps a pointer, and a reset releases
@@ -576,6 +641,8 @@ typedef struct
     slp_arena_struct arena;     /* reset at the start of each compilation */
     slp_struct work;            /* the program being transformed */
     slp_struct tmp;             /* the output of a pass, before work */
+    slp_mir_struct mir;
+    slp_buf_struct code;
 }
 slp_compiler_struct;
 

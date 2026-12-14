@@ -64,6 +64,7 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0xda9dc79b, "csneg x27, x28, x29, gt" },
     { 0xf97fffe0, "ldr x0, [sp, #32760]" },
     { 0xf9000041, "str x1, [x2]" },
+    { 0xb97ffd23, "ldr w3, [x9, #16380]" },
     { 0xf8500083, "ldur x3, [x4, #-256]" },
     { 0xf80ff3e5, "stur x5, [sp, #255]" },
     { 0xf86878e6, "ldr x6, [x7, x8, lsl #3]" },
@@ -137,6 +138,7 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_csel(A64_CSNEG, 27, 28, 29, A64_GT);
     w[n++] = a64_ldst(A64_LDR, 0, A64_SP, 32760);
     w[n++] = a64_ldst(A64_STR, 1, 2, 0);
+    w[n++] = a64_ldr_w(3, 9, 16380);
     w[n++] = a64_ldst_unscaled(A64_LDUR, 3, 4, -256);
     w[n++] = a64_ldst_unscaled(A64_STUR, 5, A64_SP, 255);
     w[n++] = a64_ldst_reg(A64_LDRR, 6, 7, 8, 1);

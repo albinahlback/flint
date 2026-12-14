@@ -1,0 +1,201 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#ifndef SLP_JIT_H
+#define SLP_JIT_H
+
+/* The parts of the JIT shared by its passes and targets.  Nothing here
+ * depends on the host: code for any target can be made on any host. */
+
+#include <string.h>
+#include "slp.h"
+#include "arm64.h"
+
+/* Code buffer ***************************************************************/
+
+/* Ensures room for n more bytes. */
+void _slp_buf_grow(slp_buf_ptr b, size_t n);
+
+static inline void
+_slp_buf_fit(slp_buf_ptr b, size_t n)
+{
+    if (b->alloc - b->len < n)
+        _slp_buf_grow(b, n);
+}
+
+/* Machine code is little-endian.  Fields are written with memcpy, which is
+ * a single store on hosts that allow unaligned ones (x86 and arm64 do), and
+ * byte-swapped only on big-endian hosts. */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+# define SLP_LE32(x) __builtin_bswap32(x)
+# define SLP_LE64(x) __builtin_bswap64(x)
+#else
+# define SLP_LE32(x) (x)
+# define SLP_LE64(x) (x)
+#endif
+
+/* These need room, from _slp_buf_fit. */
+static inline void
+_slp_put8(slp_buf_ptr b, uint8_t x)
+{
+    b->data[b->len++] = x;
+}
+
+static inline void
+_slp_put32(slp_buf_ptr b, uint32_t x)
+{
+    x = SLP_LE32(x);
+    memcpy(b->data + b->len, &x, 4);
+    b->len += 4;
+}
+
+static inline void
+_slp_put64(slp_buf_ptr b, uint64_t x)
+{
+    x = SLP_LE64(x);
+    memcpy(b->data + b->len, &x, 8);
+    b->len += 8;
+}
+
+static inline uint32_t
+_slp_get32(const slp_buf_struct * b, size_t off)
+{
+    uint32_t x;
+
+    memcpy(&x, b->data + off, 4);
+    return SLP_LE32(x);
+}
+
+static inline void
+_slp_set32(slp_buf_ptr b, size_t off, uint32_t x)
+{
+    x = SLP_LE32(x);
+    memcpy(b->data + off, &x, 4);
+}
+
+/* Machine IR ****************************************************************/
+
+/* Register classes. */
+#define SLP_RC_GPR      0
+#define SLP_RC_FLAGS    1
+
+#define SLP_NOREG       UINT8_C(0xff)
+
+/* Pseudo ops, for every target; the ops of a target follow. */
+typedef enum
+{
+    SLP_MIR_ARG,                /* def: argument imm of the program */
+    SLP_MIR_RET,                /* use: the returned words (0, 1 or 2) */
+    SLP_MIR_LABEL,              /* label aux */
+    SLP_MIR_COPY,               /* def = use */
+    SLP_MIR_TARGET              /* the first op of a target */
+}
+slp_mir_pseudo_t;
+
+/* What an op is, for the passes that do not know the target. */
+#define SLP_MOP_LOAD        1
+#define SLP_MOP_STORE       2
+#define SLP_MOP_BRANCH      4   /* to label aux */
+#define SLP_MOP_TIED        8   /* def 0 is in the register of use 0 */
+#define SLP_MOP_VARIABLE    16  /* nr_use is given by the instruction */
+
+typedef struct
+{
+    const char * name;
+    uint32_t base;              /* the word with all fields zero */
+    uint8_t fmt;                /* how operands go in it, by target */
+    uint8_t nr_def;
+    uint8_t nr_use;
+    uint8_t flags;              /* SLP_MOP_* */
+}
+slp_mop_info_struct;
+
+void _slp_mir_init(slp_mir_ptr m);
+void _slp_mir_clear(slp_mir_ptr m);
+
+/* Empties m, keeping its memory, for code for arch. */
+void _slp_mir_reset(slp_mir_ptr m, slp_arch_t arch);
+
+/* The descriptor of op for the target of m. */
+const slp_mop_info_struct * _slp_mop_info(const slp_mir_struct * m, unsigned op);
+
+/* A new virtual register of class cls. */
+uint32_t _slp_mir_vreg(slp_mir_ptr m, int cls);
+
+/* A new label. */
+static inline uint32_t
+_slp_mir_label(slp_mir_ptr m)
+{
+    return (uint32_t) m->nr_label++;
+}
+
+/* Appends op with operands defs then uses (nr_def + nr_use of them), and
+ * returns it with cc, aux and imm zero. */
+slp_mins_ptr _slp_mir_add(slp_mir_ptr m, unsigned op, slong nr_def, slong nr_use, const uint32_t * opnd);
+
+void _slp_mir_print(const slp_mir_struct * m);
+
+/* arm64 *********************************************************************/
+
+/* The ops, with their operands as defs; uses.  A flags operand f is a
+ * virtual register of class SLP_RC_FLAGS, for NZCV.  imm holds immediates:
+ * an offset in bytes, a shift as (kind << 8 | amount), a count, a 16-bit
+ * value with (hw << 16), or a bitmask immediate, as the format says. */
+typedef enum
+{
+    /* rd; rn, rm, with imm the shift of rm */
+    A64M_ADD = SLP_MIR_TARGET, A64M_SUB, A64M_AND, A64M_ORR, A64M_EOR,
+    A64M_BIC, A64M_ORN, A64M_EON,
+    A64M_ADDS, A64M_SUBS, A64M_ANDS,       /* rd, f; rn, rm */
+    A64M_CMP,                               /* f; rn, rm */
+    /* rd; rn, rm */
+    A64M_UDIV, A64M_SDIV, A64M_LSLV, A64M_LSRV, A64M_ASRV, A64M_RORV,
+    A64M_UMULH, A64M_SMULH, A64M_MUL,
+    A64M_ADC, A64M_SBC,                     /* rd; rn, rm, f */
+    A64M_ADCS, A64M_SBCS,                   /* rd, f; rn, rm, f */
+    A64M_MADD, A64M_MSUB,                   /* rd; rn, rm, ra */
+    A64M_CLZ, A64M_RBIT,                    /* rd; rn */
+    /* rd; rn, with imm the value: 0 <= imm < 4096, or a multiple of 4096
+       below 2^24 */
+    A64M_ADDI, A64M_SUBI,
+    A64M_ADDSI, A64M_SUBSI,                 /* rd, f; rn */
+    A64M_CMPI,                              /* f; rn */
+    A64M_ANDI, A64M_ORRI, A64M_EORI,        /* rd; rn, imm a bitmask immediate */
+    A64M_ANDSI,                             /* rd, f; rn */
+    A64M_MOVZ, A64M_MOVN,                   /* rd; with imm = value | hw << 16 */
+    A64M_MOVK,                              /* rd; rd (tied) */
+    A64M_LSLI, A64M_LSRI, A64M_ASRI,        /* rd; rn, imm the count */
+    A64M_EXTR,                              /* rd; rn, rm, imm the lsb */
+    A64M_CSEL, A64M_CSINC, A64M_CSINV, A64M_CSNEG,  /* rd; rn, rm, f, cc */
+    A64M_CSET, A64M_CSETM,                  /* rd; f, cc */
+    A64M_LDR,                               /* rt; rn, imm the offset */
+    A64M_LDRX,                              /* rt; rn, rm: [rn + 8 rm] */
+    A64M_STR,                               /* ; rt, rn, imm the offset */
+    A64M_STRX,                              /* ; rt, rn, rm: [rn + 8 rm] */
+    A64M_B,                                 /* aux the label */
+    A64M_BCOND,                             /* ; f, cc, aux */
+    A64M_CBZ, A64M_CBNZ,                    /* ; rt, aux */
+    A64M_END
+}
+a64_mop_t;
+
+/* Appends the machine code of m, whose registers are assigned, to b.
+ * Registers x18 and x29 must not be used; arguments 0 to 7 and the
+ * returned words must be in x0, x1, ...  Callee-saved registers that are
+ * used are saved.  Labels and branches are resolved.  Scratch memory comes
+ * from a. */
+void _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a);
+
+/* Appends to b the boxed entry for p, which calls the native entry at
+ * offset entry of b, and returns its offset. */
+size_t _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry);
+
+#endif

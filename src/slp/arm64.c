@@ -1,0 +1,395 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include "jit.h"
+
+/* Machine ops ***************************************************************/
+
+/* How operands go into the word. */
+enum
+{
+    F_RRRS,                     /* rd; rn, rm, imm the shift (flags def after rd) */
+    F_CMP,                      /* f; rn, rm, into xzr */
+    F_RRR,                      /* rd; rn, rm (flags use after) */
+    F_MUL,                      /* rd; rn, rm, with ra = xzr */
+    F_RRRR,                     /* rd; rn, rm, ra */
+    F_RR,                       /* rd; rn */
+    F_ADDI,                     /* rd; rn, imm */
+    F_CMPI,                     /* f; rn, imm, into xzr */
+    F_LOGI,                     /* rd; rn, imm a bitmask */
+    F_MOVW,                     /* rd; imm = value | hw << 16 */
+    F_LSLI, F_LSRI, F_ASRI,     /* rd; rn, imm the count */
+    F_EXTR,                     /* rd; rn, rm, imm the lsb */
+    F_CSEL,                     /* rd; rn, rm, f, cc */
+    F_CSET,                     /* rd; f, cc */
+    F_LD,                       /* rt; rn, imm */
+    F_LDX,                      /* rt; rn, rm */
+    F_ST,                       /* ; rt, rn, imm */
+    F_STX,                      /* ; rt, rn, rm */
+    F_B,                        /* aux */
+    F_BCOND,                    /* ; f, cc, aux */
+    F_CB                        /* ; rt, aux */
+};
+
+#define LD SLP_MOP_LOAD
+#define ST SLP_MOP_STORE
+#define BR SLP_MOP_BRANCH
+
+const slp_mop_info_struct _slp_arm64_mop_info[] = {
+    { "add",   A64_ADD,   F_RRRS, 1, 2, 0 },
+    { "sub",   A64_SUB,   F_RRRS, 1, 2, 0 },
+    { "and",   A64_AND,   F_RRRS, 1, 2, 0 },
+    { "orr",   A64_ORR,   F_RRRS, 1, 2, 0 },
+    { "eor",   A64_EOR,   F_RRRS, 1, 2, 0 },
+    { "bic",   A64_BIC,   F_RRRS, 1, 2, 0 },
+    { "orn",   A64_ORN,   F_RRRS, 1, 2, 0 },
+    { "eon",   A64_EON,   F_RRRS, 1, 2, 0 },
+    { "adds",  A64_ADDS,  F_RRRS, 2, 2, 0 },
+    { "subs",  A64_SUBS,  F_RRRS, 2, 2, 0 },
+    { "ands",  A64_ANDS,  F_RRRS, 2, 2, 0 },
+    { "cmp",   A64_SUBS,  F_CMP,  1, 2, 0 },
+    { "udiv",  A64_UDIV,  F_RRR,  1, 2, 0 },
+    { "sdiv",  A64_SDIV,  F_RRR,  1, 2, 0 },
+    { "lslv",  A64_LSLV,  F_RRR,  1, 2, 0 },
+    { "lsrv",  A64_LSRV,  F_RRR,  1, 2, 0 },
+    { "asrv",  A64_ASRV,  F_RRR,  1, 2, 0 },
+    { "rorv",  A64_RORV,  F_RRR,  1, 2, 0 },
+    { "umulh", A64_UMULH, F_RRR,  1, 2, 0 },
+    { "smulh", A64_SMULH, F_RRR,  1, 2, 0 },
+    { "mul",   A64_MADD,  F_MUL,  1, 2, 0 },
+    { "adc",   A64_ADC,   F_RRR,  1, 3, 0 },
+    { "sbc",   A64_SBC,   F_RRR,  1, 3, 0 },
+    { "adcs",  A64_ADCS,  F_RRR,  2, 3, 0 },
+    { "sbcs",  A64_SBCS,  F_RRR,  2, 3, 0 },
+    { "madd",  A64_MADD,  F_RRRR, 1, 3, 0 },
+    { "msub",  A64_MSUB,  F_RRRR, 1, 3, 0 },
+    { "clz",   A64_CLZ,   F_RR,   1, 1, 0 },
+    { "rbit",  A64_RBIT,  F_RR,   1, 1, 0 },
+    { "addi",  A64_ADDI,  F_ADDI, 1, 1, 0 },
+    { "subi",  A64_SUBI,  F_ADDI, 1, 1, 0 },
+    { "addsi", A64_ADDSI, F_ADDI, 2, 1, 0 },
+    { "subsi", A64_SUBSI, F_ADDI, 2, 1, 0 },
+    { "cmpi",  A64_SUBSI, F_CMPI, 1, 1, 0 },
+    { "andi",  A64_ANDI,  F_LOGI, 1, 1, 0 },
+    { "orri",  A64_ORRI,  F_LOGI, 1, 1, 0 },
+    { "eori",  A64_EORI,  F_LOGI, 1, 1, 0 },
+    { "andsi", A64_ANDSI, F_LOGI, 2, 1, 0 },
+    { "movz",  A64_MOVZ,  F_MOVW, 1, 0, 0 },
+    { "movn",  A64_MOVN,  F_MOVW, 1, 0, 0 },
+    { "movk",  A64_MOVK,  F_MOVW, 1, 1, SLP_MOP_TIED },
+    { "lsli",  A64_UBFM,  F_LSLI, 1, 1, 0 },
+    { "lsri",  A64_UBFM,  F_LSRI, 1, 1, 0 },
+    { "asri",  A64_SBFM,  F_ASRI, 1, 1, 0 },
+    { "extr",  A64_EXTR,  F_EXTR, 1, 2, 0 },
+    { "csel",  A64_CSEL,  F_CSEL, 1, 3, 0 },
+    { "csinc", A64_CSINC, F_CSEL, 1, 3, 0 },
+    { "csinv", A64_CSINV, F_CSEL, 1, 3, 0 },
+    { "csneg", A64_CSNEG, F_CSEL, 1, 3, 0 },
+    { "cset",  A64_CSINC, F_CSET, 1, 1, 0 },
+    { "csetm", A64_CSINV, F_CSET, 1, 1, 0 },
+    { "ldr",   A64_LDR,   F_LD,   1, 1, LD },
+    { "ldrx",  A64_LDRR,  F_LDX,  1, 2, LD },
+    { "str",   A64_STR,   F_ST,   0, 2, ST },
+    { "strx",  A64_STRR,  F_STX,  0, 3, ST },
+    { "b",     A64_B,     F_B,    0, 0, BR },
+    { "b.",    A64_BCOND, F_BCOND, 0, 1, BR },
+    { "cbz",   A64_CBZ,   F_CB,   0, 1, BR },
+    { "cbnz",  A64_CBNZ,  F_CB,   0, 1, BR },
+};
+
+#undef LD
+#undef ST
+#undef BR
+
+/* (one entry per op) */
+STATIC_ASSERT(sizeof(_slp_arm64_mop_info) / sizeof(_slp_arm64_mop_info[0])
+              == A64M_END - SLP_MIR_TARGET);
+
+/* Emission ******************************************************************/
+
+/* The callee-saved registers, in the order they are saved. */
+static const uint8_t _saved[] = { 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30 };
+
+typedef struct
+{
+    slp_buf_ptr b;
+    const slp_mir_struct * m;
+    uint8_t save[11];           /* the callee-saved registers used */
+    int nr_save;
+    unsigned frame;             /* bytes below the incoming sp */
+}
+a64_emit_struct;
+
+/* The register of operand k of x, a GPR or flags. */
+static unsigned
+_reg(const a64_emit_struct * e, slp_mins_srcptr x, slong k)
+{
+    const slp_vreg_struct * v = e->m->vreg + e->m->opnd[x->opnd + k];
+
+    FLINT_ASSERT(v->reg != SLP_NOREG);
+    FLINT_ASSERT(v->cls != SLP_RC_GPR || (v->reg < 31 && v->reg != 18 && v->reg != 29));
+    return v->reg;
+}
+
+static void
+_epilogue(a64_emit_struct * e)
+{
+    slp_buf_ptr b = e->b;
+    int k;
+
+    for (k = 0; k + 1 < e->nr_save; k += 2)
+        _slp_put32(b, a64_ldst_pair(A64_LDP, e->save[k], e->save[k + 1], A64_SP, 8 * k));
+    if (k < e->nr_save)
+        _slp_put32(b, a64_ldst(A64_LDR, e->save[k], A64_SP, 8 * k));
+    if (e->frame != 0)
+        _slp_put32(b, a64_addsub_imm(A64_ADDI, A64_SP, A64_SP, e->frame, 0));
+    _slp_put32(b, a64_ret());
+}
+
+/* rd = rn +- imm, with imm below 2^24 as the op says */
+static uint32_t
+_addi(uint32_t op, unsigned rd, unsigned rn, int64_t imm)
+{
+    FLINT_ASSERT(imm >= 0 && (imm < 4096 || (imm % 4096 == 0 && imm < (1 << 24))));
+    return (imm < 4096) ? a64_addsub_imm(op, rd, rn, imm, 0)
+                        : a64_addsub_imm(op, rd, rn, imm / 4096, 1);
+}
+
+/* ldr or str rt, [rn + off] */
+static uint32_t
+_ldst(uint32_t scaled, uint32_t unscaled, unsigned rt, unsigned rn, int64_t off)
+{
+    if (off >= 0 && off % 8 == 0 && off < 32768)
+        return a64_ldst(scaled, rt, rn, off);
+    return a64_ldst_unscaled(unscaled, rt, rn, off);
+}
+
+/* The word of the branch x at offset at, to offset to. */
+static uint32_t
+_branch(const a64_emit_struct * e, slp_mins_srcptr x, size_t at, size_t to)
+{
+    int64_t off = (int64_t) to - (int64_t) at;
+
+    switch (x->op)
+    {
+        case A64M_B: return a64_b(A64_B, off);
+        case A64M_BCOND: return a64_bcond((a64_cond_t) x->cc, off);
+        case A64M_CBZ: return a64_cb(A64_CBZ, _reg(e, x, 0), off);
+        default: return a64_cb(A64_CBNZ, _reg(e, x, 0), off);
+    }
+}
+
+void
+_slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
+{
+    a64_emit_struct e;
+    size_t * label;
+    slong * fix_at, * fix_ins, nr_fix = 0, ix, k;
+    uint32_t used = 0;
+
+    FLINT_ASSERT(m->arch == SLP_ARCH_ARM64);
+    FLINT_ASSERT(b->len % 4 == 0);
+
+    e.b = b;
+    e.m = m;
+
+    /* the callee-saved registers to save */
+    for (k = 0; k < m->nr_vreg; k++)
+        if (m->vreg[k].cls == SLP_RC_GPR && m->vreg[k].reg != SLP_NOREG)
+            used |= UINT32_C(1) << m->vreg[k].reg;
+    e.nr_save = 0;
+    for (k = 0; k < (slong) sizeof(_saved); k++)
+        if ((used >> _saved[k]) & 1)
+            e.save[e.nr_save++] = _saved[k];
+    e.frame = 16 * ((e.nr_save + 1) / 2);
+
+    label = _slp_arena_alloc(a, FLINT_MAX(m->nr_label, 1) * sizeof(size_t));
+    fix_at = _slp_arena_alloc(a, FLINT_MAX(m->nr_ins, 1) * sizeof(slong));
+    fix_ins = _slp_arena_alloc(a, FLINT_MAX(m->nr_ins, 1) * sizeof(slong));
+    for (k = 0; k < m->nr_label; k++)
+        label[k] = SIZE_MAX;
+
+    /* at most the prologue, and per instruction an epilogue */
+    _slp_buf_fit(b, 4 * (8 + (size_t) m->nr_ins * 9));
+
+    if (e.frame != 0)
+        _slp_put32(b, a64_addsub_imm(A64_SUBI, A64_SP, A64_SP, e.frame, 0));
+    for (k = 0; k + 1 < e.nr_save; k += 2)
+        _slp_put32(b, a64_ldst_pair(A64_STP, e.save[k], e.save[k + 1], A64_SP, 8 * k));
+    if (k < e.nr_save)
+        _slp_put32(b, a64_ldst(A64_STR, e.save[k], A64_SP, 8 * k));
+
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        slp_mins_srcptr x = m->ins + ix;
+        const slp_mop_info_struct * info;
+        uint32_t w;
+
+        switch (x->op)
+        {
+            case SLP_MIR_ARG:
+                /* arguments from 8 on were passed on the stack */
+                if (x->imm < 8)
+                    FLINT_ASSERT(_reg(&e, x, 0) == (unsigned) x->imm);
+                else
+                    _slp_put32(b, a64_ldst(A64_LDR, _reg(&e, x, 0), A64_SP,
+                                           e.frame + 8 * (x->imm - 8)));
+                continue;
+            case SLP_MIR_RET:
+                FLINT_ASSERT(x->nr_use <= 2);
+                for (k = 0; k < x->nr_use; k++)
+                    FLINT_ASSERT(_reg(&e, x, k) == (unsigned) k);
+                _epilogue(&e);
+                continue;
+            case SLP_MIR_LABEL:
+                label[x->aux] = b->len;
+                continue;
+            case SLP_MIR_COPY:
+                if (_reg(&e, x, 0) != _reg(&e, x, 1))
+                    _slp_put32(b, a64_mov(_reg(&e, x, 0), _reg(&e, x, 1)));
+                continue;
+        }
+
+        info = _slp_mop_info(m, x->op);
+        FLINT_ASSERT(x->nr_def == info->nr_def && x->nr_use == info->nr_use);
+
+        /* registers by position: d the first def, u the uses */
+#define D _reg(&e, x, 0)
+#define U(k) _reg(&e, x, x->nr_def + (k))
+
+        switch (info->fmt)
+        {
+            case F_RRRS: w = a64_rrrs(info->base, D, U(0), U(1), (a64_shift_t) (x->imm >> 8), x->imm & 0xff); break;
+            case F_CMP:  w = a64_rrr(info->base, A64_ZR, U(0), U(1)); break;
+            case F_RRR:  w = a64_rrr(info->base, D, U(0), U(1)); break;
+            case F_MUL:  w = a64_rrrr(info->base, D, U(0), U(1), A64_ZR); break;
+            case F_RRRR: w = a64_rrrr(info->base, D, U(0), U(1), U(2)); break;
+            case F_RR:   w = a64_rr(info->base, D, U(0)); break;
+            case F_ADDI: w = _addi(info->base, D, U(0), x->imm); break;
+            case F_CMPI: w = _addi(info->base, A64_ZR, U(0), x->imm); break;
+            case F_LOGI: w = a64_logical_imm(info->base, D, U(0), (uint64_t) x->imm); break;
+            case F_MOVW:
+                FLINT_ASSERT(!(info->flags & SLP_MOP_TIED) || D == U(0));
+                w = a64_mov_imm(info->base, D, x->imm & 0xffff, (x->imm >> 16) & 3);
+                break;
+            case F_LSLI: w = a64_lsl(D, U(0), x->imm); break;
+            case F_LSRI: w = a64_lsr(D, U(0), x->imm); break;
+            case F_ASRI: w = a64_asr(D, U(0), x->imm); break;
+            case F_EXTR: w = a64_extr(D, U(0), U(1), x->imm); break;
+            case F_CSEL: w = a64_csel(info->base, D, U(0), U(1), (a64_cond_t) x->cc); break;
+            case F_CSET: w = a64_csel(info->base, D, A64_ZR, A64_ZR, A64_INVERT((a64_cond_t) x->cc)); break;
+            case F_LD:   w = _ldst(A64_LDR, A64_LDUR, D, U(0), x->imm); break;
+            case F_LDX:  w = a64_ldst_reg(info->base, D, U(0), U(1), 1); break;
+            case F_ST:   w = _ldst(A64_STR, A64_STUR, U(0), U(1), x->imm); break;
+            case F_STX:  w = a64_ldst_reg(info->base, U(0), U(1), U(2), 1); break;
+            default:
+                /* a branch, resolved below */
+                fix_at[nr_fix] = b->len;
+                fix_ins[nr_fix++] = ix;
+                w = A64_NOP;
+        }
+
+#undef D
+#undef U
+
+        _slp_put32(b, w);
+    }
+
+    for (k = 0; k < nr_fix; k++)
+    {
+        slp_mins_srcptr x = m->ins + fix_ins[k];
+
+        FLINT_ASSERT(label[x->aux] != SIZE_MAX);
+        _slp_set32(b, fix_at[k], _branch(&e, x, fix_at[k], label[x->aux]));
+    }
+}
+
+/* The boxed entry ***********************************************************/
+
+/* The number of words p returns: those of its RETURN instructions, which
+ * all have the same. */
+static int
+_nr_ret(const slp_t p)
+{
+    slong ix;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_RETURN)
+            return (p->ins[ix].in[0] != SLP_NONE) + (p->ins[ix].in[1] != SLP_NONE);
+
+    return 0;
+}
+
+/* boxed(ret, args): keeps ret and args in x19 and x20, puts the arguments
+ * where the native entry takes them (from 8 on in an area at sp), calls
+ * it, and stores what it returns at ret.  A CARRY argument is an int,
+ * taken as 1 if not 0, as by slp_run. */
+size_t
+_slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
+{
+    slong k, n = p->nr_args;
+    unsigned stack = 16 * ((FLINT_MAX(n - 8, 0) + 1) / 2);
+    int nr_ret = _nr_ret(p);
+    size_t start;
+
+    FLINT_ASSERT(b->len % 4 == 0 && stack < 4096 && 8 * n < 32768);
+
+    _slp_buf_fit(b, 4 * (16 + 3 * (size_t) n));
+    start = b->len;
+
+    _slp_put32(b, a64_ldst_pair(A64_STP_PRE, 29, 30, A64_SP, -32));
+    _slp_put32(b, a64_addsub_imm(A64_ADDI, 29, A64_SP, 0, 0));
+    _slp_put32(b, a64_ldst_pair(A64_STP, 19, 20, A64_SP, 16));
+    _slp_put32(b, a64_mov(19, 0));
+    _slp_put32(b, a64_mov(20, 1));
+    if (stack != 0)
+        _slp_put32(b, a64_addsub_imm(A64_SUBI, A64_SP, A64_SP, stack, 0));
+
+    /* from the last argument down, so that x0, ... are set last */
+    for (k = n - 1; k >= 0; k--)
+    {
+        slp_arg_srcptr g = p->args + k;
+        unsigned r = (k < 8) ? (unsigned) k : 9;
+
+        if (g->is_array)
+            _slp_put32(b, a64_ldst(A64_LDR, r, 20, 8 * k));
+        else
+        {
+            _slp_put32(b, a64_ldst(A64_LDR, 10, 20, 8 * k));
+            if (p->vals[g->idx].type == SLP_CARRY)
+            {
+                _slp_put32(b, a64_ldr_w(r, 10, 0));
+                _slp_put32(b, a64_cmp_imm(r, 0));
+                _slp_put32(b, a64_cset(r, A64_NE));
+            }
+            else
+                _slp_put32(b, a64_ldst(A64_LDR, r, 10, 0));
+        }
+
+        if (k >= 8)
+            _slp_put32(b, a64_ldst(A64_STR, 9, A64_SP, 8 * (k - 8)));
+    }
+
+    _slp_put32(b, a64_b(A64_BL, (int64_t) entry - (int64_t) b->len));
+
+    if (stack != 0)
+        _slp_put32(b, a64_addsub_imm(A64_ADDI, A64_SP, A64_SP, stack, 0));
+    if (nr_ret >= 1)
+        _slp_put32(b, a64_ldst(A64_STR, 0, 19, 0));
+    if (nr_ret == 2)
+        _slp_put32(b, a64_ldst(A64_STR, 1, 19, 8));
+
+    _slp_put32(b, a64_ldst_pair(A64_LDP, 19, 20, A64_SP, 16));
+    _slp_put32(b, a64_ldst_pair(A64_LDP_POST, 29, 30, A64_SP, 32));
+    _slp_put32(b, a64_ret());
+
+    return start;
+}
