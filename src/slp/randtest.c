@@ -37,6 +37,11 @@
  * passed through unchanged.  Free values of the same type and range may be
  * permuted or duplicated in what is carried over.
  *
+ * Do loops carry the same kinds of values, plus a counter k and possibly
+ * a flag.  They repeat while k + 1 < K and some random carry, or while the
+ * carried flag, set to that, is true, so that they run at most K or K + 1
+ * times; this bound takes the place of the trip count.
+ *
  * Outside loops, an arm of an if may end with an early return.  A block
  * ending with an if whose arms both return ends there. */
 
@@ -140,7 +145,10 @@ slp_randtest_opts_init(slp_randtest_opts_ptr o, gr_ctx_t ctx, int preset)
     o->w_op[SLP_OP_STORE] = 20;
 
     if (preset == SLP_RAND_LOOP || preset == SLP_RAND_NEST || preset == SLP_RAND_MIXED)
+    {
         o->w_op[SLP_OP_LOOP_BEGIN] = 15;
+        o->w_op[SLP_OP_DO_BEGIN] = 8;
+    }
 
     if (preset == SLP_RAND_BRANCHY || preset == SLP_RAND_MIXED)
     {
@@ -209,7 +217,8 @@ typedef struct
     /* open loops, innermost last */
     slp_val * fr_index;         /* index */
     slp_val * fr_tri;           /* i if the loop runs to i + 1, else SLP_NONE */
-    int depth;                  /* open loops */
+    int depth;                  /* open for loops */
+    int nr_do;                  /* open do loops */
     int nest;                   /* open loops and ifs */
 
     slp_val * pool[SLP_TYPE_COUNT];     /* values that may be operands */
@@ -226,6 +235,7 @@ typedef struct
     ulong w_load;
     ulong w_store;
     ulong w_loop;
+    ulong w_do;
     ulong w_if;
 
     int nr_ret;
@@ -1830,7 +1840,7 @@ _gen_arm(slp_gen * g, slong end)
         return 1;
 
     /* early returns are not allowed in loops */
-    if (g->depth == 0 && w != 0 && n_randint(g->state, w + 10) < w)
+    if (g->depth == 0 && g->nr_do == 0 && w != 0 && n_randint(g->state, w + 10) < w)
     {
         _gen_return(g);
         return 1;
@@ -1915,6 +1925,100 @@ _gen_if(slp_gen * g, slong end)
     return has_else && done_then && done_else;
 }
 
+static void
+_gen_do(slp_gen * g, slong end)
+{
+    slp_ptr p = g->p;
+    flint_rand_struct * state = g->state;
+    slong nr_c = n_randint(state, g->o->max_carried + 1), nr = nr_c, k;
+    int flag = n_randint(state, 2);
+    int64_t lim = 1 + n_randint(state, FLINT_MAX(FLINT_MIN(g->o->max_n, 8), 1));
+    int64_t T = lim + flag;     /* iterations, at most */
+    slp_gen_carried * c = flint_calloc(nr_c + 2, sizeof(slp_gen_carried));
+    slp_val * init = flint_malloc(3 * (nr_c + 2) * sizeof(slp_val));
+    slp_val * next = init + nr_c + 2, * res = next + nr_c + 2;
+    slp_val cnt, cnt1, more, cond, test;
+    slong mark[SLP_TYPE_COUNT];
+    int t;
+    slp_do h;
+
+    for (k = 0; k < nr_c; k++)
+        init[k] = _carried_init(g, c, k, T);
+    init[nr++] = _z64_const(g, 0);
+    if (flag)
+        init[nr++] = _pick(g, SLP_CARRY);
+
+    slp_fit_length(p, 1, nr, nr);
+    h = slp_do_begin(p, nr, init);
+    for (k = 0; k < nr; k++)
+        g->used[init[k]] = 1;
+
+    for (t = 0; t < SLP_TYPE_COUNT; t++)
+        mark[t] = g->nr_pool[t];
+
+    for (k = 0; k < nr_c; k++)
+        _carried_info(g, slp_do_carried(h, k), c + k, init[k], 0);
+    cnt = _res(g, slp_do_carried(h, nr_c), 0, T - 1);
+    if (flag)
+        _res(g, slp_do_carried(h, nr_c + 1), 0, 1);
+
+    g->nest++;
+    g->nr_do++;
+
+    _gen_block(g, end);
+
+    for (k = 0; k < nr_c; k++)
+        next[k] = _carried_next(g, c + k, slp_do_carried(h, k));
+
+    _room(g);
+    cnt1 = _res(g, slp_add(p, cnt, _z64_const(g, 1)), 1, T);
+    _room(g);
+    more = _res(g, slp_lt(p, cnt1, _z64_const(g, lim)), 0, 1);
+
+    if (n_randint(state, 3) == 0)
+    {
+        cond = more;
+    }
+    else
+    {
+        slp_val x = _pick(g, SLP_CARRY);
+
+        _room(g);
+        cond = _res(g, n_randint(state, 2) ? slp_and(p, x, more) : slp_and(p, more, x), 0, 1);
+    }
+
+    next[nr_c] = cnt1;
+    if (flag)
+    {
+        next[nr_c + 1] = cond;
+        test = slp_do_carried(h, nr_c + 1);
+    }
+    else
+        test = cond;
+
+    g->nest--;
+    g->nr_do--;
+
+    slp_fit_length(p, 1, nr, 2 + nr);
+    slp_do_end(p, h, test, next, res);
+
+    for (t = 0; t < SLP_TYPE_COUNT; t++)
+        g->nr_pool[t] = mark[t];
+
+    for (k = 0; k < nr_c; k++)
+        _carried_info(g, res[k], c + k, init[k], 1);
+    _info(g, res[nr_c], 1, T);
+    _push(g, res[nr_c]);
+    if (flag)
+    {
+        _info(g, res[nr_c + 1], 0, 1);
+        _push(g, res[nr_c + 1]);
+    }
+
+    flint_free(c);
+    flint_free(init);
+}
+
 /* Driver ********************************************************************/
 
 /* Returns 1 if the step ends the block (an if returning in both arms). */
@@ -1922,18 +2026,19 @@ static int
 _gen_step(slp_gen * g, slong end)
 {
     ulong w_loop = (g->nest < g->o->max_depth) ? g->w_loop : 0;
+    ulong w_do = (g->nest < g->o->max_depth) ? g->w_do : 0;
     ulong w_if = (g->nest < g->o->max_depth) ? g->w_if : 0;
     ulong r;
     slong k;
     slp_op_t op;
 
-    if (g->w_ins + g->w_load + g->w_store + w_loop + w_if == 0)
+    if (g->w_ins + g->w_load + g->w_store + w_loop + w_do + w_if == 0)
     {
         _gen_z64(g, SLP_OP_MOVE);
         return 0;
     }
 
-    r = n_randint(g->state, g->w_ins + g->w_load + g->w_store + w_loop + w_if);
+    r = n_randint(g->state, g->w_ins + g->w_load + g->w_store + w_loop + w_do + w_if);
 
     if (r < g->w_load)
     {
@@ -1955,6 +2060,13 @@ _gen_step(slp_gen * g, slong end)
         return 0;
     }
     r -= w_loop;
+
+    if (r < w_do)
+    {
+        _gen_do(g, g->p->nr_ins + 1 + n_randint(g->state, FLINT_MAX(end - g->p->nr_ins, 1)));
+        return 0;
+    }
+    r -= w_do;
 
     if (r < w_if)
         return _gen_if(g, end);
@@ -2003,6 +2115,7 @@ slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
     g.ring = _ring(p->ctx);
     g.field = (gr_ctx_is_field(p->ctx) == T_TRUE);
     g.w_loop = o->w_op[SLP_OP_LOOP_BEGIN];
+    g.w_do = o->w_op[SLP_OP_DO_BEGIN];
     g.w_if = (ulong) o->w_op[SLP_OP_IF] + o->w_op[SLP_OP_ELSE];
     g.fr_index = flint_malloc((o->max_depth + 1) * sizeof(slp_val));
     g.fr_tri = flint_malloc((o->max_depth + 1) * sizeof(slp_val));

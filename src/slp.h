@@ -460,11 +460,11 @@ int slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags);
 
 /* Weights are relative; a weight of 0 disables.  w_op weights the
  * instructions MOVE to INV, and the constructs LOAD, STORE, LOOP_BEGIN (a
- * loop), IF (an if), ELSE (an if with an else arm) and RETURN (an early
- * return).  w_type weights the type of the first operand.  Ops that may fail
- * or whose results may grow without bound over the ring (such as DIV_2EXP
- * over Z or INV over a ring that is not a field) are never generated,
- * whatever their weight. */
+ * for loop), DO_BEGIN (a do loop), IF (an if), ELSE (an if with an else
+ * arm) and RETURN (an early return).  w_type weights the type of the first
+ * operand.  Ops that may fail or whose results may grow without bound over
+ * the ring (such as DIV_2EXP over Z or INV over a ring that is not a field)
+ * are never generated, whatever their weight. */
 typedef struct
 {
     slong nr_ins;               /* target number of instructions, approximate */
