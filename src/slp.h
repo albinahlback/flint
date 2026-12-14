@@ -606,13 +606,19 @@ void slp_randtest_opts_init(slp_randtest_opts_ptr o, gr_ctx_t ctx, int preset);
 void slp_randtest_spec_init(slp_randtest_spec_t spec);
 void slp_randtest_spec_clear(slp_randtest_spec_t spec);
 
-/* Appends to p, which must be empty, a random valid program, and sets spec
- * to the arguments it may be given.  Whatever arguments satisfy spec, the
- * program has no undefined behaviour and no MAIN operation fails: the
- * generator inserts guards (masks, selects) where needed.  The ring must
- * be the limb ring, Z or finite. */
+/* Sets p to a random valid program over its context, and spec to the
+ * arguments it may be given.  Whatever arguments satisfy spec, the program
+ * has no undefined behaviour and no MAIN operation fails: the generator
+ * inserts guards (masks, selects) where needed.  The ring must be the limb
+ * ring, Z or finite.  p and spec keep their allocations, and are grown to
+ * the bounds below at most once. */
 void slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
         slp_randtest_opts_srcptr o);
+
+/* Upper bounds on the instructions, values, ext slots and arguments of a
+ * program from slp_randtest with options o. */
+void _slp_randtest_bounds(slong * nr_ins, slong * nr_vals, slong * nr_ext,
+        slong * nr_args, slp_randtest_opts_srcptr o);
 
 void slp_randtest_args_init(slp_randtest_args_t a, const slp_t p);
 void slp_randtest_args_clear(slp_randtest_args_t a);

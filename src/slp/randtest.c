@@ -214,6 +214,15 @@ typedef struct
     char * used;
     slong alloc;
 
+    /* All memory is carved from block, sized by the bounds of
+       _slp_randtest_bounds; it is only outgrown if these are wrong, into
+       extra (per value) and own_pool. */
+    char * block;
+    char * extra;
+    char * stack;               /* frames of open loops and ifs */
+    size_t stack_used;
+    size_t stack_alloc;
+
     /* open loops, innermost last */
     slp_val * fr_index;         /* index */
     slp_val * fr_tri;           /* i if the loop runs to i + 1, else SLP_NONE */
@@ -224,11 +233,12 @@ typedef struct
     slp_val * pool[SLP_TYPE_COUNT];     /* values that may be operands */
     slong nr_pool[SLP_TYPE_COUNT];
     slong alloc_pool[SLP_TYPE_COUNT];
+    int own_pool[SLP_TYPE_COUNT];
 
     /* weighted choice of the next instruction */
     uint16_t * cand_op;
     uint8_t * cand_type;
-    ulong * cand_w;
+    ulong * cand_cum;           /* weights of candidates 0 to k */
     slong nr_cand;
     ulong total_w;
     ulong w_ins;
@@ -238,26 +248,75 @@ typedef struct
     ulong w_do;
     ulong w_if;
 
+    slp_val sizes[2];           /* size arguments */
+
     int nr_ret;
     uint8_t ret_type[2];
 }
 slp_gen;
+
+/* Memory *******************************************************************/
+
+/* Takes n bytes from *cur, keeping 8-byte alignment. */
+static void *
+_carve(char ** cur, size_t n)
+{
+    void * r = *cur;
+
+    *cur += (n + 7) & ~(size_t) 7;
+    return r;
+}
+
+#define VAL_BYTES (2 * sizeof(int64_t) + 2 * sizeof(uint32_t) + 1)
+
+/* Moves the per-value arrays to room for n values. */
+static void
+_grow_vals(slp_gen * g, slong n)
+{
+    char * e = flint_malloc(n * VAL_BYTES + 64), * cur = e;
+    int64_t * lo = _carve(&cur, n * sizeof(int64_t));
+    int64_t * hi = _carve(&cur, n * sizeof(int64_t));
+    uint32_t * lt = _carve(&cur, n * sizeof(uint32_t));
+    uint32_t * le = _carve(&cur, n * sizeof(uint32_t));
+    char * used = _carve(&cur, n);
+
+    memcpy(lo, g->lo, g->alloc * sizeof(int64_t));
+    memcpy(hi, g->hi, g->alloc * sizeof(int64_t));
+    memcpy(lt, g->lt, g->alloc * sizeof(uint32_t));
+    memcpy(le, g->le, g->alloc * sizeof(uint32_t));
+    memcpy(used, g->used, g->alloc);
+
+    flint_free(g->extra);
+    g->extra = e;
+    g->lo = lo;
+    g->hi = hi;
+    g->lt = lt;
+    g->le = le;
+    g->used = used;
+    g->alloc = n;
+}
+
+/* n bytes on the frame stack; frames are released by restoring
+ * stack_used. */
+static void *
+_stack(slp_gen * g, size_t n)
+{
+    void * r = g->stack + g->stack_used;
+
+    n = (n + 7) & ~(size_t) 7;
+    if (n > g->stack_alloc - g->stack_used)
+        flint_throw(FLINT_ERROR, "slp_randtest: frame stack overflow\n");
+
+    g->stack_used += n;
+    return r;
+}
 
 /* Records what v may be, and makes room for it. */
 static void
 _info(slp_gen * g, slp_val v, int64_t lo, int64_t hi)
 {
     if ((slong) v >= g->alloc)
-    {
-        slong n = FLINT_MAX(2 * g->alloc, (slong) v + 16);
-
-        g->lo = flint_realloc(g->lo, n * sizeof(int64_t));
-        g->hi = flint_realloc(g->hi, n * sizeof(int64_t));
-        g->lt = flint_realloc(g->lt, n * sizeof(uint32_t));
-        g->le = flint_realloc(g->le, n * sizeof(uint32_t));
-        g->used = flint_realloc(g->used, n);
-        g->alloc = n;
-    }
+        _grow_vals(g, FLINT_MAX(2 * g->alloc, (slong) v + 16));
 
     g->lt[v] = SLP_NONE;
     g->le[v] = SLP_NONE;
@@ -281,8 +340,15 @@ _push(slp_gen * g, slp_val v)
 
     if (g->nr_pool[t] == g->alloc_pool[t])
     {
-        g->alloc_pool[t] = FLINT_MAX(16, 2 * g->alloc_pool[t]);
-        g->pool[t] = flint_realloc(g->pool[t], g->alloc_pool[t] * sizeof(slp_val));
+        slong n = FLINT_MAX(16, 2 * g->alloc_pool[t]);
+        slp_val * q = flint_malloc(n * sizeof(slp_val));
+
+        memcpy(q, g->pool[t], g->nr_pool[t] * sizeof(slp_val));
+        if (g->own_pool[t])
+            flint_free(g->pool[t]);
+        g->pool[t] = q;
+        g->alloc_pool[t] = n;
+        g->own_pool[t] = 1;
     }
 
     g->pool[t][g->nr_pool[t]++] = v;
@@ -307,7 +373,7 @@ _room(slp_gen * g)
 static int
 _chance(slp_gen * g, ulong permille)
 {
-    return n_randint(g->state, 1000) < permille;
+    return _n_randint(g->state, 1000) < permille;
 }
 
 /* Z64 ranges ****************************************************************/
@@ -432,14 +498,14 @@ _rand_const(slp_gen * g, int t)
 
     if (t == SLP_Z64)
     {
-        int b = n_randint(state, 2) ? n_randint(state, 9) : n_randint(state, 64);
-        int64_t lo = n_randint(state, 3) ? -_mask(b) - 1 : 0;
+        int b = _n_randint(state, 2) ? _n_randint(state, 9) : _n_randint(state, 64);
+        int64_t lo = _n_randint(state, 3) ? -_mask(b) - 1 : 0;
 
         return _z64_const(g, _slp_randtest_z64(state, lo, _mask(b), g->o->edge));
     }
     else if (t == SLP_CARRY)
     {
-        v = slp_const_carry(g->p, n_randint(state, 2));
+        v = slp_const_carry(g->p, _n_randint(state, 2));
         _info(g, v, 0, 1);
         return v;
     }
@@ -452,9 +518,9 @@ _rand_const(slp_gen * g, int t)
         GR_TMP_INIT(x, g->ctx);
         if (g->ring == RING_Z)
         {
-            bits = n_randint(state, 2) ? 8 : 128;
+            bits = _n_randint(state, 2) ? 8 : 128;
             bits = FLINT_MIN(g->o->max_bits, bits);
-            bits = 1 + n_randint(state, bits);
+            bits = 1 + _n_randint(state, bits);
         }
         _slp_randtest_main(x, state, g->ctx, bits, g->o->edge);
         if (g->ring == RING_Z)
@@ -486,11 +552,11 @@ _pick(slp_gen * g, int t)
 
     if (_chance(g, g->o->locality))
     {
-        while (d + 1 < n && n_randint(g->state, 2))
+        while (d + 1 < n && _n_randint(g->state, 2))
             d++;
     }
     else
-        d = n_randint(g->state, n);
+        d = _n_randint(g->state, n);
 
     v = g->pool[t][n - 1 - d];
     g->used[v] = 1;
@@ -533,7 +599,7 @@ _z64_fit(slp_gen * g, slp_val v, int b)
     if (s <= 0)
         return v;
 
-    if (lo >= 0 || n_randint(g->state, 2))
+    if (lo >= 0 || _n_randint(g->state, 2))
     {
         c = _z64_const(g, _mask(b));
         _room(g);
@@ -572,7 +638,7 @@ _z64_nonzero(slp_gen * g, slp_val v)
         return v;
 
     c1 = _z64_const(g, 1);
-    if (n_randint(g->state, 2))
+    if (_n_randint(g->state, 2))
     {
         _room(g);
         return _res(g, slp_or(g->p, v, c1), lo, hi | 1);
@@ -625,7 +691,7 @@ _main_nonzero(slp_gen * g, slp_val v, int odd)
         return v;
 
     c1 = _main_const_ui(g, 1);
-    if (odd || (g->ring == RING_LIMB && n_randint(g->state, 2)))
+    if (odd || (g->ring == RING_LIMB && _n_randint(g->state, 2)))
     {
         _room(g);
         return _res(g, slp_or(g->p, v, c1), MAIN_NZ | MAIN_ODD, bits);
@@ -652,7 +718,7 @@ _count(slp_gen * g, int64_t kmax, int64_t * K)
     }
 
     b = FLINT_BIT_COUNT(kmax + 1) - 1;  /* 2^b - 1 <= kmax */
-    b = n_randint(g->state, b + 1);
+    b = _n_randint(g->state, b + 1);
     k = _z64_fit_nonneg(g, k, b);
     *K = g->hi[k];
     return k;
@@ -1005,7 +1071,7 @@ _gen_main(slp_gen * g, slp_op_t op)
             }
             else
             {
-                b = _count(g, n_randint(g->state, 2) ? 127 : 63, &K);
+                b = _count(g, _n_randint(g->state, 2) ? 127 : 63, &K);
             }
 
             _room(g);
@@ -1078,7 +1144,7 @@ _gen_main(slp_gen * g, slp_op_t op)
             e = _main_const_ui(g, n_preinvert_limb(dc));
 
             /* the high limb must be below d */
-            if (n_randint(g->state, 2))
+            if (_n_randint(g->state, 2))
             {
                 _room(g);
                 c = _res(g, slp_lt(p, a, d), 0, 1);
@@ -1189,14 +1255,14 @@ _index(slp_gen * g, slp_arr arr, int32_t * off)
 
     s = _len_base(g, len, &c);
 
-    if (n_randint(g->state, 4) < (g->depth > 0 ? 3 : 1))
+    if (_n_randint(g->state, 4) < (g->depth > 0 ? 3 : 1))
     {
         slp_val i, j;
 
         /* i - j, where j < i + 1 */
         i = (g->depth > 0) ? g->fr_tri[g->depth - 1] : SLP_NONE;
         if (i != SLP_NONE && (g->lt[i] == len || (s != SLP_NONE && g->lt[i] == s))
-                && n_randint(g->state, 2))
+                && _n_randint(g->state, 2))
         {
             j = g->fr_index[g->depth - 1];
             _room(g);
@@ -1205,7 +1271,7 @@ _index(slp_gen * g, slp_arr arr, int32_t * off)
             g->used[i] = g->used[j] = 1;
 
             _index_ok(g, v, len, s, c, m, &olo, &ohi);
-            *off = olo + n_randint(g->state, ohi - olo + 1);
+            *off = olo + _n_randint(g->state, ohi - olo + 1);
             return v;
         }
 
@@ -1214,23 +1280,23 @@ _index(slp_gen * g, slp_arr arr, int32_t * off)
 
         if (nr > 0)
         {
-            pick = n_randint(g->state, nr);
+            pick = _n_randint(g->state, nr);
             for (k = 0; ; k++)
                 if (_index_ok(g, pool[k], len, s, c, m, &olo, &ohi) && pick-- == 0)
                     break;
 
             v = pool[k];
             g->used[v] = 1;
-            *off = olo + n_randint(g->state, ohi - olo + 1);
+            *off = olo + _n_randint(g->state, ohi - olo + 1);
             return v;
         }
     }
 
-    if (n == 0 || n_randint(g->state, 2))
+    if (n == 0 || _n_randint(g->state, 2))
     {
-        int64_t i = n_randint(g->state, m);
+        int64_t i = _n_randint(g->state, m);
 
-        *off = (int32_t) n_randint(g->state, 7) - 3;
+        *off = (int32_t) _n_randint(g->state, 7) - 3;
         return _z64_const(g, i - *off);
     }
 
@@ -1254,7 +1320,7 @@ _rand_arr(slp_gen * g, int store)
     if (n == 0)
         return SLP_NONE;
 
-    pick = n_randint(g->state, n);
+    pick = _n_randint(g->state, n);
     for (k = 0; k < p->nr_arrs; k++)
         if (p->arrs[k].kind != (store ? SLP_ARR_INPUT : SLP_ARR_OUTPUT))
             if (pick-- == 0)
@@ -1323,7 +1389,7 @@ _rand_type(slp_gen * g, int main_ok, int carry_ok)
     if (w0 + w1 + w2 == 0)
         return SLP_Z64;
 
-    r = n_randint(g->state, w0 + w1 + w2);
+    r = _n_randint(g->state, w0 + w1 + w2);
     if (r < w0) return SLP_Z64;
     if (r < w0 + w1) return SLP_CARRY;
     return SLP_MAIN;
@@ -1337,16 +1403,16 @@ _rand_spec(slp_gen * g, slp_randtest_arg_ptr a, int t)
 
     if (t == SLP_Z64)
     {
-        int b = n_randint(state, 4) ? n_randint(state, 63) : 63;
+        int b = _n_randint(state, 4) ? _n_randint(state, 63) : 63;
 
         a->kind = SLP_RAND_ARG_RANGE;
-        a->lo = n_randint(state, 3) ? -_mask(b) - 1 : 0;
+        a->lo = _n_randint(state, 3) ? -_mask(b) - 1 : 0;
         a->hi = _mask(b);
     }
     else if (t == SLP_MAIN && g->ring == RING_Z)
     {
         a->kind = SLP_RAND_ARG_BITS;
-        a->hi = 1 + n_randint(state, FLINT_MIN(g->o->max_bits, 128));
+        a->hi = 1 + _n_randint(state, FLINT_MIN(g->o->max_bits, 128));
     }
     else
         a->kind = SLP_RAND_ARG_ANY;
@@ -1362,13 +1428,13 @@ _declare(slp_gen * g)
     slp_val * sizes;
     slp_randtest_arg_ptr a;
 
-    nr_sizes = (nr_arrays > 0 || g->w_loop != 0) ? 1 + n_randint(state, 2) : 0;
-    sizes = flint_malloc(FLINT_MAX(nr_sizes, 1) * sizeof(slp_val));
+    nr_sizes = (nr_arrays > 0 || g->w_loop != 0) ? 1 + _n_randint(state, 2) : 0;
+    sizes = g->sizes;
 
     /* declarations in random order */
     while (nr_scalars + nr_arrays + nr_sizes > 0)
     {
-        ulong r = n_randint(state, nr_scalars + nr_arrays + nr_sizes);
+        ulong r = _n_randint(state, nr_scalars + nr_arrays + nr_sizes);
 
         if (r < (ulong) nr_sizes)
         {
@@ -1377,8 +1443,8 @@ _declare(slp_gen * g)
 
             a = _spec_push(g->spec);
             a->kind = SLP_RAND_ARG_SIZE;
-            a->lo = 1 + n_randint(state, 3);
-            a->mult = n_randint(state, 2) ? 1 : (1 << n_randint(state, 3));
+            a->lo = 1 + _n_randint(state, 3);
+            a->mult = _n_randint(state, 2) ? 1 : (1 << _n_randint(state, 3));
             m0 = ((a->lo + a->mult - 1) / a->mult) * a->mult;
             a->hi = FLINT_MAX(g->o->max_n, m0);
 
@@ -1401,7 +1467,7 @@ _declare(slp_gen * g)
         else
         {
             int t = _rand_type(g, 1, 0);
-            ulong kind = n_randint(state, 3);
+            ulong kind = _n_randint(state, 3);
 
             if (kind == 0) slp_input(p, t);
             else if (kind == 1) slp_output(p, t);
@@ -1417,17 +1483,17 @@ _declare(slp_gen * g)
     {
         slp_val len;
 
-        ulong r = n_randint(state, 4);
+        ulong r = _n_randint(state, 4);
 
         if (nr_size_vals > 0 && r < 2)
         {
-            len = sizes[n_randint(state, nr_size_vals)];
+            len = sizes[_n_randint(state, nr_size_vals)];
         }
         else if (nr_size_vals > 0 && r == 2)
         {
             /* a length of s + c */
-            slp_val base = sizes[n_randint(state, nr_size_vals)];
-            int64_t c = n_randint(state, 4);
+            slp_val base = sizes[_n_randint(state, nr_size_vals)];
+            int64_t c = _n_randint(state, 4);
 
             len = slp_scalar(p, SLP_Z64);
             a = _spec_push(g->spec);
@@ -1439,15 +1505,13 @@ _declare(slp_gen * g)
         }
         else
         {
-            int64_t c = 1 + n_randint(state, 8);
+            int64_t c = 1 + _n_randint(state, 8);
 
             len = _z64_const(g, c);
         }
 
         slp_arr_len(p, k, len);
     }
-
-    flint_free(sizes);
 }
 
 /* Driver ********************************************************************/
@@ -1463,9 +1527,6 @@ _cand_init(slp_gen * g)
     slong nr = 0;
     int op, t, any;
 
-    g->cand_op = flint_malloc(SLP_OP_COUNT * SLP_TYPE_COUNT * sizeof(uint16_t));
-    g->cand_type = flint_malloc(SLP_OP_COUNT * SLP_TYPE_COUNT);
-    g->cand_w = flint_malloc(SLP_OP_COUNT * SLP_TYPE_COUNT * sizeof(ulong));
     g->total_w = 0;
     g->w_ins = 0;
 
@@ -1477,8 +1538,8 @@ _cand_init(slp_gen * g)
             {
                 g->cand_op[nr] = op;
                 g->cand_type[nr] = t;
-                g->cand_w[nr] = (ulong) w[op] * g->o->w_type[t];
-                g->total_w += g->cand_w[nr];
+                g->total_w += (ulong) w[op] * g->o->w_type[t];
+                g->cand_cum[nr] = g->total_w;
                 nr++;
                 any = 1;
             }
@@ -1520,7 +1581,7 @@ _trip(slp_gen * g, int32_t * min, int32_t * mult, slp_val * tri)
     int64_t tmax = FLINT_MAX(g->o->max_n, 8);
     const slp_val * pool = g->pool[SLP_Z64];
     slong k, nr = 0, pick;
-    ulong r = n_randint(state, 4);
+    ulong r = _n_randint(state, 4);
     slp_val n;
 
     *tri = SLP_NONE;
@@ -1544,27 +1605,27 @@ _trip(slp_gen * g, int32_t * min, int32_t * mult, slp_val * tri)
 
     if (r == 1 || nr == 0)
     {
-        int64_t c = 1 + n_randint(state, FLINT_MAX(FLINT_MIN(g->o->max_n, 8), 1));
-        int64_t d = 1 + n_randint(state, c);
+        int64_t c = 1 + _n_randint(state, FLINT_MAX(FLINT_MIN(g->o->max_n, 8), 1));
+        int64_t d = 1 + _n_randint(state, c);
 
         n = _z64_const(g, c);
-        *min = 1 + n_randint(state, c);
+        *min = 1 + _n_randint(state, c);
         *mult = (c % d == 0) ? d : 1;
         return n;
     }
 
-    pick = n_randint(state, nr);
+    pick = _n_randint(state, nr);
     for (k = 0; ; k++)
         if (g->lo[pool[k]] >= 1 && g->hi[pool[k]] <= tmax && pick-- == 0)
             break;
 
     n = pool[k];
     g->used[n] = 1;
-    *min = 1 + n_randint(state, g->lo[n]);
+    *min = 1 + _n_randint(state, g->lo[n]);
 
     if (_arg_spec(g, n) != NULL && _arg_spec(g, n)->kind == SLP_RAND_ARG_SIZE)
     {
-        int32_t u = _arg_spec(g, n)->mult >> n_randint(state, 3);
+        int32_t u = _arg_spec(g, n)->mult >> _n_randint(state, 3);
 
         *mult = FLINT_MAX(u, 1);
     }
@@ -1599,7 +1660,7 @@ _carried_init(slp_gen * g, slp_gen_carried * c, slong k, int64_t nmax)
     flint_rand_struct * state = g->state;
     slp_gen_carried * d = c + k;
     int nb = FLINT_BIT_COUNT(nmax);
-    ulong r = n_randint(state, 8);
+    ulong r = _n_randint(state, 8);
     slong mb = g->o->max_bits;
     slong j;
     slp_val v;
@@ -1626,8 +1687,8 @@ _carried_init(slp_gen * g, slp_gen_carried * c, slong k, int64_t nmax)
         if (d->type == SLP_Z64)
         {
             /* |acc| <= 2^bi + t 2^bt after t iterations, with t <= nmax */
-            d->bt = n_randint(state, 62 - nb);
-            bi = n_randint(state, 62);
+            d->bt = _n_randint(state, 62 - nb);
+            bi = _n_randint(state, 62);
             d->body = (INT64_C(1) << bi) + (nmax - 1) * (INT64_C(1) << d->bt);
             d->res = (INT64_C(1) << bi) + nmax * (INT64_C(1) << d->bt);
             return _z64_fit(g, _pick(g, SLP_Z64), bi);
@@ -1636,8 +1697,8 @@ _carried_init(slp_gen * g, slp_gen_carried * c, slong k, int64_t nmax)
         if (g->ring != RING_Z)
             return _pick(g, SLP_MAIN);
 
-        d->bt = n_randint(state, mb - nb);
-        bi = n_randint(state, mb);
+        d->bt = _n_randint(state, mb - nb);
+        bi = _n_randint(state, mb);
         d->body = FLINT_MAX(bi, d->bt + nb) + 1;
         return _main_fit(g, _pick(g, SLP_MAIN), bi);
     }
@@ -1648,22 +1709,22 @@ _carried_init(slp_gen * g, slp_gen_carried * c, slong k, int64_t nmax)
         if (c[j].kind == CARRIED_FREE && c[j].type == d->type)
             break;
 
-    if (j >= 0 && n_randint(state, 2))
+    if (j >= 0 && _n_randint(state, 2))
     {
         d->lo = c[j].lo;
         d->hi = c[j].hi;
     }
     else if (d->type == SLP_Z64)
     {
-        int b = n_randint(state, 4) ? n_randint(state, 63) : 63;
+        int b = _n_randint(state, 4) ? _n_randint(state, 63) : 63;
 
-        d->lo = n_randint(state, 3) ? -_mask(b) - 1 : 0;
+        d->lo = _n_randint(state, 3) ? -_mask(b) - 1 : 0;
         d->hi = _mask(b);
     }
     else
     {
         d->lo = 0;
-        d->hi = (d->type == SLP_MAIN && g->ring == RING_Z) ? 1 + (slong) n_randint(state, mb) : 1;
+        d->hi = (d->type == SLP_MAIN && g->ring == RING_Z) ? 1 + (slong) _n_randint(state, mb) : 1;
     }
 
     v = _pick(g, d->type);
@@ -1676,7 +1737,7 @@ _carried_next(slp_gen * g, const slp_gen_carried * d, slp_val cur)
 {
     slp_ptr p = g->p;
     slp_val x, y, r, cy;
-    int sub = n_randint(g->state, 2);
+    int sub = _n_randint(g->state, 2);
 
     g->used[cur] = 1;
 
@@ -1706,7 +1767,7 @@ _carried_next(slp_gen * g, const slp_gen_carried * d, slp_val cur)
                 return _res(g, r, -d->res, d->res);
             }
 
-            if (n_randint(g->state, 2))
+            if (_n_randint(g->state, 2))
             {
                 /* a dot product */
                 x = _main_fit(g, _pick(g, SLP_MAIN), d->bt / 2);
@@ -1747,9 +1808,10 @@ _gen_loop(slp_gen * g, slong end)
 {
     slp_ptr p = g->p;
     flint_rand_struct * state = g->state;
-    slong nr_c = n_randint(state, g->o->max_carried + 1), k, j;
-    slp_gen_carried * c = flint_calloc(FLINT_MAX(nr_c, 1), sizeof(slp_gen_carried));
-    slp_val * init = flint_malloc(3 * FLINT_MAX(nr_c, 1) * sizeof(slp_val));
+    slong nr_c = _n_randint(state, g->o->max_carried + 1), k, j;
+    size_t frame = g->stack_used;
+    slp_gen_carried * c = _stack(g, nr_c * sizeof(slp_gen_carried));
+    slp_val * init = _stack(g, 3 * nr_c * sizeof(slp_val));
     slp_val * next = init + nr_c, * res = next + nr_c;
     slp_val n, tri, idx;
     slong mark[SLP_TYPE_COUNT];
@@ -1757,6 +1819,7 @@ _gen_loop(slp_gen * g, slong end)
     int t;
     slp_loop l;
 
+    memset(c, 0, nr_c * sizeof(slp_gen_carried));
     n = _trip(g, &min, &mult, &tri);
 
     for (k = 0; k < nr_c; k++)
@@ -1792,7 +1855,7 @@ _gen_loop(slp_gen * g, slong end)
             if (c[k].kind == CARRIED_FREE && c[j].kind == CARRIED_FREE
                     && c[k].type == c[j].type && c[k].lo == c[j].lo && c[k].hi == c[j].hi)
             {
-                ulong r = n_randint(state, 8);
+                ulong r = _n_randint(state, 8);
 
                 if (r < 2) FLINT_SWAP(slp_val, next[k], next[j]);
                 else if (r == 2) next[j] = next[k];
@@ -1810,8 +1873,7 @@ _gen_loop(slp_gen * g, slong end)
     for (k = 0; k < nr_c; k++)
         _carried_info(g, res[k], c + k, init[k], 1);
 
-    flint_free(c);
-    flint_free(init);
+    g->stack_used = frame;
 }
 
 /* Ifs and returns ***********************************************************/
@@ -1840,7 +1902,7 @@ _gen_arm(slp_gen * g, slong end)
         return 1;
 
     /* early returns are not allowed in loops */
-    if (g->depth == 0 && g->nr_do == 0 && w != 0 && n_randint(g->state, w + 10) < w)
+    if (g->depth == 0 && g->nr_do == 0 && w != 0 && _n_randint(g->state, w + 10) < w)
     {
         _gen_return(g);
         return 1;
@@ -1856,11 +1918,12 @@ _gen_if(slp_gen * g, slong end)
     slp_ptr p = g->p;
     flint_rand_struct * state = g->state;
     const uint16_t * w = g->o->w_op;
-    int has_else = (n_randint(state, w[SLP_OP_IF] + w[SLP_OP_ELSE]) >= w[SLP_OP_IF]);
-    slong nr_res = has_else ? n_randint(state, g->o->max_res + 1) : 0, k;
-    slp_val * y = flint_malloc(3 * FLINT_MAX(nr_res, 1) * sizeof(slp_val));
+    int has_else = (_n_randint(state, w[SLP_OP_IF] + w[SLP_OP_ELSE]) >= w[SLP_OP_IF]);
+    slong nr_res = has_else ? _n_randint(state, g->o->max_res + 1) : 0, k;
+    size_t frame = g->stack_used;
+    slp_val * y = _stack(g, 3 * nr_res * sizeof(slp_val));
     slp_val * z = y + nr_res, * res = z + nr_res;
-    uint8_t * type = flint_malloc(FLINT_MAX(nr_res, 1));
+    uint8_t * type = _stack(g, nr_res);
     slong mark[SLP_TYPE_COUNT];
     int t, done_then, done_else = 0;
     slp_val c;
@@ -1877,7 +1940,7 @@ _gen_if(slp_gen * g, slong end)
         mark[t] = g->nr_pool[t];
     g->nest++;
 
-    done_then = _gen_arm(g, p->nr_ins + 1 + n_randint(state, FLINT_MAX(end - p->nr_ins, 1)));
+    done_then = _gen_arm(g, p->nr_ins + 1 + _n_randint(state, FLINT_MAX(end - p->nr_ins, 1)));
 
     if (has_else)
     {
@@ -1890,7 +1953,7 @@ _gen_if(slp_gen * g, slong end)
         for (t = 0; t < SLP_TYPE_COUNT; t++)
             g->nr_pool[t] = mark[t];
 
-        done_else = _gen_arm(g, p->nr_ins + 1 + n_randint(state, FLINT_MAX(end - p->nr_ins, 1)));
+        done_else = _gen_arm(g, p->nr_ins + 1 + _n_randint(state, FLINT_MAX(end - p->nr_ins, 1)));
 
         for (k = 0; k < nr_res; k++)
             z[k] = _pick(g, type[k]);
@@ -1919,8 +1982,7 @@ _gen_if(slp_gen * g, slong end)
         _push(g, res[k]);
     }
 
-    flint_free(y);
-    flint_free(type);
+    g->stack_used = frame;
 
     return has_else && done_then && done_else;
 }
@@ -1930,12 +1992,13 @@ _gen_do(slp_gen * g, slong end)
 {
     slp_ptr p = g->p;
     flint_rand_struct * state = g->state;
-    slong nr_c = n_randint(state, g->o->max_carried + 1), nr = nr_c, k;
-    int flag = n_randint(state, 2);
-    int64_t lim = 1 + n_randint(state, FLINT_MAX(FLINT_MIN(g->o->max_n, 8), 1));
+    slong nr_c = _n_randint(state, g->o->max_carried + 1), nr = nr_c, k;
+    int flag = _n_randint(state, 2);
+    int64_t lim = 1 + _n_randint(state, FLINT_MAX(FLINT_MIN(g->o->max_n, 8), 1));
     int64_t T = lim + flag;     /* iterations, at most */
-    slp_gen_carried * c = flint_calloc(nr_c + 2, sizeof(slp_gen_carried));
-    slp_val * init = flint_malloc(3 * (nr_c + 2) * sizeof(slp_val));
+    size_t frame = g->stack_used;
+    slp_gen_carried * c = _stack(g, (nr_c + 2) * sizeof(slp_gen_carried));
+    slp_val * init = _stack(g, 3 * (nr_c + 2) * sizeof(slp_val));
     slp_val * next = init + nr_c + 2, * res = next + nr_c + 2;
     slp_val cnt, cnt1, more, cond, test;
     slong mark[SLP_TYPE_COUNT];
@@ -1975,7 +2038,7 @@ _gen_do(slp_gen * g, slong end)
     _room(g);
     more = _res(g, slp_lt(p, cnt1, _z64_const(g, lim)), 0, 1);
 
-    if (n_randint(state, 3) == 0)
+    if (_n_randint(state, 3) == 0)
     {
         cond = more;
     }
@@ -1984,7 +2047,7 @@ _gen_do(slp_gen * g, slong end)
         slp_val x = _pick(g, SLP_CARRY);
 
         _room(g);
-        cond = _res(g, n_randint(state, 2) ? slp_and(p, x, more) : slp_and(p, more, x), 0, 1);
+        cond = _res(g, _n_randint(state, 2) ? slp_and(p, x, more) : slp_and(p, more, x), 0, 1);
     }
 
     next[nr_c] = cnt1;
@@ -2015,8 +2078,7 @@ _gen_do(slp_gen * g, slong end)
         _push(g, res[nr_c + 1]);
     }
 
-    flint_free(c);
-    flint_free(init);
+    g->stack_used = frame;
 }
 
 /* Driver ********************************************************************/
@@ -2029,7 +2091,7 @@ _gen_step(slp_gen * g, slong end)
     ulong w_do = (g->nest < g->o->max_depth) ? g->w_do : 0;
     ulong w_if = (g->nest < g->o->max_depth) ? g->w_if : 0;
     ulong r;
-    slong k;
+    slong k, lo, hi;
     slp_op_t op;
 
     if (g->w_ins + g->w_load + g->w_store + w_loop + w_do + w_if == 0)
@@ -2038,7 +2100,7 @@ _gen_step(slp_gen * g, slong end)
         return 0;
     }
 
-    r = n_randint(g->state, g->w_ins + g->w_load + g->w_store + w_loop + w_do + w_if);
+    r = _n_randint(g->state, g->w_ins + g->w_load + g->w_store + w_loop + w_do + w_if);
 
     if (r < g->w_load)
     {
@@ -2056,14 +2118,14 @@ _gen_step(slp_gen * g, slong end)
 
     if (r < w_loop)
     {
-        _gen_loop(g, g->p->nr_ins + 1 + n_randint(g->state, FLINT_MAX(end - g->p->nr_ins, 1)));
+        _gen_loop(g, g->p->nr_ins + 1 + _n_randint(g->state, FLINT_MAX(end - g->p->nr_ins, 1)));
         return 0;
     }
     r -= w_loop;
 
     if (r < w_do)
     {
-        _gen_do(g, g->p->nr_ins + 1 + n_randint(g->state, FLINT_MAX(end - g->p->nr_ins, 1)));
+        _gen_do(g, g->p->nr_ins + 1 + _n_randint(g->state, FLINT_MAX(end - g->p->nr_ins, 1)));
         return 0;
     }
     r -= w_do;
@@ -2071,9 +2133,17 @@ _gen_step(slp_gen * g, slong end)
     if (r < w_if)
         return _gen_if(g, end);
 
-    r = n_randint(g->state, g->total_w);
-    for (k = 0; r >= g->cand_w[k]; k++)
-        r -= g->cand_w[k];
+    /* the first candidate whose cumulative weight exceeds r */
+    r = _n_randint(g->state, g->total_w);
+    lo = 0;
+    hi = g->nr_cand - 1;
+    while (lo < hi)
+    {
+        k = (lo + hi) / 2;
+        if (r < g->cand_cum[k]) hi = k;
+        else lo = k + 1;
+    }
+    k = lo;
 
     op = (slp_op_t) g->cand_op[k];
 
@@ -2096,17 +2166,94 @@ _gen_block(slp_gen * g, slong end)
     return 0;
 }
 
+/* Every step emits at most STEP_INS instructions, besides those of the
+ * loops and ifs it opens; a loop or an if emits at most FRAME_INS, plus
+ * CARRIED_INS per carried value, for its trip count, guards, conditions and
+ * returns.  Every instruction comes with at most 6 + 2 m values, outputs
+ * and constants, where m is the most carried values or results of a
+ * construct. */
+#define STEP_INS 16
+#define FRAME_INS 32
+#define CARRIED_INS 12
+
+/* Clamped so that the bounds are only used for allocation. */
+#define BOUND_MAX (WORD(1) << 28)
+
+void
+_slp_randtest_bounds(slong * nr_ins, slong * nr_vals, slong * nr_ext,
+        slong * nr_args, slp_randtest_opts_srcptr o)
+{
+    slong n = FLINT_MAX(o->nr_ins, 0), d = FLINT_MAX(o->max_depth, 0);
+    slong mc = FLINT_MAX(o->max_carried, 0) + 2;       /* do loops add 2 */
+    slong m = FLINT_MAX(mc, FLINT_MAX(o->max_res, 0));
+    slong s = FLINT_MAX(o->nr_scalars, 0), a = FLINT_MAX(o->nr_arrays, 0);
+    slong ins;
+
+    n = FLINT_MIN(n, BOUND_MAX);
+    ins = n + 2 + STEP_INS + d * (FRAME_INS + CARRIED_INS * mc);
+
+    /* scalars, arrays, at most 2 sizes, and a derived length per array */
+    *nr_args = s + 2 * a + 2;
+    *nr_ins = ins;
+    *nr_vals = FLINT_MIN(*nr_args + a + ins * (6 + 2 * m), BOUND_MAX);
+    /* only loops and ifs (of at least 2 instructions) use ext slots */
+    *nr_ext = FLINT_MIN((ins / 2 + 1) * (4 + m), BOUND_MAX);
+}
+
 void
 slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
         slp_randtest_opts_srcptr o)
 {
     slp_gen g;
+    slong nr_ins, nr_vals, nr_ext, nr_args, depth = FLINT_MAX(o->max_depth, 0);
+    size_t frame, bytes;
+    char * cur;
     int t, k;
 
-    if (p->nr_ins != 0 || p->nr_vals != 0 || p->nr_args != 0)
-        flint_throw(FLINT_ERROR, "slp_randtest: the program is not empty\n");
+    _slp_reset(p, p->ctx);
+    _slp_randtest_bounds(&nr_ins, &nr_vals, &nr_ext, &nr_args, o);
+    slp_fit_length(p, nr_ins, nr_vals, nr_ext);
+    _slp_fit_tables(p, nr_args, FLINT_MAX(o->nr_arrays, 0), nr_vals, nr_vals);
+
+    if (spec->alloc_args < nr_args)
+    {
+        spec->alloc_args = nr_args;
+        spec->args = flint_realloc(spec->args, nr_args * sizeof(slp_randtest_arg_struct));
+    }
 
     memset(&g, 0, sizeof(slp_gen));
+
+    /* one block: per value, pools, loop frames, candidates and the frame
+       stack, which holds at most one frame per level of nesting */
+    frame = FLINT_MAX(
+        (FLINT_MAX(o->max_carried, 0) + 2) * (sizeof(slp_gen_carried) + 3 * sizeof(slp_val)),
+        FLINT_MAX(o->max_res, 0) * (3 * sizeof(slp_val) + 1)) + 32;
+    bytes = nr_vals * (VAL_BYTES + SLP_TYPE_COUNT * sizeof(slp_val))
+          + 2 * (depth + 1) * sizeof(slp_val)
+          + SLP_OP_COUNT * SLP_TYPE_COUNT * (sizeof(uint16_t) + 1 + sizeof(ulong))
+          + depth * frame + 16 * 8;
+
+    g.block = cur = flint_malloc(bytes);
+    g.alloc = nr_vals;
+    g.lo = _carve(&cur, nr_vals * sizeof(int64_t));
+    g.hi = _carve(&cur, nr_vals * sizeof(int64_t));
+    g.cand_cum = _carve(&cur, SLP_OP_COUNT * SLP_TYPE_COUNT * sizeof(ulong));
+    g.lt = _carve(&cur, nr_vals * sizeof(uint32_t));
+    g.le = _carve(&cur, nr_vals * sizeof(uint32_t));
+    for (t = 0; t < SLP_TYPE_COUNT; t++)
+    {
+        g.pool[t] = _carve(&cur, nr_vals * sizeof(slp_val));
+        g.alloc_pool[t] = nr_vals;
+    }
+    g.fr_index = _carve(&cur, (depth + 1) * sizeof(slp_val));
+    g.fr_tri = _carve(&cur, (depth + 1) * sizeof(slp_val));
+    g.cand_op = _carve(&cur, SLP_OP_COUNT * SLP_TYPE_COUNT * sizeof(uint16_t));
+    g.cand_type = _carve(&cur, SLP_OP_COUNT * SLP_TYPE_COUNT);
+    g.used = _carve(&cur, nr_vals);
+    g.stack_alloc = depth * frame;
+    g.stack = _carve(&cur, g.stack_alloc);
+    FLINT_ASSERT(cur <= g.block + bytes);
+
     g.p = p;
     g.spec = spec;
     g.state = state;
@@ -2117,13 +2264,11 @@ slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
     g.w_loop = o->w_op[SLP_OP_LOOP_BEGIN];
     g.w_do = o->w_op[SLP_OP_DO_BEGIN];
     g.w_if = (ulong) o->w_op[SLP_OP_IF] + o->w_op[SLP_OP_ELSE];
-    g.fr_index = flint_malloc((o->max_depth + 1) * sizeof(slp_val));
-    g.fr_tri = flint_malloc((o->max_depth + 1) * sizeof(slp_val));
 
     spec->nr_args = 0;
     spec->edge = o->edge;
 
-    g.nr_ret = (o->nr_ret >= 0) ? FLINT_MIN(o->nr_ret, 2) : n_randint(state, 3);
+    g.nr_ret = (o->nr_ret >= 0) ? FLINT_MIN(o->nr_ret, 2) : _n_randint(state, 3);
     for (k = 0; k < g.nr_ret; k++)
         g.ret_type[k] = _rand_type(&g, g.ring == RING_LIMB, 1);
 
@@ -2131,19 +2276,12 @@ slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
     _cand_init(&g);
 
     /* a program returning values must return on every path */
-    if (!_gen_block(&g, o->nr_ins) && (g.nr_ret != 0 || n_randint(state, 2)))
+    if (!_gen_block(&g, o->nr_ins) && (g.nr_ret != 0 || _n_randint(state, 2)))
         _gen_return(&g);
 
-    flint_free(g.lo);
-    flint_free(g.hi);
-    flint_free(g.lt);
-    flint_free(g.le);
-    flint_free(g.used);
-    flint_free(g.fr_index);
-    flint_free(g.fr_tri);
     for (t = 0; t < SLP_TYPE_COUNT; t++)
-        flint_free(g.pool[t]);
-    flint_free(g.cand_op);
-    flint_free(g.cand_type);
-    flint_free(g.cand_w);
+        if (g.own_pool[t])
+            flint_free(g.pool[t]);
+    flint_free(g.extra);
+    flint_free(g.block);
 }

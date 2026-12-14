@@ -129,7 +129,16 @@ TEST_FUNCTION_START(slp_randtest, state)
         slp_randtest_spec_init(spec);
         slp_randtest_spec_init(spec2);
 
-        /* deterministic for a given seed */
+        /* deterministic for a given seed, also when q and spec2 already
+           hold a program */
+        if (n_randint(state, 2))
+        {
+            slp_randtest_opts_struct o2;
+
+            _randtest_opts(&o2, ctx, state);
+            slp_randtest(q, spec2, state, &o2);
+        }
+
         flint_rand_init(s1);
         flint_rand_init(s2);
         flint_rand_set_seed(s1, seed1, seed2);
@@ -158,6 +167,19 @@ TEST_FUNCTION_START(slp_randtest, state)
         if (spec->nr_args != p->nr_args)
             TEST_FUNCTION_FAIL("spec has %wd arguments, program %wd\n",
                     spec->nr_args, p->nr_args);
+
+        /* within the bounds used for allocation */
+        {
+            slong nr_ins, nr_vals, nr_ext, nr_args;
+
+            _slp_randtest_bounds(&nr_ins, &nr_vals, &nr_ext, &nr_args, &o);
+            if (p->nr_ins > nr_ins || p->nr_vals > nr_vals
+                    || p->nr_ext > nr_ext || p->nr_args > nr_args)
+                TEST_FUNCTION_FAIL("bounds exceeded: %wd > %wd ins, %wd > %wd vals, "
+                        "%wd > %wd ext or %wd > %wd args\n",
+                        p->nr_ins, nr_ins, p->nr_vals, nr_vals,
+                        p->nr_ext, nr_ext, p->nr_args, nr_args);
+        }
 
         /* no undefined behaviour (debug traps it) and no failure */
         _randtest_cur = p;
