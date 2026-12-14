@@ -1,0 +1,956 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include "longlong.h"
+#include "ulong_extras.h"
+#include "gr.h"
+#include "slp.h"
+
+/* The interpreter first decodes p into one slp_dins_struct per instruction,
+ * resolving what does not change while running: the slots, the jump
+ * targets, and the class that decides how the operands are stored.  The
+ * class and the op are fused into one code, so that running an instruction
+ * is a single switch.
+ *
+ * Arithmetic has the class of its first operand: CLS_Z64, CLS_CARRY,
+ * CLS_LIMB (MAIN over the limb ring) or CLS_MAIN.  LOAD and STORE have
+ * CLS_Z64, CLS_LIMB or CLS_MAIN after the type of the array.  MOVE and SEL
+ * have CLS_WORD if the value is a word, else CLS_MAIN.
+ *
+ * LOOP_END, ELSE and FI copy a list of values out of their block: they have
+ * CLS_WORD if all of these are words; else CLS_SWAP if every MAIN value
+ * among them is defined inside the block and occurs once in the list, so
+ * that it is dead after the copy and may be swapped instead; else CLS_MAIN.
+ * Everything else has CLS_NONE. */
+
+enum { CLS_NONE, CLS_WORD, CLS_Z64, CLS_CARRY, CLS_LIMB, CLS_MAIN, CLS_SWAP };
+
+#define CODE(cls, op) ((cls) * SLP_OP_COUNT + (op))
+
+typedef struct
+{
+    uint16_t code;
+    uint8_t op;
+    uint8_t nr_in;
+    slp_val r;              /* the first output */
+    uint32_t aux;           /* see _decode */
+    int32_t jump;           /* see _decode */
+    const uint32_t * s;     /* the slots */
+}
+slp_dins_struct;
+
+STATIC_ASSERT((CLS_SWAP + 1) * SLP_OP_COUNT <= UINT16_MAX + 1);
+
+/* Z64 and CARRY values, and MAIN values over the limb ring, are stored as
+ * words in w; other MAIN values in the gr vector m.  Both are indexed by
+ * value. */
+typedef struct
+{
+    slp_srcptr p;
+    gr_ctx_struct * ctx;
+    slong sz;
+    int limb;
+    uint64_t * w;
+    gr_ptr m;
+    void ** base;           /* per array: its first entry */
+    int64_t * trip;         /* per LOOP_BEGIN: its trip count */
+    slp_dins_struct * dins; /* per instruction */
+    uint64_t * tw;          /* temporaries for parallel copies */
+    gr_ptr tm;
+}
+slp_runner;
+
+#define W(v) (R->w[v])
+#define M(v) GR_ENTRY(R->m, (v), R->sz)
+#define TM(k) GR_ENTRY(R->tm, (k), R->sz)
+
+FLINT_NORETURN static void
+_fail(slong ix, const char * what)
+{
+    flint_throw(FLINT_ERROR, "slp_run: instruction %wd: %s\n", ix, what);
+}
+
+/* Functions taking debug are inlined with it constant, so that CHECK costs
+ * nothing when it is 0. */
+#define CHECK(cond, what) do { if (debug && !(cond)) _fail(ix, what); } while (0)
+
+static int
+_is_word(const slp_runner * R, slp_val v)
+{
+    return R->p->vals[v].type != SLP_MAIN || R->limb;
+}
+
+static int
+_copy(slp_runner * R, slp_val dst, slp_val src)
+{
+    if (_is_word(R, dst))
+    {
+        W(dst) = W(src);
+        return GR_SUCCESS;
+    }
+
+    return gr_set(M(dst), M(src), R->ctx);
+}
+
+/* Sets dst + k = src[k] for k < len, where the ranges do not overlap. */
+static int
+_copy_list(slp_runner * R, slp_val dst, const uint32_t * src, slong len)
+{
+    slong k;
+    int status = GR_SUCCESS;
+
+    for (k = 0; k < len; k++)
+        status |= _copy(R, dst + k, src[k]);
+
+    return status;
+}
+
+/* Swaps dst + k and src[k] for k < len, where the ranges do not overlap. */
+static void
+_swap_list(slp_runner * R, slp_val dst, const uint32_t * src, slong len)
+{
+    slong k;
+
+    for (k = 0; k < len; k++)
+    {
+        if (_is_word(R, dst + k))
+            W(dst + k) = W(src[k]);
+        else
+            gr_swap(M(dst + k), M(src[k]), R->ctx);
+    }
+}
+
+/* Swaps dst + k and src + k for k < len, where the ranges do not overlap. */
+static void
+_swap_range(slp_runner * R, slp_val dst, slp_val src, slong len)
+{
+    slong k;
+
+    for (k = 0; k < len; k++)
+    {
+        if (_is_word(R, dst + k))
+            W(dst + k) = W(src + k);
+        else
+            gr_swap(M(dst + k), M(src + k), R->ctx);
+    }
+}
+
+/* Sets dst + k = src[k] for k < len, where dst and src may overlap. */
+static int
+_parallel_copy(slp_runner * R, slp_val dst, const uint32_t * src, slong len)
+{
+    slong k;
+    int status = GR_SUCCESS;
+
+    for (k = 0; k < len; k++)
+    {
+        if (_is_word(R, dst + k))
+            R->tw[k] = W(src[k]);
+        else
+            status |= gr_set(TM(k), M(src[k]), R->ctx);
+    }
+
+    for (k = 0; k < len; k++)
+    {
+        if (_is_word(R, dst + k))
+            W(dst + k) = R->tw[k];
+        else
+            gr_swap(M(dst + k), TM(k), R->ctx);
+    }
+
+    return status;
+}
+
+/* Setup *********************************************************************/
+
+static int
+_cls(const slp_runner * R, slp_type_t t)
+{
+    return (t == SLP_Z64) ? CLS_Z64 : (t == SLP_CARRY) ? CLS_CARRY
+         : R->limb ? CLS_LIMB : CLS_MAIN;
+}
+
+/* The class of a list of values src[k], k < len, copied out of the block
+ * strictly between instructions lo and hi (see above). */
+static int
+_list_cls(const slp_runner * R, const uint32_t * src, slong len, slong lo, slong hi)
+{
+    slp_srcptr p = R->p;
+    slong j, k;
+    int cls = CLS_WORD;
+
+    for (k = 0; k < len; k++)
+    {
+        slp_val_info_srcptr v = p->vals + src[k];
+
+        if (_is_word(R, src[k]))
+            continue;
+
+        if (v->kind != SLP_VAL_INS || (slong) v->aux <= lo || (slong) v->aux >= hi)
+            return CLS_MAIN;
+
+        for (j = 0; j < k; j++)
+            if (src[j] == src[k])
+                return CLS_MAIN;
+
+        cls = CLS_SWAP;
+    }
+
+    return cls;
+}
+
+/* Decodes p.  Besides the class, this sets
+ *
+ *      LOOP_BEGIN:  jump = its LOOP_END, aux = the first result
+ *      LOOP_END:    jump = its LOOP_BEGIN, aux = the index
+ *      IF:          jump = its ELSE, or its FI if there is none
+ *      ELSE:        jump = its FI, aux = the first result
+ *      LOAD, STORE: aux = the length of the array
+ *
+ * The stack has room for nr_ins entries. */
+static void
+_decode(slp_runner * R, int64_t * stack)
+{
+    slp_srcptr p = R->p;
+    slong ix, depth = 0;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        slp_dins_struct * d = R->dins + ix;
+        slp_op_t op = (slp_op_t) ins->op;
+        const uint32_t * s;
+        int cls = CLS_NONE;
+        slong top;
+
+        s = (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
+
+        d->op = op;
+        d->nr_in = ins->nr_in;
+        d->r = ins->out0;
+        d->s = s;
+        d->aux = 0;
+        d->jump = -1;
+
+        switch (op)
+        {
+            case SLP_OP_RETURN:
+                break;
+            case SLP_OP_LOOP_BEGIN:
+            case SLP_OP_IF:
+                stack[depth++] = ix;
+                break;
+            case SLP_OP_ELSE:
+                top = stack[depth - 1];
+                R->dins[top].jump = ix;
+                cls = _list_cls(R, s, ins->nr_in, top, ix);
+                break;
+            case SLP_OP_LOOP_END:
+                top = stack[--depth];
+                d->jump = top;
+                d->aux = p->ins[top].out0;
+                R->dins[top].jump = ix;
+                R->dins[top].aux = ins->out0;
+                cls = _list_cls(R, s, ins->nr_in, top, ix);
+                break;
+            case SLP_OP_FI:
+                top = stack[--depth];
+                if (R->dins[top].jump >= 0)
+                {
+                    slong e = R->dins[top].jump;
+
+                    R->dins[e].jump = ix;
+                    R->dins[e].aux = ins->out0;
+                    cls = _list_cls(R, s, ins->nr_in, e, ix);
+                }
+                else
+                {
+                    R->dins[top].jump = ix;
+                    cls = _list_cls(R, s, ins->nr_in, top, ix);
+                }
+                break;
+            case SLP_OP_LOAD:
+            case SLP_OP_STORE:
+            {
+                slp_arr arr = s[(op == SLP_OP_LOAD) ? 1 : 2];
+
+                d->aux = p->arrs[arr].len;
+                cls = _cls(R, (slp_type_t) p->arrs[arr].type);
+                break;
+            }
+            case SLP_OP_MOVE:
+            case SLP_OP_SEL:
+                cls = _is_word(R, ins->out0) ? CLS_WORD : CLS_MAIN;
+                break;
+            default:
+                cls = _cls(R, (slp_type_t) p->vals[s[0]].type);
+        }
+
+        d->code = CODE(cls, op);
+    }
+}
+
+/* Copies the arguments and constants into their slots. */
+static int
+_load_entry(slp_runner * R, void * const * args, int debug)
+{
+    slp_srcptr p = R->p;
+    slong ix;
+    int status = GR_SUCCESS;
+
+    for (ix = 0; ix < p->nr_args; ix++)
+    {
+        slp_arg_srcptr a = p->args + ix;
+        slp_val v;
+
+        if (a->is_array)
+            continue;
+
+        v = a->idx;
+        switch (p->vals[v].type)
+        {
+            case SLP_Z64:
+                W(v) = (uint64_t) *(const int64_t *) args[ix];
+                break;
+            case SLP_CARRY:
+                if (debug && (unsigned int) *(const int *) args[ix] > 1)
+                    flint_throw(FLINT_ERROR, "slp_run: carry argument %wd is not 0 or 1\n", ix);
+                W(v) = (*(const int *) args[ix] != 0);
+                break;
+            default:
+                if (R->limb)
+                    W(v) = *(const ulong *) args[ix];
+                else
+                    status |= gr_set(M(v), args[ix], R->ctx);
+        }
+    }
+
+    for (ix = 0; ix < p->nr_vals; ix++)
+    {
+        slp_val_info_srcptr v = p->vals + ix;
+
+        if (v->kind != SLP_VAL_CONST)
+            continue;
+
+        if (v->type != SLP_MAIN)
+            W(ix) = p->cst64[v->aux];
+        else if (R->limb)
+            W(ix) = ((const ulong *) p->cst)[v->aux];
+        else
+            status |= gr_set(M(ix), GR_ENTRY(p->cst, v->aux, R->sz), R->ctx);
+    }
+
+    return status;
+}
+
+/* Z64 ***********************************************************************/
+
+static int _add_ovf(int64_t a, int64_t b) { return (b > 0) ? (a > INT64_MAX - b) : (a < INT64_MIN - b); }
+static int _sub_ovf(int64_t a, int64_t b) { return (b < 0) ? (a > INT64_MAX + b) : (a < INT64_MIN + b); }
+
+static int
+_mul_ovf(int64_t a, int64_t b)
+{
+    int64_t r;
+
+    if (a == 0 || b == 0)
+        return 0;
+    if (a == -1)
+        return b == INT64_MIN;
+    if (b == -1)
+        return a == INT64_MIN;
+
+    r = (int64_t) ((uint64_t) a * (uint64_t) b);
+    return r / b != a;
+}
+
+/* floor(a / 2^k) */
+static int64_t _sar(int64_t a, int k) { return (a >= 0) ? (a >> k) : ~(~a >> k); }
+
+/* The word ops are inlined with op constant. */
+
+#define Z64_OPS(X) \
+    X(ADD) X(SUB) X(NEG) X(MUL) X(SQR) X(MUL_2EXP) X(DIV_2EXP) X(NOT) X(AND) \
+    X(OR) X(XOR) X(MIN) X(MAX) X(EQ) X(NE) X(LT) X(LE) X(DIV) X(REM) X(DIVREM)
+
+FLINT_FORCE_INLINE void
+_op_z64(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, int debug)
+{
+    int64_t a = (int64_t) W(s[0]);
+    int64_t b = (slp_op_info[op].nr_in >= 2) ? (int64_t) W(s[1]) : 0;
+    uint64_t ua = (uint64_t) a, ub = (uint64_t) b;
+
+    switch (op)
+    {
+        case SLP_OP_ADD: CHECK(!_add_ovf(a, b), "z64 overflow"); W(r) = ua + ub; break;
+        case SLP_OP_SUB: CHECK(!_sub_ovf(a, b), "z64 overflow"); W(r) = ua - ub; break;
+        case SLP_OP_NEG: CHECK(a != INT64_MIN, "z64 overflow"); W(r) = -ua; break;
+        case SLP_OP_MUL: CHECK(!_mul_ovf(a, b), "z64 overflow"); W(r) = ua * ub; break;
+        case SLP_OP_SQR: CHECK(!_mul_ovf(a, a), "z64 overflow"); W(r) = ua * ua; break;
+        case SLP_OP_MUL_2EXP:
+            CHECK(b >= 0 && b < 64, "shift count out of range");
+            W(r) = ua << (b & 63);
+            CHECK(_sar((int64_t) W(r), (int) b) == a, "z64 overflow");
+            break;
+        case SLP_OP_DIV_2EXP:
+            CHECK(b >= 0 && b < 64, "shift count out of range");
+            W(r) = (uint64_t) _sar(a, (int) (b & 63));
+            break;
+        case SLP_OP_NOT: W(r) = ~ua; break;
+        case SLP_OP_AND: W(r) = ua & ub; break;
+        case SLP_OP_OR:  W(r) = ua | ub; break;
+        case SLP_OP_XOR: W(r) = ua ^ ub; break;
+        case SLP_OP_MIN: W(r) = (uint64_t) FLINT_MIN(a, b); break;
+        case SLP_OP_MAX: W(r) = (uint64_t) FLINT_MAX(a, b); break;
+        case SLP_OP_EQ:  W(r) = (a == b); break;
+        case SLP_OP_NE:  W(r) = (a != b); break;
+        case SLP_OP_LT:  W(r) = (a < b); break;
+        case SLP_OP_LE:  W(r) = (a <= b); break;
+        case SLP_OP_DIV:
+        case SLP_OP_REM:
+        case SLP_OP_DIVREM:
+            CHECK(b != 0, "division by zero");
+            CHECK(a != INT64_MIN || b != -1, "z64 overflow");
+            if (op != SLP_OP_REM) W(r) = (uint64_t) (a / b);
+            if (op == SLP_OP_REM) W(r) = (uint64_t) (a % b);
+            if (op == SLP_OP_DIVREM) W(r + 1) = (uint64_t) (a % b);
+            break;
+        default:
+            flint_throw(FLINT_ERROR, "slp_run: bad z64 op %d\n", (int) op);
+    }
+}
+
+/* CARRY *********************************************************************/
+
+#define CARRY_OPS(X) X(NOT) X(AND) X(OR) X(XOR) X(EQ) X(NE)
+
+FLINT_FORCE_INLINE void
+_op_carry(slp_runner * R, slp_op_t op, const uint32_t * s, slp_val r)
+{
+    uint64_t a = W(s[0]);
+    uint64_t b = (slp_op_info[op].nr_in >= 2) ? W(s[1]) : 0;
+
+    switch (op)
+    {
+        case SLP_OP_NOT: W(r) = a ^ 1; break;
+        case SLP_OP_AND: W(r) = a & b; break;
+        case SLP_OP_OR:  W(r) = a | b; break;
+        case SLP_OP_XOR: W(r) = a ^ b; break;
+        case SLP_OP_EQ:  W(r) = (a == b); break;
+        case SLP_OP_NE:  W(r) = (a != b); break;
+        default:
+            flint_throw(FLINT_ERROR, "slp_run: bad carry op %d\n", (int) op);
+    }
+}
+
+/* Limbs *********************************************************************/
+
+#define LIMB_OPS(X) \
+    X(ADD) X(SUB) X(NEG) X(MUL) X(MULLO) X(SQR) X(FMA) X(MULHI) X(MULFULL) \
+    X(MUL_2EXP) X(DIV_2EXP) X(NOT) X(AND) X(OR) X(XOR) X(MIN) X(MAX) X(CLZ) \
+    X(EQ) X(NE) X(LT) X(LE) X(ADC) X(SBB) X(DIV) X(REM) X(DIVREM) \
+    X(DIVREM_PREINV) X(UDIVREM_2BY1) X(INV)
+
+FLINT_FORCE_INLINE int
+_op_limb(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, int debug)
+{
+    slong nr_in = slp_op_info[op].nr_in;
+    ulong a = W(s[0]);
+    ulong b = (nr_in >= 2) ? W(s[1]) : 0;
+    ulong c = (nr_in >= 3) ? W(s[2]) : 0;
+    ulong hi, lo;
+
+    switch (op)
+    {
+        case SLP_OP_ADD:   W(r) = a + b; break;
+        case SLP_OP_SUB:   W(r) = a - b; break;
+        case SLP_OP_NEG:   W(r) = -a; break;
+        case SLP_OP_MUL:
+        case SLP_OP_MULLO: W(r) = a * b; break;
+        case SLP_OP_SQR:   W(r) = a * a; break;
+        case SLP_OP_FMA:   W(r) = a * b + c; break;
+        case SLP_OP_MULHI: umul_ppmm(hi, lo, a, b); W(r) = hi; break;
+        case SLP_OP_MULFULL:
+            umul_ppmm(hi, lo, a, b);
+            W(r) = lo;
+            W(r + 1) = hi;
+            break;
+        case SLP_OP_MUL_2EXP:
+            CHECK((int64_t) W(s[1]) >= 0, "negative shift count");
+            W(r) = (W(s[1]) < FLINT_BITS) ? a << W(s[1]) : 0;
+            break;
+        case SLP_OP_DIV_2EXP:
+            CHECK((int64_t) W(s[1]) >= 0, "negative shift count");
+            W(r) = (W(s[1]) < FLINT_BITS) ? a >> W(s[1]) : 0;
+            break;
+        case SLP_OP_NOT: W(r) = ~a; break;
+        case SLP_OP_AND: W(r) = a & b; break;
+        case SLP_OP_OR:  W(r) = a | b; break;
+        case SLP_OP_XOR: W(r) = a ^ b; break;
+        case SLP_OP_MIN: W(r) = FLINT_MIN(a, b); break;
+        case SLP_OP_MAX: W(r) = FLINT_MAX(a, b); break;
+        case SLP_OP_CLZ: W(r) = (a == 0) ? FLINT_BITS : flint_clz(a); break;
+        case SLP_OP_EQ:  W(r) = (a == b); break;
+        case SLP_OP_NE:  W(r) = (a != b); break;
+        case SLP_OP_LT:  W(r) = (a < b); break;
+        case SLP_OP_LE:  W(r) = (a <= b); break;
+        case SLP_OP_ADC:
+            /* c is a carry */
+            hi = 0;
+            add_ssaaaa(hi, lo, 0, a, 0, b);
+            add_ssaaaa(hi, lo, hi, lo, 0, c);
+            W(r) = lo;
+            W(r + 1) = hi;
+            break;
+        case SLP_OP_SBB:
+            hi = 0;
+            sub_ddmmss(hi, lo, 0, a, 0, b);
+            sub_ddmmss(hi, lo, hi, lo, 0, c);
+            W(r) = lo;
+            W(r + 1) = (hi != 0);
+            break;
+        case SLP_OP_DIV:
+        case SLP_OP_REM:
+        case SLP_OP_DIVREM:
+            CHECK(b != 0, "division by zero");
+            if (op != SLP_OP_REM) W(r) = a / b;
+            if (op == SLP_OP_REM) W(r) = a % b;
+            if (op == SLP_OP_DIVREM) W(r + 1) = a % b;
+            break;
+        case SLP_OP_DIVREM_PREINV:
+            CHECK(b != 0, "division by zero");
+            CHECK(c == n_preinvert_limb(b), "binv is not n_preinvert_limb(b)");
+            W(r + 1) = n_divrem2_preinv(&lo, a, b, c);
+            W(r) = lo;
+            break;
+        case SLP_OP_UDIVREM_2BY1:
+        {
+            ulong d = W(s[2]), dinv = W(s[3]), q, rem;
+
+            CHECK((d >> (FLINT_BITS - 1)) != 0, "divisor not normalised");
+            CHECK(a < d, "high limb not below the divisor");
+            CHECK(dinv == n_preinvert_limb(d), "dinv is not n_preinvert_limb(d)");
+            udiv_qrnnd_preinv(q, rem, a, b, d, dinv);
+            W(r) = q;
+            W(r + 1) = rem;
+            break;
+        }
+        case SLP_OP_INV:
+            if (!(a & 1))
+                return GR_DOMAIN;
+            W(r) = n_binvert(a);
+            break;
+        default:
+            flint_throw(FLINT_ERROR, "slp_run: bad limb op %d\n", (int) op);
+    }
+
+    return GR_SUCCESS;
+}
+
+/* Other MAIN values *********************************************************/
+
+static int
+_op_main(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, int debug)
+{
+    gr_ctx_struct * ctx = R->ctx;
+    slong nr_in = slp_op_info[op].nr_in;
+    gr_srcptr a = M(s[0]);
+    gr_srcptr b = (nr_in >= 2) ? M(s[1]) : NULL;
+    int status = GR_SUCCESS, cmp;
+    truth_t t;
+
+    switch (op)
+    {
+        case SLP_OP_ADD: return gr_add(M(r), a, b, ctx);
+        case SLP_OP_SUB: return gr_sub(M(r), a, b, ctx);
+        case SLP_OP_NEG: return gr_neg(M(r), a, ctx);
+        case SLP_OP_MUL: return gr_mul(M(r), a, b, ctx);
+        case SLP_OP_SQR: return gr_sqr(M(r), a, ctx);
+        case SLP_OP_FMA:
+            status |= gr_set(M(r), M(s[2]), ctx);
+            return status | gr_addmul(M(r), a, b, ctx);
+        case SLP_OP_MUL_2EXP:
+        case SLP_OP_DIV_2EXP:
+        {
+            int64_t k = (int64_t) W(s[1]);
+
+            CHECK(k >= 0, "negative shift count");
+            if (k > WORD_MAX)
+                return GR_UNABLE;
+            return gr_mul_2exp_si(M(r), a, (op == SLP_OP_MUL_2EXP) ? (slong) k : -(slong) k, ctx);
+        }
+        case SLP_OP_EQ:
+        case SLP_OP_NE:
+            t = gr_equal(a, b, ctx);
+            if (t == T_UNKNOWN)
+                return GR_UNABLE;
+            W(r) = ((t == T_TRUE) == (op == SLP_OP_EQ));
+            return GR_SUCCESS;
+        case SLP_OP_LT:
+        case SLP_OP_LE:
+        case SLP_OP_MIN:
+        case SLP_OP_MAX:
+            status = gr_cmp(&cmp, a, b, ctx);
+            if (status != GR_SUCCESS)
+                return status;
+            if (op == SLP_OP_LT) W(r) = (cmp < 0);
+            else if (op == SLP_OP_LE) W(r) = (cmp <= 0);
+            else if (op == SLP_OP_MIN) return gr_set(M(r), (cmp <= 0) ? a : b, ctx);
+            else return gr_set(M(r), (cmp >= 0) ? a : b, ctx);
+            return GR_SUCCESS;
+        case SLP_OP_DIV: return gr_euclidean_div(M(r), a, b, ctx);
+        case SLP_OP_REM: return gr_euclidean_rem(M(r), a, b, ctx);
+        case SLP_OP_DIVREM: return gr_euclidean_divrem(M(r), M(r + 1), a, b, ctx);
+        case SLP_OP_INV: return gr_inv(M(r), a, ctx);
+        default:
+            flint_throw(FLINT_ERROR, "slp_run: bad main op %d\n", (int) op);
+    }
+}
+
+/* Running *******************************************************************/
+
+/* The index of an entry of an array of length W(len), at position
+ * W(i) + off. */
+FLINT_FORCE_INLINE slong
+_entry(slp_runner * R, slong ix, slp_val len, slp_val i, int32_t off, int debug)
+{
+    int64_t k = (int64_t) W(i) + off;
+
+    CHECK(k >= 0 && k < (int64_t) W(len), "array index out of range");
+    return (slong) k;
+}
+
+/* Runs the decoded program from instruction 0.  Only the cases that may
+ * fail check the status, through TRY. */
+#define TRY(expr) do { int _st = (expr); if (_st != GR_SUCCESS) return _st; } while (0)
+
+FLINT_FORCE_INLINE int
+_run(uint64_t * ret, slp_runner * R, int debug)
+{
+    const slp_dins_struct * dins = R->dins;
+    const slong nr_ins = R->p->nr_ins;
+    slong ix = 0, k;
+
+    while (ix < nr_ins)
+    {
+        const slp_dins_struct * d = dins + ix;
+        const uint32_t * s = d->s;
+        slp_val r = d->r;
+        slong nr_in = d->nr_in;
+
+        switch (d->code)
+        {
+            /* control */
+
+            case CODE(CLS_NONE, SLP_OP_RETURN):
+                if (ret != NULL && s[0] != SLP_NONE) ret[0] = W(s[0]);
+                if (ret != NULL && s[1] != SLP_NONE) ret[1] = W(s[1]);
+                return GR_SUCCESS;
+
+            case CODE(CLS_NONE, SLP_OP_LOOP_BEGIN):
+            {
+                int64_t n = (int64_t) W(s[0]);
+                int32_t min = (int32_t) s[nr_in], mult = (int32_t) s[nr_in + 1];
+
+                CHECK(n >= min, "trip count below min");
+                CHECK(n % mult == 0, "trip count not a multiple of mult");
+
+                R->trip[ix] = n;
+                W(r) = 0;
+                TRY(_copy_list(R, r + 1, s + 1, nr_in - 1));
+
+                if (n > 0)
+                {
+                    ix++;
+                }
+                else
+                {
+                    _swap_range(R, d->aux, r + 1, nr_in - 1);
+                    ix = d->jump + 1;
+                }
+                break;
+            }
+
+            case CODE(CLS_WORD, SLP_OP_LOOP_END):
+            {
+                slp_val index = d->aux;
+
+                if (nr_in == 1)
+                {
+                    W(index + 1) = W(s[0]);
+                }
+                else
+                {
+                    for (k = 0; k < nr_in; k++)
+                        R->tw[k] = W(s[k]);
+                    for (k = 0; k < nr_in; k++)
+                        W(index + 1 + k) = R->tw[k];
+                }
+
+                if ((int64_t) ++W(index) < R->trip[d->jump])
+                {
+                    ix = d->jump + 1;
+                }
+                else
+                {
+                    for (k = 0; k < nr_in; k++)
+                        W(r + k) = W(index + 1 + k);
+                    ix++;
+                }
+                break;
+            }
+
+            /* The carried values are dead after the loop, so the results
+               are swapped out of them. */
+            case CODE(CLS_MAIN, SLP_OP_LOOP_END):
+            case CODE(CLS_SWAP, SLP_OP_LOOP_END):
+            {
+                slp_val index = d->aux;
+
+                if (d->code == CODE(CLS_SWAP, SLP_OP_LOOP_END))
+                    _swap_list(R, index + 1, s, nr_in);
+                else
+                    TRY(_parallel_copy(R, index + 1, s, nr_in));
+
+                if ((int64_t) ++W(index) < R->trip[d->jump])
+                {
+                    ix = d->jump + 1;
+                }
+                else
+                {
+                    _swap_range(R, r, index + 1, nr_in);
+                    ix++;
+                }
+                break;
+            }
+
+            case CODE(CLS_NONE, SLP_OP_IF):
+                ix = W(s[0]) ? ix + 1 : d->jump + 1;
+                break;
+
+            /* ELSE ends the then arm. */
+            case CODE(CLS_WORD, SLP_OP_ELSE):
+                for (k = 0; k < nr_in; k++)
+                    W(d->aux + k) = W(s[k]);
+                ix = d->jump + 1;
+                break;
+
+            case CODE(CLS_SWAP, SLP_OP_ELSE):
+                _swap_list(R, d->aux, s, nr_in);
+                ix = d->jump + 1;
+                break;
+
+            case CODE(CLS_MAIN, SLP_OP_ELSE):
+                TRY(_copy_list(R, d->aux, s, nr_in));
+                ix = d->jump + 1;
+                break;
+
+            case CODE(CLS_WORD, SLP_OP_FI):
+                for (k = 0; k < nr_in; k++)
+                    W(r + k) = W(s[k]);
+                ix++;
+                break;
+
+            case CODE(CLS_SWAP, SLP_OP_FI):
+                _swap_list(R, r, s, nr_in);
+                ix++;
+                break;
+
+            case CODE(CLS_MAIN, SLP_OP_FI):
+                TRY(_copy_list(R, r, s, nr_in));
+                ix++;
+                break;
+
+            /* memory */
+
+            case CODE(CLS_Z64, SLP_OP_LOAD):
+                k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], debug);
+                W(r) = (uint64_t) ((const int64_t *) R->base[s[1]])[k];
+                ix++;
+                break;
+
+            case CODE(CLS_LIMB, SLP_OP_LOAD):
+                k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], debug);
+                W(r) = ((const ulong *) R->base[s[1]])[k];
+                ix++;
+                break;
+
+            case CODE(CLS_MAIN, SLP_OP_LOAD):
+                k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], debug);
+                TRY(gr_set(M(r), GR_ENTRY(R->base[s[1]], k, R->sz), R->ctx));
+                ix++;
+                break;
+
+            case CODE(CLS_Z64, SLP_OP_STORE):
+                k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], debug);
+                ((int64_t *) R->base[s[2]])[k] = (int64_t) W(s[0]);
+                ix++;
+                break;
+
+            case CODE(CLS_LIMB, SLP_OP_STORE):
+                k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], debug);
+                ((ulong *) R->base[s[2]])[k] = W(s[0]);
+                ix++;
+                break;
+
+            case CODE(CLS_MAIN, SLP_OP_STORE):
+                k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], debug);
+                TRY(gr_set(GR_ENTRY(R->base[s[2]], k, R->sz), M(s[0]), R->ctx));
+                ix++;
+                break;
+
+            /* move and select */
+
+            case CODE(CLS_WORD, SLP_OP_MOVE):
+                W(r) = W(s[0]);
+                ix++;
+                break;
+
+            case CODE(CLS_WORD, SLP_OP_SEL):
+                W(r) = W(s[0]) ? W(s[1]) : W(s[2]);
+                ix++;
+                break;
+
+            case CODE(CLS_MAIN, SLP_OP_MOVE):
+                TRY(gr_set(M(r), M(s[0]), R->ctx));
+                ix++;
+                break;
+
+            case CODE(CLS_MAIN, SLP_OP_SEL):
+                TRY(gr_set(M(r), M(W(s[0]) ? s[1] : s[2]), R->ctx));
+                ix++;
+                break;
+
+            /* arithmetic */
+
+#define Z64_CASE(o) \
+            case CODE(CLS_Z64, SLP_OP_ ## o): \
+                _op_z64(R, ix, SLP_OP_ ## o, s, r, debug); \
+                ix++; \
+                break;
+#define CARRY_CASE(o) \
+            case CODE(CLS_CARRY, SLP_OP_ ## o): \
+                _op_carry(R, SLP_OP_ ## o, s, r); \
+                ix++; \
+                break;
+#define LIMB_CASE(o) \
+            case CODE(CLS_LIMB, SLP_OP_ ## o): \
+                TRY(_op_limb(R, ix, SLP_OP_ ## o, s, r, debug)); \
+                ix++; \
+                break;
+
+            Z64_OPS(Z64_CASE)
+            CARRY_OPS(CARRY_CASE)
+            LIMB_OPS(LIMB_CASE)
+
+#undef Z64_CASE
+#undef CARRY_CASE
+#undef LIMB_CASE
+
+            default:
+                if (d->code / SLP_OP_COUNT != CLS_MAIN || d->op < SLP_OP_ADD)
+                    flint_throw(FLINT_ERROR, "slp_run: bad op %d\n", (int) d->op);
+                TRY(_op_main(R, ix, (slp_op_t) d->op, s, r, debug));
+                ix++;
+        }
+    }
+
+    return GR_SUCCESS;
+}
+
+#undef TRY
+
+/* Not inlined into slp_run, so that the setup does not compete for
+   registers with the loop. */
+FLINT_STATIC_NOINLINE int _run_fast(uint64_t * ret, slp_runner * R) { return _run(ret, R, 0); }
+FLINT_STATIC_NOINLINE int _run_debug(uint64_t * ret, slp_runner * R) { return _run(ret, R, 1); }
+
+/* Programs whose scratch fits in this many bytes run without allocating. */
+#define SLP_RUN_STACK 2048
+
+int
+slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags)
+{
+    slp_runner R;
+    slong ix, nr_tmp = 1, nr_main = 0, nr_ins = FLINT_MAX(p->nr_ins, 1);
+    slong gr_bytes, bytes;
+    int debug = (flags & SLP_RUN_DEBUG) != 0;
+    int status;
+    uint64_t stack[SLP_RUN_STACK / sizeof(uint64_t)];
+    char * mem;
+
+    if (debug)
+    {
+        slong where;
+        int code = slp_verify(&where, p);
+
+        if (code != SLP_SUCCESS)
+            flint_throw(FLINT_ERROR, "slp_run: invalid program (error %d at %wd)\n", code, where);
+    }
+
+    R.p = p;
+    R.ctx = p->ctx;
+    R.sz = p->ctx->sizeof_elem;
+    R.limb = (p->ctx->which_ring == GR_CTX_LIMB);
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_LOOP_END)
+            nr_tmp = FLINT_MAX(nr_tmp, p->ins[ix].nr_in);
+
+    if (!R.limb)
+        for (ix = 0; ix < p->nr_vals && nr_main == 0; ix++)
+            nr_main = (p->vals[ix].type == SLP_MAIN);
+
+    /* One block: the MAIN values and their temporaries as a gr vector,
+       unless there are none, then the words, ordered by decreasing
+       alignment.  The stack for _decode shares its room with trip, which
+       is only written while running. */
+    gr_bytes = nr_main ? (p->nr_vals + nr_tmp) * R.sz : 0;
+    gr_bytes = (gr_bytes + 7) & ~(slong) 7;
+    bytes = gr_bytes
+          + (p->nr_vals + nr_tmp + nr_ins) * sizeof(uint64_t)
+          + p->nr_arrs * sizeof(void *)
+          + nr_ins * sizeof(slp_dins_struct);
+    mem = (bytes <= SLP_RUN_STACK) ? (char *) stack : flint_malloc(bytes);
+
+    R.m = nr_main ? (gr_ptr) mem : NULL;
+    R.tm = nr_main ? GR_ENTRY(R.m, p->nr_vals, R.sz) : NULL;
+    R.w = (uint64_t *) (mem + gr_bytes);
+    R.tw = R.w + p->nr_vals;
+    R.trip = (int64_t *) (R.tw + nr_tmp);
+    R.base = (void **) (R.trip + nr_ins);
+    R.dins = (slp_dins_struct *) (R.base + p->nr_arrs);
+
+    if (nr_main)
+        _gr_vec_init(R.m, p->nr_vals + nr_tmp, R.ctx);
+
+    for (ix = 0; ix < p->nr_arrs; ix++)
+        R.base[ix] = args[p->arrs[ix].arg];
+
+    _decode(&R, R.trip);
+
+    status = _load_entry(&R, args, debug);
+    if (status == GR_SUCCESS)
+        status = debug ? _run_debug(ret, &R) : _run_fast(ret, &R);
+
+    if (nr_main)
+        _gr_vec_clear(R.m, p->nr_vals + nr_tmp, R.ctx);
+    if (mem != (char *) stack)
+        flint_free(mem);
+
+    return status;
+}
+
+#undef W
+#undef M
+#undef TM
+#undef CHECK
+#undef CODE

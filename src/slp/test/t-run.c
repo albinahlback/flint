@@ -1,0 +1,560 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include "test_helpers.h"
+#include "longlong.h"
+#include "ulong_extras.h"
+#include "mpn_extras.h"
+#include "fmpz.h"
+#include "fmpz_vec.h"
+#include "gr.h"
+#include "slp.h"
+
+/* Catching flint_throw: while _run_expect_throw is set, a throw jumps back
+ * to _run_jmp instead of aborting. */
+static jmp_buf _run_jmp;
+static int _run_expect_throw = 0;
+
+static void
+_run_throw(flint_err_t exc, const char * msg, va_list ap)
+{
+    if (_run_expect_throw)
+        longjmp(_run_jmp, 1);
+
+    flint_vprintf(msg, ap);
+    flint_abort();
+}
+
+/* Returns 1 if slp_run throws in debug mode. */
+static int
+_run_throws(const slp_t p, void * const * args)
+{
+    uint64_t ret[2];
+    int thrown;
+
+    _run_expect_throw = 1;
+    if (setjmp(_run_jmp) == 0)
+    {
+        (void) slp_run(ret, p, args, SLP_RUN_DEBUG);
+        thrown = 0;
+    }
+    else
+        thrown = 1;
+    _run_expect_throw = 0;
+
+    return thrown;
+}
+
+/* mpn_addmul_1 over the limb ring: (r, a, n, b) -> carry */
+static void
+_run_addmul_1(slp_t p, gr_ctx_t ctx)
+{
+    slp_arr r, a;
+    slp_val n, b, zero, nc, i, cy, x, lo, hi, s1, c1, y, s2, c2, t1, t2, res;
+    slp_loop l;
+    ulong z = 0;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 16);
+
+    r = slp_inplace(p, SLP_MAIN);
+    a = slp_input(p, SLP_MAIN);
+    n = slp_scalar(p, SLP_Z64);
+    b = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, r, n);
+    slp_arr_len(p, a, n);
+    zero = slp_const_main(p, &z);
+    nc = slp_const_carry(p, 0);
+
+    l = slp_loop_begin(p, n, 1, 1, 1, &zero);
+    i = slp_loop_index(l);
+    cy = slp_loop_carried(l, 0);
+    x = slp_load(p, a, i, 0);
+    slp_mulfull(p, &lo, &hi, x, b);
+    slp_adc(p, &s1, &c1, lo, cy, nc);
+    y = slp_load(p, r, i, 0);
+    slp_adc(p, &s2, &c2, s1, y, nc);
+    slp_store(p, r, i, 0, s2);
+    slp_adc(p, &t1, NULL, hi, zero, c1);
+    slp_adc(p, &t2, NULL, t1, zero, c2);
+    slp_loop_end(p, l, &t2, &res);
+    slp_return(p, res);
+}
+
+/* (a, b) -> op(a, b) on Z64 */
+static void
+_run_z64_binop(slp_t p, gr_ctx_t ctx, slp_op_t op)
+{
+    slp_val a, b, r;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 2, 4, 0);
+    a = slp_scalar(p, SLP_Z64);
+    b = slp_scalar(p, SLP_Z64);
+
+    switch (op)
+    {
+        case SLP_OP_ADD: r = slp_add(p, a, b); break;
+        case SLP_OP_SUB: r = slp_sub(p, a, b); break;
+        case SLP_OP_MUL: r = slp_mul(p, a, b); break;
+        case SLP_OP_DIV: r = slp_div(p, a, b); break;
+        case SLP_OP_REM: r = slp_rem(p, a, b); break;
+        case SLP_OP_MUL_2EXP: r = slp_mul_2exp(p, a, b); break;
+        case SLP_OP_DIV_2EXP: r = slp_div_2exp(p, a, b); break;
+        case SLP_OP_AND: r = slp_and(p, a, b); break;
+        case SLP_OP_XOR: r = slp_xor(p, a, b); break;
+        case SLP_OP_MIN: r = slp_min(p, a, b); break;
+        case SLP_OP_MAX: r = slp_max(p, a, b); break;
+        case SLP_OP_LT: r = slp_lt(p, a, b); break;
+        case SLP_OP_LE: r = slp_le(p, a, b); break;
+        default: r = slp_eq(p, a, b);
+    }
+
+    slp_return(p, r);
+}
+
+static int64_t
+_run_z64_expect(slp_op_t op, int64_t a, int64_t b)
+{
+    switch (op)
+    {
+        case SLP_OP_ADD: return a + b;
+        case SLP_OP_SUB: return a - b;
+        case SLP_OP_MUL: return a * b;
+        case SLP_OP_DIV: return a / b;
+        case SLP_OP_REM: return a % b;
+        case SLP_OP_MUL_2EXP: return a * ((int64_t) 1 << b);
+        case SLP_OP_DIV_2EXP:
+        {
+            /* floor(a / 2^b) */
+            int64_t d = (int64_t) 1 << b, q = a / d;
+            return (a % d < 0) ? q - 1 : q;
+        }
+        case SLP_OP_AND: return a & b;
+        case SLP_OP_XOR: return a ^ b;
+        case SLP_OP_MIN: return FLINT_MIN(a, b);
+        case SLP_OP_MAX: return FLINT_MAX(a, b);
+        case SLP_OP_LT: return a < b;
+        case SLP_OP_LE: return a <= b;
+        default: return a == b;
+    }
+}
+
+/* Over fmpz, with x of length n and y of length n:
+ *
+ *      acc = 0
+ *      for i in 0..n:
+ *          v = x[i]
+ *          w = (v < 0) ? -v : v      (an if with a result)
+ *          y[i] = w
+ *          acc = acc + w * w
+ *      s[0] = acc
+ */
+static void
+_run_abs_sumsq(slp_t p, gr_ctx_t ctx)
+{
+    slp_arr x, y, s;
+    slp_val n, zero, zi, one, i, acc, v, c, w, nv, sq, nacc, res;
+    slp_loop l;
+    slp_cond h;
+    fmpz_t f;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 32, 32, 16);
+
+    x = slp_input(p, SLP_MAIN);
+    y = slp_output(p, SLP_MAIN);
+    s = slp_output(p, SLP_MAIN);
+    n = slp_scalar(p, SLP_Z64);
+    one = slp_const_z64(p, 1);
+    zi = slp_const_z64(p, 0);
+    slp_arr_len(p, x, n);
+    slp_arr_len(p, y, n);
+    slp_arr_len(p, s, one);
+
+    fmpz_init(f);
+    zero = slp_const_main(p, f);
+    fmpz_clear(f);
+
+    l = slp_loop_begin(p, n, 1, 1, 1, &zero);
+    i = slp_loop_index(l);
+    acc = slp_loop_carried(l, 0);
+    v = slp_load(p, x, i, 0);
+    c = slp_lt(p, v, zero);
+    h = slp_if(p, c, 1);
+    nv = slp_neg(p, v);
+    slp_else(p, h, &nv);
+    slp_fi(p, h, &v, &w);
+    slp_store(p, y, i, 0, w);
+    sq = slp_sqr(p, w);
+    nacc = slp_add(p, acc, sq);
+    slp_loop_end(p, l, &nacc, &res);
+    slp_store(p, s, zi, 0, res);
+}
+
+/* Over fmpz:  (r, n) -> 0 if n < 0, otherwise r[i] += 1 and n */
+static void
+_run_early_return(slp_t p, gr_ctx_t ctx)
+{
+    slp_arr r;
+    slp_val n, zero, one, c, v, w;
+    slp_loop l;
+    slp_cond h;
+    fmpz_t f;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 16);
+
+    r = slp_inplace(p, SLP_MAIN);
+    n = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, r, n);
+    zero = slp_const_z64(p, 0);
+    fmpz_init_set_ui(f, 1);
+    one = slp_const_main(p, f);
+    fmpz_clear(f);
+
+    c = slp_lt(p, n, zero);
+    h = slp_if(p, c, 0);
+    slp_return(p, zero);
+    slp_fi(p, h, NULL, NULL);
+
+    l = slp_loop_begin(p, n, 1, 1, 0, NULL);
+    v = slp_load(p, r, slp_loop_index(l), 0);
+    w = slp_add(p, v, one);
+    slp_store(p, r, slp_loop_index(l), 0, w);
+    slp_loop_end(p, l, NULL, NULL);
+    slp_return(p, n);
+}
+
+TEST_FUNCTION_START(slp_run, state)
+{
+    gr_ctx_t limb, zz;
+    slp_t p;
+    slong iter;
+
+    flint_set_throw(_run_throw);
+
+    gr_ctx_init_limb(limb);
+    gr_ctx_init_fmpz(zz);
+
+    /* mpn_addmul_1 */
+    _run_addmul_1(p, limb);
+    for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
+    {
+        ulong r[20], r2[20], a[20], b, cy;
+        int64_t n = 1 + n_randint(state, 20);
+        uint64_t ret[2];
+        void * args[4];
+        slong k;
+
+        for (k = 0; k < n; k++)
+        {
+            r[k] = r2[k] = n_randtest(state);
+            a[k] = n_randtest(state);
+        }
+        b = n_randtest(state);
+
+        args[0] = r;
+        args[1] = a;
+        args[2] = &n;
+        args[3] = &b;
+
+        if (slp_run(ret, p, args, (iter % 2) ? SLP_RUN_DEBUG : 0) != GR_SUCCESS)
+            TEST_FUNCTION_FAIL("addmul_1: status\n");
+
+        cy = mpn_addmul_1(r2, a, n, b);
+        if (ret[0] != cy || mpn_cmp(r, r2, n) != 0)
+            TEST_FUNCTION_FAIL("addmul_1: n = %wd\n", (slong) n);
+    }
+
+    /* reading past the end */
+    {
+        ulong r[4] = { 0 }, a[4] = { 0 }, b = 1;
+        int64_t n = 4;
+        void * args[4] = { r, a, &n, &b };
+
+        p->ins[1].in[2] = 1;                /* load a[i + 1] */
+        if (!_run_throws(p, args))
+            TEST_FUNCTION_FAIL("addmul_1: index out of range not caught\n");
+        p->ins[1].in[2] = 0;
+
+        n = 0;                              /* below min */
+        if (!_run_throws(p, args))
+            TEST_FUNCTION_FAIL("addmul_1: trip count below min not caught\n");
+
+        n = 4;
+        p->ins[0].in[2] = 0;                /* invalid program */
+        if (!_run_throws(p, args))
+            TEST_FUNCTION_FAIL("addmul_1: invalid program not caught\n");
+    }
+    slp_clear(p);
+
+    /* Z64 semantics follow C, except DIV_2EXP, which floors */
+    {
+        slp_op_t ops[] = { SLP_OP_ADD, SLP_OP_SUB, SLP_OP_MUL, SLP_OP_DIV, SLP_OP_REM,
+                           SLP_OP_MUL_2EXP, SLP_OP_DIV_2EXP, SLP_OP_AND, SLP_OP_XOR,
+                           SLP_OP_MIN, SLP_OP_MAX, SLP_OP_LT, SLP_OP_LE, SLP_OP_EQ };
+        slong k;
+
+        for (k = 0; k < (slong) (sizeof(ops) / sizeof(ops[0])); k++)
+        {
+            _run_z64_binop(p, zz, ops[k]);
+
+            for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
+            {
+                int64_t a = (int64_t) n_randint(state, 2001) - 1000;
+                int64_t b = (int64_t) n_randint(state, 2001) - 1000;
+                uint64_t ret[2];
+                void * args[2] = { &a, &b };
+
+                if (ops[k] == SLP_OP_MUL_2EXP || ops[k] == SLP_OP_DIV_2EXP)
+                    b = n_randint(state, 40);
+                if ((ops[k] == SLP_OP_DIV || ops[k] == SLP_OP_REM) && b == 0)
+                    b = 7;
+
+                if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || (int64_t) ret[0] != _run_z64_expect(ops[k], a, b))
+                    TEST_FUNCTION_FAIL("z64 %s(%wd, %wd) = %wd\n", slp_op_info[ops[k]].name,
+                                       (slong) a, (slong) b, (slong) (int64_t) ret[0]);
+            }
+
+            if (ops[k] == SLP_OP_DIV)
+            {
+                int64_t a = 5, b = 0;
+                void * args[2] = { &a, &b };
+
+                if (!_run_throws(p, args))
+                    TEST_FUNCTION_FAIL("z64 division by zero not caught\n");
+            }
+
+            if (ops[k] == SLP_OP_ADD)
+            {
+                int64_t a = INT64_MAX, b = 1;
+                void * args[2] = { &a, &b };
+
+                if (!_run_throws(p, args))
+                    TEST_FUNCTION_FAIL("z64 overflow not caught\n");
+            }
+
+            slp_clear(p);
+        }
+    }
+
+    /* swapping carried values */
+    {
+        slp_val n, a, b, init[2], next[2], res[2];
+        slp_loop l;
+
+        slp_init(p, zz);
+        slp_fit_length(p, 4, 16, 8);
+        n = slp_scalar(p, SLP_Z64);
+        a = slp_const_z64(p, 3);
+        b = slp_const_z64(p, 5);
+        init[0] = a;
+        init[1] = b;
+        l = slp_loop_begin(p, n, 1, 1, 2, init);
+        next[0] = slp_loop_carried(l, 1);
+        next[1] = slp_loop_carried(l, 0);
+        slp_loop_end(p, l, next, res);
+        slp_return2(p, res[0], res[1]);
+
+        for (iter = 1; iter < 6; iter++)
+        {
+            int64_t m = iter;
+            uint64_t ret[2];
+            void * args[1] = { &m };
+
+            if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                    || ret[0] != ((iter % 2) ? 5 : 3) || ret[1] != ((iter % 2) ? 3 : 5))
+                TEST_FUNCTION_FAIL("swap, n = %wd\n", iter);
+        }
+
+        slp_clear(p);
+    }
+
+    /* fmpz: carried values that are not defined in the loop body, or occur
+       twice, must be copied and not swapped.  With (a, b) = (0, 1),
+       fib gives (a, b) <- (b, a + b) and dup gives (a, b) <- (a + b, a + b). */
+    {
+        int dup;
+
+        for (dup = 0; dup < 2; dup++)
+        {
+            slp_arr out;
+            slp_val n, zi, two, init[2], next[2], res[2], t;
+            slp_loop l;
+            fmpz_t f;
+
+            slp_init(p, zz);
+            slp_fit_length(p, 8, 16, 8);
+            out = slp_output(p, SLP_MAIN);
+            n = slp_scalar(p, SLP_Z64);
+            zi = slp_const_z64(p, 0);
+            two = slp_const_z64(p, 2);
+            slp_arr_len(p, out, two);
+            fmpz_init(f);
+            init[0] = slp_const_main(p, f);
+            fmpz_one(f);
+            init[1] = slp_const_main(p, f);
+            fmpz_clear(f);
+
+            l = slp_loop_begin(p, n, 1, 1, 2, init);
+            t = slp_add(p, slp_loop_carried(l, 0), slp_loop_carried(l, 1));
+            next[0] = dup ? t : slp_loop_carried(l, 1);
+            next[1] = t;
+            slp_loop_end(p, l, next, res);
+            slp_store(p, out, zi, 0, res[0]);
+            slp_store(p, out, zi, 1, res[1]);
+
+            for (iter = 1; iter < 8; iter++)
+            {
+                int64_t m = iter;
+                fmpz o[2], e[2];
+                void * args[2] = { o, &m };
+                slong j;
+
+                fmpz_init(o + 0); fmpz_init(o + 1);
+                fmpz_init(e + 0); fmpz_init_set_ui(e + 1, 1);
+                for (j = 0; j < iter; j++)
+                {
+                    fmpz_add(e + 0, e + 0, e + 1);
+                    if (dup)
+                        fmpz_set(e + 1, e + 0);
+                    else
+                        fmpz_swap(e + 0, e + 1);
+                }
+
+                if (slp_run(NULL, p, args, (iter % 2) ? SLP_RUN_DEBUG : 0) != GR_SUCCESS
+                        || !fmpz_equal(o + 0, e + 0) || !fmpz_equal(o + 1, e + 1))
+                    TEST_FUNCTION_FAIL("fmpz carried values, dup = %d, n = %wd\n", dup, iter);
+
+                fmpz_clear(o + 0); fmpz_clear(o + 1);
+                fmpz_clear(e + 0); fmpz_clear(e + 1);
+            }
+
+            slp_clear(p);
+        }
+    }
+
+    /* fmpz: absolute values and sum of squares */
+    _run_abs_sumsq(p, zz);
+    for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
+    {
+        int64_t n = 1 + n_randint(state, 10);
+        fmpz * x = _fmpz_vec_init(n);
+        fmpz * y = _fmpz_vec_init(n);
+        fmpz_t s, t, u;
+        void * args[4];
+        slong k;
+
+        fmpz_init(s);
+        fmpz_init(t);
+        fmpz_init(u);
+        _fmpz_vec_randtest(x, state, n, 100);
+
+        args[0] = x;
+        args[1] = y;
+        args[2] = s;
+        args[3] = &n;
+
+        if (slp_run(NULL, p, args, (iter % 2) ? SLP_RUN_DEBUG : 0) != GR_SUCCESS)
+            TEST_FUNCTION_FAIL("abs_sumsq: status\n");
+
+        for (k = 0; k < n; k++)
+        {
+            fmpz_abs(t, x + k);
+            if (!fmpz_equal(t, y + k))
+                TEST_FUNCTION_FAIL("abs_sumsq: y[%wd]\n", k);
+            fmpz_addmul(u, t, t);
+        }
+        if (!fmpz_equal(u, s))
+            TEST_FUNCTION_FAIL("abs_sumsq: sum\n");
+
+        _fmpz_vec_clear(x, n);
+        _fmpz_vec_clear(y, n);
+        fmpz_clear(s);
+        fmpz_clear(t);
+        fmpz_clear(u);
+    }
+    slp_clear(p);
+
+    /* early return */
+    _run_early_return(p, zz);
+    {
+        fmpz r[3];
+        int64_t n;
+        uint64_t ret[2];
+        void * args[2] = { r, &n };
+        slong k;
+
+        for (k = 0; k < 3; k++)
+            fmpz_init_set_ui(r + k, 10 * k);
+
+        n = -3;
+        if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS || ret[0] != 0
+                || !fmpz_equal_ui(r + 2, 20))
+            TEST_FUNCTION_FAIL("early return taken\n");
+
+        n = 3;
+        if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS || ret[0] != 3
+                || !fmpz_equal_ui(r + 0, 1) || !fmpz_equal_ui(r + 2, 21))
+            TEST_FUNCTION_FAIL("early return not taken\n");
+
+        for (k = 0; k < 3; k++)
+            fmpz_clear(r + k);
+    }
+    slp_clear(p);
+
+    /* udivrem_2by1 */
+    {
+        slp_val hi, lo, d, dinv, q, r;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 2, 8, 0);
+        hi = slp_scalar(p, SLP_MAIN);
+        lo = slp_scalar(p, SLP_MAIN);
+        d = slp_scalar(p, SLP_MAIN);
+        dinv = slp_scalar(p, SLP_MAIN);
+        slp_udivrem_2by1(p, &q, &r, hi, lo, d, dinv);
+        slp_return2(p, q, r);
+
+        for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
+        {
+            ulong vd = n_randtest(state) | (UWORD(1) << (FLINT_BITS - 1));
+            ulong vhi = n_randtest(state) % vd, vlo = n_randtest(state);
+            ulong vdinv = n_preinvert_limb(vd), eq, er;
+            uint64_t ret[2];
+            void * args[4] = { &vhi, &vlo, &vd, &vdinv };
+
+            udiv_qrnnd(eq, er, vhi, vlo, vd);
+            if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                    || ret[0] != eq || ret[1] != er)
+                TEST_FUNCTION_FAIL("udivrem_2by1\n");
+        }
+
+        {
+            ulong vd = 3, vhi = 0, vlo = 7, vdinv = 0;
+            void * args[4] = { &vhi, &vlo, &vd, &vdinv };
+
+            if (!_run_throws(p, args))
+                TEST_FUNCTION_FAIL("udivrem_2by1: unnormalised divisor not caught\n");
+        }
+
+        slp_clear(p);
+    }
+
+    gr_ctx_clear(limb);
+    gr_ctx_clear(zz);
+
+    TEST_FUNCTION_END(state);
+}

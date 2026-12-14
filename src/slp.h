@@ -65,8 +65,12 @@ slp_type_t;
  * the sign of the dividend.
  *
  * MUL_2EXP and DIV_2EXP take a Z64 count k >= 0.  For Z64, k < 64 and
- * DIV_2EXP rounds towards minus infinity (an arithmetic right shift); for
- * MAIN, they act as gr_mul_2exp_si with k and -k.
+ * DIV_2EXP rounds towards minus infinity (an arithmetic right shift).  Over
+ * the limb ring they are logical shifts, giving 0 for k >= FLINT_BITS; for
+ * other MAIN, they act as gr_mul_2exp_si with k and -k.
+ *
+ * DIV, REM and DIVREM on MAIN are Euclidean division (gr_euclidean_div and
+ * so on); over the limb ring, unsigned division.  CLZ of 0 is FLINT_BITS.
  *
  * UDIVREM_2BY1 divides the two-limb hi * 2^FLINT_BITS + lo by d, where d is
  * normalised (its top bit is set), hi < d and dinv = n_preinvert_limb(d).
@@ -412,6 +416,24 @@ int slp_get_str(char ** s, const slp_t p);
  * follow in a block that returns.  Division by zero, Z64 overflow, out-of-range shift
  * counts and array indices are not checked: they are undefined behaviour. */
 int slp_verify(slong * where, const slp_t p);
+
+/* Interpretation ************************************************************/
+
+#define SLP_RUN_DEBUG 1
+
+/* Runs p, which must be valid (see slp_verify).  args[k] points to argument
+ * k, in the order of declaration: for a scalar, to an int64_t (Z64), an int
+ * (CARRY, 0 or 1) or an element of the context (MAIN); for an array, to its
+ * first entry, of type int64_t (Z64) or an element of the context (MAIN).
+ * Returned values are written to ret[0] and ret[1] (Z64 as two's
+ * complement, CARRY as 0 or 1, limbs as they are), unless ret is NULL.
+ *
+ * Returns GR_SUCCESS, or the status of a failing MAIN operation, in which
+ * case the outputs are unspecified.  With SLP_RUN_DEBUG, p is verified first
+ * and undefined behaviour (array index out of range, a trip count violating
+ * its loop facts, division by zero, Z64 overflow, a bad shift count, an
+ * operand violating a precondition) throws, naming the instruction. */
+int slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags);
 
 /* Instructions **************************************************************/
 
