@@ -62,5 +62,6 @@ const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
     [SLP_OP_REM]           = {"rem",           0, 2, 1, Z | M,     0},
     [SLP_OP_DIVREM]        = {"divrem",        0, 2, 2, Z | M,     0},
     [SLP_OP_DIVREM_PREINV] = {"divrem_preinv", 0, 3, 2, M,         L},
+    [SLP_OP_UDIVREM_2BY1]  = {"udivrem_2by1",  0, 4, 2, M,         L},
     [SLP_OP_INV]           = {"inv",           0, 1, 1, M,         0},
 };

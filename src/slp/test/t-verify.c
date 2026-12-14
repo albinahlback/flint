@@ -200,6 +200,34 @@ TEST_FUNCTION_START(slp_verify, state)
 
 #undef MUTATE
 
+    /* udivrem_2by1 is only for limbs */
+    {
+        gr_ctx_struct * ctxs[2] = { limb, zz };
+        int k;
+
+        for (k = 0; k < 2; k++)
+        {
+            slp_val hi, lo, d, dinv, q, r;
+
+            slp_init(p, ctxs[k]);
+            slp_fit_length(p, 4, 8, 0);
+            hi = slp_scalar(p, SLP_MAIN);
+            lo = slp_scalar(p, SLP_MAIN);
+            d = slp_scalar(p, SLP_MAIN);
+            dinv = slp_scalar(p, SLP_MAIN);
+            slp_udivrem_2by1(p, &q, &r, hi, lo, d, dinv);
+            slp_return2(p, q, r);
+            if (_check_verify(p, (k == 0) ? SLP_SUCCESS : SLP_ERR_TYPE,
+                              (k == 0) ? -1 : 0, "udivrem_2by1"))
+                TEST_FUNCTION_FAIL("\n");
+
+            p->ins[0].in[2] = 0x99;
+            if (k == 0 && _check_verify(p, SLP_ERR_HANDLE, 0, "udivrem_2by1, undefined d"))
+                TEST_FUNCTION_FAIL("\n");
+            slp_clear(p);
+        }
+    }
+
     /* early return over fmpz, and mutations of it */
     _early_return(p, zz);
     if (_check_verify(p, SLP_SUCCESS, -1, "early return"))

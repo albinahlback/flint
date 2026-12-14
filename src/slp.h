@@ -61,9 +61,15 @@ slp_type_t;
  * slp_op_nr_imm(op) immediates.  Arguments and constants are not
  * instructions; they live in the value table.
  *
- * MUL_2EXP and DIV_2EXP take a Z64 count k >= 0.  For Z64, k < 64, MUL_2EXP
- * wraps and DIV_2EXP rounds towards minus infinity (an arithmetic right
- * shift); for MAIN, they act as gr_mul_2exp_si with k and -k.
+ * Z64 follows C: overflow is undefined, DIV rounds towards zero and REM has
+ * the sign of the dividend.
+ *
+ * MUL_2EXP and DIV_2EXP take a Z64 count k >= 0.  For Z64, k < 64 and
+ * DIV_2EXP rounds towards minus infinity (an arithmetic right shift); for
+ * MAIN, they act as gr_mul_2exp_si with k and -k.
+ *
+ * UDIVREM_2BY1 divides the two-limb hi * 2^FLINT_BITS + lo by d, where d is
+ * normalised (its top bit is set), hi < d and dinv = n_preinvert_limb(d).
  *
  * Limbs are MAIN values over the limb ring (gr_ctx_init_limb).  Ops flagged
  * SLP_OP_LIMB in slp_op_info act on MAIN values only over the limb ring;
@@ -115,6 +121,7 @@ typedef enum
     SLP_OP_REM,             /* (a, b) -> r */
     SLP_OP_DIVREM,          /* (a, b) -> (q, r) */
     SLP_OP_DIVREM_PREINV,   /* (a, b, binv) -> (q, r) */
+    SLP_OP_UDIVREM_2BY1,    /* (hi, lo, d, dinv) -> (q, r) */
     SLP_OP_INV,             /* (a) -> a^-1 */
 
     SLP_OP_COUNT
@@ -555,6 +562,36 @@ SLP_INLINE void slp_divrem (slp_t p, slp_val * r0, slp_val * r1, slp_val a, slp_
 SLP_INLINE void slp_adc          (slp_t p, slp_val * r0, slp_val * r1, slp_val a, slp_val b, slp_val c) { SLP_OP3_2(SLP_OP_ADC,           p->vals[a].type, SLP_CARRY);       }
 SLP_INLINE void slp_sbb          (slp_t p, slp_val * r0, slp_val * r1, slp_val a, slp_val b, slp_val c) { SLP_OP3_2(SLP_OP_SBB,           p->vals[a].type, SLP_CARRY);       }
 SLP_INLINE void slp_divrem_preinv(slp_t p, slp_val * r0, slp_val * r1, slp_val a, slp_val b, slp_val c) { SLP_OP3_2(SLP_OP_DIVREM_PREINV, p->vals[a].type, p->vals[a].type); }
+
+SLP_INLINE void
+slp_udivrem_2by1(slp_t p, slp_val * r0, slp_val * r1, slp_val hi, slp_val lo, slp_val d, slp_val dinv)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slp_val r = p->nr_vals;
+    slong k;
+
+    ins->op = SLP_OP_UDIVREM_2BY1;
+    ins->nr_in = 4;
+    ins->nr_out = 2;
+    ins->out0 = r;
+    ins->in[0] = hi;
+    ins->in[1] = lo;
+    ins->in[2] = d;
+    ins->in[3] = dinv;
+
+    for (k = 0; k < 2; k++)
+    {
+        p->vals[r + k].type = p->vals[hi].type;
+        p->vals[r + k].kind = SLP_VAL_INS;
+        p->vals[r + k].aux = p->nr_ins;
+    }
+
+    p->nr_ins++;
+    p->nr_vals += 2;
+
+    if (r0 != NULL) *r0 = r;
+    if (r1 != NULL) *r1 = r + 1;
+}
 
 #undef SLP_OP1
 #undef SLP_OP2
