@@ -114,9 +114,36 @@ _slp_fit_tables(slp_t p, slong nr_args, slong nr_arrs, slong nr_cst64, slong nr_
 }
 
 void
+_slp_reset(slp_t p, gr_ctx_t ctx)
+{
+    if (p->nr_cst != 0)
+        _gr_vec_clear(p->cst, p->nr_cst, p->ctx);
+
+    /* the MAIN constants are sized by the context, and the old context may
+       be gone if there are none */
+    if (p->ctx != ctx)
+    {
+        flint_free(p->cst);
+        p->cst = NULL;
+        p->alloc_cst = 0;
+    }
+
+    p->nr_ins = 0;
+    p->nr_ext = 0;
+    p->nr_vals = 0;
+    p->nr_arrs = 0;
+    p->nr_args = 0;
+    p->nr_cst64 = 0;
+    p->nr_cst = 0;
+    p->ctx = ctx;
+}
+
+void
 slp_clear(slp_t p)
 {
-    _gr_vec_clear(p->cst, p->nr_cst, p->ctx);
+    /* (the context of an empty program may be NULL) */
+    if (p->nr_cst != 0)
+        _gr_vec_clear(p->cst, p->nr_cst, p->ctx);
 
     flint_free(p->ins);
     flint_free(p->ext);

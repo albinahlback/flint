@@ -1,0 +1,120 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include "gr.h"
+#include "slp.h"
+
+/* Arena *********************************************************************/
+
+#define SLP_ARENA_MIN 4096
+
+void
+_slp_arena_init(slp_arena_ptr a)
+{
+    a->base = NULL;
+    a->used = 0;
+    a->alloc = 0;
+    a->used_old = 0;
+    a->old = NULL;
+    a->nr_old = 0;
+    a->alloc_old = 0;
+}
+
+void
+_slp_arena_clear(slp_arena_ptr a)
+{
+    slong k;
+
+    for (k = 0; k < a->nr_old; k++)
+        flint_free(a->old[k]);
+
+    flint_free(a->old);
+    flint_free(a->base);
+}
+
+void
+_slp_arena_reset(slp_arena_ptr a)
+{
+    slong k;
+
+    /* merge into one block, large enough for all that was used */
+    if (a->nr_old != 0)
+    {
+        size_t n = a->used_old + a->used;
+
+        for (k = 0; k < a->nr_old; k++)
+            flint_free(a->old[k]);
+        a->nr_old = 0;
+        a->used_old = 0;
+
+        flint_free(a->base);
+        a->alloc = FLINT_MAX(n + n / 2, a->alloc);
+        a->base = flint_malloc(a->alloc);
+    }
+
+    a->used = 0;
+}
+
+void *
+_slp_arena_alloc(slp_arena_ptr a, size_t n)
+{
+    void * r;
+
+    n = (n + 15) & ~(size_t) 15;
+
+    if (n > a->alloc - a->used || a->base == NULL)
+    {
+        if (a->base != NULL)
+        {
+            if (a->nr_old == a->alloc_old)
+            {
+                a->alloc_old = FLINT_MAX(2 * a->alloc_old, 4);
+                a->old = flint_realloc(a->old, a->alloc_old * sizeof(void *));
+            }
+
+            a->old[a->nr_old++] = a->base;
+            a->used_old += a->used;
+        }
+
+        a->alloc = FLINT_MAX(FLINT_MAX(2 * a->alloc, n), SLP_ARENA_MIN);
+        a->base = flint_malloc(a->alloc);
+        a->used = 0;
+    }
+
+    /* flint_malloc returns memory aligned to 16 */
+    r = a->base + a->used;
+    a->used += n;
+    return r;
+}
+
+/* Compiler ******************************************************************/
+
+void
+slp_compiler_init(slp_compiler_t c)
+{
+    _slp_arena_init(&c->arena);
+    slp_init(&c->work, NULL);
+}
+
+void
+slp_compiler_clear(slp_compiler_t c)
+{
+    _slp_arena_clear(&c->arena);
+    slp_clear(&c->work);
+}
+
+void
+slp_compiler_optimize(slp_compiler_t c, const slp_t p)
+{
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->work, p->ctx);
+    _slp_dce(&c->work, p, &c->arena);
+}

@@ -385,6 +385,10 @@ void slp_fit_length(slp_t p, slong nr_ins, slong nr_vals, slong nr_ext);
 /* As slp_fit_length, for the tables filled by the declaration functions. */
 void _slp_fit_tables(slp_t p, slong nr_args, slong nr_arrs, slong nr_cst64, slong nr_cst);
 
+/* Empties p, keeping its allocations, for a program over ctx.  The old
+ * context must still exist if p has MAIN constants. */
+void _slp_reset(slp_t p, gr_ctx_t ctx);
+
 /* Arguments *****************************************************************/
 
 /* Arguments appear in the signature in the order they are declared.  These
@@ -461,6 +465,54 @@ int slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags);
  * As the status of what is removed does not count, p may fail where q
  * succeeds; and a removed do loop may not have terminated. */
 void slp_dce(slp_t q, const slp_t p);
+
+/* Compilation ***************************************************************/
+
+/* Scratch memory: allocation bumps a pointer, and a reset releases
+ * everything at once.  Blocks added when the arena runs out are merged into
+ * one at the next reset, so that a reused arena settles on a single block. */
+typedef struct
+{
+    char * base;
+    size_t used;
+    size_t alloc;
+    size_t used_old;            /* in old */
+    void ** old;                /* blocks filled since the last reset */
+    slong nr_old;
+    slong alloc_old;
+}
+slp_arena_struct;
+
+typedef slp_arena_struct * slp_arena_ptr;
+
+void _slp_arena_init(slp_arena_ptr a);
+void _slp_arena_clear(slp_arena_ptr a);
+void _slp_arena_reset(slp_arena_ptr a);
+
+/* Returns n bytes aligned to 16, uninitialised. */
+void * _slp_arena_alloc(slp_arena_ptr a, size_t n);
+
+/* State reused from one compilation to the next. */
+typedef struct
+{
+    slp_arena_struct arena;     /* reset at the start of each compilation */
+    slp_struct work;            /* the program being transformed */
+}
+slp_compiler_struct;
+
+typedef slp_compiler_struct slp_compiler_t[1];
+typedef slp_compiler_struct * slp_compiler_ptr;
+
+void slp_compiler_init(slp_compiler_t c);
+void slp_compiler_clear(slp_compiler_t c);
+
+/* Sets c->work to p optimised.  For now, this is slp_dce.  c->work refers
+ * to the context of p, which must exist until the next call, or until
+ * slp_compiler_clear if c->work has MAIN constants. */
+void slp_compiler_optimize(slp_compiler_t c, const slp_t p);
+
+/* As slp_dce, with scratch memory from a.  q must be empty and not p. */
+void _slp_dce(slp_t q, const slp_t p, slp_arena_ptr a);
 
 /* Random programs ***********************************************************/
 

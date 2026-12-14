@@ -48,33 +48,33 @@ _slots(slp_srcptr p, slp_ins_srcptr ins)
 }
 
 static void
-_mark(slp_dce_struct * D, uint32_t v)
+_mark(slp_dce_struct * d, uint32_t v)
 {
-    if (v != SLP_NONE && !D->live[v])
+    if (v != SLP_NONE && !d->live[v])
     {
-        D->live[v] = 1;
-        D->changed = 1;
+        d->live[v] = 1;
+        d->changed = 1;
     }
 }
 
 static void
-_keep(slp_dce_struct * D, slong ix)
+_keep(slp_dce_struct * d, slong ix)
 {
-    if (!D->keep[ix])
+    if (!d->keep[ix])
     {
-        D->keep[ix] = 1;
-        D->changed = 1;
+        d->keep[ix] = 1;
+        d->changed = 1;
     }
 }
 
 /* Whether an instruction strictly between lo and hi is kept. */
 static int
-_any_kept(const slp_dce_struct * D, slong lo, slong hi)
+_any_kept(const slp_dce_struct * d, slong lo, slong hi)
 {
     slong ix;
 
     for (ix = lo + 1; ix < hi; ix++)
-        if (D->keep[ix])
+        if (d->keep[ix])
             return 1;
 
     return 0;
@@ -82,30 +82,30 @@ _any_kept(const slp_dce_struct * D, slong lo, slong hi)
 
 /* Whether one of the n values from v is live. */
 static int
-_any_live(const slp_dce_struct * D, slp_val v, slong n)
+_any_live(const slp_dce_struct * d, slp_val v, slong n)
 {
     slong k;
 
     for (k = 0; k < n; k++)
-        if (D->live[v + k])
+        if (d->live[v + k])
             return 1;
 
     return 0;
 }
 
 static void
-_match_blocks(slp_dce_struct * D)
+_match_blocks(slp_dce_struct * d, slp_arena_ptr a)
 {
-    slp_srcptr p = D->p;
-    slong * stack = flint_malloc(FLINT_MAX(p->nr_ins, 1) * sizeof(slong));
+    slp_srcptr p = d->p;
+    slong * stack = _slp_arena_alloc(a, p->nr_ins * sizeof(slong));
     slong ix, depth = 0;
 
     for (ix = 0; ix < p->nr_ins; ix++)
     {
         slp_op_t op = (slp_op_t) p->ins[ix].op;
 
-        D->match[ix] = -1;
-        D->els[ix] = -1;
+        d->match[ix] = -1;
+        d->els[ix] = -1;
 
         if (op == SLP_OP_LOOP_BEGIN || op == SLP_OP_DO_BEGIN || op == SLP_OP_IF)
         {
@@ -113,27 +113,25 @@ _match_blocks(slp_dce_struct * D)
         }
         else if (op == SLP_OP_ELSE)
         {
-            D->els[stack[depth - 1]] = ix;
-            D->match[ix] = stack[depth - 1];
+            d->els[stack[depth - 1]] = ix;
+            d->match[ix] = stack[depth - 1];
         }
         else if (op == SLP_OP_LOOP_END || op == SLP_OP_DO_END || op == SLP_OP_FI)
         {
             slong b = stack[--depth];
 
-            D->match[ix] = b;
-            D->match[b] = ix;
-            D->els[ix] = D->els[b];
+            d->match[ix] = b;
+            d->match[b] = ix;
+            d->els[ix] = d->els[b];
         }
     }
-
-    flint_free(stack);
 }
 
 /* One backward pass. */
 static void
-_pass(slp_dce_struct * D)
+_pass(slp_dce_struct * d)
 {
-    slp_srcptr p = D->p;
+    slp_srcptr p = d->p;
     slong ix, k;
 
     for (ix = p->nr_ins - 1; ix >= 0; ix--)
@@ -148,50 +146,50 @@ _pass(slp_dce_struct * D)
         {
             case SLP_OP_RETURN:
             case SLP_OP_STORE:
-                _keep(D, ix);
+                _keep(d, ix);
                 for (k = 0; k < ins->nr_in; k++)
-                    _mark(D, s[k]);
+                    _mark(d, s[k]);
                 break;
 
             case SLP_OP_LOOP_END:
             case SLP_OP_DO_END:
-                b = D->match[ix];
+                b = d->match[ix];
                 nr = (op == SLP_OP_LOOP_END) ? ins->nr_in : ins->nr_in - 1;
                 carried = p->ins[b].out0 + (op == SLP_OP_LOOP_END);
                 for (k = 0; k < nr; k++)
-                    if (D->live[ins->out0 + k] || D->live[carried + k])
-                        _mark(D, s[(op == SLP_OP_LOOP_END) ? k : 1 + k]);
+                    if (d->live[ins->out0 + k] || d->live[carried + k])
+                        _mark(d, s[(op == SLP_OP_LOOP_END) ? k : 1 + k]);
                 break;
 
             case SLP_OP_LOOP_BEGIN:
             case SLP_OP_DO_BEGIN:
-                e = D->match[ix];
-                if (!_any_kept(D, ix, e) && !_any_live(D, p->ins[e].out0, p->ins[e].nr_out))
+                e = d->match[ix];
+                if (!_any_kept(d, ix, e) && !_any_live(d, p->ins[e].out0, p->ins[e].nr_out))
                     break;
 
-                _keep(D, ix);
-                _keep(D, e);
+                _keep(d, ix);
+                _keep(d, e);
 
                 nr = p->ins[e].nr_out;
                 carried = ins->out0 + (op == SLP_OP_LOOP_BEGIN);
                 for (k = 0; k < nr; k++)
-                    if (D->live[p->ins[e].out0 + k] || D->live[carried + k])
-                        _mark(D, s[(op == SLP_OP_LOOP_BEGIN) ? 1 + k : k]);
+                    if (d->live[p->ins[e].out0 + k] || d->live[carried + k])
+                        _mark(d, s[(op == SLP_OP_LOOP_BEGIN) ? 1 + k : k]);
 
                 if (op == SLP_OP_LOOP_BEGIN)
-                    _mark(D, s[0]);
+                    _mark(d, s[0]);
                 else
-                    _mark(D, _slots(p, p->ins + e)[0]);
+                    _mark(d, _slots(p, p->ins + e)[0]);
                 break;
 
             case SLP_OP_FI:
                 for (k = 0; k < ins->nr_out; k++)
                 {
-                    if (!D->live[ins->out0 + k])
+                    if (!d->live[ins->out0 + k])
                         continue;
 
-                    _mark(D, s[k]);
-                    _mark(D, _slots(p, p->ins + D->els[ix])[k]);
+                    _mark(d, s[k]);
+                    _mark(d, _slots(p, p->ins + d->els[ix])[k]);
                 }
                 break;
 
@@ -199,24 +197,24 @@ _pass(slp_dce_struct * D)
                 break;
 
             case SLP_OP_IF:
-                e = D->match[ix];
-                if (!_any_kept(D, ix, e) && !_any_live(D, p->ins[e].out0, p->ins[e].nr_out))
+                e = d->match[ix];
+                if (!_any_kept(d, ix, e) && !_any_live(d, p->ins[e].out0, p->ins[e].nr_out))
                     break;
 
-                _keep(D, ix);
-                _keep(D, e);
-                if (D->els[ix] >= 0)
-                    _keep(D, D->els[ix]);
-                _mark(D, s[0]);
+                _keep(d, ix);
+                _keep(d, e);
+                if (d->els[ix] >= 0)
+                    _keep(d, d->els[ix]);
+                _mark(d, s[0]);
                 break;
 
             default:
-                if (!_any_live(D, ins->out0, ins->nr_out))
+                if (!_any_live(d, ins->out0, ins->nr_out))
                     break;
 
-                _keep(D, ix);
+                _keep(d, ix);
                 for (k = 0; k < ins->nr_in; k++)
-                    _mark(D, s[k]);
+                    _mark(d, s[k]);
         }
     }
 }
@@ -236,36 +234,36 @@ slp_dce_out_struct;
 
 /* The value of q for the live value v of p, making constants as needed. */
 static slp_val
-_map(slp_dce_out_struct * O, slp_srcptr p, uint32_t v)
+_map(slp_dce_out_struct * o, slp_srcptr p, uint32_t v)
 {
     slp_val_info_srcptr info;
 
     if (v == SLP_NONE)
         return SLP_NONE;
 
-    if (O->map[v] != SLP_NONE)
-        return O->map[v];
+    if (o->map[v] != SLP_NONE)
+        return o->map[v];
 
     info = p->vals + v;
     if (info->kind != SLP_VAL_CONST)
         flint_throw(FLINT_ERROR, "slp_dce: value %u used before its definition\n", (unsigned) v);
 
     if (info->type == SLP_Z64)
-        O->map[v] = slp_const_z64(O->q, (int64_t) p->cst64[info->aux]);
+        o->map[v] = slp_const_z64(o->q, (int64_t) p->cst64[info->aux]);
     else if (info->type == SLP_CARRY)
-        O->map[v] = slp_const_carry(O->q, (int) p->cst64[info->aux]);
+        o->map[v] = slp_const_carry(o->q, (int) p->cst64[info->aux]);
     else
-        O->map[v] = slp_const_main(O->q, GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem));
+        o->map[v] = slp_const_main(o->q, GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem));
 
-    return O->map[v];
+    return o->map[v];
 }
 
 /* New outputs of the instruction just appended to q, for the outputs of
  * ins. */
 static void
-_outputs(slp_dce_out_struct * O, slp_srcptr p, slp_ins_srcptr ins)
+_outputs(slp_dce_out_struct * o, slp_srcptr p, slp_ins_srcptr ins)
 {
-    slp_ptr q = O->q;
+    slp_ptr q = o->q;
     slp_ins_ptr out = q->ins + q->nr_ins;
     slong k;
 
@@ -283,15 +281,15 @@ _outputs(slp_dce_out_struct * O, slp_srcptr p, slp_ins_srcptr ins)
         q->vals[r].type = p->vals[ins->out0 + k].type;
         q->vals[r].kind = SLP_VAL_INS;
         q->vals[r].aux = q->nr_ins;
-        O->map[ins->out0 + k] = r;
+        o->map[ins->out0 + k] = r;
     }
 }
 
 /* Appends a copy of an instruction that is not a control op. */
 static void
-_copy_ins(slp_dce_out_struct * O, slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s)
+_copy_ins(slp_dce_out_struct * o, slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s)
 {
-    slp_ptr q = O->q;
+    slp_ptr q = o->q;
     slong nr_slots = slp_ins_nr_slots(ins), k;
     uint32_t t[4];
     uint32_t * u;
@@ -301,7 +299,7 @@ _copy_ins(slp_dce_out_struct * O, slp_srcptr p, slp_ins_srcptr ins, const uint32
 
     /* constants first, as they reserve their own space */
     for (k = 0; k < ins->nr_in; k++)
-        t[k] = _map(O, p, s[k]);
+        t[k] = _map(o, p, s[k]);
 
     slp_fit_length(q, 1, ins->nr_out, (nr_slots > 4) ? nr_slots : 0);
     out = q->ins + q->nr_ins;
@@ -315,7 +313,7 @@ _copy_ins(slp_dce_out_struct * O, slp_srcptr p, slp_ins_srcptr ins, const uint32
     for (k = ins->nr_in; k < nr_slots; k++)
         u[k] = s[k];
 
-    _outputs(O, p, ins);
+    _outputs(o, p, ins);
     q->nr_ins++;
 }
 
@@ -323,26 +321,26 @@ _copy_ins(slp_dce_out_struct * O, slp_srcptr p, slp_ins_srcptr ins, const uint32
  * ending at e: their indices are written to kept, and their number is
  * returned.  carried is the first carried value, or SLP_NONE for an if. */
 static slong
-_kept_list(const slp_dce_struct * D, slong * kept, slp_ins_srcptr end, slp_val carried)
+_kept_list(const slp_dce_struct * d, slong * kept, slp_ins_srcptr end, slp_val carried)
 {
     slong k, nr = 0;
 
     for (k = 0; k < end->nr_out; k++)
-        if (D->live[end->out0 + k] || (carried != SLP_NONE && D->live[carried + k]))
+        if (d->live[end->out0 + k] || (carried != SLP_NONE && d->live[carried + k]))
             kept[nr++] = k;
 
     return nr;
 }
 
 static void
-_rebuild(slp_dce_out_struct * O, const slp_dce_struct * D)
+_rebuild(slp_dce_out_struct * o, const slp_dce_struct * d, slp_arena_ptr ar)
 {
-    slp_srcptr p = D->p;
-    slp_ptr q = O->q;
+    slp_srcptr p = d->p;
+    slp_ptr q = o->q;
     slong ix, j, nr;
-    slong * kept = flint_malloc(FLINT_MAX(p->nr_vals, 1) * sizeof(slong));
-    slp_val * a = flint_malloc(FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val));
-    slp_val * r = flint_malloc(FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val));
+    slong * kept = _slp_arena_alloc(ar, p->nr_vals * sizeof(slong));
+    slp_val * a = _slp_arena_alloc(ar, p->nr_vals * sizeof(slp_val));
+    slp_val * r = _slp_arena_alloc(ar, p->nr_vals * sizeof(slp_val));
 
     for (ix = 0; ix < p->nr_ins; ix++)
     {
@@ -352,7 +350,7 @@ _rebuild(slp_dce_out_struct * O, const slp_dce_struct * D)
         slp_ins_srcptr end;
         slong b, e;
 
-        if (!D->keep[ix])
+        if (!d->keep[ix])
             continue;
 
         switch (op)
@@ -361,120 +359,116 @@ _rebuild(slp_dce_out_struct * O, const slp_dce_struct * D)
             {
                 slp_val n;
 
-                end = p->ins + D->match[ix];
-                nr = _kept_list(D, kept, end, ins->out0 + 1);
-                n = _map(O, p, s[0]);
+                end = p->ins + d->match[ix];
+                nr = _kept_list(d, kept, end, ins->out0 + 1);
+                n = _map(o, p, s[0]);
                 for (j = 0; j < nr; j++)
-                    a[j] = _map(O, p, s[1 + kept[j]]);
+                    a[j] = _map(o, p, s[1 + kept[j]]);
 
                 slp_fit_length(q, 1, 1 + nr, 3 + nr);
-                O->loop[ix] = slp_loop_begin(q, n, (int32_t) s[ins->nr_in],
+                o->loop[ix] = slp_loop_begin(q, n, (int32_t) s[ins->nr_in],
                                             (int32_t) s[ins->nr_in + 1], nr, a);
-                O->map[ins->out0] = slp_loop_index(O->loop[ix]);
+                o->map[ins->out0] = slp_loop_index(o->loop[ix]);
                 for (j = 0; j < nr; j++)
-                    O->map[ins->out0 + 1 + kept[j]] = slp_loop_carried(O->loop[ix], j);
+                    o->map[ins->out0 + 1 + kept[j]] = slp_loop_carried(o->loop[ix], j);
                 break;
             }
 
             case SLP_OP_LOOP_END:
-                b = D->match[ix];
-                nr = _kept_list(D, kept, ins, p->ins[b].out0 + 1);
+                b = d->match[ix];
+                nr = _kept_list(d, kept, ins, p->ins[b].out0 + 1);
                 for (j = 0; j < nr; j++)
-                    a[j] = _map(O, p, s[kept[j]]);
+                    a[j] = _map(o, p, s[kept[j]]);
 
                 slp_fit_length(q, 1, nr, 1 + nr);
-                slp_loop_end(q, O->loop[b], a, r);
+                slp_loop_end(q, o->loop[b], a, r);
                 for (j = 0; j < nr; j++)
-                    O->map[ins->out0 + kept[j]] = r[j];
+                    o->map[ins->out0 + kept[j]] = r[j];
                 break;
 
             case SLP_OP_DO_BEGIN:
-                end = p->ins + D->match[ix];
-                nr = _kept_list(D, kept, end, ins->out0);
+                end = p->ins + d->match[ix];
+                nr = _kept_list(d, kept, end, ins->out0);
                 for (j = 0; j < nr; j++)
-                    a[j] = _map(O, p, s[kept[j]]);
+                    a[j] = _map(o, p, s[kept[j]]);
 
                 slp_fit_length(q, 1, nr, nr);
-                O->dos[ix] = slp_do_begin(q, nr, a);
+                o->dos[ix] = slp_do_begin(q, nr, a);
                 for (j = 0; j < nr; j++)
-                    O->map[ins->out0 + kept[j]] = slp_do_carried(O->dos[ix], j);
+                    o->map[ins->out0 + kept[j]] = slp_do_carried(o->dos[ix], j);
                 break;
 
             case SLP_OP_DO_END:
             {
                 slp_val c;
 
-                b = D->match[ix];
-                nr = _kept_list(D, kept, ins, p->ins[b].out0);
-                c = _map(O, p, s[0]);
+                b = d->match[ix];
+                nr = _kept_list(d, kept, ins, p->ins[b].out0);
+                c = _map(o, p, s[0]);
                 for (j = 0; j < nr; j++)
-                    a[j] = _map(O, p, s[1 + kept[j]]);
+                    a[j] = _map(o, p, s[1 + kept[j]]);
 
                 slp_fit_length(q, 1, nr, 2 + nr);
-                slp_do_end(q, O->dos[b], c, a, r);
+                slp_do_end(q, o->dos[b], c, a, r);
                 for (j = 0; j < nr; j++)
-                    O->map[ins->out0 + kept[j]] = r[j];
+                    o->map[ins->out0 + kept[j]] = r[j];
                 break;
             }
 
             case SLP_OP_IF:
             {
-                slp_val c = _map(O, p, s[0]);
+                slp_val c = _map(o, p, s[0]);
 
-                e = D->match[ix];
+                e = d->match[ix];
                 end = p->ins + e;
-                nr = _kept_list(D, kept, end, SLP_NONE);
+                nr = _kept_list(d, kept, end, SLP_NONE);
 
                 /* an else arm left empty is dropped, if there are no
                    results */
-                b = D->els[ix];
-                O->has_else[ix] = (b >= 0) && (nr > 0 || _any_kept(D, b, e));
+                b = d->els[ix];
+                o->has_else[ix] = (b >= 0) && (nr > 0 || _any_kept(d, b, e));
 
                 slp_fit_length(q, 1, 0, 0);
-                O->cond[ix] = slp_if(q, c, nr);
+                o->cond[ix] = slp_if(q, c, nr);
                 break;
             }
 
             case SLP_OP_ELSE:
-                b = D->match[ix];
-                if (!O->has_else[b])
+                b = d->match[ix];
+                if (!o->has_else[b])
                     break;
 
-                nr = _kept_list(D, kept, p->ins + D->match[b], SLP_NONE);
+                nr = _kept_list(d, kept, p->ins + d->match[b], SLP_NONE);
                 for (j = 0; j < nr; j++)
-                    a[j] = _map(O, p, s[kept[j]]);
+                    a[j] = _map(o, p, s[kept[j]]);
 
                 slp_fit_length(q, 1, 0, 1 + nr);
-                slp_else(q, O->cond[b], a);
+                slp_else(q, o->cond[b], a);
                 break;
 
             case SLP_OP_FI:
-                b = D->match[ix];
-                nr = _kept_list(D, kept, ins, SLP_NONE);
+                b = d->match[ix];
+                nr = _kept_list(d, kept, ins, SLP_NONE);
                 for (j = 0; j < nr; j++)
-                    a[j] = _map(O, p, s[kept[j]]);
+                    a[j] = _map(o, p, s[kept[j]]);
 
                 slp_fit_length(q, 1, nr, 1 + nr);
-                slp_fi(q, O->cond[b], a, r);
+                slp_fi(q, o->cond[b], a, r);
                 for (j = 0; j < nr; j++)
-                    O->map[ins->out0 + kept[j]] = r[j];
+                    o->map[ins->out0 + kept[j]] = r[j];
                 break;
 
             default:
-                _copy_ins(O, p, ins, s);
+                _copy_ins(o, p, ins, s);
         }
     }
-
-    flint_free(kept);
-    flint_free(a);
-    flint_free(r);
 }
 
 /* The signature of p, unchanged. */
 static void
-_signature(slp_dce_out_struct * O, slp_srcptr p)
+_signature(slp_dce_out_struct * o, slp_srcptr p)
 {
-    slp_ptr q = O->q;
+    slp_ptr q = o->q;
     slong k;
 
     for (k = 0; k < p->nr_args; k++)
@@ -490,62 +484,65 @@ _signature(slp_dce_out_struct * O, slp_srcptr p)
             else slp_inplace(q, (slp_type_t) arr->type);
         }
         else
-            O->map[g->idx] = slp_scalar(q, (slp_type_t) p->vals[g->idx].type);
+            o->map[g->idx] = slp_scalar(q, (slp_type_t) p->vals[g->idx].type);
     }
 
     /* arrays are declared in the order of p, so they keep their indices */
     for (k = 0; k < p->nr_arrs; k++)
-        slp_arr_len(q, k, _map(O, p, p->arrs[k].len));
+        slp_arr_len(q, k, _map(o, p, p->arrs[k].len));
+}
+
+void
+_slp_dce(slp_t q, const slp_t p, slp_arena_ptr a)
+{
+    slp_dce_struct d;
+    slp_dce_out_struct o;
+    slong n = p->nr_ins, v = p->nr_vals, k;
+
+    d.p = p;
+    d.live = _slp_arena_alloc(a, v);
+    d.keep = _slp_arena_alloc(a, n);
+    d.match = _slp_arena_alloc(a, n * sizeof(slong));
+    d.els = _slp_arena_alloc(a, n * sizeof(slong));
+    memset(d.live, 0, v);
+    memset(d.keep, 0, n);
+
+    _match_blocks(&d, a);
+
+    do
+    {
+        d.changed = 0;
+        _pass(&d);
+    }
+    while (d.changed);
+
+    o.q = q;
+    o.map = _slp_arena_alloc(a, v * sizeof(slp_val));
+    o.loop = _slp_arena_alloc(a, n * sizeof(slp_loop));
+    o.dos = _slp_arena_alloc(a, n * sizeof(slp_do));
+    o.cond = _slp_arena_alloc(a, n * sizeof(slp_cond));
+    o.has_else = _slp_arena_alloc(a, n);
+    memset(o.has_else, 0, n);
+    for (k = 0; k < v; k++)
+        o.map[k] = SLP_NONE;
+
+    _signature(&o, p);
+    _rebuild(&o, &d, a);
 }
 
 void
 slp_dce(slp_t q, const slp_t p)
 {
-    slp_dce_struct D;
-    slp_dce_out_struct O;
+    slp_arena_struct a;
     slp_t t;
-    slong n = FLINT_MAX(p->nr_ins, 1), v = FLINT_MAX(p->nr_vals, 1), k;
 
+    _slp_arena_init(&a);
     slp_init(t, p->ctx);
 
-    D.p = p;
-    D.live = flint_calloc(v, 1);
-    D.keep = flint_calloc(n, 1);
-    D.match = flint_malloc(n * sizeof(slong));
-    D.els = flint_malloc(n * sizeof(slong));
-
-    _match_blocks(&D);
-
-    do
-    {
-        D.changed = 0;
-        _pass(&D);
-    }
-    while (D.changed);
-
-    O.q = t;
-    O.map = flint_malloc(v * sizeof(slp_val));
-    O.loop = flint_malloc(n * sizeof(slp_loop));
-    O.dos = flint_malloc(n * sizeof(slp_do));
-    O.cond = flint_malloc(n * sizeof(slp_cond));
-    O.has_else = flint_calloc(n, 1);
-    for (k = 0; k < v; k++)
-        O.map[k] = SLP_NONE;
-
-    _signature(&O, p);
-    _rebuild(&O, &D);
-
-    flint_free(D.live);
-    flint_free(D.keep);
-    flint_free(D.match);
-    flint_free(D.els);
-    flint_free(O.map);
-    flint_free(O.loop);
-    flint_free(O.dos);
-    flint_free(O.cond);
-    flint_free(O.has_else);
+    _slp_dce(t, p, &a);
 
     /* q may be p */
+    _slp_arena_clear(&a);
     slp_clear(q);
     *q = *t;
 }
