@@ -25,11 +25,12 @@
  * CLS_Z64, CLS_LIMB or CLS_MAIN after the type of the array.  MOVE and SEL
  * have CLS_WORD if the value is a word, else CLS_MAIN.
  *
- * LOOP_END, DO_END, ELSE and FI copy a list of values out of their block: they have
- * CLS_WORD if all of these are words; else CLS_SWAP if every MAIN value
- * among them is defined inside the block and occurs once in the list, so
- * that it is dead after the copy and may be swapped instead; else CLS_MAIN.
- * Everything else has CLS_NONE. */
+ * LOOP_END, DO_END, ELSE and FI copy a list of values out of their block:
+ * they have CLS_WORD if all of these are words; else CLS_SWAP if every MAIN
+ * value among them is defined inside the block and occurs once in the list,
+ * so that it is dead after the copy and may be swapped instead, and no word
+ * among them is a carried value, which the copy may overwrite before
+ * reading it; else CLS_MAIN.  Everything else has CLS_NONE. */
 
 enum { CLS_NONE, CLS_WORD, CLS_Z64, CLS_CARRY, CLS_LIMB, CLS_MAIN, CLS_SWAP };
 
@@ -185,14 +186,18 @@ _list_cls(const slp_runner * R, const uint32_t * src, slong len, slong lo, slong
 {
     slp_srcptr p = R->p;
     slong j, k;
-    int cls = CLS_WORD;
+    int cls = CLS_WORD, carried = 0;
 
     for (k = 0; k < len; k++)
     {
         slp_val_info_srcptr v = p->vals + src[k];
 
+        /* the copy for CLS_SWAP is not parallel for words */
         if (_is_word(R, src[k]))
+        {
+            carried |= (v->kind == SLP_VAL_INS && (slong) v->aux == lo);
             continue;
+        }
 
         if (v->kind != SLP_VAL_INS || (slong) v->aux <= lo || (slong) v->aux >= hi)
             return CLS_MAIN;
@@ -204,7 +209,7 @@ _list_cls(const slp_runner * R, const uint32_t * src, slong len, slong lo, slong
         cls = CLS_SWAP;
     }
 
-    return cls;
+    return (cls == CLS_SWAP && carried) ? CLS_MAIN : cls;
 }
 
 /* Decodes p.  Besides the class, this sets

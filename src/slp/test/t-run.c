@@ -315,6 +315,53 @@ _run_rotate(slp_t p, gr_ctx_t ctx, slong m, slong steps, int is_main)
         slp_return2(p, res[0], res[m - 1]);
 }
 
+/* Over fmpz, a for loop (is_do = 0) or a do loop running 3 times,
+ * carrying (x, m, y) = (0, 1, 5) with next (x - 1, m + m, x); returns
+ * (y, x).  The word y is set to the carried x, after x is updated in the
+ * list but by a parallel copy, beside a MAIN value defined in the body. */
+static void
+_run_mixed(slp_t p, gr_ctx_t ctx, int is_do)
+{
+    slp_val init[3], next[3], res[3], car[3];
+    slp_loop l;
+    slp_do d;
+    fmpz_t f;
+    slong k;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 16);
+
+    fmpz_init_set_ui(f, 1);
+    init[0] = slp_const_z64(p, 0);
+    init[1] = slp_const_main(p, f);
+    init[2] = slp_const_z64(p, 5);
+    fmpz_clear(f);
+
+    if (is_do)
+    {
+        d = slp_do_begin(p, 3, init);
+        for (k = 0; k < 3; k++)
+            car[k] = slp_do_carried(d, k);
+    }
+    else
+    {
+        l = slp_loop_begin(p, slp_const_z64(p, 3), 1, 1, 3, init);
+        for (k = 0; k < 3; k++)
+            car[k] = slp_loop_carried(l, k);
+    }
+
+    next[0] = slp_sub(p, car[0], slp_const_z64(p, 1));
+    next[1] = slp_add(p, car[1], car[1]);
+    next[2] = car[0];
+
+    if (is_do)
+        slp_do_end(p, d, slp_lt(p, slp_const_z64(p, -3), next[0]), next, res);
+    else
+        slp_loop_end(p, l, next, res);
+
+    slp_return2(p, res[2], res[0]);
+}
+
 /* Over fmpz:  (r, n) -> 0 if n < 0, otherwise r[i] += 1 and n */
 static void
 _run_early_return(slp_t p, gr_ctx_t ctx)
@@ -793,6 +840,19 @@ TEST_FUNCTION_START(slp_run, state)
             fmpz_clear(r + 1);
             slp_clear(p);
         }
+    }
+
+    /* a word set to a carried value beside a MAIN value from the body */
+    for (iter = 0; iter < 2; iter++)
+    {
+        uint64_t ret[2];
+
+        _run_mixed(p, zz, iter);
+        if (slp_run(ret, p, NULL, SLP_RUN_DEBUG) != GR_SUCCESS
+                || (int64_t) ret[0] != -2 || (int64_t) ret[1] != -3)
+            TEST_FUNCTION_FAIL("%s loop, mixed carried values: got %wd, %wd\n",
+                    iter ? "do" : "for", (slong) ret[0], (slong) ret[1]);
+        slp_clear(p);
     }
 
     /* do loops: rotating up to 8 carried values (operand slots in ext),
