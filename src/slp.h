@@ -435,6 +435,116 @@ int slp_verify(slong * where, const slp_t p);
  * operand violating a precondition) throws, naming the instruction. */
 int slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags);
 
+/* Random programs ***********************************************************/
+
+/* Presets for slp_randtest_opts_init. */
+#define SLP_RAND_STRAIGHT   0   /* no control flow */
+#define SLP_RAND_LOOP       1   /* one loop with carried values */
+#define SLP_RAND_NEST       2   /* nested loops */
+#define SLP_RAND_BRANCHY    3   /* ifs, yields and early returns */
+#define SLP_RAND_MIXED      4
+
+/* Weights are relative; a weight of 0 disables.  w_op weights the
+ * instructions MOVE to INV, and the constructs LOAD, STORE, LOOP_BEGIN (a
+ * loop), IF (an if), ELSE (an if with an else arm) and RETURN (an early
+ * return).  w_type weights the type of the first operand.  Ops that may fail
+ * or whose results may grow without bound over the ring (such as DIV_2EXP
+ * over Z or INV over a ring that is not a field) are never generated,
+ * whatever their weight. */
+typedef struct
+{
+    slong nr_ins;               /* target number of instructions, approximate */
+    int max_depth;              /* nesting of loops and ifs */
+    int nr_scalars;             /* scalar arguments, besides sizes */
+    int nr_arrays;              /* array arguments */
+    int max_carried;            /* carried values of a loop */
+    int max_res;                /* results of an if */
+    int nr_ret;                 /* values returned, or -1 for random */
+    int64_t max_n;              /* largest size argument */
+    slong max_bits;             /* over Z: bound on the bits of MAIN values */
+    uint16_t w_op[SLP_OP_COUNT];
+    uint16_t w_type[SLP_TYPE_COUNT];
+    uint16_t locality;          /* per mille of operands taken from the most
+                                   recent values instead of from all */
+    uint16_t edge;              /* per mille of constants and inputs taken
+                                   from a set of edge values */
+}
+slp_randtest_opts_struct;
+
+typedef slp_randtest_opts_struct * slp_randtest_opts_ptr;
+typedef const slp_randtest_opts_struct * slp_randtest_opts_srcptr;
+
+/* The values an argument, or the entries of an array argument, may take. */
+#define SLP_RAND_ARG_ANY    0   /* CARRY, or MAIN over a finite ring */
+#define SLP_RAND_ARG_RANGE  1   /* Z64 in [lo, hi] */
+#define SLP_RAND_ARG_SIZE   2   /* Z64 in [lo, hi] and divisible by mult */
+#define SLP_RAND_ARG_BITS   3   /* MAIN over Z with absolute value < 2^hi */
+
+typedef struct
+{
+    uint8_t kind;
+    uint8_t _unused[3];
+    int32_t mult;
+    int64_t lo;
+    int64_t hi;
+}
+slp_randtest_arg_struct;
+
+typedef slp_randtest_arg_struct * slp_randtest_arg_ptr;
+typedef const slp_randtest_arg_struct * slp_randtest_arg_srcptr;
+
+/* What a random program may be given: for each argument, in ABI order. */
+typedef struct
+{
+    slp_randtest_arg_struct * args;
+    slong nr_args;
+    slong alloc_args;
+    uint16_t edge;
+}
+slp_randtest_spec_struct;
+
+typedef slp_randtest_spec_struct slp_randtest_spec_t[1];
+
+/* Arguments for slp_run: ptr[k] points to argument k. */
+typedef struct
+{
+    void ** ptr;
+    slong * len;                /* per argument: length of an array, or 0 */
+    uint8_t * type;
+    uint8_t * is_array;
+    slong nr_args;
+    gr_ctx_struct * ctx;
+}
+slp_randtest_args_struct;
+
+typedef slp_randtest_args_struct slp_randtest_args_t[1];
+
+void slp_randtest_opts_init(slp_randtest_opts_ptr o, gr_ctx_t ctx, int preset);
+
+void slp_randtest_spec_init(slp_randtest_spec_t spec);
+void slp_randtest_spec_clear(slp_randtest_spec_t spec);
+
+/* Appends to p, which must be empty, a random valid program, and sets spec
+ * to the arguments it may be given.  Whatever arguments satisfy spec, the
+ * program has no undefined behaviour and no MAIN operation fails: the
+ * generator inserts guards (masks, selects) where needed.  The ring must
+ * be the limb ring, Z or finite. */
+void slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
+        slp_randtest_opts_srcptr o);
+
+void slp_randtest_args_init(slp_randtest_args_t a, const slp_t p);
+void slp_randtest_args_clear(slp_randtest_args_t a);
+
+/* Draws arguments for p satisfying spec, with array lengths given by the
+ * drawn sizes.  Output arrays are filled too, with arbitrary values. */
+void slp_randtest_args_set(slp_randtest_args_t a, const slp_t p,
+        const slp_randtest_spec_t spec, flint_rand_t state);
+
+/* Samplers shared with the generator. */
+int64_t _slp_randtest_z64(flint_rand_t state, int64_t lo, int64_t hi, int edge);
+int64_t _slp_randtest_size(flint_rand_t state, int64_t lo, int64_t hi, int32_t mult, int edge);
+void _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, int edge);
+
 /* Instructions **************************************************************/
 
 /* These do not check for space; the caller must ensure that ins, vals and

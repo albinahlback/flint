@@ -16,6 +16,7 @@
 #include "t-if.c"
 #include "t-loop.c"
 #include "t-op_info.c"
+#include "t-randtest.c"
 #include "t-run.c"
 #include "t-verify.c"
 #include "t-write.c"
@@ -29,6 +30,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_if),
     TEST_FUNCTION(slp_loop),
     TEST_FUNCTION(slp_op_info),
+    TEST_FUNCTION(slp_randtest),
     TEST_FUNCTION(slp_run),
     TEST_FUNCTION(slp_verify),
     TEST_FUNCTION(slp_write),
