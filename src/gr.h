@@ -753,6 +753,7 @@ typedef enum
     GR_CTX_FMPZ, GR_CTX_RADIX_INTEGER,
     GR_CTX_FMPQ, GR_CTX_FMPZI,
     GR_CTX_FMPZ_MOD, GR_CTX_NMOD, GR_CTX_NMOD8, GR_CTX_NMOD32,
+    GR_CTX_LIMB,
     GR_CTX_NMOD_REDC, GR_CTX_NMOD_REDC_FAST,
     GR_CTX_MPN_MOD,
     GR_CTX_FQ, GR_CTX_FQ_NMOD, GR_CTX_FQ_ZECH,
@@ -1653,6 +1654,8 @@ void _gr_ctx_init_nmod(gr_ctx_t ctx, void * nmod_t_ref);
 
 int gr_ctx_init_nmod8(gr_ctx_t ctx, ulong n);
 int gr_ctx_init_nmod32(gr_ctx_t ctx, ulong n);
+
+void gr_ctx_init_limb(gr_ctx_t ctx);
 
 int gr_ctx_init_mpn_mod(gr_ctx_t ctx, const fmpz_t n);
 

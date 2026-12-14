@@ -42,6 +42,7 @@
 #include "t-fq_zech.c"
 #include "t-fraction.c"
 #include "t-poly_quotient.c"
+#include "t-limb.c"
 #include "t-matrix_acb.c"
 #include "t-matrix_arb.c"
 #include "t-matrix_fmpq.c"
@@ -100,6 +101,7 @@ test_struct tests[] =
     TEST_FUNCTION(gr_fq_zech),
     TEST_FUNCTION(gr_fraction),
     TEST_FUNCTION(gr_poly_quotient),
+    TEST_FUNCTION(gr_limb),
     TEST_FUNCTION(gr_matrix_acb),
     TEST_FUNCTION(gr_matrix_arb),
     TEST_FUNCTION(gr_matrix_fmpq),

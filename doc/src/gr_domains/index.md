@@ -110,6 +110,17 @@ not copied and must outlive `ctx`. Used by `fmpz_mod_poly` and related
 modules to call generic algorithms.
 :::
 
+::: function
+void gr_ctx_init_limb(gr_ctx_t ctx)
+
+Initialises `ctx` to $\Z/2^{\bits}\Z$ with elements of type `ulong`, so
+that arithmetic is plain limb arithmetic with wraparound. The units are
+the odd elements, inverted with `n_binvert`. `gr_div` and `gr_inv` fail
+with `GR_DOMAIN` for a non-unit divisor; `gr_div_nonunique` and
+`gr_divides` handle even divisors. `gr_mul_2exp_si` with a negative
+exponent fails with `GR_DOMAIN`, as 2 is not a unit.
+:::
+
 ## Finite fields {#finite-fields}
 
 ::: function
