@@ -214,7 +214,7 @@ slp_randtest_args_clear(slp_randtest_args_t a)
 }
 
 void
-slp_randtest_args_set(slp_randtest_args_t a, const slp_t p,
+slp_randtest_args_rand(slp_randtest_args_t a, const slp_t p,
         const slp_randtest_spec_t spec, flint_rand_t state)
 {
     gr_ctx_struct * ctx = p->ctx;
@@ -266,4 +266,198 @@ slp_randtest_args_set(slp_randtest_args_t a, const slp_t p,
             _draw(x, a->type[k], spec->args + k, state, ctx, spec->edge);
         }
     }
+}
+
+/* Copies, comparison and printing *******************************************/
+
+/* The address of entry j of argument k (j = 0 for a scalar). */
+static void *
+_entry(const slp_randtest_args_struct * a, slong k, slong j)
+{
+    if (a->type[k] == SLP_MAIN)
+        return GR_ENTRY(a->ptr[k], j, a->ctx->sizeof_elem);
+    if (a->type[k] == SLP_Z64)
+        return (int64_t *) a->ptr[k] + j;
+    return (int *) a->ptr[k] + j;
+}
+
+static void
+_check_signature(const slp_randtest_args_struct * a, const slp_randtest_args_struct * b)
+{
+    slong k;
+
+    if (a->nr_args != b->nr_args || a->ctx != b->ctx)
+        flint_throw(FLINT_ERROR, "slp_randtest_args: different signatures\n");
+
+    for (k = 0; k < a->nr_args; k++)
+        if (a->type[k] != b->type[k] || a->is_array[k] != b->is_array[k])
+            flint_throw(FLINT_ERROR, "slp_randtest_args: different signatures\n");
+}
+
+void
+slp_randtest_args_set(slp_randtest_args_t b, const slp_randtest_args_t a)
+{
+    slong k, j, n;
+
+    if (a == b)
+        return;
+
+    _check_signature(a, b);
+
+    for (k = 0; k < a->nr_args; k++)
+    {
+        n = a->is_array[k] ? a->len[k] : 1;
+
+        if (a->is_array[k] && a->ptr[k] == NULL)
+        {
+            if (b->ptr[k] != NULL)
+                _clear_arg(b, k);
+            continue;
+        }
+
+        if (a->is_array[k] && (b->ptr[k] == NULL || b->len[k] != n))
+        {
+            if (b->ptr[k] != NULL)
+                _clear_arg(b, k);
+
+            b->len[k] = n;
+            if (b->type[k] == SLP_MAIN)
+                b->ptr[k] = gr_heap_init_vec(n, b->ctx);
+            else
+                b->ptr[k] = flint_malloc(FLINT_MAX(n, 1) * sizeof(int64_t));
+        }
+
+        for (j = 0; j < n; j++)
+        {
+            if (a->type[k] == SLP_MAIN)
+                GR_MUST_SUCCEED(gr_set(_entry(b, k, j), _entry(a, k, j), a->ctx));
+            else if (a->type[k] == SLP_Z64)
+                *(int64_t *) _entry(b, k, j) = *(int64_t *) _entry(a, k, j);
+            else
+                *(int *) _entry(b, k, j) = *(int *) _entry(a, k, j);
+        }
+    }
+}
+
+int
+slp_randtest_args_equal(const slp_randtest_args_t a, const slp_randtest_args_t b)
+{
+    slong k, j, n;
+
+    _check_signature(a, b);
+
+    for (k = 0; k < a->nr_args; k++)
+    {
+        if (a->is_array[k] && a->len[k] != b->len[k])
+            return 0;
+        if (a->is_array[k] && (a->ptr[k] == NULL) != (b->ptr[k] == NULL))
+            return 0;
+        if (a->is_array[k] && a->ptr[k] == NULL)
+            continue;
+
+        n = a->is_array[k] ? a->len[k] : 1;
+        for (j = 0; j < n; j++)
+        {
+            int eq;
+
+            if (a->type[k] == SLP_MAIN)
+                eq = (gr_equal(_entry(a, k, j), _entry(b, k, j), a->ctx) == T_TRUE);
+            else if (a->type[k] == SLP_Z64)
+                eq = (*(int64_t *) _entry(a, k, j) == *(int64_t *) _entry(b, k, j));
+            else
+                eq = ((*(int *) _entry(a, k, j) != 0) == (*(int *) _entry(b, k, j) != 0));
+
+            if (!eq)
+                return 0;
+        }
+    }
+
+    return 1;
+}
+
+void
+slp_randtest_args_print(const slp_randtest_args_t a)
+{
+    slong k, j, n;
+
+    for (k = 0; k < a->nr_args; k++)
+    {
+        flint_printf("arg %wd: ", k);
+
+        if (a->is_array[k] && a->ptr[k] == NULL)
+        {
+            flint_printf("(not drawn)\n");
+            continue;
+        }
+
+        n = a->is_array[k] ? a->len[k] : 1;
+        if (a->is_array[k])
+            flint_printf("[");
+
+        for (j = 0; j < n; j++)
+        {
+            if (j != 0)
+                flint_printf(", ");
+
+            if (a->type[k] == SLP_MAIN)
+                GR_MUST_SUCCEED(gr_print(_entry(a, k, j), a->ctx));
+            else if (a->type[k] == SLP_Z64)
+                flint_printf("%wd", (slong) *(int64_t *) _entry(a, k, j));
+            else
+                flint_printf("%d", *(int *) _entry(a, k, j) != 0);
+        }
+
+        flint_printf(a->is_array[k] ? "]\n" : "\n");
+    }
+}
+
+/* Differential testing ******************************************************/
+
+/* The number of values p returns. */
+static int
+_nr_ret(const slp_t p)
+{
+    slong ix;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_RETURN)
+            return (p->ins[ix].in[0] != SLP_NONE) + (p->ins[ix].in[1] != SLP_NONE);
+
+    return 0;
+}
+
+int
+slp_randtest_equivalent(const slp_t p, const slp_t q,
+        const slp_randtest_spec_t spec, flint_rand_t state, slong nr)
+{
+    slp_randtest_args_t a, b;
+    int nr_ret = _nr_ret(p), ok = 1, k;
+    slong i;
+
+    if (_nr_ret(q) != nr_ret)
+        return 0;
+
+    slp_randtest_args_init(a, p);
+    slp_randtest_args_init(b, q);
+    _check_signature(a, b);
+
+    for (i = 0; i < nr && ok; i++)
+    {
+        uint64_t ra[2] = { 0, 0 }, rb[2] = { 0, 0 };
+
+        slp_randtest_args_rand(a, p, spec, state);
+        slp_randtest_args_set(b, a);
+
+        ok = (slp_run(ra, p, a->ptr, SLP_RUN_DEBUG) == GR_SUCCESS)
+          && (slp_run(rb, q, b->ptr, SLP_RUN_DEBUG) == GR_SUCCESS)
+          && slp_randtest_args_equal(a, b);
+
+        for (k = 0; k < nr_ret && ok; k++)
+            ok = (ra[k] == rb[k]);
+    }
+
+    slp_randtest_args_clear(a);
+    slp_randtest_args_clear(b);
+
+    return ok;
 }

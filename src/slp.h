@@ -554,8 +554,24 @@ void slp_randtest_args_clear(slp_randtest_args_t a);
 
 /* Draws arguments for p satisfying spec, with array lengths given by the
  * drawn sizes.  Output arrays are filled too, with arbitrary values. */
-void slp_randtest_args_set(slp_randtest_args_t a, const slp_t p,
+void slp_randtest_args_rand(slp_randtest_args_t a, const slp_t p,
         const slp_randtest_spec_t spec, flint_rand_t state);
+
+/* Sets b to a copy of a; both must have been initialised for programs with
+ * the same signature. */
+void slp_randtest_args_set(slp_randtest_args_t b, const slp_randtest_args_t a);
+
+/* Whether a and b hold the same arguments, array lengths included. */
+int slp_randtest_args_equal(const slp_randtest_args_t a, const slp_randtest_args_t b);
+
+void slp_randtest_args_print(const slp_randtest_args_t a);
+
+/* Runs p and q, which must have the same signature, nr times on arguments
+ * drawn for spec, in debug mode.  Returns 1 if both succeed every time,
+ * returning the same values and leaving the same arguments (so the same
+ * output and in-place arrays), and 0 otherwise. */
+int slp_randtest_equivalent(const slp_t p, const slp_t q,
+        const slp_randtest_spec_t spec, flint_rand_t state, slong nr);
 
 /* Samplers shared with the generator. */
 int64_t _slp_randtest_z64(flint_rand_t state, int64_t lo, int64_t hi, int edge);

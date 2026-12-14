@@ -13,6 +13,7 @@
 #include <string.h>
 #include "test_helpers.h"
 #include "ulong_extras.h"
+#include "fmpz.h"
 #include "gr.h"
 #include "slp.h"
 
@@ -26,6 +27,34 @@ _randtest_throw(flint_err_t exc, const char * msg, va_list ap)
     if (_randtest_cur != NULL)
         slp_print(_randtest_cur);
     flint_abort();
+}
+
+/* Over fmpz, (r, n, x) with r of length n: returns x + c if which is 0,
+ * else stores c to r[0]. */
+static void
+_randtest_differ(slp_t p, gr_ctx_t ctx, int which, slong c)
+{
+    slp_arr r;
+    slp_val n, x;
+    fmpz_t f;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 8, 8, 0);
+    r = slp_inplace(p, SLP_MAIN);
+    n = slp_scalar(p, SLP_Z64);
+    x = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, r, n);
+
+    if (which == 0)
+    {
+        slp_return(p, slp_add(p, x, slp_const_z64(p, c)));
+    }
+    else
+    {
+        fmpz_init_set_ui(f, c);
+        slp_store(p, r, slp_const_z64(p, 0), 0, slp_const_main(p, f));
+        fmpz_clear(f);
+    }
 }
 
 static void
@@ -137,7 +166,7 @@ TEST_FUNCTION_START(slp_randtest, state)
         {
             uint64_t ret[2];
 
-            slp_randtest_args_set(args, p, spec, state);
+            slp_randtest_args_rand(args, p, spec, state);
             status = slp_run(ret, p, args->ptr, SLP_RUN_DEBUG);
             if (status != GR_SUCCESS)
             {
@@ -149,12 +178,95 @@ TEST_FUNCTION_START(slp_randtest, state)
         slp_randtest_args_clear(args);
         _randtest_cur = NULL;
 
+        /* copies compare equal, and differ after a change */
+        {
+            slp_randtest_args_t a, b;
+
+            slp_randtest_args_init(a, p);
+            slp_randtest_args_init(b, p);
+            slp_randtest_args_rand(a, p, spec, state);
+            slp_randtest_args_set(b, a);
+            if (!slp_randtest_args_equal(a, b) || !slp_randtest_args_equal(b, a))
+                TEST_FUNCTION_FAIL("copy not equal\n");
+
+            for (k = 0; k < p->nr_args; k++)
+            {
+                if (b->is_array[k] && b->len[k] == 0)
+                    continue;
+
+                if (b->type[k] == SLP_Z64)
+                    *(int64_t *) b->ptr[k] ^= 1;
+                else if (b->type[k] == SLP_CARRY)
+                    *(int *) b->ptr[k] = !*(int *) b->ptr[k];
+                else
+                    GR_MUST_SUCCEED(gr_add_ui(b->ptr[k], b->ptr[k], 1, ctx));
+
+                /* x + 1 = x only in the zero ring */
+                if (slp_randtest_args_equal(a, b) && gr_ctx_is_zero_ring(ctx) != T_TRUE)
+                    TEST_FUNCTION_FAIL("changed argument %wd compares equal\n", k);
+
+                slp_randtest_args_set(b, a);
+                if (!slp_randtest_args_equal(a, b))
+                    TEST_FUNCTION_FAIL("copy not equal after a change\n");
+            }
+
+            slp_randtest_args_clear(a);
+            slp_randtest_args_clear(b);
+        }
+
+        /* a program is equivalent to the same program generated again */
+        if (!slp_randtest_equivalent(p, q, spec, state, 2))
+            TEST_FUNCTION_FAIL("not equivalent to itself\n");
+
         flint_rand_clear(s1);
         flint_rand_clear(s2);
         slp_randtest_spec_clear(spec);
         slp_randtest_spec_clear(spec2);
         slp_clear(p);
         slp_clear(q);
+        gr_ctx_clear(ctx);
+    }
+
+    /* programs that differ in the value returned, or in what they store */
+    {
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_randtest_spec_t spec;
+        slp_randtest_arg_ptr a;
+        int which;
+
+        gr_ctx_init_fmpz(ctx);
+
+        /* (r: 8-bit entries, n in [1, 4], x in [-100, 100]) */
+        slp_randtest_spec_init(spec);
+        spec->args = a = flint_calloc(3, sizeof(slp_randtest_arg_struct));
+        spec->nr_args = spec->alloc_args = 3;
+        a[0].kind = SLP_RAND_ARG_BITS;
+        a[0].hi = 8;
+        a[1].kind = SLP_RAND_ARG_SIZE;
+        a[1].mult = 1;
+        a[1].lo = 1;
+        a[1].hi = 4;
+        a[2].kind = SLP_RAND_ARG_RANGE;
+        a[2].lo = -100;
+        a[2].hi = 100;
+
+        for (which = 0; which < 2; which++)
+        {
+            _randtest_differ(p, ctx, which, 1);
+            _randtest_differ(q, ctx, which, 2);
+
+            if (!slp_randtest_equivalent(p, p, spec, state, 3))
+                TEST_FUNCTION_FAIL("hand-written program not equivalent to itself\n");
+            if (slp_randtest_equivalent(p, q, spec, state, 3))
+                TEST_FUNCTION_FAIL("programs differing in %s are equivalent\n",
+                        (which == 0) ? "the value returned" : "a store");
+
+            slp_clear(p);
+            slp_clear(q);
+        }
+
+        slp_randtest_spec_clear(spec);
         gr_ctx_clear(ctx);
     }
 
