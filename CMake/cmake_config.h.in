@@ -61,3 +61,13 @@
 #define OPTIMIZE_O2
 #define OPTIMIZE_OSIZE
 #define OPTIMIZE_UNROLL_LOOPS
+
+/* Compile-time assertion, for use inside FLINT only. */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+# define STATIC_ASSERT(cond) _Static_assert(cond, #cond)
+#else
+# define STATIC_ASSERT_CAT2(a, b) a ## b
+# define STATIC_ASSERT_CAT(a, b) STATIC_ASSERT_CAT2(a, b)
+# define STATIC_ASSERT(cond) \
+    typedef char STATIC_ASSERT_CAT(flint_static_assert_, __LINE__)[(cond) ? 1 : -1]
+#endif

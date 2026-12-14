@@ -55,6 +55,17 @@ define(FLINT_COPYRIGHT_C,[[/*
 AC_COPYRIGHT(FLINT_COPYRIGHT)
 AH_TOP(FLINT_COPYRIGHT_C)
 
+AH_VERBATIM([STATIC_ASSERT],
+[/* Compile-time assertion, for use inside FLINT only. */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+# define STATIC_ASSERT(cond) _Static_assert(cond, #cond)
+#else
+# define STATIC_ASSERT_CAT2(a, b) a ## b
+# define STATIC_ASSERT_CAT(a, b) STATIC_ASSERT_CAT2(a, b)
+# define STATIC_ASSERT(cond) \
+    typedef char STATIC_ASSERT_CAT(flint_static_assert_, __LINE__)[(cond) ? 1 : -1]
+#endif])
+
 AC_PREREQ(2.62)
 
 m4_define(FLINT_VERSION,m4_include([VERSION]))
