@@ -211,7 +211,7 @@ _const_word(slp_simplify_struct * o, uint8_t type, uint64_t w)
 
     /* (q has room, see _slp_simplify) */
     FLINT_ASSERT(q->nr_vals < q->alloc_vals);
-    FLINT_ASSERT(q->nr_cst64 < q->alloc_cst64 && q->nr_cst < q->alloc_cst);
+    FLINT_ASSERT((type != SLP_MAIN) ? q->nr_cst64 < q->alloc_cst64 : q->nr_cst < q->alloc_cst);
     v = q->nr_vals++;
     q->vals[v].type = type;
     q->vals[v].kind = SLP_VAL_CONST;

@@ -528,7 +528,9 @@ void slp_compiler_clear(slp_compiler_t c);
 
 /* Sets c->work to p optimised: for now, slp_simplify then slp_dce.  c->work refers
  * to the context of p, which must exist until the next call, or until
- * slp_compiler_clear if c->work has MAIN constants. */
+ * slp_compiler_clear if c->work has MAIN constants.  p must be valid; builds
+ * with assertions check this with slp_verify, and check the output of
+ * each pass likewise. */
 void slp_compiler_optimize(slp_compiler_t c, const slp_t p);
 
 /* As slp_dce, with scratch memory from a.  q must be empty and not p. */

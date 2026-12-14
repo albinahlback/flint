@@ -113,14 +113,36 @@ slp_compiler_clear(slp_compiler_t c)
     slp_clear(&c->tmp);
 }
 
+#if FLINT_WANT_ASSERT
+/* Throws if p, the input (stage NULL) or the output of a pass, is not
+ * valid. */
+static void
+_check(const slp_t p, const char * stage)
+{
+    slong where;
+    int code = slp_verify(&where, p);
+
+    if (code != SLP_SUCCESS)
+        flint_throw(FLINT_ERROR, "slp_compiler_optimize: %s%s (error %d at %wd)\n",
+                (stage == NULL) ? "invalid program" : "invalid output of ",
+                (stage == NULL) ? "" : stage, code, where);
+}
+#else
+#define _check(p, stage)
+#endif
+
 void
 slp_compiler_optimize(slp_compiler_t c, const slp_t p)
 {
+    _check(p, NULL);
+
     _slp_arena_reset(&c->arena);
     _slp_reset(&c->tmp, p->ctx);
     _slp_simplify(&c->tmp, p, &c->arena);
+    _check(&c->tmp, "slp_simplify");
 
     _slp_arena_reset(&c->arena);
     _slp_reset(&c->work, p->ctx);
     _slp_dce(&c->work, &c->tmp, &c->arena);
+    _check(&c->work, "slp_dce");
 }
