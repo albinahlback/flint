@@ -45,8 +45,8 @@ slp_type_t;
 #define SLP_SUCCESS             0
 #define SLP_ERR_HANDLE          1   /* invalid or undefined value or array */
 #define SLP_ERR_TYPE            2   /* operand or result type mismatch */
-#define SLP_ERR_SCOPE           3   /* value used outside the loop defining it */
-#define SLP_ERR_LOOP            4   /* bad loop nesting or loop parameters */
+#define SLP_ERR_SCOPE           3   /* value used outside the block defining it */
+#define SLP_ERR_LOOP            4   /* bad loop or if nesting, or loop parameters */
 #define SLP_ERR_ARRAY           5   /* bad array use (length, kind, index) */
 #define SLP_ERR_RANGE           6   /* immediate out of range */
 #define SLP_ERR_ARG             7   /* bad argument declaration or binding */
@@ -74,6 +74,10 @@ typedef enum
     SLP_OP_LOOP_BEGIN,      /* in: n, init...   imm: min, mult
                              * out: index, carried... */
     SLP_OP_LOOP_END,        /* in: next...      imm: loop (its index value)
+                             * out: result... */
+    SLP_OP_IF,              /* in: c */
+    SLP_OP_ELSE,            /* in: yield...     imm: if (its instruction) */
+    SLP_OP_FI,              /* in: yield...     imm: if (its instruction)
                              * out: result... */
     SLP_OP_SEL,             /* in: c, a, b */
     SLP_OP_MOVE,            /* (x) -> x */
@@ -188,7 +192,7 @@ typedef struct
 }
 slp_arg_struct;
 
-/* Loops *********************************************************************/
+/* Loops and ifs *************************************************************/
 
 /* Handle returned by slp_loop_begin.  Carried value k is index + 1 + k. */
 typedef struct
@@ -197,6 +201,14 @@ typedef struct
     uint32_t nr_carried;
 }
 slp_loop;
+
+/* Handle returned by slp_if.  begin is the index of the IF instruction. */
+typedef struct
+{
+    uint32_t begin;
+    uint32_t nr_res;
+}
+slp_cond;
 
 /* Programs ******************************************************************/
 
@@ -355,7 +367,7 @@ int slp_get_str(char ** s, const slp_t p);
 /* Instructions **************************************************************/
 
 /* These do not check for space; the caller must ensure that ins, vals and
- * (for loops) ext are large enough. */
+ * (for loops and ifs) ext are large enough. */
 
 #define SLP_OP1(opcode, otype)            \
     slp_ins_ptr ins = p->ins + p->nr_ins; \
@@ -653,6 +665,90 @@ slp_loop_end(slp_t p, slp_loop l, const slp_val * next, slp_val * res)
 
     p->nr_ins++;
     p->nr_vals += nr_carried;
+}
+
+/* An if with nr_res results:
+ *
+ *     h = slp_if(p, c, nr_res);
+ *     ... then arm ...
+ *     slp_else(p, h, yield_then);
+ *     ... else arm ...
+ *     slp_fi(p, h, yield_else, res);
+ *
+ * res[k] is yield_then[k] if c is true and yield_else[k] otherwise.  The
+ * else arm may be left out (no call to slp_else) only if nr_res is 0. */
+SLP_INLINE slp_cond
+slp_if(slp_t p, slp_val c, slong nr_res)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slp_cond h;
+
+    ins->op = SLP_OP_IF;
+    ins->nr_in = 1;
+    ins->nr_out = 0;
+    ins->out0 = SLP_NONE;
+    ins->in[0] = c;
+
+    h.begin = p->nr_ins;
+    h.nr_res = nr_res;
+
+    p->nr_ins++;
+    return h;
+}
+
+/* Uses 1 + nr_res operand slots. */
+SLP_INLINE void
+slp_else(slp_t p, slp_cond h, const slp_val * yield)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slong nr_res = h.nr_res;
+    uint32_t * s;
+    slong k;
+
+    ins->op = SLP_OP_ELSE;
+    ins->nr_in = nr_res;
+    ins->nr_out = 0;
+    ins->out0 = SLP_NONE;
+
+    s = _slp_ins_alloc_slots(p, ins, 1 + nr_res);
+    for (k = 0; k < nr_res; k++)
+        s[k] = yield[k];
+    s[nr_res] = h.begin;
+
+    p->nr_ins++;
+}
+
+/* Uses 1 + nr_res operand slots. */
+SLP_INLINE void
+slp_fi(slp_t p, slp_cond h, const slp_val * yield, slp_val * res)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slong nr_res = h.nr_res;
+    slp_val r = (nr_res != 0) ? p->nr_vals : SLP_NONE;
+    uint32_t * s;
+    slong k;
+
+    ins->op = SLP_OP_FI;
+    ins->nr_in = nr_res;
+    ins->nr_out = nr_res;
+    ins->out0 = r;
+
+    s = _slp_ins_alloc_slots(p, ins, 1 + nr_res);
+    for (k = 0; k < nr_res; k++)
+        s[k] = yield[k];
+    s[nr_res] = h.begin;
+
+    for (k = 0; k < nr_res; k++)
+    {
+        p->vals[r + k].type = p->vals[yield[k]].type;
+        p->vals[r + k].kind = SLP_VAL_INS;
+        p->vals[r + k].aux = p->nr_ins;
+
+        if (res != NULL) res[k] = r + k;
+    }
+
+    p->nr_ins++;
+    p->nr_vals += nr_res;
 }
 
 #ifdef __cplusplus

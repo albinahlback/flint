@@ -185,12 +185,76 @@ TEST_FUNCTION_START(slp_write, state)
         gr_ctx_clear(ctx);
     }
 
+    /* ifs with and without results and else */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_arr r;
+        slp_val n, one, i, v, c, w, res;
+        slp_loop l;
+        slp_cond h;
+        fmpz_t c1;
+
+        gr_ctx_init_fmpz(ctx);
+        slp_init(p, ctx);
+        slp_fit_length(p, 16, 16, 0);
+        fmpz_init_set_ui(c1, 1);
+
+        r = slp_inplace(p, SLP_MAIN);
+        n = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, r, n);
+        one = slp_const_main(p, c1);
+
+        l = slp_loop_begin(p, n, 1, 1, 0, NULL);
+        i = slp_loop_index(l);
+        v = slp_load(p, r, i, 0);
+        c = slp_lt(p, v, one);
+        h = slp_if(p, c, 1);
+        w = slp_add(p, v, one);
+        slp_else(p, h, &w);
+        slp_fi(p, h, &v, &res);
+        slp_store(p, r, i, 0, res);
+        h = slp_if(p, c, 0);
+        slp_store(p, r, i, 1, one);
+        slp_fi(p, h, NULL, NULL);
+        slp_loop_end(p, l, NULL, NULL);
+
+        if (_check_str(p,
+            "fn (@0: inplace main[%0], %0: z64)\n"
+            "    %1 = const main 1\n"
+            "    for %2 in 0..%0 (min 1, mult 1)\n"
+            "    {\n"
+            "        %3 = load @0[%2 + 0]\n"
+            "        %4 = lt %3, %1\n"
+            "        %6 = if %4\n"
+            "        {\n"
+            "            %5 = add %3, %1\n"
+            "            yield %5\n"
+            "        }\n"
+            "        else\n"
+            "        {\n"
+            "            yield %3\n"
+            "        }\n"
+            "        store @0[%2 + 0], %6\n"
+            "        if %4\n"
+            "        {\n"
+            "            store @0[%2 + 1], %1\n"
+            "        }\n"
+            "    }\n"))
+            TEST_FUNCTION_FAIL("%s\n", "ifs");
+
+        fmpz_clear(c1);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
     /* invalid program: must be printed, not followed */
     {
         gr_ctx_t ctx;
         slp_t p;
         slp_val z;
         slp_loop l;
+        slp_cond h;
         char * s;
 
         gr_ctx_init_fmpz(ctx);
@@ -208,6 +272,14 @@ TEST_FUNCTION_START(slp_write, state)
         l.nr_carried = 0;
         slp_loop_end(p, l, NULL, NULL);
 
+        h.begin = 0;                            /* else without if */
+        h.nr_res = 0;
+        slp_else(p, h, NULL);
+
+        h = slp_if(p, z, 0);
+        h.begin = 99;                           /* fi naming another if */
+        slp_fi(p, h, NULL, NULL);
+
         slp_loop_begin(p, z, 1, 1, 0, NULL);    /* loop_begin without loop_end */
 
         p->ins[p->nr_ins].op = SLP_OP_LOOP_BEGIN;   /* ext slots out of range */
@@ -223,6 +295,10 @@ TEST_FUNCTION_START(slp_write, state)
             TEST_FUNCTION_FAIL("%s\n", "undefined value");
         if (_check_contains(s, "}  # no matching for"))
             TEST_FUNCTION_FAIL("%s\n", "unmatched loop_end");
+        if (_check_contains(s, "}  # no matching if\n"))
+            TEST_FUNCTION_FAIL("%s\n", "unmatched else");
+        if (_check_contains(s, "}  # closes instruction 99\n"))
+            TEST_FUNCTION_FAIL("%s\n", "fi naming another if");
         if (_check_contains(s, "# not closed"))
             TEST_FUNCTION_FAIL("%s\n", "unclosed loop_begin");
         if (_check_contains(s, "<bad ext for op 3>"))

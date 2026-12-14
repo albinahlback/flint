@@ -266,30 +266,48 @@ _slots(const slp_struct * p, slp_ins_srcptr ins, slong nr_slots)
     return p->ext + ins->in[0];
 }
 
-/* match[ix] is the index of the instruction closing (for a LOOP_BEGIN) or
- * opening (for a LOOP_END) the loop of instruction ix, or -1. */
+/* For a LOOP_BEGIN or IF, match[ix] is the index of the instruction
+ * closing it; for a LOOP_END, ELSE or FI, it is the index of the
+ * instruction opening it.  Otherwise, or if there is none, it is -1. */
 static void
-_match_loops(slong * match, const slp_struct * p)
+_match_blocks(slong * match, const slp_struct * p)
 {
     slong * stack = flint_malloc(FLINT_MAX(p->nr_ins, 1) * sizeof(slong));
-    slong ix, depth = 0;
+    char * has_else = flint_malloc(FLINT_MAX(p->nr_ins, 1));
+    slong ix, top, depth = 0;
 
     for (ix = 0; ix < p->nr_ins; ix++)
     {
-        match[ix] = -1;
+        uint16_t op = p->ins[ix].op;
 
-        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN)
+        match[ix] = -1;
+        top = (depth > 0) ? stack[depth - 1] : -1;
+
+        if (op == SLP_OP_LOOP_BEGIN || op == SLP_OP_IF)
         {
+            has_else[depth] = 0;
             stack[depth++] = ix;
         }
-        else if (p->ins[ix].op == SLP_OP_LOOP_END && depth > 0)
+        else if (top < 0)
+        {
+            continue;
+        }
+        else if ((op == SLP_OP_LOOP_END && p->ins[top].op == SLP_OP_LOOP_BEGIN)
+                || (op == SLP_OP_FI && p->ins[top].op == SLP_OP_IF))
         {
             depth--;
-            match[ix] = stack[depth];
-            match[stack[depth]] = ix;
+            match[ix] = top;
+            match[top] = ix;
+        }
+        else if (op == SLP_OP_ELSE && p->ins[top].op == SLP_OP_IF
+                && !has_else[depth - 1])
+        {
+            has_else[depth - 1] = 1;
+            match[ix] = top;
         }
     }
 
+    flint_free(has_else);
     flint_free(stack);
 }
 
@@ -369,6 +387,69 @@ _write_loop_end(gr_stream_t out, const slp_struct * p, int width,
 }
 
 static int
+_write_if(gr_stream_t out, const slp_struct * p, int width,
+        const uint32_t * s, slong end, slong depth)
+{
+    int status = _write_indent(out, depth);
+
+    if (end >= 0 && p->ins[end].nr_out != 0)
+        status |= _write_outs(out, p, width, p->ins + end);
+
+    status |= gr_stream_write(out, "if ");
+    status |= _write_val(out, p, width, s[0]);
+
+    if (end < 0)
+        status |= gr_stream_write(out, "  # not closed");
+
+    status |= gr_stream_write(out, "\n");
+    status |= _write_indent(out, depth);
+    return status | gr_stream_write(out, "{\n");
+}
+
+/* Writes the yield of an if arm and the closing brace, and for an ELSE the
+ * "else {" opening the next arm.  begin is the matching IF, or -1. */
+static int
+_write_if_close(gr_stream_t out, const slp_struct * p, int width,
+        slp_ins_srcptr ins, const uint32_t * s, slong begin, slong depth)
+{
+    slong nr_res = ins->nr_in;
+    int status = GR_SUCCESS;
+
+    if (nr_res > 0)
+    {
+        status |= _write_indent(out, depth + 1);
+        status |= gr_stream_write(out, "yield ");
+        status |= _write_vals(out, p, width, s, nr_res);
+        status |= gr_stream_write(out, "\n");
+    }
+
+    status |= _write_indent(out, depth);
+    status |= gr_stream_write(out, "}");
+
+    if (begin < 0)
+    {
+        status |= gr_stream_write(out, "  # no matching if");
+    }
+    else if (s[nr_res] != (uint32_t) begin)
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "  # closes instruction %" PRIu32, s[nr_res]);
+        status |= gr_stream_write(out, buf);
+    }
+
+    if (ins->op == SLP_OP_ELSE)
+    {
+        status |= gr_stream_write(out, "\n");
+        status |= _write_indent(out, depth);
+        status |= gr_stream_write(out, "else\n");
+        status |= _write_indent(out, depth);
+        status |= gr_stream_write(out, "{");
+    }
+
+    return status | gr_stream_write(out, "\n");
+}
+
+static int
 _write_ins(gr_stream_t out, const slp_struct * p, int width,
         slp_ins_srcptr ins, const uint32_t * s, slong depth)
 {
@@ -438,7 +519,7 @@ slp_write(gr_stream_t out, const slp_t p)
     status |= _write_constants(out, p, width);
 
     match = flint_malloc(FLINT_MAX(p->nr_ins, 1) * sizeof(slong));
-    _match_loops(match, p);
+    _match_blocks(match, p);
 
     for (ix = 0; ix < p->nr_ins; ix++)
     {
@@ -462,6 +543,22 @@ slp_write(gr_stream_t out, const slp_t p)
         {
             status |= _write_loop_begin(out, p, width, ins, s, match[ix], depth);
             depth++;
+        }
+        else if (ins->op == SLP_OP_IF)
+        {
+            status |= _write_if(out, p, width, s, match[ix], depth);
+            depth++;
+        }
+        else if (ins->op == SLP_OP_ELSE)
+        {
+            status |= _write_if_close(out, p, width, ins, s, match[ix],
+                                      depth - (match[ix] >= 0));
+        }
+        else if (ins->op == SLP_OP_FI)
+        {
+            if (match[ix] >= 0)
+                depth--;
+            status |= _write_if_close(out, p, width, ins, s, match[ix], depth);
         }
         else if (ins->op == SLP_OP_LOOP_END)
         {
