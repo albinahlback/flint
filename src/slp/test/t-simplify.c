@@ -1,0 +1,445 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include <stdarg.h>
+#include <string.h>
+#include "test_helpers.h"
+#include "ulong_extras.h"
+#include "fmpz.h"
+#include "gr.h"
+#include "slp.h"
+
+/* The programs being checked, printed on failure. */
+static const slp_struct * _simplify_p = NULL;
+static const slp_struct * _simplify_q = NULL;
+
+static void
+_simplify_print(void)
+{
+    if (_simplify_p != NULL)
+    {
+        flint_printf("p:\n");
+        slp_print(_simplify_p);
+    }
+    if (_simplify_q != NULL)
+    {
+        flint_printf("q:\n");
+        slp_print(_simplify_q);
+    }
+}
+
+static void
+_simplify_throw(flint_err_t exc, const char * msg, va_list ap)
+{
+    flint_vprintf(msg, ap);
+    _simplify_print();
+    flint_abort();
+}
+
+static slong
+_simplify_count(const slp_t p, slp_op_t op)
+{
+    slong ix, n = 0;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        n += (p->ins[ix].op == op);
+
+    return n;
+}
+
+static void
+_simplify_ctx(gr_ctx_t ctx, flint_rand_t state)
+{
+    switch (n_randint(state, 4))
+    {
+        case 0:
+        case 1: gr_ctx_init_limb(ctx); break;
+        case 2: gr_ctx_init_fmpz(ctx); break;
+        default:
+            gr_ctx_init_nmod(ctx, n_randint(state, 2)
+                ? n_randtest_prime(state, 0) : n_randtest_not_zero(state));
+            break;
+    }
+}
+
+/* simplify, then dce */
+static void
+_simplify_dce(slp_t q, const slp_t p)
+{
+    slp_simplify(q, p);
+    slp_dce(q, q);
+}
+
+TEST_FUNCTION_START(slp_simplify, state)
+{
+    slong iter;
+
+    flint_set_throw(_simplify_throw);
+
+    /* random programs */
+    for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
+    {
+        gr_ctx_t ctx;
+        slp_t p, q, q2;
+        slp_randtest_opts_struct o;
+        slp_randtest_spec_t spec;
+        char * s1, * s2;
+        slong where;
+        int err;
+
+        _simplify_ctx(ctx, state);
+        slp_randtest_opts_init(&o, ctx, n_randint(state, SLP_RAND_MIXED + 1));
+        o.nr_ins = n_randint(state, 80);
+        o.max_carried = n_randint(state, 7);
+        o.max_res = n_randint(state, 7);
+        o.nr_ret = n_randint(state, 4) - 1;
+        o.max_n = 1 + n_randint(state, 20);
+        o.edge = n_randint(state, 1001);
+        o.locality = n_randint(state, 1001);
+
+        slp_init(p, ctx);
+        slp_init(q, ctx);
+        slp_init(q2, ctx);
+        slp_randtest_spec_init(spec);
+        slp_randtest(p, spec, state, &o);
+
+        _simplify_p = p;
+        _simplify_q = q;
+        slp_simplify(q, p);
+
+        err = slp_verify(&where, q);
+        if (err != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("error %d at %wd\n", err, where);
+
+        if (q->nr_ins > p->nr_ins || q->nr_args != p->nr_args)
+            TEST_FUNCTION_FAIL("%wd instructions and %wd arguments from %wd and %wd\n",
+                    q->nr_ins, q->nr_args, p->nr_ins, p->nr_args);
+
+        /* random programs are UB-free and succeed, so q behaves as p */
+        if (!slp_randtest_equivalent(p, q, spec, state, 3))
+        {
+            _simplify_print();
+            TEST_FUNCTION_FAIL("not equivalent\n");
+        }
+
+        /* with dce, a second round changes nothing; over a ring that is
+           not ordered, the order of two MAIN constants may change */
+        _simplify_dce(q, p);
+        _simplify_dce(q2, q);
+        slp_get_str(&s1, q);
+        slp_get_str(&s2, q2);
+        if ((ctx->which_ring == GR_CTX_LIMB || gr_ctx_is_ordered_ring(ctx) == T_TRUE)
+                ? strcmp(s1, s2) != 0
+                : (q->nr_ins != q2->nr_ins || q->nr_vals != q2->nr_vals))
+        {
+            _simplify_print();
+            TEST_FUNCTION_FAIL("not idempotent:\n%s", s2);
+        }
+        flint_free(s1);
+        flint_free(s2);
+
+        _simplify_p = _simplify_q = NULL;
+        slp_randtest_spec_clear(spec);
+        slp_clear(p);
+        slp_clear(q);
+        slp_clear(q2);
+        gr_ctx_clear(ctx);
+    }
+
+    /* folding, identities and merging over Z64 */
+    {
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_val x, y, c, t[8];
+        slp_cond h;
+        slong where;
+        uint64_t ret[2];
+        int64_t xx, yy;
+        void * args[2] = { &xx, &yy };
+
+        gr_ctx_init_limb(ctx);
+        slp_init(p, ctx);
+        slp_init(q, ctx);
+        slp_fit_length(p, 64, 64, 32);
+
+        x = slp_scalar(p, SLP_Z64);
+        y = slp_scalar(p, SLP_Z64);
+
+        /* (2 + 3) * 4 = 20, folded */
+        t[0] = slp_mul(p, slp_add(p, slp_const_z64(p, 2), slp_const_z64(p, 3)),
+                          slp_const_z64(p, 4));
+        /* INT64_MAX + 1 overflows: not folded */
+        t[1] = slp_add(p, slp_const_z64(p, INT64_MAX), slp_const_z64(p, 1));
+        /* x + y and y + x merged; x + 0 = x; x - x = 0 */
+        t[2] = slp_add(p, x, y);
+        t[3] = slp_add(p, y, x);
+        t[4] = slp_add(p, slp_sub(p, x, x), slp_add(p, x, slp_const_z64(p, 0)));
+
+        /* x * y inside an if arm is not reused after it, nor in the other
+           arm; x + y from before is reused inside */
+        c = slp_lt(p, x, y);
+        h = slp_if(p, c, 1);
+        t[5] = slp_add(p, slp_mul(p, x, y), slp_add(p, x, y));
+        slp_else(p, h, t + 5);
+        t[6] = slp_mul(p, x, y);
+        slp_fi(p, h, t + 6, t + 7);
+        t[6] = slp_add(p, t[7], slp_mul(p, x, y));
+
+        slp_return2(p, slp_add(p, slp_add(p, t[0], t[2]), slp_add(p, t[3], t[4])), t[6]);
+
+        _simplify_p = p;
+        _simplify_q = q;
+
+        if (slp_verify(&where, p) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("directed: invalid program\n");
+
+        _simplify_dce(q, p);
+        if (slp_verify(&where, q) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("directed: invalid result\n");
+
+        slp_simplify(q, p);
+
+        /* adds left: INT64_MAX + 1, x + y, one in the then arm (x + y is
+           reused there), one after the if, and three for the return;
+           muls: one in each arm and one after the if */
+        if (_simplify_count(q, SLP_OP_ADD) != 7 || _simplify_count(q, SLP_OP_SUB) != 0
+                || _simplify_count(q, SLP_OP_MUL) != 3)
+            TEST_FUNCTION_FAIL("directed: %wd add, %wd sub, %wd mul\n",
+                    _simplify_count(q, SLP_OP_ADD), _simplify_count(q, SLP_OP_SUB),
+                    _simplify_count(q, SLP_OP_MUL));
+
+        /* (the overflowing add is dead, so it may run) */
+        slp_dce(q, q);
+        for (xx = -3; xx <= 3; xx++)
+            for (yy = -3; yy <= 3; yy++)
+            {
+                int64_t s = xx + yy, m = xx * yy;
+                int64_t r0 = 20 + s + s + xx, r1 = ((xx < yy) ? m + s : m) + m;
+
+                if (slp_run(ret, q, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || (int64_t) ret[0] != r0 || (int64_t) ret[1] != r1)
+                    TEST_FUNCTION_FAIL("directed: x = %wd, y = %wd: got %wd, %wd\n",
+                            (slong) xx, (slong) yy, (slong) ret[0], (slong) ret[1]);
+            }
+
+        _simplify_p = _simplify_q = NULL;
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(ctx);
+    }
+
+    /* products and quotients by powers of two */
+    for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
+    {
+        gr_ctx_t limb, zz;
+        slp_t p, q;
+        slp_val x, y, r[8];
+        slp_arr out;
+        fmpz_t c, e;
+        fmpz v[4];
+        uint64_t ret[2];
+        /* |x| < 2^(60 - k), so that the sum returned, 3 x 2^k plus a
+           quotient, does not overflow */
+        int k = 1 + n_randint(state, 60), j;
+        ulong m = UWORD(1) << (k + n_randint(state, 4)), xl = n_randtest(state);
+        int64_t xz = (int64_t) n_randint(state, UWORD(1) << (61 - k)) - (WORD(1) << (60 - k));
+
+        gr_ctx_init_limb(limb);
+        gr_ctx_init_fmpz(zz);
+
+        /* Z64: x * 2^k and 2^k * x merged into one shift; x / 2^k and
+           x * -2^k kept.  Limbs: x * m and x / m shifted, x rem m masked */
+        slp_init(p, limb);
+        slp_init(q, limb);
+        slp_fit_length(p, 32, 32, 0);
+        x = slp_scalar(p, SLP_Z64);
+        y = slp_scalar(p, SLP_MAIN);
+        r[0] = slp_mul(p, x, slp_const_z64(p, WORD(1) << k));
+        r[1] = slp_mul(p, slp_const_z64(p, WORD(1) << k), x);
+        r[2] = slp_div(p, x, slp_const_z64(p, WORD(1) << k));
+        r[3] = slp_mul(p, x, slp_const_z64(p, -(WORD(1) << k)));
+        r[4] = slp_mul(p, y, slp_const_main(p, &m));
+        r[5] = slp_div(p, y, slp_const_main(p, &m));
+        r[6] = slp_rem(p, y, slp_const_main(p, &m));
+        r[7] = slp_xor(p, slp_xor(p, r[4], r[5]), r[6]);
+        slp_return2(p, slp_add(p, slp_add(p, r[0], r[1]), slp_sub(p, r[2], r[3])), r[7]);
+
+        _simplify_p = p;
+        _simplify_q = q;
+        slp_simplify(q, p);
+        slp_dce(q, q);
+
+        if (_simplify_count(q, SLP_OP_MUL_2EXP) != 2 || _simplify_count(q, SLP_OP_DIV_2EXP) != 1
+                || _simplify_count(q, SLP_OP_AND) != 1 || _simplify_count(q, SLP_OP_MUL) != 1
+                || _simplify_count(q, SLP_OP_DIV) != 1 || _simplify_count(q, SLP_OP_REM) != 0)
+            TEST_FUNCTION_FAIL("powers of two: wrong ops (k = %d)\n", k);
+
+        {
+            void * args[2] = { &xz, &xl };
+            int64_t a = xz * (WORD(1) << k);
+
+            if (slp_run(ret, q, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                    || (int64_t) ret[0] != a + a + (xz / (WORD(1) << k) + a)
+                    || ret[1] != ((xl * m) ^ (xl / m) ^ (xl % m)))
+                TEST_FUNCTION_FAIL("powers of two: wrong value (k = %d)\n", k);
+        }
+
+        slp_clear(p);
+        slp_clear(q);
+
+        /* Z: x * 2^k shifted; x / 2^k and x * -2^k kept */
+        slp_init(p, zz);
+        slp_init(q, zz);
+        slp_fit_length(p, 16, 16, 0);
+        fmpz_init(c);
+        fmpz_init(e);
+        for (j = 0; j < 4; j++)
+            fmpz_init(v + j);
+
+        out = slp_output(p, SLP_MAIN);
+        y = slp_scalar(p, SLP_MAIN);
+        slp_arr_len(p, out, slp_const_z64(p, 3));
+        fmpz_one_2exp(c, k + 40);
+        r[0] = slp_mul(p, y, slp_const_main(p, c));
+        r[1] = slp_div(p, y, slp_const_main(p, c));
+        fmpz_neg(c, c);
+        r[2] = slp_mul(p, y, slp_const_main(p, c));
+        for (j = 0; j < 3; j++)
+            slp_store(p, out, slp_const_z64(p, j), 0, r[j]);
+
+        _simplify_p = p;
+        _simplify_q = q;
+        slp_simplify(q, p);
+        if (_simplify_count(q, SLP_OP_MUL_2EXP) != 1 || _simplify_count(q, SLP_OP_DIV) != 1
+                || _simplify_count(q, SLP_OP_MUL) != 1)
+            TEST_FUNCTION_FAIL("powers of two over Z: wrong ops (k = %d)\n", k);
+
+        {
+            void * args[2] = { v, v + 3 };
+
+            fmpz_randtest(v + 3, state, 200);
+            if (slp_run(NULL, q, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                TEST_FUNCTION_FAIL("powers of two over Z: status\n");
+            fmpz_mul_2exp(e, v + 3, k + 40);
+            if (!fmpz_equal(v + 0, e))
+                TEST_FUNCTION_FAIL("powers of two over Z: wrong product\n");
+            fmpz_fdiv_q_2exp(e, v + 3, k + 40);
+            if (!fmpz_equal(v + 1, e))
+                TEST_FUNCTION_FAIL("powers of two over Z: wrong quotient\n");
+        }
+
+        _simplify_p = _simplify_q = NULL;
+        fmpz_clear(c);
+        fmpz_clear(e);
+        for (j = 0; j < 4; j++)
+            fmpz_clear(v + j);
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(limb);
+        gr_ctx_clear(zz);
+    }
+
+    /* folding MAIN values: over Z, and limbs with preconditions */
+    {
+        gr_ctx_t zz, limb;
+        slp_t p, q;
+        slp_val r0, r1;
+        slp_arr out;
+        fmpz_t a, b;
+        fmpz v[2];
+        ulong d, dinv;
+        int good;
+
+        gr_ctx_init_fmpz(zz);
+        gr_ctx_init_limb(limb);
+        fmpz_init(a);
+        fmpz_init(b);
+        fmpz_init(v + 0);
+        fmpz_init(v + 1);
+
+        /* (3^70) divrem 7, folded to constants */
+        slp_init(p, zz);
+        slp_init(q, zz);
+        slp_fit_length(p, 8, 8, 0);
+        fmpz_ui_pow_ui(a, 3, 70);
+        fmpz_set_ui(b, 7);
+        out = slp_output(p, SLP_MAIN);
+        slp_arr_len(p, out, slp_const_z64(p, 2));
+        slp_divrem(p, &r0, &r1, slp_const_main(p, a), slp_const_main(p, b));
+        slp_store(p, out, slp_const_z64(p, 0), 0, r0);
+        slp_store(p, out, slp_const_z64(p, 1), 0, r1);
+
+        _simplify_p = p;
+        _simplify_q = q;
+        slp_simplify(q, p);
+        if (_simplify_count(q, SLP_OP_DIVREM) != 0)
+            TEST_FUNCTION_FAIL("fmpz divrem not folded\n");
+        {
+            void * args[1] = { v };
+
+            if (slp_run(NULL, q, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                TEST_FUNCTION_FAIL("fmpz divrem: status\n");
+            fmpz_fdiv_qr(a, b, a, b);
+            if (!fmpz_equal(v + 0, a) || !fmpz_equal(v + 1, b))
+                TEST_FUNCTION_FAIL("fmpz divrem: wrong value\n");
+        }
+        slp_clear(p);
+        slp_clear(q);
+
+        /* udivrem_2by1 is folded only with a normalised divisor and its
+           inverse */
+        for (good = 0; good < 2; good++)
+        {
+            uint64_t ret[2];
+
+            d = good ? (UWORD(1) << (FLINT_BITS - 1)) + 12345 : 12345;
+            dinv = n_preinvert_limb(d);
+
+            slp_init(p, limb);
+            slp_init(q, limb);
+            slp_fit_length(p, 8, 16, 0);
+            slp_udivrem_2by1(p, &r0, &r1, slp_const_main(p, &(ulong) { 5 }),
+                    slp_const_main(p, &(ulong) { 99 }), slp_const_main(p, &d),
+                    slp_const_main(p, &dinv));
+            slp_return2(p, r0, r1);
+
+            _simplify_p = p;
+            _simplify_q = q;
+            slp_simplify(q, p);
+
+            if (_simplify_count(q, SLP_OP_UDIVREM_2BY1) != !good)
+                TEST_FUNCTION_FAIL("udivrem_2by1: folded with good = %d\n", good);
+
+            if (good)
+            {
+                ulong qq, rr;
+
+                udiv_qrnnd_preinv(qq, rr, 5, 99, d, dinv);
+                if (slp_run(ret, q, NULL, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || ret[0] != qq || ret[1] != rr)
+                    TEST_FUNCTION_FAIL("udivrem_2by1: wrong value\n");
+            }
+
+            slp_clear(p);
+            slp_clear(q);
+        }
+
+        _simplify_p = _simplify_q = NULL;
+        fmpz_clear(a);
+        fmpz_clear(b);
+        fmpz_clear(v + 0);
+        fmpz_clear(v + 1);
+        gr_ctx_clear(zz);
+        gr_ctx_clear(limb);
+    }
+
+    TEST_FUNCTION_END(state);
+}

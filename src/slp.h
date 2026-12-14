@@ -453,6 +453,15 @@ int slp_verify(slong * where, const slp_t p);
  * operand violating a precondition) throws, naming the instruction. */
 int slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags);
 
+/* Evaluates op (MOVE to INV) as slp_run does.  type gives the types of its
+ * operands, then of its outputs.  in[k] points to operand k, and out[k] to
+ * where output k is written: a uint64_t for Z64 (as two's complement),
+ * CARRY (0 or 1) and limbs, else an initialised element of ctx.  Returns
+ * GR_SUCCESS, the status of a failing op, or GR_UNABLE if the op is
+ * undefined on these operands. */
+int _slp_eval(void * const * out, slp_op_t op, const uint8_t * type,
+        const void * const * in, gr_ctx_t ctx);
+
 /* Passes ********************************************************************/
 
 /* Passes set q to a program with the same signature as p that behaves the
@@ -465,6 +474,16 @@ int slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags);
  * As the status of what is removed does not count, p may fail where q
  * succeeds; and a removed do loop may not have terminated. */
 void slp_dce(slp_t q, const slp_t p);
+
+/* slp_simplify folds instructions whose operands are constants (unless
+ * undefined or failing on them), applies identities such as x + 0 = x and
+ * x - x = 0, turns products by 2^k into shifts (and over the limb ring,
+ * quotients into shifts and remainders into masks), and merges an instruction with an earlier one with the same op
+ * and operands that is visible from it, that is, not inside a loop or an if
+ * arm that has ended.  The operands of commutative ops are put in a
+ * canonical order, with constants second.  Loops and ifs are kept as they
+ * are; what becomes unused is left to slp_dce. */
+void slp_simplify(slp_t q, const slp_t p);
 
 /* Compilation ***************************************************************/
 
@@ -497,6 +516,7 @@ typedef struct
 {
     slp_arena_struct arena;     /* reset at the start of each compilation */
     slp_struct work;            /* the program being transformed */
+    slp_struct tmp;             /* the output of a pass, before work */
 }
 slp_compiler_struct;
 
@@ -506,13 +526,16 @@ typedef slp_compiler_struct * slp_compiler_ptr;
 void slp_compiler_init(slp_compiler_t c);
 void slp_compiler_clear(slp_compiler_t c);
 
-/* Sets c->work to p optimised.  For now, this is slp_dce.  c->work refers
+/* Sets c->work to p optimised: for now, slp_simplify then slp_dce.  c->work refers
  * to the context of p, which must exist until the next call, or until
  * slp_compiler_clear if c->work has MAIN constants. */
 void slp_compiler_optimize(slp_compiler_t c, const slp_t p);
 
 /* As slp_dce, with scratch memory from a.  q must be empty and not p. */
 void _slp_dce(slp_t q, const slp_t p, slp_arena_ptr a);
+
+/* As slp_simplify, with scratch memory from a.  q must be empty and not p. */
+void _slp_simplify(slp_t q, const slp_t p, slp_arena_ptr a);
 
 /* Random programs ***********************************************************/
 

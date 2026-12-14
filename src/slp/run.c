@@ -1015,6 +1015,124 @@ slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags)
     return status;
 }
 
+/* Evaluation of one op ******************************************************/
+
+/* Whether op of class cls is defined on the words x (the words among its
+ * operands); these are the conditions checked by CHECK above. */
+static int
+_defined(slp_op_t op, int cls, const uint64_t * x)
+{
+    int64_t a = (int64_t) x[0], b = (int64_t) x[1];
+
+    if (cls == CLS_Z64)
+    {
+        switch (op)
+        {
+            case SLP_OP_ADD: return !_add_ovf(a, b);
+            case SLP_OP_SUB: return !_sub_ovf(a, b);
+            case SLP_OP_NEG: return a != INT64_MIN;
+            case SLP_OP_MUL: return !_mul_ovf(a, b);
+            case SLP_OP_SQR: return !_mul_ovf(a, a);
+            case SLP_OP_MUL_2EXP:
+                return b >= 0 && b < 64 && _sar((int64_t) (x[0] << b), (int) b) == a;
+            case SLP_OP_DIV_2EXP: return b >= 0 && b < 64;
+            case SLP_OP_DIV:
+            case SLP_OP_REM:
+            case SLP_OP_DIVREM: return b != 0 && (a != INT64_MIN || b != -1);
+            default: return 1;
+        }
+    }
+
+    if (cls == CLS_LIMB)
+    {
+        switch (op)
+        {
+            case SLP_OP_MUL_2EXP:
+            case SLP_OP_DIV_2EXP: return b >= 0;
+            case SLP_OP_DIV:
+            case SLP_OP_REM:
+            case SLP_OP_DIVREM: return x[1] != 0;
+            case SLP_OP_DIVREM_PREINV: return x[1] != 0 && x[2] == n_preinvert_limb(x[1]);
+            case SLP_OP_UDIVREM_2BY1:
+                return (x[2] >> (FLINT_BITS - 1)) != 0 && x[0] < x[2]
+                    && x[3] == n_preinvert_limb(x[2]);
+            default: return 1;
+        }
+    }
+
+    /* the shift count is the only word */
+    if (cls == CLS_MAIN && (op == SLP_OP_MUL_2EXP || op == SLP_OP_DIV_2EXP))
+        return b >= 0;
+
+    return 1;
+}
+
+int
+_slp_eval(void * const * out, slp_op_t op, const uint8_t * type,
+        const void * const * in, gr_ctx_t ctx)
+{
+    slp_runner runner, * R = &runner;
+    slong nr_in = slp_op_info[op].nr_in, nr_out = slp_op_info[op].nr_out, k;
+    uint64_t w[8] = { 0 };
+    uint32_t s[4] = { 0, 1, 2, 3 };
+    slp_val r = nr_in;
+    int cls, status = GR_SUCCESS, nr_main = 0;
+
+    if (op < SLP_OP_MOVE || nr_in == SLP_VARIABLE)
+        flint_throw(FLINT_ERROR, "_slp_eval: bad op %d\n", (int) op);
+
+    R->ctx = ctx;
+    R->sz = ctx->sizeof_elem;
+    R->limb = (ctx->which_ring == GR_CTX_LIMB);
+    R->w = w;
+    R->m = NULL;
+
+#define IS_WORD(t) ((t) != SLP_MAIN || R->limb)
+
+    for (k = 0; k < nr_in + nr_out; k++)
+        nr_main |= !IS_WORD(type[k]);
+
+    if (nr_main)
+        R->m = gr_heap_init_vec(8, ctx);
+
+    for (k = 0; k < nr_in; k++)
+    {
+        if (IS_WORD(type[k])) w[k] = *(const uint64_t *) in[k];
+        else status |= gr_set(M(k), in[k], ctx);
+    }
+
+    if (op == SLP_OP_MOVE || op == SLP_OP_SEL)
+        cls = IS_WORD(type[nr_in]) ? CLS_WORD : CLS_MAIN;
+    else
+        cls = _cls(R, (slp_type_t) type[0]);
+
+    if (status != GR_SUCCESS || !_defined(op, cls, w))
+        status = GR_UNABLE;
+    else if (op == SLP_OP_MOVE || op == SLP_OP_SEL)
+    {
+        k = (op == SLP_OP_MOVE) ? 0 : (w[0] ? 1 : 2);
+        if (cls == CLS_WORD) w[r] = w[k];
+        else status = gr_set(M(r), M(k), ctx);
+    }
+    else if (cls == CLS_Z64) _op_z64(R, 0, op, s, r, 0);
+    else if (cls == CLS_CARRY) _op_carry(R, op, s, r);
+    else if (cls == CLS_LIMB) status = _op_limb(R, 0, op, s, r, 0);
+    else status = _op_main(R, 0, op, s, r, 0);
+
+    for (k = 0; k < nr_out && status == GR_SUCCESS; k++)
+    {
+        if (IS_WORD(type[nr_in + k])) *(uint64_t *) out[k] = w[r + k];
+        else status = gr_set(out[k], M(r + k), ctx);
+    }
+
+#undef IS_WORD
+
+    if (nr_main)
+        gr_heap_clear_vec(R->m, 8, ctx);
+
+    return status;
+}
+
 #undef W
 #undef M
 #undef TM

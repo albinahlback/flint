@@ -1,0 +1,777 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include <string.h>
+#include "longlong.h"
+#include "fmpz.h"
+#include "gr.h"
+#include "slp.h"
+
+/* One forward walk over p, rebuilding it into q.  Every instruction other
+ * than LOAD, STORE and the control ops is, in this order:
+ *
+ *  - put in canonical form: the operands of a commutative op are ordered
+ *    with constants second, and otherwise by value;
+ *  - folded, if its operands are constants and _slp_eval succeeds;
+ *  - simplified, if an identity (x + 0 = x, x - x = 0, ...) gives one of
+ *    its operands or a constant;
+ *  - reduced, if it multiplies or divides by a power of two: to a shift,
+ *    or for a remainder to a mask, where these agree for all operands;
+ *  - merged with an earlier instruction with the same op and operands, if
+ *    that is visible here: before the innermost loop or if around it, or in
+ *    the same arm.
+ *
+ * Constants are merged too, except MAIN constants of rings that are not the
+ * limb ring.  Loops and ifs are copied as they are, with all their carried
+ * values and results; what becomes unused is left to slp_dce. */
+
+/* An instruction, or a constant (op SLP_OP_COUNT, with its value in in[0]
+ * and in[1]), in a hash table. */
+typedef struct
+{
+    uint32_t next;          /* older entry with the same hash, or SLP_NONE */
+    uint32_t hash;
+    uint16_t op;
+    uint8_t nr_in;
+    uint8_t type;
+    uint32_t in[4];
+    slp_val val;            /* its (first) output */
+}
+slp_cse_entry;
+
+typedef struct
+{
+    uint32_t * bucket;
+    uint32_t mask;
+    slp_cse_entry * entry;
+    slong nr_entry;
+}
+slp_cse_table;
+
+/* The handle of an open block of q, and the entries of the instruction
+ * table when it was opened. */
+typedef struct
+{
+    union
+    {
+        slp_loop loop;
+        slp_do dos;
+        slp_cond cond;
+    }
+    h;
+    slong mark;
+}
+slp_simplify_block;
+
+typedef struct
+{
+    slp_srcptr p;
+    slp_ptr q;
+    gr_ctx_struct * ctx;
+    int limb;
+    slp_val * map;              /* value of p -> value of q */
+    slp_cse_table ins;          /* instructions, scoped by blocks */
+    slp_cse_table cst;          /* word constants of q */
+    slp_simplify_block * blk;
+    slong nr_blk;
+}
+slp_simplify_struct;
+
+static const uint32_t *
+_slots(slp_srcptr p, slp_ins_srcptr ins)
+{
+    return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
+}
+
+/* Hash tables ***************************************************************/
+
+static void
+_table_init(slp_cse_table * t, slong n, slp_arena_ptr a)
+{
+    slong k, size = 16;
+
+    while (size < 2 * n)
+        size *= 2;
+
+    t->bucket = _slp_arena_alloc(a, size * sizeof(uint32_t));
+    t->mask = size - 1;
+    t->entry = _slp_arena_alloc(a, FLINT_MAX(n, 1) * sizeof(slp_cse_entry));
+    t->nr_entry = 0;
+
+    for (k = 0; k < size; k++)
+        t->bucket[k] = SLP_NONE;
+}
+
+static uint32_t
+_hash(uint16_t op, uint8_t type, slong nr_in, const uint32_t * in)
+{
+    uint64_t h = (uint64_t) op * 0x9e3779b97f4a7c15 + type;
+    slong k;
+
+    for (k = 0; k < nr_in; k++)
+        h = (h ^ in[k]) * 0xff51afd7ed558ccd;
+
+    return (uint32_t) (h ^ (h >> 32));
+}
+
+/* The value of the entry with this key, or SLP_NONE. */
+static slp_val
+_find(const slp_cse_table * t, uint16_t op, uint8_t type, slong nr_in, const uint32_t * in)
+{
+    uint32_t h = _hash(op, type, nr_in, in), e;
+    slong k;
+
+    for (e = t->bucket[h & t->mask]; e != SLP_NONE; e = t->entry[e].next)
+    {
+        const slp_cse_entry * x = t->entry + e;
+
+        if (x->hash != h || x->op != op || x->type != type || x->nr_in != nr_in)
+            continue;
+
+        for (k = 0; k < nr_in && x->in[k] == in[k]; k++)
+            ;
+        if (k == nr_in)
+            return x->val;
+    }
+
+    return SLP_NONE;
+}
+
+static void
+_insert(slp_cse_table * t, uint16_t op, uint8_t type, slong nr_in, const uint32_t * in, slp_val val)
+{
+    uint32_t h = _hash(op, type, nr_in, in);
+    slp_cse_entry * x = t->entry + t->nr_entry;
+    slong k;
+
+    x->hash = h;
+    x->op = op;
+    x->type = type;
+    x->nr_in = nr_in;
+    for (k = 0; k < nr_in; k++)
+        x->in[k] = in[k];
+    x->val = val;
+    x->next = t->bucket[h & t->mask];
+    t->bucket[h & t->mask] = t->nr_entry++;
+}
+
+/* Removes the entries added since there were mark of them; the newest entry
+ * of a bucket is at its head. */
+static void
+_pop(slp_cse_table * t, slong mark)
+{
+    while (t->nr_entry > mark)
+    {
+        slp_cse_entry * x = t->entry + --t->nr_entry;
+
+        t->bucket[x->hash & t->mask] = x->next;
+    }
+}
+
+/* Constants *****************************************************************/
+
+/* Whether v (of q) is a constant held in a word, which is then set. */
+static int
+_word_const(const slp_simplify_struct * o, slp_val v, uint64_t * w)
+{
+    slp_val_info_srcptr info = o->q->vals + v;
+
+    if (info->kind != SLP_VAL_CONST)
+        return 0;
+
+    if (info->type != SLP_MAIN)
+        *w = o->q->cst64[info->aux];
+    else if (o->limb)
+        *w = ((const ulong *) o->q->cst)[info->aux];
+    else
+        return 0;
+
+    return 1;
+}
+
+/* A constant of q of a type held in a word. */
+static slp_val
+_const_word(slp_simplify_struct * o, uint8_t type, uint64_t w)
+{
+    uint32_t key[2] = { (uint32_t) w, (uint32_t) (w >> 32) };
+    slp_val v = _find(&o->cst, SLP_OP_COUNT, type, 2, key);
+
+    if (v != SLP_NONE)
+        return v;
+
+    if (type == SLP_Z64) v = slp_const_z64(o->q, (int64_t) w);
+    else if (type == SLP_CARRY) v = slp_const_carry(o->q, (int) w);
+    else
+    {
+        ulong x = w;
+
+        v = slp_const_main(o->q, &x);
+    }
+
+    _insert(&o->cst, SLP_OP_COUNT, type, 2, key, v);
+    return v;
+}
+
+/* The constant 0 or 1 of a type; SLP_NONE if the ring cannot make it. */
+static slp_val
+_const_small(slp_simplify_struct * o, uint8_t type, int one)
+{
+    gr_ptr x;
+    slp_val v;
+    int status;
+
+    if (type != SLP_MAIN || o->limb)
+        return _const_word(o, type, one);
+
+    GR_TMP_INIT(x, o->ctx);
+    status = one ? gr_one(x, o->ctx) : gr_zero(x, o->ctx);
+    v = (status == GR_SUCCESS) ? slp_const_main(o->q, x) : SLP_NONE;
+    GR_TMP_CLEAR(x, o->ctx);
+
+    return v;
+}
+
+/* Whether v (of q) is the constant c, where c is 0, 1 or -1 (all ones, for
+ * words: 1 for CARRY). */
+static int
+_is(const slp_simplify_struct * o, slp_val v, int c)
+{
+    slp_val_info_srcptr info = o->q->vals + v;
+    uint64_t w;
+
+    if (_word_const(o, v, &w))
+    {
+        if (c == -1)
+            return w == ((info->type == SLP_CARRY) ? 1 : UINT64_MAX);
+        return w == (uint64_t) c;
+    }
+
+    if (info->kind != SLP_VAL_CONST || c == -1)
+        return 0;
+
+    return ((c == 0) ? gr_is_zero : gr_is_one)(GR_ENTRY(o->q->cst, info->aux,
+                                       o->ctx->sizeof_elem), o->ctx) == T_TRUE;
+}
+
+/* The value of q for v of p, making constants as needed. */
+static slp_val
+_val(slp_simplify_struct * o, uint32_t v)
+{
+    slp_srcptr p = o->p;
+    slp_val_info_srcptr info;
+
+    if (v == SLP_NONE)
+        return SLP_NONE;
+
+    if (o->map[v] != SLP_NONE)
+        return o->map[v];
+
+    info = p->vals + v;
+    if (info->kind != SLP_VAL_CONST)
+        flint_throw(FLINT_ERROR, "slp_simplify: value %u used before its definition\n", (unsigned) v);
+
+    if (info->type != SLP_MAIN)
+        o->map[v] = _const_word(o, info->type, p->cst64[info->aux]);
+    else if (o->limb)
+        o->map[v] = _const_word(o, SLP_MAIN, ((const ulong *) p->cst)[info->aux]);
+    else
+        o->map[v] = slp_const_main(o->q, GR_ENTRY(p->cst, info->aux, o->ctx->sizeof_elem));
+
+    return o->map[v];
+}
+
+/* Instructions **************************************************************/
+
+/* Whether constants a and b of q should be swapped: words are ordered by
+ * value, other MAIN constants by gr_cmp if the ring is ordered, and by
+ * value number otherwise (which is not stable from one pass to the
+ * next). */
+static int
+_const_after(const slp_simplify_struct * o, slp_val a, slp_val b)
+{
+    uint64_t x, y;
+    slong sz = o->ctx->sizeof_elem;
+    int c;
+
+    if (_word_const(o, a, &x) && _word_const(o, b, &y))
+        return x > y;
+
+    if (gr_cmp(&c, GR_ENTRY(o->q->cst, o->q->vals[a].aux, sz),
+                   GR_ENTRY(o->q->cst, o->q->vals[b].aux, sz), o->ctx) == GR_SUCCESS)
+        return c > 0;
+
+    return a > b;
+}
+
+/* Whether the first two operands of op commute. */
+static int
+_commutes(slp_op_t op)
+{
+    switch (op)
+    {
+        case SLP_OP_ADD: case SLP_OP_MUL: case SLP_OP_MULLO: case SLP_OP_MULHI:
+        case SLP_OP_MULFULL: case SLP_OP_FMA: case SLP_OP_AND: case SLP_OP_OR:
+        case SLP_OP_XOR: case SLP_OP_MIN: case SLP_OP_MAX: case SLP_OP_EQ:
+        case SLP_OP_NE: case SLP_OP_ADC:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* Folds the instruction ins of p with operands t of q, all constants;
+ * returns 0 if it cannot. */
+static int
+_fold(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * t)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    slp_op_t op = (slp_op_t) ins->op;
+    slong nr_in = ins->nr_in, nr_out = ins->nr_out, k;
+    slong sz = o->ctx->sizeof_elem;
+    uint8_t type[8];
+    const void * in[4];
+    void * out[2];
+    uint64_t w[2];
+    gr_ptr m = NULL;
+    int status;
+
+    for (k = 0; k < nr_in; k++)
+    {
+        slp_val_info_srcptr info = q->vals + t[k];
+
+        type[k] = info->type;
+        if (info->type != SLP_MAIN) in[k] = q->cst64 + info->aux;
+        else in[k] = GR_ENTRY(q->cst, info->aux, sz);
+    }
+
+    for (k = 0; k < nr_out; k++)
+        type[nr_in + k] = p->vals[ins->out0 + k].type;
+
+    if (!o->limb)
+        m = gr_heap_init_vec(2, o->ctx);
+
+    for (k = 0; k < nr_out; k++)
+        out[k] = (type[nr_in + k] != SLP_MAIN || o->limb) ? (void *) (w + k) : GR_ENTRY(m, k, sz);
+
+    status = _slp_eval(out, op, type, in, o->ctx);
+
+    /* (making constants may move the constants of q) */
+    for (k = 0; k < nr_out && status == GR_SUCCESS; k++)
+    {
+        if (type[nr_in + k] != SLP_MAIN || o->limb)
+            o->map[ins->out0 + k] = _const_word(o, type[nr_in + k], w[k]);
+        else
+            o->map[ins->out0 + k] = slp_const_main(q, GR_ENTRY(m, k, sz));
+    }
+
+    if (!o->limb)
+        gr_heap_clear_vec(m, 2, o->ctx);
+
+    return status == GR_SUCCESS;
+}
+
+/* A value equal to the output of the one-output op on operands t of q, by
+ * an identity, or SLP_NONE. */
+static slp_val
+_identity(slp_simplify_struct * o, slp_op_t op, uint8_t type, const uint32_t * t)
+{
+    slp_val a = t[0], b = t[1];
+    uint8_t ta = o->q->vals[a].type;
+
+    switch (op)
+    {
+        case SLP_OP_MOVE:
+            return a;
+        case SLP_OP_SEL:
+            if (_is(o, a, 1)) return b;
+            if (_is(o, a, 0)) return t[2];
+            return (b == t[2]) ? b : SLP_NONE;
+        case SLP_OP_ADD:
+        case SLP_OP_OR:
+        case SLP_OP_XOR:
+            if (_is(o, b, 0)) return a;
+            if (op == SLP_OP_OR && (a == b || _is(o, b, -1))) return b;
+            if (op == SLP_OP_XOR && a == b) return _const_small(o, type, 0);
+            return SLP_NONE;
+        case SLP_OP_SUB:
+            if (_is(o, b, 0)) return a;
+            return (a == b) ? _const_small(o, type, 0) : SLP_NONE;
+        case SLP_OP_MUL:
+        case SLP_OP_MULLO:
+            if (_is(o, b, 1)) return a;
+            return _is(o, b, 0) ? b : SLP_NONE;
+        case SLP_OP_AND:
+            if (_is(o, b, 0) || a == b) return b;
+            return _is(o, b, -1) ? a : SLP_NONE;
+        case SLP_OP_MIN:
+        case SLP_OP_MAX:
+            return (a == b) ? a : SLP_NONE;
+        case SLP_OP_EQ:
+        case SLP_OP_LE:
+            return (a == b) ? _const_word(o, SLP_CARRY, 1) : SLP_NONE;
+        case SLP_OP_NE:
+        case SLP_OP_LT:
+            return (a == b) ? _const_word(o, SLP_CARRY, 0) : SLP_NONE;
+        case SLP_OP_MUL_2EXP:
+        case SLP_OP_DIV_2EXP:
+            return _is(o, b, 0) ? a : SLP_NONE;
+        case SLP_OP_DIV:
+            return _is(o, b, 1) ? a : SLP_NONE;
+        case SLP_OP_REM:
+            return _is(o, b, 1) ? _const_small(o, ta, 0) : SLP_NONE;
+        default:
+            return SLP_NONE;
+    }
+}
+
+/* If op multiplies or divides by 2^k with k > 0, rewrites op and its
+ * operands t to a shift by k, or a remainder to a mask, if they agree for
+ * all operands and on success; returns the new op.
+ *
+ * Over Z64, a product overflows exactly when the shift does, but division
+ * rounds towards zero and shifting down rounds down, so only products are
+ * rewritten.  Over Z, DIV_2EXP fails if the division is inexact, so again
+ * only products are.  Limbs are rewritten for all three. */
+static slp_op_t
+_reduce(slp_simplify_struct * o, slp_op_t op, uint32_t * t)
+{
+    slp_ptr q = o->q;
+    uint8_t type = q->vals[t[0]].type;
+    slp_val_info_srcptr b = q->vals + t[1];
+    uint64_t w;
+    slong k;
+
+    if (op != SLP_OP_MUL && op != SLP_OP_MULLO && op != SLP_OP_DIV && op != SLP_OP_REM)
+        return op;
+
+    if (type == SLP_Z64 || (type == SLP_MAIN && o->limb))
+    {
+        if (!_word_const(o, t[1], &w) || w < 2 || (w & (w - 1)) != 0
+                || (type == SLP_Z64 && (op != SLP_OP_MUL || (int64_t) w < 0)))
+            return op;
+
+        k = flint_ctz(w);
+        if (op == SLP_OP_REM)
+        {
+            t[1] = _const_word(o, SLP_MAIN, w - 1);
+            return SLP_OP_AND;
+        }
+
+        t[1] = _const_word(o, SLP_Z64, k);
+        return (op == SLP_OP_DIV) ? SLP_OP_DIV_2EXP : SLP_OP_MUL_2EXP;
+    }
+
+    if (type == SLP_MAIN && o->ctx->which_ring == GR_CTX_FMPZ
+            && op == SLP_OP_MUL && b->kind == SLP_VAL_CONST)
+    {
+        const fmpz * x = GR_ENTRY(q->cst, b->aux, o->ctx->sizeof_elem);
+
+        k = fmpz_val2(x);
+        if (fmpz_sgn(x) > 0 && k > 0 && (slong) fmpz_bits(x) == k + 1)
+        {
+            t[1] = _const_word(o, SLP_Z64, k);
+            return SLP_OP_MUL_2EXP;
+        }
+    }
+
+    return op;
+}
+
+/* Appends op with operands t of q, for ins of p, and maps its outputs. */
+static void
+_emit(slp_simplify_struct * o, slp_op_t op, slp_ins_srcptr ins, const uint32_t * s, const uint32_t * t)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    slong nr_slots = slp_ins_nr_slots(ins), k;
+    slp_ins_ptr out;
+    uint32_t * u;
+
+    slp_fit_length(q, 1, ins->nr_out, (nr_slots > 4) ? nr_slots : 0);
+    out = q->ins + q->nr_ins;
+    out->op = op;
+    out->nr_in = ins->nr_in;
+    out->nr_out = ins->nr_out;
+    out->out0 = (ins->nr_out != 0) ? q->nr_vals : SLP_NONE;
+
+    u = _slp_ins_alloc_slots(q, out, nr_slots);
+    for (k = 0; k < ins->nr_in; k++)
+        u[k] = t[k];
+    for (k = ins->nr_in; k < nr_slots; k++)
+        u[k] = s[k];
+
+    for (k = 0; k < ins->nr_out; k++)
+    {
+        slp_val r = q->nr_vals++;
+
+        q->vals[r].type = p->vals[ins->out0 + k].type;
+        q->vals[r].kind = SLP_VAL_INS;
+        q->vals[r].aux = q->nr_ins;
+        o->map[ins->out0 + k] = r;
+    }
+
+    q->nr_ins++;
+}
+
+static void
+_instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+{
+    slp_srcptr p = o->p;
+    slp_op_t op = (slp_op_t) ins->op;
+    slong nr_in = ins->nr_in, k;
+    uint32_t t[4];
+    int all_const = 1;
+    slp_val v;
+
+    FLINT_ASSERT(nr_in <= 4);
+
+    for (k = 0; k < nr_in; k++)
+    {
+        t[k] = _val(o, s[k]);
+        all_const &= (t[k] != SLP_NONE && o->q->vals[t[k]].kind == SLP_VAL_CONST);
+    }
+
+    if (op == SLP_OP_LOAD || op == SLP_OP_STORE || op == SLP_OP_RETURN)
+    {
+        _emit(o, op, ins, s, t);
+        return;
+    }
+
+    if (_commutes(op))
+    {
+        int c0 = (o->q->vals[t[0]].kind == SLP_VAL_CONST);
+        int c1 = (o->q->vals[t[1]].kind == SLP_VAL_CONST);
+
+        if ((c0 && !c1) || (!c0 && !c1 && t[0] > t[1])
+                || (c0 && c1 && _const_after(o, t[0], t[1])))
+            FLINT_SWAP(uint32_t, t[0], t[1]);
+    }
+
+    if (all_const && _fold(o, ins, t))
+        return;
+
+    if (ins->nr_out == 1)
+    {
+        v = _identity(o, op, p->vals[ins->out0].type, t);
+        if (v != SLP_NONE)
+        {
+            o->map[ins->out0] = v;
+            return;
+        }
+    }
+
+    /* (the reduced ops have no immediates, as the originals) */
+    op = _reduce(o, op, t);
+
+    v = _find(&o->ins, op, 0, nr_in, t);
+    if (v != SLP_NONE)
+    {
+        for (k = 0; k < ins->nr_out; k++)
+            o->map[ins->out0 + k] = v + k;
+        return;
+    }
+
+    _emit(o, op, ins, s, t);
+    _insert(&o->ins, op, 0, nr_in, t, o->map[ins->out0]);
+}
+
+/* Blocks ********************************************************************/
+
+static void
+_open(slp_simplify_struct * o)
+{
+    o->blk[o->nr_blk].mark = o->ins.nr_entry;
+    o->nr_blk++;
+}
+
+/* Maps the outputs of ins of p to r, the outputs of q. */
+static void
+_map_outputs(slp_simplify_struct * o, slp_val first, slong nr, const slp_val * r)
+{
+    slong k;
+
+    for (k = 0; k < nr; k++)
+        o->map[first + k] = r[k];
+}
+
+static void
+_rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    slong ix, k, width = 1;
+    slp_val * a, * r;
+    slp_simplify_block * top;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        width = FLINT_MAX(width, FLINT_MAX(p->ins[ix].nr_in, p->ins[ix].nr_out));
+
+    a = _slp_arena_alloc(ar, width * sizeof(slp_val));
+    r = _slp_arena_alloc(ar, width * sizeof(slp_val));
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = _slots(p, ins);
+        slong nr_in = ins->nr_in;
+        slp_val c;
+
+        top = o->blk + o->nr_blk - 1;
+
+        switch (ins->op)
+        {
+            case SLP_OP_LOOP_BEGIN:
+                c = _val(o, s[0]);
+                for (k = 1; k < nr_in; k++)
+                    a[k - 1] = _val(o, s[k]);
+
+                slp_fit_length(q, 1, nr_in, 2 + nr_in);
+                top = o->blk + o->nr_blk;
+                top->h.loop = slp_loop_begin(q, c, (int32_t) s[nr_in], (int32_t) s[nr_in + 1],
+                                             nr_in - 1, a);
+                o->map[ins->out0] = slp_loop_index(top->h.loop);
+                for (k = 1; k < nr_in; k++)
+                    o->map[ins->out0 + k] = slp_loop_carried(top->h.loop, k - 1);
+                _open(o);
+                break;
+
+            case SLP_OP_DO_BEGIN:
+                for (k = 0; k < nr_in; k++)
+                    a[k] = _val(o, s[k]);
+
+                slp_fit_length(q, 1, nr_in, nr_in);
+                top = o->blk + o->nr_blk;
+                top->h.dos = slp_do_begin(q, nr_in, a);
+                for (k = 0; k < nr_in; k++)
+                    o->map[ins->out0 + k] = slp_do_carried(top->h.dos, k);
+                _open(o);
+                break;
+
+            /* the number of results is set at the ELSE or FI, as the
+               record of the IF does not hold it */
+            case SLP_OP_IF:
+                c = _val(o, s[0]);
+                slp_fit_length(q, 1, 0, 0);
+                top = o->blk + o->nr_blk;
+                top->h.cond = slp_if(q, c, 0);
+                _open(o);
+                break;
+
+            case SLP_OP_LOOP_END:
+            case SLP_OP_DO_END:
+            case SLP_OP_FI:
+                for (k = 0; k < nr_in; k++)
+                    a[k] = _val(o, s[k]);
+
+                /* entries of the block are not visible after it */
+                _pop(&o->ins, top->mark);
+                o->nr_blk--;
+                if (ins->op == SLP_OP_FI)
+                    top->h.cond.nr_res = nr_in;
+
+                slp_fit_length(q, 1, ins->nr_out, 2 + nr_in);
+                if (ins->op == SLP_OP_LOOP_END) slp_loop_end(q, top->h.loop, a, r);
+                else if (ins->op == SLP_OP_DO_END) slp_do_end(q, top->h.dos, a[0], a + 1, r);
+                else slp_fi(q, top->h.cond, a, r);
+                _map_outputs(o, ins->out0, ins->nr_out, r);
+                break;
+
+            case SLP_OP_ELSE:
+                for (k = 0; k < nr_in; k++)
+                    a[k] = _val(o, s[k]);
+
+                /* nor are those of the then arm in the else arm */
+                _pop(&o->ins, top->mark);
+                top->h.cond.nr_res = nr_in;
+
+                slp_fit_length(q, 1, 0, 1 + nr_in);
+                slp_else(q, top->h.cond, a);
+                break;
+
+            default:
+                _instruction(o, ins, s);
+        }
+    }
+}
+
+/* The signature of p, unchanged. */
+static void
+_signature(slp_simplify_struct * o)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    slong k;
+
+    for (k = 0; k < p->nr_args; k++)
+    {
+        slp_arg_srcptr g = p->args + k;
+
+        if (g->is_array)
+        {
+            slp_arr_info_srcptr arr = p->arrs + g->idx;
+
+            if (arr->kind == SLP_ARR_INPUT) slp_input(q, (slp_type_t) arr->type);
+            else if (arr->kind == SLP_ARR_OUTPUT) slp_output(q, (slp_type_t) arr->type);
+            else slp_inplace(q, (slp_type_t) arr->type);
+        }
+        else
+            o->map[g->idx] = slp_scalar(q, (slp_type_t) p->vals[g->idx].type);
+    }
+
+    /* arrays are declared in the order of p, so they keep their indices */
+    for (k = 0; k < p->nr_arrs; k++)
+        slp_arr_len(q, k, _val(o, p->arrs[k].len));
+}
+
+void
+_slp_simplify(slp_t q, const slp_t p, slp_arena_ptr a)
+{
+    slp_simplify_struct o;
+    slong k;
+
+    o.p = p;
+    o.q = q;
+    o.ctx = p->ctx;
+    o.limb = (p->ctx->which_ring == GR_CTX_LIMB);
+    o.map = _slp_arena_alloc(a, p->nr_vals * sizeof(slp_val));
+    for (k = 0; k < p->nr_vals; k++)
+        o.map[k] = SLP_NONE;
+
+    /* at most one entry per instruction, and one per constant, of which
+       fold and _const_small make at most two per instruction */
+    _table_init(&o.ins, p->nr_ins, a);
+    _table_init(&o.cst, p->nr_vals + 2 * p->nr_ins, a);
+
+    /* a block takes at least two instructions */
+    o.blk = _slp_arena_alloc(a, (p->nr_ins / 2 + 1) * sizeof(slp_simplify_block));
+    o.nr_blk = 0;
+
+    _signature(&o);
+    _rebuild(&o, a);
+}
+
+void
+slp_simplify(slp_t q, const slp_t p)
+{
+    slp_arena_struct a;
+    slp_t t;
+
+    _slp_arena_init(&a);
+    slp_init(t, p->ctx);
+
+    _slp_simplify(t, p, &a);
+
+    /* q may be p */
+    _slp_arena_clear(&a);
+    slp_clear(q);
+    *q = *t;
+}

@@ -118,7 +118,8 @@ TEST_FUNCTION_START(slp_compiler, state)
         gr_ctx_clear(zz);
     }
 
-    /* one compiler reused across programs and rings gives slp_dce */
+    /* one compiler reused across programs and rings gives slp_simplify and
+       slp_dce */
     {
         slp_compiler_t c;
 
@@ -142,13 +143,14 @@ TEST_FUNCTION_START(slp_compiler, state)
             slp_randtest_spec_init(spec);
             slp_randtest(p, spec, state, &o);
 
-            slp_dce(q, p);
+            slp_simplify(q, p);
+            slp_dce(q, q);
             slp_compiler_optimize(c, p);
 
             slp_get_str(&s1, q);
             slp_get_str(&s2, &c->work);
             if (strcmp(s1, s2) != 0)
-                TEST_FUNCTION_FAIL("compiler and slp_dce differ:\n%s\n%s", s1, s2);
+                TEST_FUNCTION_FAIL("compiler and passes differ:\n%s\n%s", s1, s2);
             flint_free(s1);
             flint_free(s2);
 
@@ -165,8 +167,9 @@ TEST_FUNCTION_START(slp_compiler, state)
             slp_clear(p);
             slp_clear(q);
 
-            /* c->work refers to ctx */
+            /* c->work and c->tmp refer to ctx */
             _slp_reset(&c->work, ctx);
+            _slp_reset(&c->tmp, ctx);
             gr_ctx_clear(ctx);
         }
 

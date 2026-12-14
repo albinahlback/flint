@@ -102,6 +102,7 @@ slp_compiler_init(slp_compiler_t c)
 {
     _slp_arena_init(&c->arena);
     slp_init(&c->work, NULL);
+    slp_init(&c->tmp, NULL);
 }
 
 void
@@ -109,12 +110,17 @@ slp_compiler_clear(slp_compiler_t c)
 {
     _slp_arena_clear(&c->arena);
     slp_clear(&c->work);
+    slp_clear(&c->tmp);
 }
 
 void
 slp_compiler_optimize(slp_compiler_t c, const slp_t p)
 {
     _slp_arena_reset(&c->arena);
+    _slp_reset(&c->tmp, p->ctx);
+    _slp_simplify(&c->tmp, p, &c->arena);
+
+    _slp_arena_reset(&c->arena);
     _slp_reset(&c->work, p->ctx);
-    _slp_dce(&c->work, p, &c->arena);
+    _slp_dce(&c->work, &c->tmp, &c->arena);
 }

@@ -15,7 +15,9 @@
  *     walk      reading every record and its operands, a lower bound
  *     verify    slp_verify
  *     dce       slp_dce, allocating its memory
- *     dce ctx   slp_compiler_optimize with a reused compiler
+ *     simplify  slp_simplify, allocating its memory
+ *     ctx       slp_compiler_optimize (simplify, then dce) with a reused
+ *               compiler
  *
  * Pass a seed as the argument for other programs. */
 
@@ -66,8 +68,8 @@ main(int argc, char ** argv)
     slp_compiler_init(c);
 
     flint_printf("ns per instruction (of the program before passes)\n\n");
-    flint_printf("%-9s %6s %8s %9s %9s %9s %9s %7s\n",
-            "preset", "size", "ins", "walk", "verify", "dce", "dce ctx", "kept");
+    flint_printf("%-9s %6s %8s %9s %9s %9s %9s %9s %7s\n",
+            "preset", "size", "ins", "walk", "verify", "dce", "simplify", "ctx", "kept");
 
     for (i = 0; i < 3; i++)
     {
@@ -77,7 +79,7 @@ main(int argc, char ** argv)
             slp_randtest_opts_struct o;
             slp_randtest_spec_t spec;
             slong nr_ins = 0, nr_kept = 0, where;
-            double tcpu, twalk, tverify, tdce, tctx;
+            double tcpu, twalk, tverify, tdce, tsimp, tctx;
             volatile ulong h = 0;
 
             slp_randtest_opts_init(&o, ctx, presets[i]);
@@ -118,6 +120,16 @@ main(int argc, char ** argv)
             TIMEIT_START
             for (k = 0; k < NR_PROGS; k++)
             {
+                slp_init(q, ctx);
+                slp_simplify(q, p[k]);
+                h += q->nr_ins;
+                slp_clear(q);
+            }
+            TIMEIT_STOP_VALUES(tcpu, tsimp);
+
+            TIMEIT_START
+            for (k = 0; k < NR_PROGS; k++)
+            {
                 slp_compiler_optimize(c, p[k]);
                 h += c->work.nr_ins;
             }
@@ -127,9 +139,9 @@ main(int argc, char ** argv)
             (void) h;
 
 #define NS(t) (1e9 * (t) / nr_ins)
-            flint_printf("%-9s %6wd %8.0f %9.2f %9.2f %9.2f %9.2f %6.0f%%\n",
+            flint_printf("%-9s %6wd %8.0f %9.2f %9.2f %9.2f %9.2f %9.2f %6.0f%%\n",
                     names[i], sizes[j], (double) nr_ins / NR_PROGS,
-                    NS(twalk), NS(tverify), NS(tdce), NS(tctx),
+                    NS(twalk), NS(tverify), NS(tdce), NS(tsimp), NS(tctx),
                     100.0 * nr_kept / nr_ins);
 #undef NS
 
