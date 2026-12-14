@@ -449,6 +449,19 @@ int slp_verify(slong * where, const slp_t p);
  * operand violating a precondition) throws, naming the instruction. */
 int slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags);
 
+/* Passes ********************************************************************/
+
+/* Passes set q to a program with the same signature as p that behaves the
+ * same where p succeeds, on any arguments.  q may be p.  Values are
+ * renumbered.
+ *
+ * slp_dce removes code whose results are not used: instructions besides
+ * stores and returns, and loops and ifs containing neither and with unused
+ * results, as well as unused carried values of loops and results of ifs.
+ * As the status of what is removed does not count, p may fail where q
+ * succeeds; and a removed do loop may not have terminated. */
+void slp_dce(slp_t q, const slp_t p);
+
 /* Random programs ***********************************************************/
 
 /* Presets for slp_randtest_opts_init. */

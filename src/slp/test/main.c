@@ -11,6 +11,7 @@
 
 /* Include functions *********************************************************/
 
+#include "t-dce.c"
 #include "t-declare.c"
 #include "t-fit_length.c"
 #include "t-if.c"
@@ -25,6 +26,7 @@
 
 test_struct tests[] =
 {
+    TEST_FUNCTION(slp_dce),
     TEST_FUNCTION(slp_declare),
     TEST_FUNCTION(slp_fit_length),
     TEST_FUNCTION(slp_if),
