@@ -51,6 +51,7 @@ _randtest_opts(slp_randtest_opts_ptr o, gr_ctx_t ctx, flint_rand_t state)
     o->nr_ins = n_randint(state, 80);
     o->max_depth = FLINT_MIN(o->max_depth, n_randint(state, 4));
     o->max_carried = n_randint(state, 7);
+    o->max_res = n_randint(state, 7);
     o->nr_scalars = n_randint(state, 6);
     o->nr_arrays = n_randint(state, 4);
     o->max_n = 1 + n_randint(state, 20);

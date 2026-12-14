@@ -35,7 +35,10 @@
  * added in every iteration, so that their range follows from the trip
  * count; carries of chains of ADC or SBB (over the limb ring); and values
  * passed through unchanged.  Free values of the same type and range may be
- * permuted or duplicated in what is carried over. */
+ * permuted or duplicated in what is carried over.
+ *
+ * Outside loops, an arm of an if may end with an early return.  A block
+ * ending with an if whose arms both return ends there. */
 
 #define MAIN_NZ  1               /* known to be nonzero */
 #define MAIN_ODD 2               /* known to be odd */
@@ -206,7 +209,8 @@ typedef struct
     /* open loops, innermost last */
     slp_val * fr_index;         /* index */
     slp_val * fr_tri;           /* i if the loop runs to i + 1, else SLP_NONE */
-    int depth;
+    int depth;                  /* open loops */
+    int nest;                   /* open loops and ifs */
 
     slp_val * pool[SLP_TYPE_COUNT];     /* values that may be operands */
     slong nr_pool[SLP_TYPE_COUNT];
@@ -222,6 +226,7 @@ typedef struct
     ulong w_load;
     ulong w_store;
     ulong w_loop;
+    ulong w_if;
 
     int nr_ret;
     uint8_t ret_type[2];
@@ -1725,7 +1730,7 @@ _carried_info(slp_gen * g, slp_val v, const slp_gen_carried * d, slp_val init, i
     _push(g, v);
 }
 
-static void _gen_block(slp_gen * g, slong end);
+static int _gen_block(slp_gen * g, slong end);
 
 static void
 _gen_loop(slp_gen * g, slong end)
@@ -1764,6 +1769,7 @@ _gen_loop(slp_gen * g, slong end)
     g->fr_index[g->depth] = idx;
     g->fr_tri[g->depth] = tri;
     g->depth++;
+    g->nest++;
 
     _gen_block(g, end);
 
@@ -1783,6 +1789,7 @@ _gen_loop(slp_gen * g, slong end)
             }
 
     g->depth--;
+    g->nest--;
 
     slp_fit_length(p, 1, nr_c, 1 + nr_c);
     slp_loop_end(p, l, next, res);
@@ -1797,43 +1804,160 @@ _gen_loop(slp_gen * g, slong end)
     flint_free(init);
 }
 
-/* Driver ********************************************************************/
+/* Ifs and returns ***********************************************************/
 
 static void
+_gen_return(slp_gen * g)
+{
+    slp_val v[2] = { SLP_NONE, SLP_NONE };
+    int k;
+
+    for (k = 0; k < g->nr_ret; k++)
+        v[k] = _pick_sink(g, g->ret_type[k]);
+
+    _room(g);
+    slp_return2(g->p, v[0], v[1]);
+}
+
+/* An arm of an if, until there are about end instructions; returns 1 if it
+ * returns. */
+static int
+_gen_arm(slp_gen * g, slong end)
+{
+    ulong w = g->o->w_op[SLP_OP_RETURN];
+
+    if (_gen_block(g, end))
+        return 1;
+
+    /* early returns are not allowed in loops */
+    if (g->depth == 0 && w != 0 && n_randint(g->state, w + 10) < w)
+    {
+        _gen_return(g);
+        return 1;
+    }
+
+    return 0;
+}
+
+/* Returns 1 if both arms return. */
+static int
+_gen_if(slp_gen * g, slong end)
+{
+    slp_ptr p = g->p;
+    flint_rand_struct * state = g->state;
+    const uint16_t * w = g->o->w_op;
+    int has_else = (n_randint(state, w[SLP_OP_IF] + w[SLP_OP_ELSE]) >= w[SLP_OP_IF]);
+    slong nr_res = has_else ? n_randint(state, g->o->max_res + 1) : 0, k;
+    slp_val * y = flint_malloc(3 * FLINT_MAX(nr_res, 1) * sizeof(slp_val));
+    slp_val * z = y + nr_res, * res = z + nr_res;
+    uint8_t * type = flint_malloc(FLINT_MAX(nr_res, 1));
+    slong mark[SLP_TYPE_COUNT];
+    int t, done_then, done_else = 0;
+    slp_val c;
+    slp_cond h;
+
+    for (k = 0; k < nr_res; k++)
+        type[k] = _rand_type(g, 1, 1);
+
+    c = _pick(g, SLP_CARRY);
+    _room(g);
+    h = slp_if(p, c, nr_res);
+
+    for (t = 0; t < SLP_TYPE_COUNT; t++)
+        mark[t] = g->nr_pool[t];
+    g->nest++;
+
+    done_then = _gen_arm(g, p->nr_ins + 1 + n_randint(state, FLINT_MAX(end - p->nr_ins, 1)));
+
+    if (has_else)
+    {
+        for (k = 0; k < nr_res; k++)
+            y[k] = _pick(g, type[k]);
+
+        slp_fit_length(p, 1, 0, 1 + nr_res);
+        slp_else(p, h, y);
+
+        for (t = 0; t < SLP_TYPE_COUNT; t++)
+            g->nr_pool[t] = mark[t];
+
+        done_else = _gen_arm(g, p->nr_ins + 1 + n_randint(state, FLINT_MAX(end - p->nr_ins, 1)));
+
+        for (k = 0; k < nr_res; k++)
+            z[k] = _pick(g, type[k]);
+    }
+
+    slp_fit_length(p, 1, nr_res, 1 + nr_res);
+    slp_fi(p, h, z, res);
+
+    for (t = 0; t < SLP_TYPE_COUNT; t++)
+        g->nr_pool[t] = mark[t];
+    g->nest--;
+
+    /* a result is one of its two yields */
+    for (k = 0; k < nr_res; k++)
+    {
+        slp_val a = y[k], b = z[k];
+
+        if (type[k] == SLP_MAIN)
+            _info(g, res[k], g->lo[a] & g->lo[b], FLINT_MAX(g->hi[a], g->hi[b]));
+        else
+            _info(g, res[k], FLINT_MIN(g->lo[a], g->lo[b]), FLINT_MAX(g->hi[a], g->hi[b]));
+
+        if (g->lt[a] == g->lt[b])
+            g->lt[res[k]] = g->lt[a];
+
+        _push(g, res[k]);
+    }
+
+    flint_free(y);
+    flint_free(type);
+
+    return has_else && done_then && done_else;
+}
+
+/* Driver ********************************************************************/
+
+/* Returns 1 if the step ends the block (an if returning in both arms). */
+static int
 _gen_step(slp_gen * g, slong end)
 {
-    ulong w_loop = (g->depth < g->o->max_depth) ? g->w_loop : 0;
+    ulong w_loop = (g->nest < g->o->max_depth) ? g->w_loop : 0;
+    ulong w_if = (g->nest < g->o->max_depth) ? g->w_if : 0;
     ulong r;
     slong k;
     slp_op_t op;
 
-    if (g->w_ins + g->w_load + g->w_store + w_loop == 0)
+    if (g->w_ins + g->w_load + g->w_store + w_loop + w_if == 0)
     {
         _gen_z64(g, SLP_OP_MOVE);
-        return;
+        return 0;
     }
 
-    r = n_randint(g->state, g->w_ins + g->w_load + g->w_store + w_loop);
+    r = n_randint(g->state, g->w_ins + g->w_load + g->w_store + w_loop + w_if);
 
     if (r < g->w_load)
     {
         _gen_load(g);
-        return;
+        return 0;
     }
     r -= g->w_load;
 
     if (r < g->w_store)
     {
         _gen_store(g);
-        return;
+        return 0;
     }
     r -= g->w_store;
 
     if (r < w_loop)
     {
         _gen_loop(g, g->p->nr_ins + 1 + n_randint(g->state, FLINT_MAX(end - g->p->nr_ins, 1)));
-        return;
+        return 0;
     }
+    r -= w_loop;
+
+    if (r < w_if)
+        return _gen_if(g, end);
 
     r = n_randint(g->state, g->total_w);
     for (k = 0; r >= g->cand_w[k]; k++)
@@ -1844,30 +1968,20 @@ _gen_step(slp_gen * g, slong end)
     if (g->cand_type[k] == SLP_Z64) _gen_z64(g, op);
     else if (g->cand_type[k] == SLP_CARRY) _gen_carry(g, op);
     else _gen_main(g, op);
+
+    return 0;
 }
 
-/* Instructions until there are about end of them. */
-static void
+/* Instructions until there are about end of them; returns 1 if the block
+ * returns (it then ends). */
+static int
 _gen_block(slp_gen * g, slong end)
 {
     while (g->p->nr_ins + 1 < end)
-        _gen_step(g, end);
-}
+        if (_gen_step(g, end))
+            return 1;
 
-static void
-_gen_return(slp_gen * g)
-{
-    slp_val v[2] = { SLP_NONE, SLP_NONE };
-    int k;
-
-    if (g->nr_ret == 0 && n_randint(g->state, 2))
-        return;
-
-    for (k = 0; k < g->nr_ret; k++)
-        v[k] = _pick_sink(g, g->ret_type[k]);
-
-    _room(g);
-    slp_return2(g->p, v[0], v[1]);
+    return 0;
 }
 
 void
@@ -1889,6 +2003,7 @@ slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
     g.ring = _ring(p->ctx);
     g.field = (gr_ctx_is_field(p->ctx) == T_TRUE);
     g.w_loop = o->w_op[SLP_OP_LOOP_BEGIN];
+    g.w_if = (ulong) o->w_op[SLP_OP_IF] + o->w_op[SLP_OP_ELSE];
     g.fr_index = flint_malloc((o->max_depth + 1) * sizeof(slp_val));
     g.fr_tri = flint_malloc((o->max_depth + 1) * sizeof(slp_val));
 
@@ -1902,9 +2017,9 @@ slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
     _declare(&g);
     _cand_init(&g);
 
-    _gen_block(&g, o->nr_ins);
-
-    _gen_return(&g);
+    /* a program returning values must return on every path */
+    if (!_gen_block(&g, o->nr_ins) && (g.nr_ret != 0 || n_randint(state, 2)))
+        _gen_return(&g);
 
     flint_free(g.lo);
     flint_free(g.hi);
