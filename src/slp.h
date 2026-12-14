@@ -479,12 +479,15 @@ typedef const slp_randtest_opts_struct * slp_randtest_opts_srcptr;
 #define SLP_RAND_ARG_RANGE  1   /* Z64 in [lo, hi] */
 #define SLP_RAND_ARG_SIZE   2   /* Z64 in [lo, hi] and divisible by mult */
 #define SLP_RAND_ARG_BITS   3   /* MAIN over Z with absolute value < 2^hi */
+#define SLP_RAND_ARG_DERIVED 4  /* Z64 equal to argument base plus lo */
 
 typedef struct
 {
     uint8_t kind;
     uint8_t _unused[3];
     int32_t mult;
+    uint32_t base;
+    uint32_t _unused1;
     int64_t lo;
     int64_t hi;
 }

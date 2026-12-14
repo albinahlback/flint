@@ -221,10 +221,16 @@ slp_randtest_args_set(slp_randtest_args_t a, const slp_t p,
     slong sz = ctx->sizeof_elem;
     slong k, j;
 
-    /* scalars first: array lengths may be given by them */
+    /* scalars first, as array lengths may be given by them, and derived
+       scalars after the ones they are derived from */
     for (k = 0; k < p->nr_args; k++)
-        if (!a->is_array[k])
+        if (!a->is_array[k] && spec->args[k].kind != SLP_RAND_ARG_DERIVED)
             _draw(a->ptr[k], a->type[k], spec->args + k, state, ctx, spec->edge);
+
+    for (k = 0; k < p->nr_args; k++)
+        if (!a->is_array[k] && spec->args[k].kind == SLP_RAND_ARG_DERIVED)
+            *(int64_t *) a->ptr[k] = *(int64_t *) a->ptr[spec->args[k].base]
+                                     + spec->args[k].lo;
 
     for (k = 0; k < p->nr_args; k++)
     {
