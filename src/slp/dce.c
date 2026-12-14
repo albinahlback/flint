@@ -13,8 +13,7 @@
 #include "gr.h"
 #include "slp.h"
 
-/* Liveness is the least fixpoint of these rules, found by backward passes
- * until nothing changes:
+/* What is kept is the least solution of these rules:
  *
  *  - STORE and RETURN are kept, and their operands are live;
  *  - another instruction outside the control ops is kept if one of its
@@ -25,19 +24,26 @@
  *    its results is live; then its trip count, its condition (for a do
  *    loop) or its condition (for an if) is live;
  *  - result k of an if is kept if it is live, and then both yields k are
- *    live.
+ *    live, and the else arm is kept.
  *
- * As the rules only make more values live, cycles that nothing outside
- * needs (such as a counter only used to update itself) stay dead. */
+ * It is found by marking from the stores and returns: a forward pass
+ * records the block structure and the roots, and a worklist then visits
+ * every live value once, keeping what defines it together with the
+ * enclosing blocks.  As values only become live when something kept needs
+ * them, cycles that nothing outside needs (such as a counter only used to
+ * update itself) stay dead.  This is linear in the size of p. */
 
 typedef struct
 {
     slp_srcptr p;
     char * live;            /* per value */
-    char * keep;            /* per instruction */
-    slong * match;          /* begin <-> end, ELSE -> IF */
-    slong * els;            /* per IF and FI: its ELSE, or -1 */
-    int changed;
+    char * keep;            /* per instruction; 2 for a root not yet done */
+    uint32_t * parent;      /* per instruction: the innermost LOOP_BEGIN,
+                               DO_BEGIN, IF (then arm) or ELSE (else arm)
+                               containing it, or SLP_NONE */
+    uint32_t * partner;     /* begin -> its end; FI -> its ELSE or SLP_NONE */
+    uint32_t * work;        /* live values to visit */
+    slong nr_work;
 }
 slp_dce_struct;
 
@@ -47,174 +53,199 @@ _slots(slp_srcptr p, slp_ins_srcptr ins)
     return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
 }
 
+/* The begin of an end instruction, or the IF of an ELSE.  LOOP_END refers
+ * to the index of its loop, the others to the instruction. */
+static uint32_t
+_begin(slp_srcptr p, slp_ins_srcptr ins)
+{
+    uint32_t b = _slots(p, ins)[ins->nr_in];
+
+    return (ins->op == SLP_OP_LOOP_END) ? p->vals[b].aux : b;
+}
+
 static void
 _mark(slp_dce_struct * d, uint32_t v)
 {
     if (v != SLP_NONE && !d->live[v])
     {
         d->live[v] = 1;
-        d->changed = 1;
+        d->work[d->nr_work++] = v;
     }
 }
 
+/* Keeps the block h (with its end, and its condition or trip count live),
+ * and those around it. */
 static void
-_keep(slp_dce_struct * d, slong ix)
-{
-    if (!d->keep[ix])
-    {
-        d->keep[ix] = 1;
-        d->changed = 1;
-    }
-}
-
-/* Whether an instruction strictly between lo and hi is kept. */
-static int
-_any_kept(const slp_dce_struct * d, slong lo, slong hi)
-{
-    slong ix;
-
-    for (ix = lo + 1; ix < hi; ix++)
-        if (d->keep[ix])
-            return 1;
-
-    return 0;
-}
-
-/* Whether one of the n values from v is live. */
-static int
-_any_live(const slp_dce_struct * d, slp_val v, slong n)
-{
-    slong k;
-
-    for (k = 0; k < n; k++)
-        if (d->live[v + k])
-            return 1;
-
-    return 0;
-}
-
-static void
-_match_blocks(slp_dce_struct * d, slp_arena_ptr a)
+_keep_block(slp_dce_struct * d, uint32_t h)
 {
     slp_srcptr p = d->p;
-    slong * stack = _slp_arena_alloc(a, p->nr_ins * sizeof(slong));
-    slong ix, depth = 0;
+
+    while (h != SLP_NONE && !d->keep[h])
+    {
+        slp_ins_srcptr ins = p->ins + h;
+        uint32_t e;
+
+        d->keep[h] = 1;
+
+        if (ins->op == SLP_OP_ELSE)
+        {
+            h = d->parent[h];
+            continue;
+        }
+
+        e = d->partner[h];
+        d->keep[e] = 1;
+
+        if (ins->op == SLP_OP_DO_BEGIN)
+            _mark(d, _slots(p, p->ins + e)[0]);
+        else    /* the trip count, or the condition of an if */
+            _mark(d, _slots(p, ins)[0]);
+
+        h = d->parent[h];
+    }
+}
+
+static void
+_keep_ins(slp_dce_struct * d, uint32_t ix)
+{
+    slp_srcptr p = d->p;
+    slp_ins_srcptr ins = p->ins + ix;
+    const uint32_t * s = _slots(p, ins);
+    slong k;
+
+    if (d->keep[ix] == 1)
+        return;
+
+    d->keep[ix] = 1;
+    for (k = 0; k < ins->nr_in; k++)
+        _mark(d, s[k]);
+
+    _keep_block(d, d->parent[ix]);
+}
+
+/* Records the structure, and marks the roots for _keep_ins; returns the
+ * largest number of inputs or outputs of an instruction, and sets *depth
+ * to the deepest nesting. */
+static slong
+_structure(slp_dce_struct * d, uint32_t * stack, slong * depth)
+{
+    slp_srcptr p = d->p;
+    slong ix, k, nr = 0, width = 0;
+
+    *depth = 0;
 
     for (ix = 0; ix < p->nr_ins; ix++)
     {
-        slp_op_t op = (slp_op_t) p->ins[ix].op;
-
-        d->match[ix] = -1;
-        d->els[ix] = -1;
-
-        if (op == SLP_OP_LOOP_BEGIN || op == SLP_OP_DO_BEGIN || op == SLP_OP_IF)
-        {
-            stack[depth++] = ix;
-        }
-        else if (op == SLP_OP_ELSE)
-        {
-            d->els[stack[depth - 1]] = ix;
-            d->match[ix] = stack[depth - 1];
-        }
-        else if (op == SLP_OP_LOOP_END || op == SLP_OP_DO_END || op == SLP_OP_FI)
-        {
-            slong b = stack[--depth];
-
-            d->match[ix] = b;
-            d->match[b] = ix;
-            d->els[ix] = d->els[b];
-        }
-    }
-}
-
-/* One backward pass. */
-static void
-_pass(slp_dce_struct * d)
-{
-    slp_srcptr p = d->p;
-    slong ix, k;
-
-    for (ix = p->nr_ins - 1; ix >= 0; ix--)
-    {
         slp_ins_srcptr ins = p->ins + ix;
         const uint32_t * s = _slots(p, ins);
-        slp_op_t op = (slp_op_t) ins->op;
-        slong b, e, nr;
-        slp_val carried;
+        uint32_t b, h;
 
-        switch (op)
+        width = FLINT_MAX(width, FLINT_MAX(ins->nr_in, ins->nr_out));
+        d->parent[ix] = (nr != 0) ? stack[nr - 1] : SLP_NONE;
+
+        switch (ins->op)
         {
-            case SLP_OP_RETURN:
-            case SLP_OP_STORE:
-                _keep(d, ix);
-                for (k = 0; k < ins->nr_in; k++)
-                    _mark(d, s[k]);
+            case SLP_OP_LOOP_BEGIN:
+            case SLP_OP_DO_BEGIN:
+            case SLP_OP_IF:
+                stack[nr++] = ix;
+                *depth = FLINT_MAX(*depth, nr);
+                break;
+
+            case SLP_OP_ELSE:
+                stack[nr - 1] = ix;
                 break;
 
             case SLP_OP_LOOP_END:
             case SLP_OP_DO_END:
-                b = d->match[ix];
-                nr = (op == SLP_OP_LOOP_END) ? ins->nr_in : ins->nr_in - 1;
-                carried = p->ins[b].out0 + (op == SLP_OP_LOOP_END);
-                for (k = 0; k < nr; k++)
-                    if (d->live[ins->out0 + k] || d->live[carried + k])
-                        _mark(d, s[(op == SLP_OP_LOOP_END) ? k : 1 + k]);
-                break;
-
-            case SLP_OP_LOOP_BEGIN:
-            case SLP_OP_DO_BEGIN:
-                e = d->match[ix];
-                if (!_any_kept(d, ix, e) && !_any_live(d, p->ins[e].out0, p->ins[e].nr_out))
-                    break;
-
-                _keep(d, ix);
-                _keep(d, e);
-
-                nr = p->ins[e].nr_out;
-                carried = ins->out0 + (op == SLP_OP_LOOP_BEGIN);
-                for (k = 0; k < nr; k++)
-                    if (d->live[p->ins[e].out0 + k] || d->live[carried + k])
-                        _mark(d, s[(op == SLP_OP_LOOP_BEGIN) ? 1 + k : k]);
-
-                if (op == SLP_OP_LOOP_BEGIN)
-                    _mark(d, s[0]);
-                else
-                    _mark(d, _slots(p, p->ins + e)[0]);
-                break;
-
             case SLP_OP_FI:
-                for (k = 0; k < ins->nr_out; k++)
-                {
-                    if (!d->live[ins->out0 + k])
-                        continue;
+                h = stack[--nr];
+                b = _begin(p, ins);
+                d->partner[b] = ix;
+                d->partner[ix] = (h != b) ? h : SLP_NONE;
+                d->parent[ix] = d->parent[b];
+                break;
 
+            case SLP_OP_STORE:
+            case SLP_OP_RETURN:
+                d->keep[ix] = 2;
+                for (k = 0; k < ins->nr_in; k++)
                     _mark(d, s[k]);
-                    _mark(d, _slots(p, p->ins + d->els[ix])[k]);
-                }
-                break;
-
-            case SLP_OP_ELSE:
-                break;
-
-            case SLP_OP_IF:
-                e = d->match[ix];
-                if (!_any_kept(d, ix, e) && !_any_live(d, p->ins[e].out0, p->ins[e].nr_out))
-                    break;
-
-                _keep(d, ix);
-                _keep(d, e);
-                if (d->els[ix] >= 0)
-                    _keep(d, d->els[ix]);
-                _mark(d, s[0]);
                 break;
 
             default:
-                if (!_any_live(d, ins->out0, ins->nr_out))
-                    break;
+                break;
+        }
+    }
 
-                _keep(d, ix);
-                for (k = 0; k < ins->nr_in; k++)
+    return width;
+}
+
+/* Visits the live values until there are none left. */
+static void
+_drain(slp_dce_struct * d)
+{
+    slp_srcptr p = d->p;
+
+    while (d->nr_work != 0)
+    {
+        slp_val v = d->work[--d->nr_work];
+        slp_val_info_srcptr info = p->vals + v;
+        slp_ins_srcptr ins, end;
+        const uint32_t * s;
+        uint32_t ix, b, k;
+
+        if (info->kind != SLP_VAL_INS)
+            continue;
+
+        ix = info->aux;
+        ins = p->ins + ix;
+        s = _slots(p, ins);
+        k = v - ins->out0;
+
+        switch (ins->op)
+        {
+            case SLP_OP_LOOP_BEGIN:
+                _keep_block(d, ix);
+                if (k != 0)     /* a carried value, not the index */
+                {
+                    end = p->ins + d->partner[ix];
                     _mark(d, s[k]);
+                    _mark(d, _slots(p, end)[k - 1]);
+                }
+                break;
+
+            case SLP_OP_LOOP_END:
+                b = _begin(p, ins);
+                _keep_block(d, b);
+                _mark(d, _slots(p, p->ins + b)[1 + k]);
+                _mark(d, s[k]);
+                break;
+
+            case SLP_OP_DO_BEGIN:
+                end = p->ins + d->partner[ix];
+                _keep_block(d, ix);
+                _mark(d, s[k]);
+                _mark(d, _slots(p, end)[1 + k]);
+                break;
+
+            case SLP_OP_DO_END:
+                b = _begin(p, ins);
+                _keep_block(d, b);
+                _mark(d, _slots(p, p->ins + b)[k]);
+                _mark(d, s[1 + k]);
+                break;
+
+            case SLP_OP_FI:
+                /* an if with results has an else arm */
+                b = d->partner[ix];
+                _keep_block(d, b);
+                _mark(d, _slots(p, p->ins + b)[k]);
+                _mark(d, s[k]);
+                break;
+
+            default:
+                _keep_ins(d, ix);
         }
     }
 }
@@ -225,10 +256,6 @@ typedef struct
 {
     slp_ptr q;
     slp_val * map;          /* value of p -> value of q */
-    slp_loop * loop;        /* per LOOP_BEGIN */
-    slp_do * dos;           /* per DO_BEGIN */
-    slp_cond * cond;        /* per IF */
-    char * has_else;        /* per IF: whether q has an else arm */
 }
 slp_dce_out_struct;
 
@@ -317,11 +344,11 @@ _copy_ins(slp_dce_out_struct * o, slp_srcptr p, slp_ins_srcptr ins, const uint32
     q->nr_ins++;
 }
 
-/* The kept carried values of the loop ending at e, or results of the if
- * ending at e: their indices are written to kept, and their number is
+/* The kept carried values of the loop ending at end, or results of the if
+ * ending at end: their indices are written to kept, and their number is
  * returned.  carried is the first carried value, or SLP_NONE for an if. */
 static slong
-_kept_list(const slp_dce_struct * d, slong * kept, slp_ins_srcptr end, slp_val carried)
+_kept_list(const slp_dce_struct * d, uint32_t * kept, slp_ins_srcptr end, slp_val carried)
 {
     slong k, nr = 0;
 
@@ -332,128 +359,118 @@ _kept_list(const slp_dce_struct * d, slong * kept, slp_ins_srcptr end, slp_val c
     return nr;
 }
 
+/* The handle of an open block of q. */
+typedef union
+{
+    slp_loop loop;
+    slp_do dos;
+    slp_cond cond;
+}
+slp_dce_block;
+
 static void
-_rebuild(slp_dce_out_struct * o, const slp_dce_struct * d, slp_arena_ptr ar)
+_rebuild(slp_dce_out_struct * o, const slp_dce_struct * d, slp_arena_ptr ar,
+        slong width, slong depth)
 {
     slp_srcptr p = d->p;
     slp_ptr q = o->q;
-    slong ix, j, nr;
-    slong * kept = _slp_arena_alloc(ar, p->nr_vals * sizeof(slong));
-    slp_val * a = _slp_arena_alloc(ar, p->nr_vals * sizeof(slp_val));
-    slp_val * r = _slp_arena_alloc(ar, p->nr_vals * sizeof(slp_val));
+    slong ix, j, nr, top = 0;
+    uint32_t * kept = _slp_arena_alloc(ar, width * sizeof(uint32_t));
+    slp_val * a = _slp_arena_alloc(ar, width * sizeof(slp_val));
+    slp_val * r = _slp_arena_alloc(ar, width * sizeof(slp_val));
+    slp_dce_block * blk = _slp_arena_alloc(ar, depth * sizeof(slp_dce_block));
 
     for (ix = 0; ix < p->nr_ins; ix++)
     {
         slp_ins_srcptr ins = p->ins + ix;
         const uint32_t * s = _slots(p, ins);
-        slp_op_t op = (slp_op_t) ins->op;
         slp_ins_srcptr end;
-        slong b, e;
+        slp_val c;
 
         if (!d->keep[ix])
             continue;
 
-        switch (op)
+        switch (ins->op)
         {
             case SLP_OP_LOOP_BEGIN:
-            {
-                slp_val n;
-
-                end = p->ins + d->match[ix];
+                end = p->ins + d->partner[ix];
                 nr = _kept_list(d, kept, end, ins->out0 + 1);
-                n = _map(o, p, s[0]);
+                c = _map(o, p, s[0]);
                 for (j = 0; j < nr; j++)
                     a[j] = _map(o, p, s[1 + kept[j]]);
 
                 slp_fit_length(q, 1, 1 + nr, 3 + nr);
-                o->loop[ix] = slp_loop_begin(q, n, (int32_t) s[ins->nr_in],
-                                            (int32_t) s[ins->nr_in + 1], nr, a);
-                o->map[ins->out0] = slp_loop_index(o->loop[ix]);
+                blk[top].loop = slp_loop_begin(q, c, (int32_t) s[ins->nr_in],
+                                              (int32_t) s[ins->nr_in + 1], nr, a);
+                o->map[ins->out0] = slp_loop_index(blk[top].loop);
                 for (j = 0; j < nr; j++)
-                    o->map[ins->out0 + 1 + kept[j]] = slp_loop_carried(o->loop[ix], j);
+                    o->map[ins->out0 + 1 + kept[j]] = slp_loop_carried(blk[top].loop, j);
+                top++;
                 break;
-            }
 
             case SLP_OP_LOOP_END:
-                b = d->match[ix];
-                nr = _kept_list(d, kept, ins, p->ins[b].out0 + 1);
+                nr = _kept_list(d, kept, ins, p->ins[_begin(p, ins)].out0 + 1);
                 for (j = 0; j < nr; j++)
                     a[j] = _map(o, p, s[kept[j]]);
 
                 slp_fit_length(q, 1, nr, 1 + nr);
-                slp_loop_end(q, o->loop[b], a, r);
+                slp_loop_end(q, blk[--top].loop, a, r);
                 for (j = 0; j < nr; j++)
                     o->map[ins->out0 + kept[j]] = r[j];
                 break;
 
             case SLP_OP_DO_BEGIN:
-                end = p->ins + d->match[ix];
+                end = p->ins + d->partner[ix];
                 nr = _kept_list(d, kept, end, ins->out0);
                 for (j = 0; j < nr; j++)
                     a[j] = _map(o, p, s[kept[j]]);
 
                 slp_fit_length(q, 1, nr, nr);
-                o->dos[ix] = slp_do_begin(q, nr, a);
+                blk[top].dos = slp_do_begin(q, nr, a);
                 for (j = 0; j < nr; j++)
-                    o->map[ins->out0 + kept[j]] = slp_do_carried(o->dos[ix], j);
+                    o->map[ins->out0 + kept[j]] = slp_do_carried(blk[top].dos, j);
+                top++;
                 break;
 
             case SLP_OP_DO_END:
-            {
-                slp_val c;
-
-                b = d->match[ix];
-                nr = _kept_list(d, kept, ins, p->ins[b].out0);
+                nr = _kept_list(d, kept, ins, p->ins[_begin(p, ins)].out0);
                 c = _map(o, p, s[0]);
                 for (j = 0; j < nr; j++)
                     a[j] = _map(o, p, s[1 + kept[j]]);
 
                 slp_fit_length(q, 1, nr, 2 + nr);
-                slp_do_end(q, o->dos[b], c, a, r);
+                slp_do_end(q, blk[--top].dos, c, a, r);
                 for (j = 0; j < nr; j++)
                     o->map[ins->out0 + kept[j]] = r[j];
                 break;
-            }
 
             case SLP_OP_IF:
-            {
-                slp_val c = _map(o, p, s[0]);
-
-                e = d->match[ix];
-                end = p->ins + e;
+                end = p->ins + d->partner[ix];
                 nr = _kept_list(d, kept, end, SLP_NONE);
-
-                /* an else arm left empty is dropped, if there are no
-                   results */
-                b = d->els[ix];
-                o->has_else[ix] = (b >= 0) && (nr > 0 || _any_kept(d, b, e));
+                c = _map(o, p, s[0]);
 
                 slp_fit_length(q, 1, 0, 0);
-                o->cond[ix] = slp_if(q, c, nr);
+                blk[top++].cond = slp_if(q, c, nr);
                 break;
-            }
 
+            /* kept if it has code or the if has results */
             case SLP_OP_ELSE:
-                b = d->match[ix];
-                if (!o->has_else[b])
-                    break;
-
-                nr = _kept_list(d, kept, p->ins + d->match[b], SLP_NONE);
+                end = p->ins + d->partner[_begin(p, ins)];
+                nr = _kept_list(d, kept, end, SLP_NONE);
                 for (j = 0; j < nr; j++)
                     a[j] = _map(o, p, s[kept[j]]);
 
                 slp_fit_length(q, 1, 0, 1 + nr);
-                slp_else(q, o->cond[b], a);
+                slp_else(q, blk[top - 1].cond, a);
                 break;
 
             case SLP_OP_FI:
-                b = d->match[ix];
                 nr = _kept_list(d, kept, ins, SLP_NONE);
                 for (j = 0; j < nr; j++)
                     a[j] = _map(o, p, s[kept[j]]);
 
                 slp_fit_length(q, 1, nr, 1 + nr);
-                slp_fi(q, o->cond[b], a, r);
+                slp_fi(q, blk[--top].cond, a, r);
                 for (j = 0; j < nr; j++)
                     o->map[ins->out0 + kept[j]] = r[j];
                 break;
@@ -497,37 +514,42 @@ _slp_dce(slp_t q, const slp_t p, slp_arena_ptr a)
 {
     slp_dce_struct d;
     slp_dce_out_struct o;
-    slong n = p->nr_ins, v = p->nr_vals, k;
+    slong n = p->nr_ins, v = p->nr_vals, ix, k, width, depth;
+    uint32_t * stack;
 
     d.p = p;
     d.live = _slp_arena_alloc(a, v);
     d.keep = _slp_arena_alloc(a, n);
-    d.match = _slp_arena_alloc(a, n * sizeof(slong));
-    d.els = _slp_arena_alloc(a, n * sizeof(slong));
+    d.parent = _slp_arena_alloc(a, n * sizeof(uint32_t));
+    d.partner = _slp_arena_alloc(a, n * sizeof(uint32_t));
+    d.work = _slp_arena_alloc(a, v * sizeof(uint32_t));
+    d.nr_work = 0;
     memset(d.live, 0, v);
     memset(d.keep, 0, n);
 
-    _match_blocks(&d, a);
+    /* a block takes at least two instructions */
+    stack = _slp_arena_alloc(a, (n / 2 + 1) * sizeof(uint32_t));
+    width = _structure(&d, stack, &depth);
 
-    do
+    for (ix = 0; ix < n; ix++)
     {
-        d.changed = 0;
-        _pass(&d);
+        if (d.keep[ix] == 2)
+        {
+            d.keep[ix] = 1;
+            _keep_block(&d, d.parent[ix]);
+        }
     }
-    while (d.changed);
 
+    _drain(&d);
+
+    /* the worklist is empty, and becomes the map */
     o.q = q;
-    o.map = _slp_arena_alloc(a, v * sizeof(slp_val));
-    o.loop = _slp_arena_alloc(a, n * sizeof(slp_loop));
-    o.dos = _slp_arena_alloc(a, n * sizeof(slp_do));
-    o.cond = _slp_arena_alloc(a, n * sizeof(slp_cond));
-    o.has_else = _slp_arena_alloc(a, n);
-    memset(o.has_else, 0, n);
+    o.map = d.work;
     for (k = 0; k < v; k++)
         o.map[k] = SLP_NONE;
 
     _signature(&o, p);
-    _rebuild(&o, &d, a);
+    _rebuild(&o, &d, a, width, depth);
 }
 
 void
