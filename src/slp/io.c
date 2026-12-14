@@ -266,9 +266,9 @@ _slots(slp_srcptr p, slp_ins_srcptr ins, slong nr_slots)
     return p->ext + ins->in[0];
 }
 
-/* For a LOOP_BEGIN or IF, match[ix] is the index of the instruction
- * closing it; for a LOOP_END, ELSE or FI, it is the index of the
- * instruction opening it.  Otherwise, or if there is none, it is -1. */
+/* For a LOOP_BEGIN, DO_BEGIN or IF, match[ix] is the index of the
+ * instruction closing it; for a LOOP_END, DO_END, ELSE or FI, it is the
+ * index of the instruction opening it.  Otherwise, or if there is none, it is -1. */
 static void
 _match_blocks(slong * match, slp_srcptr p)
 {
@@ -283,7 +283,7 @@ _match_blocks(slong * match, slp_srcptr p)
         match[ix] = -1;
         top = (depth > 0) ? stack[depth - 1] : -1;
 
-        if (op == SLP_OP_LOOP_BEGIN || op == SLP_OP_IF)
+        if (op == SLP_OP_LOOP_BEGIN || op == SLP_OP_DO_BEGIN || op == SLP_OP_IF)
         {
             has_else[depth] = 0;
             stack[depth++] = ix;
@@ -293,6 +293,7 @@ _match_blocks(slong * match, slp_srcptr p)
             continue;
         }
         else if ((op == SLP_OP_LOOP_END && p->ins[top].op == SLP_OP_LOOP_BEGIN)
+                || (op == SLP_OP_DO_END && p->ins[top].op == SLP_OP_DO_BEGIN)
                 || (op == SLP_OP_FI && p->ins[top].op == SLP_OP_IF))
         {
             depth--;
@@ -381,6 +382,73 @@ _write_loop_end(gr_stream_t out, slp_srcptr p, int width,
     {
         status |= gr_stream_write(out, "  # closes ");
         status |= _write_val(out, p, width, s[nr_prop]);
+    }
+
+    return status | gr_stream_write(out, "\n");
+}
+
+static int
+_write_do_begin(gr_stream_t out, slp_srcptr p, int width,
+        slp_ins_srcptr ins, const uint32_t * s, slong end, slong depth)
+{
+    slong nr_prop = ins->nr_in, ix;
+    int status = _write_indent(out, depth);
+
+    if (end >= 0 && p->ins[end].nr_out != 0)
+        status |= _write_outs(out, p, width, p->ins + end);
+
+    status |= gr_stream_write(out, "do");
+
+    if (nr_prop > 0)
+    {
+        status |= gr_stream_write(out, " propagate (");
+        for (ix = 0; ix < nr_prop; ix++)
+        {
+            if (ix != 0)
+                status |= gr_stream_write(out, ", ");
+            status |= _write_val(out, p, width, ins->out0 + ix);
+            status |= gr_stream_write(out, " = ");
+            status |= _write_val(out, p, width, s[ix]);
+        }
+        status |= gr_stream_write(out, ")");
+    }
+
+    if (end < 0)
+        status |= gr_stream_write(out, "  # not closed");
+
+    status |= gr_stream_write(out, "\n");
+    status |= _write_indent(out, depth);
+    return status | gr_stream_write(out, "{\n");
+}
+
+static int
+_write_do_end(gr_stream_t out, slp_srcptr p, int width,
+        slp_ins_srcptr ins, const uint32_t * s, slong begin, slong depth)
+{
+    slong nr_prop = ins->nr_in - 1;
+    int status = GR_SUCCESS;
+
+    if (nr_prop > 0)
+    {
+        status |= _write_indent(out, depth + 1);
+        status |= gr_stream_write(out, "next ");
+        status |= _write_vals(out, p, width, s + 1, nr_prop);
+        status |= gr_stream_write(out, "\n");
+    }
+
+    status |= _write_indent(out, depth);
+    status |= gr_stream_write(out, "} while ");
+    status |= _write_val(out, p, width, s[0]);
+
+    if (begin < 0)
+    {
+        status |= gr_stream_write(out, "  # no matching do");
+    }
+    else if (s[1 + nr_prop] != (uint32_t) begin)
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "  # closes instruction %" PRIu32, s[1 + nr_prop]);
+        status |= gr_stream_write(out, buf);
     }
 
     return status | gr_stream_write(out, "\n");
@@ -544,6 +612,11 @@ slp_write(gr_stream_t out, const slp_t p)
             status |= _write_loop_begin(out, p, width, ins, s, match[ix], depth);
             depth++;
         }
+        else if (ins->op == SLP_OP_DO_BEGIN)
+        {
+            status |= _write_do_begin(out, p, width, ins, s, match[ix], depth);
+            depth++;
+        }
         else if (ins->op == SLP_OP_IF)
         {
             status |= _write_if(out, p, width, s, match[ix], depth);
@@ -565,6 +638,12 @@ slp_write(gr_stream_t out, const slp_t p)
             if (match[ix] >= 0)
                 depth--;
             status |= _write_loop_end(out, p, width, ins, s, match[ix], depth);
+        }
+        else if (ins->op == SLP_OP_DO_END)
+        {
+            if (match[ix] >= 0)
+                depth--;
+            status |= _write_do_end(out, p, width, ins, s, match[ix], depth);
         }
         else
         {

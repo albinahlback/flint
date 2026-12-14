@@ -13,7 +13,7 @@
 #include "slp.h"
 
 /* Scopes are identified by an instruction index: a loop body by its
- * LOOP_BEGIN, the arms of an if by its IF and its ELSE, and the top level
+ * LOOP_BEGIN or DO_BEGIN, the arms of an if by its IF and its ELSE, and the top level
  * by nr_ins.  A value is visible while the scope defining it is open.
  *
  * A block returns if it ends with a RETURN, or with an IF whose two arms
@@ -23,7 +23,7 @@ typedef struct
     slp_srcptr p;
     uint32_t * scope;       /* per value: defining scope, or SLP_NONE */
     char * open;            /* per scope */
-    slong * stack;          /* LOOP_BEGIN or IF of each open block */
+    slong * stack;          /* LOOP_BEGIN, DO_BEGIN or IF of each open block */
     slong * arm;            /* per open block: its ELSE, or -1 */
     char * done;            /* per depth: whether the innermost arm returns */
     char * then_done;       /* per open if: whether its then arm returns */
@@ -303,6 +303,39 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
             *scope = (V->depth == 0) ? (uint32_t) p->nr_ins : (uint32_t) V->arm[V->depth - 1];
             return SLP_SUCCESS;
 
+        case SLP_OP_DO_BEGIN:
+            for (k = 0; k < nr_in; k++)
+            {
+                TRY(_check_type(V, op, t[k]));
+                res[k] = t[k];
+            }
+            V->stack[V->depth] = ix;
+            V->arm[V->depth] = ix;
+            V->depth++;
+            V->done[V->depth] = 0;
+            V->loop_depth++;
+            V->open[ix] = 1;
+            *scope = ix;
+            return SLP_SUCCESS;
+
+        case SLP_OP_DO_END:
+            top = _top(V, SLP_OP_DO_BEGIN);
+            if (top < 0 || s[nr_in] != (uint32_t) top || nr_in != p->ins[top].nr_in + 1)
+                return SLP_ERR_LOOP;
+            if (t[0] != SLP_CARRY)
+                return SLP_ERR_TYPE;
+            for (k = 1; k < nr_in; k++)
+            {
+                res[k - 1] = p->vals[p->ins[top].out0 + k - 1].type;
+                if (t[k] != res[k - 1])
+                    return SLP_ERR_TYPE;
+            }
+            V->open[top] = 0;
+            V->depth--;
+            V->loop_depth--;
+            *scope = (V->depth == 0) ? (uint32_t) p->nr_ins : (uint32_t) V->arm[V->depth - 1];
+            return SLP_SUCCESS;
+
         case SLP_OP_IF:
             if (t[0] != SLP_CARRY)
                 return SLP_ERR_TYPE;
@@ -440,8 +473,13 @@ _verify_format(const uint32_t ** s, slp_srcptr p, slp_ins_srcptr ins)
                 return SLP_ERR_FORMAT;
             break;
         case SLP_OP_LOOP_END:
+        case SLP_OP_DO_BEGIN:
         case SLP_OP_FI:
             if (ins->nr_out != ins->nr_in)
+                return SLP_ERR_FORMAT;
+            break;
+        case SLP_OP_DO_END:
+            if (ins->nr_in < 1 || ins->nr_out != ins->nr_in - 1)
                 return SLP_ERR_FORMAT;
             break;
         case SLP_OP_ELSE:

@@ -86,6 +86,10 @@ typedef enum
                              * out: index, carried... */
     SLP_OP_LOOP_END,        /* in: next...      imm: loop (its index value)
                              * out: result... */
+    SLP_OP_DO_BEGIN,        /* in: init...
+                             * out: carried... */
+    SLP_OP_DO_END,          /* in: c, next...   imm: do (its instruction)
+                             * out: result... */
     SLP_OP_IF,              /* in: c */
     SLP_OP_ELSE,            /* in: yield...     imm: if (its instruction) */
     SLP_OP_FI,              /* in: yield...     imm: if (its instruction)
@@ -226,6 +230,16 @@ typedef struct
     uint32_t nr_carried;
 }
 slp_loop;
+
+/* Handle returned by slp_do_begin.  begin is the index of the DO_BEGIN
+ * instruction; carried value k is first + k. */
+typedef struct
+{
+    uint32_t begin;
+    uint32_t nr_carried;
+    slp_val first;
+}
+slp_do;
 
 /* Handle returned by slp_if.  begin is the index of the IF instruction. */
 typedef struct
@@ -871,6 +885,86 @@ slp_loop_end(slp_t p, slp_loop l, const slp_val * next, slp_val * res)
     for (k = 0; k < nr_carried; k++)
     {
         p->vals[r + k].type = p->vals[l.index + 1 + k].type;
+        p->vals[r + k].kind = SLP_VAL_INS;
+        p->vals[r + k].aux = p->nr_ins;
+
+        if (res != NULL) res[k] = r + k;
+    }
+
+    p->nr_ins++;
+    p->nr_vals += nr_carried;
+}
+
+/* A loop testing its condition at the end, as do { ... } while (c) in C:
+ *
+ *     h = slp_do_begin(p, nr_carried, init);
+ *     ... body, computing c and next ...
+ *     slp_do_end(p, h, c, next, res);
+ *
+ * The body runs at least once.  At its end, the carried values are set to
+ * next, and the body runs again if c is true; otherwise res[k] (if res is
+ * not NULL) is set to the last value of carried value k.  The loop need
+ * not terminate.  Uses nr_carried operand slots. */
+SLP_INLINE slp_do
+slp_do_begin(slp_t p, slong nr_carried, const slp_val * init)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slp_val r = (nr_carried != 0) ? p->nr_vals : SLP_NONE;
+    uint32_t * s;
+    slp_do h;
+    slong k;
+
+    ins->op = SLP_OP_DO_BEGIN;
+    ins->nr_in = nr_carried;
+    ins->nr_out = nr_carried;
+    ins->out0 = r;
+
+    s = _slp_ins_alloc_slots(p, ins, nr_carried);
+    for (k = 0; k < nr_carried; k++)
+        s[k] = init[k];
+
+    for (k = 0; k < nr_carried; k++)
+    {
+        p->vals[r + k].type = p->vals[init[k]].type;
+        p->vals[r + k].kind = SLP_VAL_INS;
+        p->vals[r + k].aux = p->nr_ins;
+    }
+
+    h.begin = p->nr_ins;
+    h.nr_carried = nr_carried;
+    h.first = r;
+
+    p->nr_ins++;
+    p->nr_vals += nr_carried;
+    return h;
+}
+
+SLP_INLINE slp_val slp_do_carried(slp_do h, slong k) { return h.first + k; }
+
+/* Uses 2 + nr_carried operand slots. */
+SLP_INLINE void
+slp_do_end(slp_t p, slp_do h, slp_val c, const slp_val * next, slp_val * res)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slong nr_carried = h.nr_carried;
+    slp_val r = (nr_carried != 0) ? p->nr_vals : SLP_NONE;
+    uint32_t * s;
+    slong k;
+
+    ins->op = SLP_OP_DO_END;
+    ins->nr_in = 1 + nr_carried;
+    ins->nr_out = nr_carried;
+    ins->out0 = r;
+
+    s = _slp_ins_alloc_slots(p, ins, 2 + nr_carried);
+    s[0] = c;
+    for (k = 0; k < nr_carried; k++)
+        s[1 + k] = next[k];
+    s[1 + nr_carried] = h.begin;
+
+    for (k = 0; k < nr_carried; k++)
+    {
+        p->vals[r + k].type = p->vals[h.first + k].type;
         p->vals[r + k].kind = SLP_VAL_INS;
         p->vals[r + k].aux = p->nr_ins;
 

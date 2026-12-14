@@ -140,6 +140,7 @@ TEST_FUNCTION_START(slp_verify, state)
     slp_val c, v, w, y, res;
     slp_cond h;
     slp_loop l;
+    slp_do d;
     slp_val n;
 
     gr_ctx_init_limb(limb);
@@ -415,6 +416,92 @@ TEST_FUNCTION_START(slp_verify, state)
     slp_return(p, n);
     slp_fi(p, h, NULL, NULL);
     if (_check_verify(p, SLP_ERR_RETURN, 3, "if without else"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    /* do loops:
+     *
+     *      0  do_begin  n                  -> x
+     *      1  add       x, n               -> y
+     *      2  lt        y, n               -> c
+     *      3  do_end    c, y               -> res
+     *      4  return    res
+     */
+    slp_init(p, zz);
+    slp_fit_length(p, 16, 16, 8);
+    n = slp_scalar(p, SLP_Z64);
+    d = slp_do_begin(p, 1, &n);
+    v = slp_add(p, slp_do_carried(d, 0), n);
+    c = slp_lt(p, v, n);
+    slp_do_end(p, d, c, &v, &res);
+    slp_return(p, res);
+    if (_check_verify(p, SLP_SUCCESS, -1, "do loop"))
+        TEST_FUNCTION_FAIL("\n");
+
+    p->ins[3].in[0] = v;
+    if (_check_verify(p, SLP_ERR_TYPE, 3, "do condition of type z64"))
+        TEST_FUNCTION_FAIL("\n");
+    p->ins[3].in[0] = c;
+
+    p->ins[3].in[1] = c;
+    if (_check_verify(p, SLP_ERR_TYPE, 3, "do next of the wrong type"))
+        TEST_FUNCTION_FAIL("\n");
+    p->ins[3].in[1] = v;
+
+    p->ins[4].in[0] = v;
+    if (_check_verify(p, SLP_ERR_SCOPE, 4, "do body value used after the loop"))
+        TEST_FUNCTION_FAIL("\n");
+    p->ins[4].in[0] = res;
+
+    p->ins[3].in[2] = 1;
+    if (_check_verify(p, SLP_ERR_LOOP, 3, "do_end naming another instruction"))
+        TEST_FUNCTION_FAIL("\n");
+    p->ins[3].in[2] = 0;
+
+    p->ins[3].nr_out = 2;
+    if (_check_verify(p, SLP_ERR_FORMAT, 3, "do_end with a wrong nr_out"))
+        TEST_FUNCTION_FAIL("\n");
+    p->ins[3].nr_out = 1;
+
+    p->nr_ins = 3;
+    if (_check_verify(p, SLP_ERR_LOOP, 0, "do not closed"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    /* a do closed by loop_end, a loop closed by do_end, and a return inside
+       a do */
+    slp_init(p, zz);
+    slp_fit_length(p, 8, 8, 8);
+    n = slp_scalar(p, SLP_Z64);
+    d = slp_do_begin(p, 0, NULL);
+    l = slp_loop_begin(p, n, 1, 1, 0, NULL);
+    c = slp_lt(p, n, n);
+    slp_do_end(p, d, c, NULL, NULL);
+    if (_check_verify(p, SLP_ERR_LOOP, 3, "loop closed by do_end"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    slp_init(p, zz);
+    slp_fit_length(p, 8, 8, 8);
+    n = slp_scalar(p, SLP_Z64);
+    l = slp_loop_begin(p, n, 1, 1, 0, NULL);
+    d = slp_do_begin(p, 0, NULL);
+    slp_loop_end(p, l, NULL, NULL);
+    if (_check_verify(p, SLP_ERR_LOOP, 2, "do closed by loop_end"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    slp_init(p, zz);
+    slp_fit_length(p, 8, 8, 8);
+    n = slp_scalar(p, SLP_Z64);
+    c = slp_lt(p, n, n);
+    d = slp_do_begin(p, 0, NULL);
+    h = slp_if(p, c, 0);
+    slp_return(p, n);
+    slp_fi(p, h, NULL, NULL);
+    slp_do_end(p, d, c, NULL, NULL);
+    slp_return(p, n);
+    if (_check_verify(p, SLP_ERR_RETURN, 3, "return inside a do"))
         TEST_FUNCTION_FAIL("\n");
     slp_clear(p);
 

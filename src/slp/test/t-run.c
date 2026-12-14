@@ -202,6 +202,119 @@ _run_abs_sumsq(slp_t p, gr_ctx_t ctx)
     slp_store(p, s, zi, 0, res);
 }
 
+/* Newton's method for floor(sqrt(n)), n >= 1, on Z64:
+ *
+ *      x = n
+ *      do { y = (x + n / x) / 2;  c = y < x;  x = c ? y : x; } while (c)
+ */
+static void
+_run_isqrt(slp_t p, gr_ctx_t ctx)
+{
+    slp_val n, one, x, q, t, y, c, z, res;
+    slp_do d;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 16, 8);
+
+    n = slp_scalar(p, SLP_Z64);
+    one = slp_const_z64(p, 1);
+
+    d = slp_do_begin(p, 1, &n);
+    x = slp_do_carried(d, 0);
+    q = slp_div(p, n, x);
+    t = slp_add(p, x, q);
+    y = slp_div_2exp(p, t, one);
+    c = slp_lt(p, y, x);
+    z = slp_sel(p, c, y, x);
+    slp_do_end(p, d, c, &z, &res);
+    slp_return(p, res);
+}
+
+/* Euclid's algorithm over fmpz: (g, a, b) with b > 0 -> g[0] = gcd(a, b).
+ *
+ *      do { r = a mod b;  (a, b) = (b, r); } while (r != 0)
+ *
+ * With move, b is carried over as a copy made in the body, so that the
+ * carried values are swapped rather than copied. */
+static void
+_run_gcd(slp_t p, gr_ctx_t ctx, int move)
+{
+    slp_arr g;
+    slp_val a, b, zero, init[2], next[2], res[2], c;
+    slp_do d;
+    fmpz_t f;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 16, 8);
+
+    g = slp_output(p, SLP_MAIN);
+    a = slp_scalar(p, SLP_MAIN);
+    b = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, g, slp_const_z64(p, 1));
+    fmpz_init(f);
+    zero = slp_const_main(p, f);
+    fmpz_clear(f);
+
+    init[0] = a;
+    init[1] = b;
+    d = slp_do_begin(p, 2, init);
+    next[1] = slp_rem(p, slp_do_carried(d, 0), slp_do_carried(d, 1));
+    next[0] = move ? slp_move(p, slp_do_carried(d, 1)) : slp_do_carried(d, 1);
+    c = slp_ne(p, next[1], zero);
+    slp_do_end(p, d, c, next, res);
+    slp_store(p, g, slp_const_z64(p, 0), 0, res[0]);
+}
+
+/* Carries v_0, ..., v_{m-1} (v_k = 10 k, fmpz if main, else Z64) and a
+ * counter, rotating the v_k once per iteration, steps times.  Over fmpz the
+ * results go to an output array of length m, else v_0 and v_{m-1} are
+ * returned. */
+static void
+_run_rotate(slp_t p, gr_ctx_t ctx, slong m, slong steps, int is_main)
+{
+    slp_val init[9], next[9], res[9], one, lim, c;
+    slp_arr out = 0;
+    slp_do d;
+    slong k;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 32, 64, 32);
+
+    if (is_main)
+    {
+        out = slp_output(p, SLP_MAIN);
+        slp_arr_len(p, out, slp_const_z64(p, m));
+    }
+
+    one = slp_const_z64(p, 1);
+    lim = slp_const_z64(p, steps);
+
+    for (k = 0; k < m; k++)
+    {
+        fmpz_t f;
+
+        fmpz_init_set_ui(f, 10 * k);
+        init[k] = is_main ? slp_const_main(p, f) : slp_const_z64(p, 10 * k);
+        fmpz_clear(f);
+    }
+    init[m] = slp_const_z64(p, 0);
+
+    d = slp_do_begin(p, m + 1, init);
+    for (k = 0; k < m; k++)
+        next[k] = slp_do_carried(d, (k + 1) % m);
+    next[m] = slp_add(p, slp_do_carried(d, m), one);
+    c = slp_lt(p, next[m], lim);
+    slp_do_end(p, d, c, next, res);
+
+    if (is_main)
+    {
+        for (k = 0; k < m; k++)
+            slp_store(p, out, slp_const_z64(p, k), 0, res[k]);
+    }
+    else
+        slp_return2(p, res[0], res[m - 1]);
+}
+
 /* Over fmpz:  (r, n) -> 0 if n < 0, otherwise r[i] += 1 and n */
 static void
 _run_early_return(slp_t p, gr_ctx_t ctx)
@@ -548,6 +661,171 @@ TEST_FUNCTION_START(slp_run, state)
 
             if (!_run_throws(p, args))
                 TEST_FUNCTION_FAIL("udivrem_2by1: unnormalised divisor not caught\n");
+        }
+
+        slp_clear(p);
+    }
+
+    /* do loops: Newton's method on words */
+    _run_isqrt(p, zz);
+    for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
+    {
+        int64_t n = 1 + n_randint(state, (n_randint(state, 2) ? 100 : (UWORD(1) << 62)));
+        uint64_t ret[2];
+        void * args[1] = { &n };
+
+        if (slp_run(ret, p, args, (iter % 2) ? SLP_RUN_DEBUG : 0) != GR_SUCCESS
+                || ret[0] != n_sqrt(n))
+            TEST_FUNCTION_FAIL("isqrt(%wd) = %wu\n", (slong) n, (ulong) ret[0]);
+    }
+    slp_clear(p);
+
+    /* do loops: Euclid over fmpz, with carried values copied or swapped */
+    {
+        int move;
+
+        for (move = 0; move < 2; move++)
+        {
+            fmpz_t g, a, b, e;
+
+            fmpz_init(g);
+            fmpz_init(a);
+            fmpz_init(b);
+            fmpz_init(e);
+            _run_gcd(p, zz, move);
+
+            for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
+            {
+                void * args[3] = { g, a, b };
+
+                fmpz_randtest_unsigned(a, state, 200);
+                fmpz_randtest_not_zero(b, state, 200);
+                fmpz_abs(b, b);
+                if (n_randint(state, 2))
+                    fmpz_mul(a, a, b);
+
+                fmpz_gcd(e, a, b);
+                if (slp_run(NULL, p, args, (iter % 2) ? SLP_RUN_DEBUG : 0) != GR_SUCCESS
+                        || !fmpz_equal(g, e))
+                    TEST_FUNCTION_FAIL("gcd, move = %d\n", move);
+            }
+
+            slp_clear(p);
+            fmpz_clear(g);
+            fmpz_clear(a);
+            fmpz_clear(b);
+            fmpz_clear(e);
+        }
+    }
+
+    /* do loops: the condition is read before the carried values change.
+       With c the carried flag, the body runs once more after the flag
+       becomes false: i = 4, not 3. */
+    {
+        slp_val init[2], next[2], res[2], three;
+        uint64_t ret[2];
+        slp_do d;
+
+        slp_init(p, zz);
+        slp_fit_length(p, 16, 16, 8);
+        init[0] = slp_const_z64(p, 0);
+        init[1] = slp_const_carry(p, 1);
+        three = slp_const_z64(p, 3);
+        d = slp_do_begin(p, 2, init);
+        next[0] = slp_add(p, slp_do_carried(d, 0), slp_const_z64(p, 1));
+        next[1] = slp_lt(p, next[0], three);
+        slp_do_end(p, d, slp_do_carried(d, 1), next, res);
+        slp_return2(p, res[0], res[1]);
+
+        if (slp_run(ret, p, NULL, SLP_RUN_DEBUG) != GR_SUCCESS || ret[0] != 4 || ret[1] != 0)
+            TEST_FUNCTION_FAIL("do: carried condition, got %wu, %wu\n",
+                    (ulong) ret[0], (ulong) ret[1]);
+        slp_clear(p);
+    }
+
+    /* do loops over fmpz, with the carried flag as condition: i, f and k
+       carried, next (i + 1, i + 1 < 3, y).  With y from outside the loop,
+       the carried values are copied; with a copy of y made in the body,
+       they are swapped. */
+    {
+        int move;
+
+        for (move = 0; move < 2; move++)
+        {
+            slp_val init[3], next[3], res[3], one, three, y;
+            slp_arr out;
+            slp_do d;
+            fmpz_t f;
+            fmpz r[2];
+            void * args[1] = { r };
+
+            slp_init(p, zz);
+            slp_fit_length(p, 16, 16, 8);
+            out = slp_output(p, SLP_MAIN);
+            slp_arr_len(p, out, slp_const_z64(p, 2));
+
+            fmpz_init(f);
+            init[0] = slp_const_main(p, f);
+            init[2] = slp_const_main(p, f);
+            fmpz_set_ui(f, 1);
+            one = slp_const_main(p, f);
+            fmpz_set_ui(f, 3);
+            three = slp_const_main(p, f);
+            fmpz_set_ui(f, 7);
+            y = slp_const_main(p, f);
+            fmpz_clear(f);
+            init[1] = slp_const_carry(p, 1);
+
+            d = slp_do_begin(p, 3, init);
+            next[0] = slp_add(p, slp_do_carried(d, 0), one);
+            next[1] = slp_lt(p, next[0], three);
+            next[2] = move ? slp_move(p, y) : y;
+            slp_do_end(p, d, slp_do_carried(d, 1), next, res);
+            slp_store(p, out, slp_const_z64(p, 0), 0, res[0]);
+            slp_store(p, out, slp_const_z64(p, 1), 0, res[2]);
+
+            fmpz_init(r + 0);
+            fmpz_init(r + 1);
+            if (slp_run(NULL, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                    || !fmpz_equal_ui(r + 0, 4) || !fmpz_equal_ui(r + 1, 7))
+                TEST_FUNCTION_FAIL("do over fmpz: carried condition, move = %d\n", move);
+            fmpz_clear(r + 0);
+            fmpz_clear(r + 1);
+            slp_clear(p);
+        }
+    }
+
+    /* do loops: rotating up to 8 carried values (operand slots in ext),
+       words and fmpz */
+    for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
+    {
+        int is_main = n_randint(state, 2);
+        slong m = 1 + n_randint(state, 8), steps = 1 + n_randint(state, 20), k;
+        fmpz vals[8];
+        uint64_t ret[2];
+        void * args[1] = { vals };
+
+        _run_rotate(p, zz, m, steps, is_main);
+
+        if (is_main)
+        {
+            for (k = 0; k < m; k++)
+                fmpz_init(vals + k);
+
+            if (slp_run(NULL, p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                TEST_FUNCTION_FAIL("do: rotating fmpz, status\n");
+            for (k = 0; k < m; k++)
+                if (!fmpz_equal_ui(vals + k, 10 * ((k + steps) % m)))
+                    TEST_FUNCTION_FAIL("do: rotating %wd fmpz %wd times\n", m, steps);
+
+            for (k = 0; k < m; k++)
+                fmpz_clear(vals + k);
+        }
+        else if (slp_run(ret, p, NULL, SLP_RUN_DEBUG) != GR_SUCCESS
+                || ret[0] != (uint64_t) (10 * (steps % m))
+                || ret[1] != (uint64_t) (10 * ((m - 1 + steps) % m)))
+        {
+            TEST_FUNCTION_FAIL("do: rotating %wd words %wd times\n", m, steps);
         }
 
         slp_clear(p);

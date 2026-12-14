@@ -185,6 +185,49 @@ TEST_FUNCTION_START(slp_write, state)
         gr_ctx_clear(ctx);
     }
 
+    /* nested do loops, with and without carried values */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_val n, one, y, c, e, res;
+        slp_do outer, inner;
+
+        gr_ctx_init_fmpz(ctx);
+        slp_init(p, ctx);
+        slp_fit_length(p, 16, 16, 8);
+
+        n = slp_scalar(p, SLP_Z64);
+        one = slp_const_z64(p, 1);
+
+        outer = slp_do_begin(p, 0, NULL);
+        inner = slp_do_begin(p, 1, &n);
+        y = slp_sub(p, slp_do_carried(inner, 0), one);
+        c = slp_lt(p, one, y);
+        slp_do_end(p, inner, c, &y, &res);
+        e = slp_eq(p, res, n);
+        slp_do_end(p, outer, e, NULL, NULL);
+        slp_return(p, n);
+
+        if (_check_str(p,
+            "fn (%0: z64)\n"
+            "    %1 = const z64 1\n"
+            "    do\n"
+            "    {\n"
+            "        %5 = do propagate (%2 = %0)\n"
+            "        {\n"
+            "            %3 = sub %2, %1\n"
+            "            %4 = lt %1, %3\n"
+            "            next %3\n"
+            "        } while %4\n"
+            "        %6 = eq %5, %0\n"
+            "    } while %6\n"
+            "    return %0\n"))
+            TEST_FUNCTION_FAIL("%s\n", "do loops");
+
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
     /* ifs with and without results and else */
     {
         gr_ctx_t ctx;

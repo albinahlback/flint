@@ -25,7 +25,7 @@
  * CLS_Z64, CLS_LIMB or CLS_MAIN after the type of the array.  MOVE and SEL
  * have CLS_WORD if the value is a word, else CLS_MAIN.
  *
- * LOOP_END, ELSE and FI copy a list of values out of their block: they have
+ * LOOP_END, DO_END, ELSE and FI copy a list of values out of their block: they have
  * CLS_WORD if all of these are words; else CLS_SWAP if every MAIN value
  * among them is defined inside the block and occurs once in the list, so
  * that it is dead after the copy and may be swapped instead; else CLS_MAIN.
@@ -211,6 +211,7 @@ _list_cls(const slp_runner * R, const uint32_t * src, slong len, slong lo, slong
  *
  *      LOOP_BEGIN:  jump = its LOOP_END, aux = the first result
  *      LOOP_END:    jump = its LOOP_BEGIN, aux = the index
+ *      DO_END:      jump = its DO_BEGIN, aux = the first carried value
  *      IF:          jump = its ELSE, or its FI if there is none
  *      ELSE:        jump = its FI, aux = the first result
  *      LOAD, STORE: aux = the length of the array
@@ -245,8 +246,15 @@ _decode(slp_runner * R, int64_t * stack)
             case SLP_OP_RETURN:
                 break;
             case SLP_OP_LOOP_BEGIN:
+            case SLP_OP_DO_BEGIN:
             case SLP_OP_IF:
                 stack[depth++] = ix;
+                break;
+            case SLP_OP_DO_END:
+                top = stack[--depth];
+                d->jump = top;
+                d->aux = p->ins[top].out0;
+                cls = _list_cls(R, s + 1, ins->nr_in - 1, top, ix);
                 break;
             case SLP_OP_ELSE:
                 top = stack[depth - 1];
@@ -732,6 +740,59 @@ _run(uint64_t * ret, slp_runner * R, int debug)
                 break;
             }
 
+            case CODE(CLS_NONE, SLP_OP_DO_BEGIN):
+                TRY(_copy_list(R, r, s, nr_in));
+                ix++;
+                break;
+
+            /* c is read before the carried values change, as it may be one
+               of them. */
+            case CODE(CLS_WORD, SLP_OP_DO_END):
+            {
+                slp_val first = d->aux;
+                int c = (W(s[0]) != 0);
+
+                for (k = 1; k < nr_in; k++)
+                    R->tw[k] = W(s[k]);
+                for (k = 1; k < nr_in; k++)
+                    W(first + k - 1) = R->tw[k];
+
+                if (c)
+                {
+                    ix = d->jump + 1;
+                }
+                else
+                {
+                    for (k = 1; k < nr_in; k++)
+                        W(r + k - 1) = W(first + k - 1);
+                    ix++;
+                }
+                break;
+            }
+
+            case CODE(CLS_MAIN, SLP_OP_DO_END):
+            case CODE(CLS_SWAP, SLP_OP_DO_END):
+            {
+                slp_val first = d->aux;
+                int c = (W(s[0]) != 0);
+
+                if (d->code == CODE(CLS_SWAP, SLP_OP_DO_END))
+                    _swap_list(R, first, s + 1, nr_in - 1);
+                else
+                    TRY(_parallel_copy(R, first, s + 1, nr_in - 1));
+
+                if (c)
+                {
+                    ix = d->jump + 1;
+                }
+                else
+                {
+                    _swap_range(R, r, first, nr_in - 1);
+                    ix++;
+                }
+                break;
+            }
+
             case CODE(CLS_NONE, SLP_OP_IF):
                 ix = W(s[0]) ? ix + 1 : d->jump + 1;
                 break;
@@ -902,7 +963,7 @@ slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags)
     R.limb = (p->ctx->which_ring == GR_CTX_LIMB);
 
     for (ix = 0; ix < p->nr_ins; ix++)
-        if (p->ins[ix].op == SLP_OP_LOOP_END)
+        if (p->ins[ix].op == SLP_OP_LOOP_END || p->ins[ix].op == SLP_OP_DO_END)
             nr_tmp = FLINT_MAX(nr_tmp, p->ins[ix].nr_in);
 
     if (!R.limb)
