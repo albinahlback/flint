@@ -289,6 +289,65 @@ typedef slp_struct slp_t[1];
 typedef slp_struct * slp_ptr;
 typedef const slp_struct * slp_srcptr;
 
+/* Targets *******************************************************************/
+
+/* What code is generated for: an architecture, the optional features of
+ * it that may be used, and the microarchitecture, for costs. */
+typedef enum
+{
+    SLP_ARCH_UNKNOWN,           /* not supported by the JIT */
+    SLP_ARCH_ARM64,
+    SLP_ARCH_X86_64
+}
+slp_arch_t;
+
+/* Feature bits.  Each architecture has its own; a bit implies the bits of
+ * the features it extends (AVX2 implies AVX, SVE2 implies SVE, ...), and an
+ * x86 vector feature is only set if the OS saves its registers. */
+#define SLP_X86_POPCNT      (UINT64_C(1) << 0)
+#define SLP_X86_LZCNT       (UINT64_C(1) << 1)
+#define SLP_X86_BMI1        (UINT64_C(1) << 2)
+#define SLP_X86_BMI2        (UINT64_C(1) << 3)  /* mulx, shlx, ... */
+#define SLP_X86_ADX         (UINT64_C(1) << 4)  /* adcx, adox */
+#define SLP_X86_AVX         (UINT64_C(1) << 5)
+#define SLP_X86_AVX2        (UINT64_C(1) << 6)
+#define SLP_X86_FMA         (UINT64_C(1) << 7)
+#define SLP_X86_AVX512F     (UINT64_C(1) << 8)
+#define SLP_X86_AVX512DQ    (UINT64_C(1) << 9)
+#define SLP_X86_AVX512BW    (UINT64_C(1) << 10)
+#define SLP_X86_AVX512VL    (UINT64_C(1) << 11)
+#define SLP_X86_AVX512IFMA  (UINT64_C(1) << 12)
+
+#define SLP_ARM64_LSE       (UINT64_C(1) << 0)  /* atomics */
+#define SLP_ARM64_CSSC      (UINT64_C(1) << 1)  /* umin, umax, ctz, cnt, abs on GPRs */
+#define SLP_ARM64_SVE       (UINT64_C(1) << 2)
+#define SLP_ARM64_SVE2      (UINT64_C(1) << 3)
+
+typedef enum
+{
+    SLP_MODEL_GENERIC           /* no tuning for a microarchitecture */
+}
+slp_model_t;
+
+typedef struct
+{
+    slp_arch_t arch;
+    uint64_t features;
+    slp_model_t model;
+    int vector_bits;            /* of SVE vectors; 0 without SVE */
+}
+slp_target_struct;
+
+typedef slp_target_struct slp_target_t[1];
+
+/* Sets t to the machine this runs on, as detected at run time.  An
+ * architecture the JIT does not support gives SLP_ARCH_UNKNOWN, and a
+ * feature that cannot be detected on this system is taken as absent. */
+void slp_target_host(slp_target_t t);
+
+/* Prints the architecture and features of t, e.g. "arm64 lse cssc". */
+void slp_target_print(const slp_target_t t);
+
 /* Compilation options *******************************************************/
 
 /* Binds the scalar argument val to a compile-time constant; value is the bit
