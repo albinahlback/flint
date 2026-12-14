@@ -15,7 +15,7 @@ slp_val
 slp_scalar(slp_t p, slp_type_t type)
 {
     slp_val r;
-    slp_arg_struct * arg;
+    slp_arg_ptr arg;
 
     slp_fit_length(p, 0, 1, 0);
     _slp_fit_tables(p, 1, 0, 0, 0);
@@ -38,8 +38,8 @@ static slp_arr
 _slp_array(slp_t p, slp_type_t type, slp_arr_kind_t kind)
 {
     slp_arr r;
-    slp_arr_struct * arr;
-    slp_arg_struct * arg;
+    slp_arr_info_ptr arr;
+    slp_arg_ptr arg;
 
     _slp_fit_tables(p, 1, 1, 0, 0);
 

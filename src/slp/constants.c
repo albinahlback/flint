@@ -44,15 +44,14 @@ slp_const_main(slp_t p, gr_srcptr c)
     slp_fit_length(p, 0, 1, 0);
     _slp_fit_tables(p, 0, 0, 0, 1);
 
-    x = gr_heap_init(p->ctx);
+    x = GR_ENTRY(p->cst, p->nr_cst, p->ctx->sizeof_elem);
+    gr_init(x, p->ctx);
     GR_MUST_SUCCEED(gr_set(x, c, p->ctx));
 
     r = p->nr_vals;
     p->vals[r].type = SLP_MAIN;
     p->vals[r].kind = SLP_VAL_CONST;
     p->vals[r].aux = p->nr_cst;
-
-    p->cst[p->nr_cst] = x;
 
     p->nr_vals++;
     p->nr_cst++;

@@ -34,7 +34,7 @@ _write_fmt_u64(gr_stream_t out, uint64_t x)
 
 /* Values are written in hexadecimal, all with the same width. */
 static int
-_write_val(gr_stream_t out, const slp_struct * p, int width, slp_val v)
+_write_val(gr_stream_t out, slp_srcptr p, int width, slp_val v)
 {
     char buf[32];
 
@@ -50,7 +50,7 @@ _write_val(gr_stream_t out, const slp_struct * p, int width, slp_val v)
 }
 
 static int
-_write_arr(gr_stream_t out, const slp_struct * p, slp_arr a)
+_write_arr(gr_stream_t out, slp_srcptr p, slp_arr a)
 {
     char buf[32];
 
@@ -80,7 +80,7 @@ _write_type(gr_stream_t out, uint8_t type)
 
 /* Writes the values v[0], ..., v[nr - 1] separated by commas. */
 static int
-_write_vals(gr_stream_t out, const slp_struct * p, int width,
+_write_vals(gr_stream_t out, slp_srcptr p, int width,
         const uint32_t * v, slong nr)
 {
     int status = GR_SUCCESS;
@@ -98,7 +98,7 @@ _write_vals(gr_stream_t out, const slp_struct * p, int width,
 
 /* Writes the outputs of ins followed by " = ", if it has any. */
 static int
-_write_outs(gr_stream_t out, const slp_struct * p, int width, slp_ins_srcptr ins)
+_write_outs(gr_stream_t out, slp_srcptr p, int width, slp_ins_srcptr ins)
 {
     int status = GR_SUCCESS;
     slong ix;
@@ -118,7 +118,7 @@ _write_outs(gr_stream_t out, const slp_struct * p, int width, slp_ins_srcptr ins
 
 /* Writes "[%i + off]" for an index value and a signed offset slot. */
 static int
-_write_index(gr_stream_t out, const slp_struct * p, int width,
+_write_index(gr_stream_t out, slp_srcptr p, int width,
         slp_val i, uint32_t off)
 {
     int64_t x = (int32_t) off;
@@ -147,7 +147,7 @@ _write_indent(gr_stream_t out, slong depth)
 
 /* Number of hexadecimal digits needed for the largest value id. */
 static int
-_val_width(const slp_struct * p)
+_val_width(slp_srcptr p)
 {
     int width = 1;
     ulong max = (p->nr_vals > 1) ? p->nr_vals - 1 : 0;
@@ -162,7 +162,7 @@ _val_width(const slp_struct * p)
 }
 
 static int
-_write_signature(gr_stream_t out, const slp_struct * p, int width)
+_write_signature(gr_stream_t out, slp_srcptr p, int width)
 {
     static const char * kinds[] = { "input", "output", "inplace" };
     int status;
@@ -172,7 +172,7 @@ _write_signature(gr_stream_t out, const slp_struct * p, int width)
 
     for (ix = 0; ix < p->nr_args; ix++)
     {
-        const slp_arg_struct * arg = p->args + ix;
+        slp_arg_srcptr arg = p->args + ix;
 
         if (ix != 0)
             status |= gr_stream_write(out, ", ");
@@ -193,7 +193,7 @@ _write_signature(gr_stream_t out, const slp_struct * p, int width)
         }
         else
         {
-            const slp_arr_struct * arr = p->arrs + arg->idx;
+            slp_arr_info_srcptr arr = p->arrs + arg->idx;
 
             status |= _write_arr(out, p, arg->idx);
             status |= gr_stream_write(out, ": ");
@@ -213,14 +213,14 @@ _write_signature(gr_stream_t out, const slp_struct * p, int width)
 }
 
 static int
-_write_constants(gr_stream_t out, const slp_struct * p, int width)
+_write_constants(gr_stream_t out, slp_srcptr p, int width)
 {
     int status = GR_SUCCESS;
     slong ix;
 
     for (ix = 0; ix < p->nr_vals; ix++)
     {
-        const slp_val_struct * v = p->vals + ix;
+        slp_val_info_srcptr v = p->vals + ix;
 
         if (v->kind != SLP_VAL_CONST)
             continue;
@@ -234,7 +234,7 @@ _write_constants(gr_stream_t out, const slp_struct * p, int width)
         if (v->type == SLP_MAIN)
         {
             if ((slong) v->aux < p->nr_cst)
-                status |= gr_write(out, p->cst[v->aux], p->ctx);
+                status |= gr_write(out, GR_ENTRY(p->cst, v->aux, p->ctx->sizeof_elem), p->ctx);
             else
                 status |= gr_stream_write(out, "?");
         }
@@ -255,7 +255,7 @@ _write_constants(gr_stream_t out, const slp_struct * p, int width)
 
 /* Returns the operand slots of ins, or NULL if they are out of range. */
 static const uint32_t *
-_slots(const slp_struct * p, slp_ins_srcptr ins, slong nr_slots)
+_slots(slp_srcptr p, slp_ins_srcptr ins, slong nr_slots)
 {
     if (nr_slots <= 4)
         return ins->in;
@@ -270,7 +270,7 @@ _slots(const slp_struct * p, slp_ins_srcptr ins, slong nr_slots)
  * closing it; for a LOOP_END, ELSE or FI, it is the index of the
  * instruction opening it.  Otherwise, or if there is none, it is -1. */
 static void
-_match_blocks(slong * match, const slp_struct * p)
+_match_blocks(slong * match, slp_srcptr p)
 {
     slong * stack = flint_malloc(FLINT_MAX(p->nr_ins, 1) * sizeof(slong));
     char * has_else = flint_malloc(FLINT_MAX(p->nr_ins, 1));
@@ -312,7 +312,7 @@ _match_blocks(slong * match, const slp_struct * p)
 }
 
 static int
-_write_loop_begin(gr_stream_t out, const slp_struct * p, int width,
+_write_loop_begin(gr_stream_t out, slp_srcptr p, int width,
         slp_ins_srcptr ins, const uint32_t * s, slong end, slong depth)
 {
     slong nr_prop = ins->nr_in - 1, ix;
@@ -356,7 +356,7 @@ _write_loop_begin(gr_stream_t out, const slp_struct * p, int width,
 }
 
 static int
-_write_loop_end(gr_stream_t out, const slp_struct * p, int width,
+_write_loop_end(gr_stream_t out, slp_srcptr p, int width,
         slp_ins_srcptr ins, const uint32_t * s, slong begin, slong depth)
 {
     slong nr_prop = ins->nr_in;
@@ -387,7 +387,7 @@ _write_loop_end(gr_stream_t out, const slp_struct * p, int width,
 }
 
 static int
-_write_if(gr_stream_t out, const slp_struct * p, int width,
+_write_if(gr_stream_t out, slp_srcptr p, int width,
         const uint32_t * s, slong end, slong depth)
 {
     int status = _write_indent(out, depth);
@@ -409,7 +409,7 @@ _write_if(gr_stream_t out, const slp_struct * p, int width,
 /* Writes the yield of an if arm and the closing brace, and for an ELSE the
  * "else {" opening the next arm.  begin is the matching IF, or -1. */
 static int
-_write_if_close(gr_stream_t out, const slp_struct * p, int width,
+_write_if_close(gr_stream_t out, slp_srcptr p, int width,
         slp_ins_srcptr ins, const uint32_t * s, slong begin, slong depth)
 {
     slong nr_res = ins->nr_in;
@@ -450,10 +450,10 @@ _write_if_close(gr_stream_t out, const slp_struct * p, int width,
 }
 
 static int
-_write_ins(gr_stream_t out, const slp_struct * p, int width,
+_write_ins(gr_stream_t out, slp_srcptr p, int width,
         slp_ins_srcptr ins, const uint32_t * s, slong depth)
 {
-    const slp_op_info_struct * info = slp_op_info + ins->op;
+    slp_op_info_srcptr info = slp_op_info + ins->op;
     int status = _write_indent(out, depth);
 
     switch (ins->op)
@@ -494,7 +494,7 @@ _write_ins(gr_stream_t out, const slp_struct * p, int width,
 
 /* Writes an instruction that cannot be decoded. */
 static int
-_write_bad_ins(gr_stream_t out, const slp_struct * p, int width,
+_write_bad_ins(gr_stream_t out, slp_srcptr p, int width,
         slp_ins_srcptr ins, const char * what, slong depth)
 {
     char buf[64];

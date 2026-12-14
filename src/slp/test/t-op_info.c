@@ -18,7 +18,7 @@ TEST_FUNCTION_START(slp_op_info, state)
 
     for (op = 0; op < SLP_OP_COUNT; op++)
     {
-        const slp_op_info_struct * info = slp_op_info + op;
+        slp_op_info_srcptr info = slp_op_info + op;
         int var_in = (op == SLP_OP_LOOP_BEGIN || op == SLP_OP_LOOP_END
                         || op == SLP_OP_ELSE || op == SLP_OP_FI);
         int var_out = (op == SLP_OP_LOOP_BEGIN || op == SLP_OP_LOOP_END

@@ -20,7 +20,7 @@
  * both return.  Nothing may follow in a block that returns. */
 typedef struct
 {
-    const slp_struct * p;
+    slp_srcptr p;
     uint32_t * scope;       /* per value: defining scope, or SLP_NONE */
     char * open;            /* per scope */
     slong * stack;          /* LOOP_BEGIN or IF of each open block */
@@ -41,13 +41,13 @@ slp_verifier;
 /* Tables ********************************************************************/
 
 static int
-_verify_tables(const slp_struct * p)
+_verify_tables(slp_srcptr p)
 {
     slong ix;
 
     for (ix = 0; ix < p->nr_vals; ix++)
     {
-        const slp_val_struct * v = p->vals + ix;
+        slp_val_info_srcptr v = p->vals + ix;
 
         if (v->type >= SLP_TYPE_COUNT)
             return SLP_ERR_TYPE;
@@ -76,7 +76,7 @@ _verify_tables(const slp_struct * p)
 
     for (ix = 0; ix < p->nr_args; ix++)
     {
-        const slp_arg_struct * a = p->args + ix;
+        slp_arg_srcptr a = p->args + ix;
 
         if (a->is_array)
         {
@@ -90,8 +90,8 @@ _verify_tables(const slp_struct * p)
 
     for (ix = 0; ix < p->nr_arrs; ix++)
     {
-        const slp_arr_struct * a = p->arrs + ix;
-        const slp_val_struct * len;
+        slp_arr_info_srcptr a = p->arrs + ix;
+        slp_val_info_srcptr len;
 
         if ((slong) a->arg >= p->nr_args || !p->args[a->arg].is_array
                 || p->args[a->arg].idx != (uint32_t) ix)
@@ -130,7 +130,7 @@ _use(uint8_t * type, slp_verifier * V, uint32_t v)
 static int
 _check_type(const slp_verifier * V, slp_op_t op, uint8_t t)
 {
-    const slp_op_info_struct * info = slp_op_info + op;
+    slp_op_info_srcptr info = slp_op_info + op;
 
     if (!(SLP_TYPE_MASK(t) & info->types))
         return SLP_ERR_TYPE;
@@ -145,7 +145,7 @@ _check_type(const slp_verifier * V, slp_op_t op, uint8_t t)
 }
 
 static int
-_check_arr(const slp_struct * p, uint32_t arr, int store)
+_check_arr(slp_srcptr p, uint32_t arr, int store)
 {
     if ((slong) arr >= p->nr_arrs)
         return SLP_ERR_HANDLE;
@@ -237,7 +237,7 @@ static int
 _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
         const uint32_t * s)
 {
-    const slp_struct * p = V->p;
+    slp_srcptr p = V->p;
     slp_ins_srcptr ins = p->ins + ix;
     slp_op_t op = (slp_op_t) ins->op;
     slong nr_in = ins->nr_in, k, top;
@@ -423,9 +423,9 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
 
 /* Checks the shape of the record: counts and operand slots. */
 static int
-_verify_format(const uint32_t ** s, const slp_struct * p, slp_ins_srcptr ins)
+_verify_format(const uint32_t ** s, slp_srcptr p, slp_ins_srcptr ins)
 {
-    const slp_op_info_struct * info;
+    slp_op_info_srcptr info;
     slong nr_slots;
 
     if (ins->op >= SLP_OP_COUNT)
@@ -471,7 +471,7 @@ _verify_format(const uint32_t ** s, const slp_struct * p, slp_ins_srcptr ins)
 static int
 _define_outputs(slp_verifier * V, slong ix, const uint8_t * res, uint32_t scope)
 {
-    const slp_struct * p = V->p;
+    slp_srcptr p = V->p;
     slp_ins_srcptr ins = p->ins + ix;
     slong k;
 
@@ -484,7 +484,7 @@ _define_outputs(slp_verifier * V, slong ix, const uint8_t * res, uint32_t scope)
     for (k = 0; k < ins->nr_out; k++)
     {
         uint32_t v = ins->out0 + k;
-        const slp_val_struct * val = p->vals + v;
+        slp_val_info_srcptr val = p->vals + v;
 
         if (val->kind != SLP_VAL_INS || val->aux != (uint32_t) ix || V->scope[v] != SLP_NONE)
             return SLP_ERR_HANDLE;
@@ -500,7 +500,7 @@ _define_outputs(slp_verifier * V, slong ix, const uint8_t * res, uint32_t scope)
 static int
 _verify(slong * where, slp_verifier * V)
 {
-    const slp_struct * p = V->p;
+    slp_srcptr p = V->p;
     slong ix;
 
     *where = -1;
@@ -563,7 +563,7 @@ slp_verify(slong * where, const slp_t p)
     V.done[0] = 0;
     V.depth = 0;
     V.loop_depth = 0;
-    V.limb = (((gr_ctx_struct *) p->ctx)->which_ring == GR_CTX_LIMB);
+    V.limb = (p->ctx->which_ring == GR_CTX_LIMB);
     V.ordered = (gr_ctx_is_ordered_ring(p->ctx) == T_TRUE);
     V.nr_ret = -1;
 

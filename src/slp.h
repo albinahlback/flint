@@ -135,10 +135,10 @@ typedef struct
     uint32_t out0;
     uint32_t in[4];
 }
-slp_ins_t;
+slp_ins_struct;
 
-typedef slp_ins_t * slp_ins_ptr;
-typedef const slp_ins_t * slp_ins_srcptr;
+typedef slp_ins_struct * slp_ins_ptr;
+typedef const slp_ins_struct * slp_ins_srcptr;
 
 #define SLP_NONE ((uint32_t) UINT32_MAX)
 
@@ -166,7 +166,10 @@ typedef struct
     uint16_t _unused;
     uint32_t aux;
 }
-slp_val_struct;
+slp_val_info_struct;
+
+typedef slp_val_info_struct * slp_val_info_ptr;
+typedef const slp_val_info_struct * slp_val_info_srcptr;
 
 /* Arrays and arguments ******************************************************/
 
@@ -186,7 +189,10 @@ typedef struct
     uint32_t arg;       /* argument index */
     slp_val len;        /* Z64 value, SLP_NONE until set */
 }
-slp_arr_struct;
+slp_arr_info_struct;
+
+typedef slp_arr_info_struct * slp_arr_info_ptr;
+typedef const slp_arr_info_struct * slp_arr_info_srcptr;
 
 /* Arguments in ABI order.  idx is the value (scalar) or the array index. */
 typedef struct
@@ -196,6 +202,9 @@ typedef struct
     uint32_t idx;
 }
 slp_arg_struct;
+
+typedef slp_arg_struct * slp_arg_ptr;
+typedef const slp_arg_struct * slp_arg_srcptr;
 
 /* Loops and ifs *************************************************************/
 
@@ -219,7 +228,7 @@ slp_cond;
 
 typedef struct
 {
-    slp_ins_t * ins;            /* instruction records */
+    slp_ins_ptr ins;            /* instruction records */
     slong nr_ins;
     slong alloc_ins;
 
@@ -227,15 +236,15 @@ typedef struct
     slong nr_ext;
     slong alloc_ext;
 
-    slp_val_struct * vals;      /* value table */
+    slp_val_info_ptr vals;      /* value table */
     slong nr_vals;
     slong alloc_vals;
 
-    slp_arr_struct * arrs;      /* array table */
+    slp_arr_info_ptr arrs;      /* array table */
     slong nr_arrs;
     slong alloc_arrs;
 
-    slp_arg_struct * args;      /* argument table, ABI order */
+    slp_arg_ptr args;           /* argument table, ABI order */
     slong nr_args;
     slong alloc_args;
 
@@ -243,15 +252,17 @@ typedef struct
     slong nr_cst64;
     slong alloc_cst64;
 
-    gr_ptr * cst;               /* MAIN constants */
+    gr_ptr cst;                 /* MAIN constants, a gr vector */
     slong nr_cst;
     slong alloc_cst;
 
-    gr_ctx_ptr ctx;
+    gr_ctx_struct * ctx;
 }
 slp_struct;
 
 typedef slp_struct slp_t[1];
+typedef slp_struct * slp_ptr;
+typedef const slp_struct * slp_srcptr;
 
 /* Compilation options *******************************************************/
 
@@ -266,9 +277,12 @@ typedef struct
 }
 slp_binding_struct;
 
+typedef slp_binding_struct * slp_binding_ptr;
+typedef const slp_binding_struct * slp_binding_srcptr;
+
 typedef struct
 {
-    const slp_binding_struct * bind;
+    slp_binding_srcptr bind;
     slong nr_bind;
 }
 slp_opts_struct;
@@ -296,6 +310,8 @@ typedef struct
     uint8_t flags;          /* SLP_OP_LIMB, SLP_OP_ORDERED */
 }
 slp_op_info_struct;
+
+typedef const slp_op_info_struct * slp_op_info_srcptr;
 
 FLINT_DLL extern const slp_op_info_struct slp_op_info[SLP_OP_COUNT];
 
@@ -333,6 +349,7 @@ SLP_INLINE uint32_t * _slp_ins_alloc_slots(slp_t p, slp_ins_ptr ins, slong nr_sl
 
 /* Memory management *********************************************************/
 
+/* The program refers to ctx without copying it, so ctx must outlive p. */
 void slp_init(slp_t p, gr_ctx_t ctx);
 void slp_clear(slp_t p);
 

@@ -67,7 +67,7 @@ TEST_FUNCTION_START(slp_declare, state)
         {
             if (what[ix] == 0)
             {
-                const slp_val_struct * v = p->vals + handle[ix];
+                slp_val_info_srcptr v = p->vals + handle[ix];
 
                 if (v->kind != SLP_VAL_ARG || v->type != SLP_Z64 || v->aux != nr_args
                         || p->args[nr_args].is_array || p->args[nr_args].idx != handle[ix])
@@ -76,7 +76,7 @@ TEST_FUNCTION_START(slp_declare, state)
             }
             else if (what[ix] <= 3)
             {
-                const slp_arr_struct * a = p->arrs + handle[ix];
+                slp_arr_info_srcptr a = p->arrs + handle[ix];
                 slp_arr_kind_t kind = (what[ix] == 1) ? SLP_ARR_INPUT
                                     : (what[ix] == 2) ? SLP_ARR_OUTPUT : SLP_ARR_INPLACE;
                 slp_type_t type = (what[ix] == 1) ? SLP_Z64 : SLP_MAIN;
@@ -90,7 +90,7 @@ TEST_FUNCTION_START(slp_declare, state)
             }
             else if (what[ix] <= 5)
             {
-                const slp_val_struct * v = p->vals + handle[ix];
+                slp_val_info_srcptr v = p->vals + handle[ix];
                 slp_type_t type = (what[ix] == 4) ? SLP_Z64 : SLP_CARRY;
 
                 if (v->kind != SLP_VAL_CONST || v->type != type || v->aux != nr_cst64
@@ -100,10 +100,10 @@ TEST_FUNCTION_START(slp_declare, state)
             }
             else
             {
-                const slp_val_struct * v = p->vals + handle[ix];
+                slp_val_info_srcptr v = p->vals + handle[ix];
 
                 if (v->kind != SLP_VAL_CONST || v->type != SLP_MAIN || v->aux != nr_cst
-                        || !fmpz_equal(p->cst[nr_cst], cs[ix]))
+                        || !fmpz_equal((fmpz *) p->cst + nr_cst, cs[ix]))
                     TEST_FUNCTION_FAIL("main constant %wd\n", ix);
                 nr_cst++;
             }
