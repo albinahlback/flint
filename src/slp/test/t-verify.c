@@ -1,0 +1,398 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include "test_helpers.h"
+#include "fmpz.h"
+#include "gr.h"
+#include "slp.h"
+
+/* Returns 1 (after printing p) if slp_verify does not give code and where. */
+static int
+_check_verify(const slp_t p, int code, slong where, const char * what)
+{
+    slong w;
+    int c = slp_verify(&w, p);
+
+    if (c == code && w == where)
+        return 0;
+
+    flint_printf("%s: got %d at %wd, expected %d at %wd\n", what, c, w, code, where);
+    slp_print(p);
+    return 1;
+}
+
+/* mpn_addmul_1 over the limb ring:
+ *
+ *      0  loop_begin   n, zero         -> i, cy
+ *      1  load         a[i]            -> x
+ *      2  mulfull      x, b            -> lo, hi
+ *      3  adc          lo, cy, nc      -> s1, c1
+ *      4  load         r[i]            -> y
+ *      5  adc          s1, y, nc       -> s2, c2
+ *      6  store        r[i], s2
+ *      7  adc          hi, zero, c1    -> t1
+ *      8  adc          t1, zero, c2    -> t2
+ *      9  loop_end     t2              -> res
+ *     10  return       res
+ */
+static void
+_addmul_1(slp_t p, gr_ctx_t ctx)
+{
+    slp_arr r, a;
+    slp_val n, b, zero, nc, i, cy, x, lo, hi, s1, c1, y, s2, c2, t1, t2, res;
+    slp_loop l;
+    ulong z = 0;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 16);
+
+    r = slp_inplace(p, SLP_MAIN);
+    a = slp_input(p, SLP_MAIN);
+    n = slp_scalar(p, SLP_Z64);
+    b = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, r, n);
+    slp_arr_len(p, a, n);
+
+    if (ctx->which_ring == GR_CTX_LIMB)
+        zero = slp_const_main(p, &z);
+    else
+    {
+        fmpz_t f;
+        fmpz_init(f);
+        zero = slp_const_main(p, f);
+        fmpz_clear(f);
+    }
+    nc = slp_const_carry(p, 0);
+
+    l = slp_loop_begin(p, n, 1, 1, 1, &zero);
+    i = slp_loop_index(l);
+    cy = slp_loop_carried(l, 0);
+    x = slp_load(p, a, i, 0);
+    slp_mulfull(p, &lo, &hi, x, b);
+    slp_adc(p, &s1, &c1, lo, cy, nc);
+    y = slp_load(p, r, i, 0);
+    slp_adc(p, &s2, &c2, s1, y, nc);
+    slp_store(p, r, i, 0, s2);
+    slp_adc(p, &t1, NULL, hi, zero, c1);
+    slp_adc(p, &t2, NULL, t1, zero, c2);
+    slp_loop_end(p, l, &t2, &res);
+    slp_return(p, res);
+}
+
+/* Over fmpz:
+ *
+ *      0  lt           n, zero         -> c
+ *      1  if           c
+ *      2  return       zero
+ *      3  fi
+ *      4  loop_begin   n               -> i
+ *      5  load         r[i]            -> v
+ *      6  add          v, one          -> w
+ *      7  store        r[i], w
+ *      8  loop_end
+ *      9  return       n
+ */
+static void
+_early_return(slp_t p, gr_ctx_t ctx)
+{
+    slp_arr r;
+    slp_val n, zero, one, c, v, w;
+    slp_loop l;
+    slp_cond h;
+    fmpz_t f;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 16);
+
+    r = slp_inplace(p, SLP_MAIN);
+    n = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, r, n);
+    zero = slp_const_z64(p, 0);
+    fmpz_init_set_ui(f, 1);
+    one = slp_const_main(p, f);
+    fmpz_clear(f);
+
+    c = slp_lt(p, n, zero);
+    h = slp_if(p, c, 0);
+    slp_return(p, zero);
+    slp_fi(p, h, NULL, NULL);
+
+    l = slp_loop_begin(p, n, 1, 1, 0, NULL);
+    v = slp_load(p, r, slp_loop_index(l), 0);
+    w = slp_add(p, v, one);
+    slp_store(p, r, slp_loop_index(l), 0, w);
+    slp_loop_end(p, l, NULL, NULL);
+    slp_return(p, n);
+}
+
+TEST_FUNCTION_START(slp_verify, state)
+{
+    gr_ctx_t limb, zz, zn;
+    slp_t p;
+    slp_val c, v, w, y, res;
+    slp_cond h;
+    slp_loop l;
+    slp_val n;
+
+    gr_ctx_init_limb(limb);
+    gr_ctx_init_fmpz(zz);
+    GR_MUST_SUCCEED(gr_ctx_init_nmod(zn, 17));
+
+    /* mpn_addmul_1 and mutations of it */
+    _addmul_1(p, limb);
+    if (_check_verify(p, SLP_SUCCESS, -1, "addmul_1"))
+        TEST_FUNCTION_FAIL("\n");
+    p->nr_ins = 10;
+    if (_check_verify(p, SLP_SUCCESS, -1, "no return"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    _addmul_1(p, zz);
+    if (_check_verify(p, SLP_ERR_TYPE, 2, "mulfull over fmpz"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+#define MUTATE(stmt, code, where, what)                     \
+    do {                                                    \
+        _addmul_1(p, limb);                                 \
+        stmt;                                               \
+        if (_check_verify(p, code, where, what))            \
+            TEST_FUNCTION_FAIL("\n");                       \
+        slp_clear(p);                                       \
+    } while (0)
+
+    MUTATE(p->ins[6].in[2] = 1, SLP_ERR_ARRAY, 6, "store to input");
+    MUTATE(p->ins[1].in[1] = 7, SLP_ERR_HANDLE, 1, "bad array");
+    MUTATE(p->ins[1].in[0] = 3, SLP_ERR_TYPE, 1, "index of type carry");
+    MUTATE(p->ins[3].in[1] = 0x0b, SLP_ERR_HANDLE, 3, "use before definition");
+    MUTATE(p->ins[3].in[2] = 0x02, SLP_ERR_TYPE, 3, "carry-in of type main");
+    MUTATE(p->ins[3].in[0] = 0x999, SLP_ERR_HANDLE, 3, "undefined value");
+    MUTATE(p->ins[10].in[0] = 0x10, SLP_ERR_SCOPE, 10, "value used after its loop");
+    MUTATE(p->ins[9].in[1] = 0x05, SLP_ERR_LOOP, 9, "loop_end naming another loop");
+    MUTATE(p->ins[0].in[2] = 0, SLP_ERR_LOOP, 0, "min = 0");
+    MUTATE(p->ins[0].in[3] = (uint32_t) -2, SLP_ERR_LOOP, 0, "mult < 0");
+    MUTATE(p->ins[2].nr_out = 1, SLP_ERR_FORMAT, 2, "wrong nr_out");
+    MUTATE(p->ins[2].op = 200, SLP_ERR_FORMAT, 2, "bad opcode");
+    MUTATE((p->ins[10].in[1] = p->ins[10].in[0], p->ins[10].in[0] = SLP_NONE),
+            SLP_ERR_FORMAT, 10, "return of none, value");
+    MUTATE(p->vals[0x07].type = SLP_Z64, SLP_ERR_TYPE, 2, "wrong output type");
+    MUTATE(p->vals[0x07].aux = 3, SLP_ERR_HANDLE, 2, "output not of its instruction");
+    MUTATE(p->ins[3].out0 = 0x07, SLP_ERR_HANDLE, 3, "output defined twice");
+    MUTATE((p->ins[9].nr_in = p->ins[9].nr_out = 0, p->ins[9].out0 = SLP_NONE),
+            SLP_ERR_LOOP, 9, "loop_end without carried");
+    MUTATE(p->nr_ins = 9, SLP_ERR_LOOP, 0, "loop not closed");
+    MUTATE(p->nr_ins = 8, SLP_ERR_LOOP, 0, "loop not closed, outputs undefined");
+    MUTATE(p->arrs[0].len = SLP_NONE, SLP_ERR_ARRAY, -1, "array without length");
+    MUTATE(p->arrs[0].len = 0x05, SLP_ERR_ARRAY, -1, "length not known at entry");
+    MUTATE(p->arrs[0].kind = 7, SLP_ERR_ARRAY, -1, "bad array kind");
+    MUTATE(p->arrs[0].type = SLP_CARRY, SLP_ERR_TYPE, -1, "array of carries");
+    MUTATE(p->cst64[0] = 2, SLP_ERR_RANGE, -1, "carry constant 2");
+    MUTATE(p->args[2].idx = 1, SLP_ERR_ARG, -1, "argument table");
+    MUTATE(p->vals[p->nr_vals++] = p->vals[0x06], SLP_ERR_HANDLE, -1, "value never defined");
+
+#undef MUTATE
+
+    /* early return over fmpz, and mutations of it */
+    _early_return(p, zz);
+    if (_check_verify(p, SLP_SUCCESS, -1, "early return"))
+        TEST_FUNCTION_FAIL("\n");
+    p->ins[2].in[0] = 2;                    /* return main over fmpz */
+    if (_check_verify(p, SLP_ERR_TYPE, 2, "return of main"))
+        TEST_FUNCTION_FAIL("\n");
+    p->ins[2].in[0] = 0;                    /* return n, n */
+    p->ins[2].in[1] = 0;
+    if (_check_verify(p, SLP_ERR_RETURN, 9, "returns of different arity"))
+        TEST_FUNCTION_FAIL("\n");
+    p->ins[2].in[1] = SLP_NONE;
+    p->nr_ins = 9;
+    if (_check_verify(p, SLP_ERR_RETURN, 8, "falling off the end"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    /* lt on main needs an ordered ring or the limb ring */
+    _early_return(p, zn);
+    if (_check_verify(p, SLP_SUCCESS, -1, "early return over nmod"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    slp_init(p, zn);
+    slp_fit_length(p, 8, 8, 0);
+    n = slp_scalar(p, SLP_MAIN);
+    c = slp_lt(p, n, n);
+    if (_check_verify(p, SLP_ERR_TYPE, 0, "lt over nmod"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    slp_init(p, zz);
+    slp_fit_length(p, 8, 8, 0);
+    n = slp_scalar(p, SLP_MAIN);
+    c = slp_lt(p, n, n);
+    if (_check_verify(p, SLP_SUCCESS, -1, "lt over fmpz"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    /* return inside a loop */
+    slp_init(p, zz);
+    slp_fit_length(p, 8, 8, 0);
+    n = slp_scalar(p, SLP_Z64);
+    c = slp_lt(p, n, n);
+    l = slp_loop_begin(p, n, 1, 1, 0, NULL);
+    h = slp_if(p, c, 0);
+    slp_return(p, n);
+    slp_fi(p, h, NULL, NULL);
+    slp_loop_end(p, l, NULL, NULL);
+    if (_check_verify(p, SLP_ERR_RETURN, 3, "return inside a loop"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    /* ifs with results: scope of the arms and yield types */
+    slp_init(p, zz);
+    slp_fit_length(p, 16, 16, 0);
+    n = slp_scalar(p, SLP_Z64);
+    c = slp_lt(p, n, n);                    /* 0 */
+    h = slp_if(p, c, 1);                    /* 1 */
+    v = slp_add(p, n, n);                   /* 2 */
+    slp_else(p, h, &v);                     /* 3 */
+    w = slp_sub(p, n, n);                   /* 4 */
+    slp_fi(p, h, &w, &res);                 /* 5 */
+    y = slp_mul(p, res, n);                 /* 6 */
+    slp_return(p, y);                       /* 7 */
+    if (_check_verify(p, SLP_SUCCESS, -1, "if with a result"))
+        TEST_FUNCTION_FAIL("\n");
+
+    p->ins[4].in[0] = v;
+    if (_check_verify(p, SLP_ERR_SCOPE, 4, "then value used in else arm"))
+        TEST_FUNCTION_FAIL("\n");
+    p->ins[4].in[0] = n;
+
+    p->ins[6].in[0] = w;
+    if (_check_verify(p, SLP_ERR_SCOPE, 6, "else value used after fi"))
+        TEST_FUNCTION_FAIL("\n");
+    p->ins[6].in[0] = res;
+
+    p->ins[5].in[0] = c;
+    if (_check_verify(p, SLP_ERR_TYPE, 5, "yields of different types"))
+        TEST_FUNCTION_FAIL("\n");
+    p->ins[5].in[0] = w;
+
+    p->ins[1].in[0] = n;
+    if (_check_verify(p, SLP_ERR_TYPE, 1, "condition of type z64"))
+        TEST_FUNCTION_FAIL("\n");
+    p->ins[1].in[0] = c;
+
+    p->ins[3].in[1] = 0;
+    if (_check_verify(p, SLP_ERR_LOOP, 3, "else naming another if"))
+        TEST_FUNCTION_FAIL("\n");
+    p->ins[3].in[1] = 1;
+
+    slp_clear(p);
+
+    /* return not last in its arm */
+    slp_init(p, zz);
+    slp_fit_length(p, 8, 8, 0);
+    n = slp_scalar(p, SLP_Z64);
+    c = slp_lt(p, n, n);
+    h = slp_if(p, c, 0);
+    slp_return(p, n);
+    slp_add(p, n, n);
+    slp_fi(p, h, NULL, NULL);
+    if (_check_verify(p, SLP_ERR_RETURN, 2, "return not last in its arm"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    slp_init(p, zz);
+    slp_fit_length(p, 8, 8, 0);
+    n = slp_scalar(p, SLP_Z64);
+    c = slp_lt(p, n, n);
+    h = slp_if(p, c, 1);
+    slp_fi(p, h, &n, &res);
+    if (_check_verify(p, SLP_ERR_LOOP, 2, "result without else"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    /* returning on every path through ifs:
+     *
+     *      0  lt   n, n -> c
+     *      1  if   c
+     *      2    if   c
+     *      3      return  n
+     *      4    else
+     *      5      return  n
+     *      6    fi
+     *      7  else
+     *      8    return  n
+     *      9  fi
+     */
+    slp_init(p, zz);
+    slp_fit_length(p, 16, 8, 0);
+    n = slp_scalar(p, SLP_Z64);
+    c = slp_lt(p, n, n);
+    h = slp_if(p, c, 0);
+    {
+        slp_cond g = slp_if(p, c, 0);
+        slp_return(p, n);
+        slp_else(p, g, NULL);
+        slp_return(p, n);
+        slp_fi(p, g, NULL, NULL);
+    }
+    slp_else(p, h, NULL);
+    slp_return(p, n);
+    slp_fi(p, h, NULL, NULL);
+    if (_check_verify(p, SLP_SUCCESS, -1, "every arm returns"))
+        TEST_FUNCTION_FAIL("\n");
+
+    slp_return(p, n);
+    if (_check_verify(p, SLP_ERR_RETURN, 9, "return after an if that returns"))
+        TEST_FUNCTION_FAIL("\n");
+    p->nr_ins--;
+
+    p->ins[8].op = SLP_OP_MOVE;             /* else arm does not return */
+    p->ins[8].nr_in = 1;
+    p->ins[8].nr_out = 1;
+    p->ins[8].out0 = p->nr_vals;
+    p->vals[p->nr_vals].type = SLP_Z64;
+    p->vals[p->nr_vals].kind = SLP_VAL_INS;
+    p->vals[p->nr_vals].aux = 8;
+    p->nr_vals++;
+    if (_check_verify(p, SLP_ERR_RETURN, 9, "an arm does not return"))
+        TEST_FUNCTION_FAIL("\n");
+
+    p->ins[5].op = SLP_OP_MOVE;             /* inner if does not return */
+    p->ins[5].nr_in = 1;
+    p->ins[5].nr_out = 1;
+    p->ins[5].out0 = p->nr_vals;
+    p->vals[p->nr_vals].type = SLP_Z64;
+    p->vals[p->nr_vals].kind = SLP_VAL_INS;
+    p->vals[p->nr_vals].aux = 5;
+    p->nr_vals++;
+    slp_return(p, n);                       /* both arms fall through to it */
+    if (_check_verify(p, SLP_SUCCESS, -1, "final return after the ifs"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    /* an if without else does not return */
+    slp_init(p, zz);
+    slp_fit_length(p, 8, 8, 0);
+    n = slp_scalar(p, SLP_Z64);
+    c = slp_lt(p, n, n);
+    h = slp_if(p, c, 0);
+    slp_return(p, n);
+    slp_fi(p, h, NULL, NULL);
+    if (_check_verify(p, SLP_ERR_RETURN, 3, "if without else"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
+    gr_ctx_clear(limb);
+    gr_ctx_clear(zz);
+    gr_ctx_clear(zn);
+
+    TEST_FUNCTION_END(state);
+}

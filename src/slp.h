@@ -44,7 +44,8 @@ slp_type_t;
 
 #define SLP_SUCCESS             0
 #define SLP_ERR_HANDLE          1   /* invalid or undefined value or array */
-#define SLP_ERR_TYPE            2   /* operand or result type mismatch */
+#define SLP_ERR_TYPE            2   /* type mismatch, or op not available for
+                                       the context */
 #define SLP_ERR_SCOPE           3   /* value used outside the block defining it */
 #define SLP_ERR_LOOP            4   /* bad loop or if nesting, or loop parameters */
 #define SLP_ERR_ARRAY           5   /* bad array use (length, kind, index) */
@@ -52,6 +53,7 @@ slp_type_t;
 #define SLP_ERR_ARG             7   /* bad argument declaration or binding */
 #define SLP_ERR_FORMAT          8   /* malformed instruction record */
 #define SLP_ERR_UNSUPPORTED     9
+#define SLP_ERR_RETURN          10  /* bad return placement or signature */
 
 /* Operations ****************************************************************/
 
@@ -63,9 +65,10 @@ slp_type_t;
  * wraps and DIV_2EXP rounds towards minus infinity (an arithmetic right
  * shift); for MAIN, they act as gr_mul_2exp_si with k and -k.
  *
- * Limbs are MAIN values over the limb ring Z/2^64Z.  MULLO, MULHI, MULFULL,
- * CLZ, ADC, SBB, NOT, AND, OR, XOR and RETURN of MAIN values are only valid
- * there. */
+ * Limbs are MAIN values over the limb ring (gr_ctx_init_limb).  Ops flagged
+ * SLP_OP_LIMB in slp_op_info act on MAIN values only over the limb ring;
+ * ops flagged SLP_OP_ORDERED (comparing unsigned over the limb ring) only
+ * over the limb ring or an ordered ring. */
 typedef enum
 {
     SLP_OP_LOAD,            /* in: i            imm: arr, off */
@@ -274,6 +277,10 @@ slp_opts_struct;
 
 #define SLP_TYPE_MASK(t) (UWORD(1) << (t))
 
+#define SLP_OP_LIMB     1   /* on MAIN, only over the limb ring */
+#define SLP_OP_ORDERED  2   /* on MAIN, only over the limb ring or an
+                               ordered ring */
+
 /* types is the set (as SLP_TYPE_MASK bits) of types T the op may act on.
  * Operands fixed to CARRY or Z64 (carry-in, selector, index, trip count)
  * are not part of T; the verifier checks them per op. */
@@ -284,6 +291,7 @@ typedef struct
     uint8_t nr_in;
     uint8_t nr_out;
     uint8_t types;
+    uint8_t flags;          /* SLP_OP_LIMB, SLP_OP_ORDERED */
 }
 slp_op_info_struct;
 
@@ -363,6 +371,21 @@ int slp_fprint(FILE * fp, const slp_t p);
 #endif
 int slp_print(const slp_t p);
 int slp_get_str(char ** s, const slp_t p);
+
+/* Verification **************************************************************/
+
+/* Returns SLP_SUCCESS if p is a valid program and an SLP_ERR_* code
+ * otherwise.  If where is not NULL, it is set to the index of the offending
+ * instruction, or to -1 if the error is in the argument, array or value
+ * tables.
+ *
+ * Besides types and scopes, it checks that a RETURN is not inside a loop,
+ * that all RETURNs give the same number and types of values, and that a
+ * program returning values returns on every path.  A block returns if it
+ * ends with a RETURN, or with an IF whose two arms both return; nothing may
+ * follow in a block that returns.  Division by zero, Z64 overflow, out-of-range shift
+ * counts and array indices are not checked: they are undefined behaviour. */
+int slp_verify(slong * where, const slp_t p);
 
 /* Instructions **************************************************************/
 
