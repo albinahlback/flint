@@ -1,0 +1,354 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#ifndef SLP_ARM64_H
+#define SLP_ARM64_H
+
+/* Encoding of arm64 instructions, all on 64-bit registers.  Each function
+ * returns the instruction word; operands must be in range (asserted).
+ *
+ * Registers are numbered 0 to 31, where 31 is xzr, or sp for the base of a
+ * load or store and the operands of add and sub with an immediate.  The
+ * base words name the instruction with all fields zero. */
+
+#include <stdint.h>
+#include "flint.h"
+
+#define A64_SP  31
+#define A64_ZR  31
+#define A64_LR  30
+
+/* Condition codes, and how they read after cmp a, b (unsigned, signed). */
+typedef enum
+{
+    A64_EQ, A64_NE,
+    A64_HS, A64_LO,             /* a >= b, a < b unsigned; carry set, clear */
+    A64_MI, A64_PL, A64_VS, A64_VC,
+    A64_HI, A64_LS,             /* a > b, a <= b unsigned */
+    A64_GE, A64_LT, A64_GT, A64_LE,
+    A64_AL
+}
+a64_cond_t;
+
+/* the negation of a condition other than AL */
+#define A64_INVERT(c) ((a64_cond_t) ((c) ^ 1))
+
+/* Shifts of a register operand. */
+typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
+
+/* Base words *****************************************************************/
+
+/* three registers: op rd, rn, rm (with a shift for the first eight) */
+#define A64_ADD     UINT32_C(0x8b000000)
+#define A64_ADDS    UINT32_C(0xab000000)
+#define A64_SUB     UINT32_C(0xcb000000)
+#define A64_SUBS    UINT32_C(0xeb000000)
+#define A64_AND     UINT32_C(0x8a000000)
+#define A64_ORR     UINT32_C(0xaa000000)
+#define A64_EOR     UINT32_C(0xca000000)
+#define A64_ANDS    UINT32_C(0xea000000)
+#define A64_BIC     UINT32_C(0x8a200000)   /* rn & ~rm */
+#define A64_ORN     UINT32_C(0xaa200000)
+#define A64_EON     UINT32_C(0xca200000)
+#define A64_ADC     UINT32_C(0x9a000000)
+#define A64_ADCS    UINT32_C(0xba000000)
+#define A64_SBC     UINT32_C(0xda000000)
+#define A64_SBCS    UINT32_C(0xfa000000)
+#define A64_UDIV    UINT32_C(0x9ac00800)
+#define A64_SDIV    UINT32_C(0x9ac00c00)
+#define A64_LSLV    UINT32_C(0x9ac02000)
+#define A64_LSRV    UINT32_C(0x9ac02400)
+#define A64_ASRV    UINT32_C(0x9ac02800)
+#define A64_RORV    UINT32_C(0x9ac02c00)
+#define A64_UMULH   UINT32_C(0x9bc07c00)
+#define A64_SMULH   UINT32_C(0x9b407c00)
+
+/* multiply-add: op rd, rn, rm, ra */
+#define A64_MADD    UINT32_C(0x9b000000)   /* ra + rn rm */
+#define A64_MSUB    UINT32_C(0x9b008000)   /* ra - rn rm */
+
+/* two registers: op rd, rn */
+#define A64_CLZ     UINT32_C(0xdac01000)
+#define A64_RBIT    UINT32_C(0xdac00000)
+
+/* add and sub with a 12-bit immediate, optionally shifted by 12 */
+#define A64_ADDI    UINT32_C(0x91000000)
+#define A64_ADDSI   UINT32_C(0xb1000000)
+#define A64_SUBI    UINT32_C(0xd1000000)
+#define A64_SUBSI   UINT32_C(0xf1000000)
+
+/* logical with a bitmask immediate */
+#define A64_ANDI    UINT32_C(0x92000000)
+#define A64_ORRI    UINT32_C(0xb2000000)
+#define A64_EORI    UINT32_C(0xd2000000)
+#define A64_ANDSI   UINT32_C(0xf2000000)
+
+/* moves of a 16-bit immediate at bit 16 hw */
+#define A64_MOVN    UINT32_C(0x92800000)
+#define A64_MOVZ    UINT32_C(0xd2800000)
+#define A64_MOVK    UINT32_C(0xf2800000)
+
+/* bitfield moves and extraction */
+#define A64_SBFM    UINT32_C(0x93400000)
+#define A64_UBFM    UINT32_C(0xd3400000)
+#define A64_EXTR    UINT32_C(0x93c00000)
+
+/* conditional select: op rd, rn, rm, cond */
+#define A64_CSEL    UINT32_C(0x9a800000)   /* c ? rn : rm */
+#define A64_CSINC   UINT32_C(0x9a800400)   /* c ? rn : rm + 1 */
+#define A64_CSINV   UINT32_C(0xda800000)   /* c ? rn : ~rm */
+#define A64_CSNEG   UINT32_C(0xda800400)   /* c ? rn : -rm */
+
+/* loads and stores of 64 bits */
+#define A64_LDR     UINT32_C(0xf9400000)   /* [rn + 8 imm12] */
+#define A64_STR     UINT32_C(0xf9000000)
+#define A64_LDUR    UINT32_C(0xf8400000)   /* [rn + imm9] */
+#define A64_STUR    UINT32_C(0xf8000000)
+#define A64_LDRR    UINT32_C(0xf8606800)   /* [rn + rm], or [rn + 8 rm] */
+#define A64_STRR    UINT32_C(0xf8206800)
+#define A64_LDP     UINT32_C(0xa9400000)   /* [rn + 8 imm7] */
+#define A64_STP     UINT32_C(0xa9000000)
+#define A64_LDP_POST UINT32_C(0xa8c00000)  /* [rn], then rn += 8 imm7 */
+#define A64_STP_PRE UINT32_C(0xa9800000)   /* rn += 8 imm7, then [rn] */
+
+/* branches */
+#define A64_B       UINT32_C(0x14000000)
+#define A64_BL      UINT32_C(0x94000000)
+#define A64_BCOND   UINT32_C(0x54000000)
+#define A64_CBZ     UINT32_C(0xb4000000)
+#define A64_CBNZ    UINT32_C(0xb5000000)
+#define A64_TBZ     UINT32_C(0x36000000)
+#define A64_TBNZ    UINT32_C(0x37000000)
+#define A64_BR      UINT32_C(0xd61f0000)
+#define A64_BLR     UINT32_C(0xd63f0000)
+#define A64_RET     UINT32_C(0xd65f0000)
+#define A64_NOP     UINT32_C(0xd503201f)
+
+/* Formats *******************************************************************/
+
+static inline uint32_t
+a64_reg(unsigned r)
+{
+    FLINT_ASSERT(r < 32);
+    return r;
+}
+
+static inline uint32_t
+a64_rrr(uint32_t op, unsigned rd, unsigned rn, unsigned rm)
+{
+    return op | a64_reg(rm) << 16 | a64_reg(rn) << 5 | a64_reg(rd);
+}
+
+/* op rd, rn, rm, shift #amount; for add, sub and the logical ops */
+static inline uint32_t
+a64_rrrs(uint32_t op, unsigned rd, unsigned rn, unsigned rm, a64_shift_t shift, unsigned amount)
+{
+    FLINT_ASSERT(amount < 64);
+    FLINT_ASSERT(shift != A64_ROR || (op & 0x1f000000) == 0x0a000000);
+    return a64_rrr(op, rd, rn, rm) | (uint32_t) shift << 22 | amount << 10;
+}
+
+static inline uint32_t
+a64_rrrr(uint32_t op, unsigned rd, unsigned rn, unsigned rm, unsigned ra)
+{
+    return a64_rrr(op, rd, rn, rm) | a64_reg(ra) << 10;
+}
+
+static inline uint32_t
+a64_rr(uint32_t op, unsigned rd, unsigned rn)
+{
+    return op | a64_reg(rn) << 5 | a64_reg(rd);
+}
+
+/* op rd, rn, #(imm << 12 sh) */
+static inline uint32_t
+a64_addsub_imm(uint32_t op, unsigned rd, unsigned rn, unsigned imm, int sh)
+{
+    FLINT_ASSERT(imm < 4096 && (unsigned) sh < 2);
+    return a64_rr(op, rd, rn) | (uint32_t) sh << 22 | imm << 10;
+}
+
+/* The fields N:immr:imms of a bitmask immediate x, or -1 if x is not one.
+ * A bitmask immediate is an element of 2, 4, ..., 64 bits, repeated, which
+ * is a rotated run of ones; 0 and all ones are not. */
+static inline int32_t
+a64_bitmask(uint64_t x)
+{
+    unsigned size = 64, ones, r;
+    uint64_t mask, e, run;
+
+    if (x == 0 || x == UINT64_MAX)
+        return -1;
+
+    /* the smallest period */
+    while (size > 2)
+    {
+        unsigned half = size / 2;
+
+        mask = (UINT64_C(1) << half) - 1;
+        if ((x & mask) != ((x >> half) & mask))
+            break;
+        size = half;
+    }
+
+    mask = (size == 64) ? UINT64_MAX : (UINT64_C(1) << size) - 1;
+    e = x & mask;
+    ones = 0;
+    for (run = e; run != 0; run &= run - 1)
+        ones++;
+    run = (UINT64_C(1) << ones) - 1;
+
+    /* e is run rotated right by r: rotating it left by r gives run */
+    for (r = 0; r < size; r++)
+    {
+        uint64_t y = (r == 0) ? e : (((e << r) | (e >> (size - r))) & mask);
+
+        if (y == run)
+            return (int32_t) ((size == 64) << 12 | r << 6
+                       | ((~(2 * size - 1) & 0x3f) | (ones - 1)));
+    }
+
+    return -1;
+}
+
+/* op rd, rn, #x for a bitmask immediate x */
+static inline uint32_t
+a64_logical_imm(uint32_t op, unsigned rd, unsigned rn, uint64_t x)
+{
+    int32_t f = a64_bitmask(x);
+
+    FLINT_ASSERT(f >= 0);
+    return a64_rr(op, rd, rn) | (uint32_t) f << 10;
+}
+
+/* op rd, #(imm16 << 16 hw) */
+static inline uint32_t
+a64_mov_imm(uint32_t op, unsigned rd, unsigned imm16, unsigned hw)
+{
+    FLINT_ASSERT(imm16 < 65536 && hw < 4);
+    return op | hw << 21 | imm16 << 5 | a64_reg(rd);
+}
+
+static inline uint32_t
+a64_bfm(uint32_t op, unsigned rd, unsigned rn, unsigned immr, unsigned imms)
+{
+    FLINT_ASSERT(immr < 64 && imms < 64);
+    return a64_rr(op, rd, rn) | immr << 16 | imms << 10;
+}
+
+/* rd = (rn:rm) >> lsb, the low 64 bits */
+static inline uint32_t
+a64_extr(unsigned rd, unsigned rn, unsigned rm, unsigned lsb)
+{
+    FLINT_ASSERT(lsb < 64);
+    return a64_rrr(A64_EXTR, rd, rn, rm) | lsb << 10;
+}
+
+static inline uint32_t
+a64_csel(uint32_t op, unsigned rd, unsigned rn, unsigned rm, a64_cond_t c)
+{
+    FLINT_ASSERT((unsigned) c < 15);
+    return a64_rrr(op, rd, rn, rm) | (uint32_t) c << 12;
+}
+
+/* ldr or str rt, [rn + off], off a multiple of 8 below 32768 */
+static inline uint32_t
+a64_ldst(uint32_t op, unsigned rt, unsigned rn, unsigned off)
+{
+    FLINT_ASSERT(off % 8 == 0 && off < 32768);
+    return a64_rr(op, rt, rn) | (off / 8) << 10;
+}
+
+/* ldur or stur rt, [rn + off], -256 <= off < 256 */
+static inline uint32_t
+a64_ldst_unscaled(uint32_t op, unsigned rt, unsigned rn, int off)
+{
+    FLINT_ASSERT(off >= -256 && off < 256);
+    return a64_rr(op, rt, rn) | ((uint32_t) off & 0x1ff) << 12;
+}
+
+/* ldr or str rt, [rn + (rm << 3 scaled)] */
+static inline uint32_t
+a64_ldst_reg(uint32_t op, unsigned rt, unsigned rn, unsigned rm, int scaled)
+{
+    return a64_rrr(op, rt, rn, rm) | (uint32_t) (scaled != 0) << 12;
+}
+
+/* ldp or stp rt, rt2 with [rn + off], -512 <= off < 512 a multiple of 8 */
+static inline uint32_t
+a64_ldst_pair(uint32_t op, unsigned rt, unsigned rt2, unsigned rn, int off)
+{
+    FLINT_ASSERT(off % 8 == 0 && off >= -512 && off < 512);
+    return a64_rr(op, rt, rn) | a64_reg(rt2) << 10 | ((uint32_t) (off / 8) & 0x7f) << 15;
+}
+
+/* Branches, with the offset from the branch in bytes. */
+
+static inline uint32_t
+a64_b(uint32_t op, int64_t off)
+{
+    FLINT_ASSERT(off % 4 == 0 && off >= -(INT64_C(1) << 27) && off < (INT64_C(1) << 27));
+    return op | ((uint32_t) (off / 4) & 0x3ffffff);
+}
+
+static inline uint32_t
+a64_bcond(a64_cond_t c, int64_t off)
+{
+    FLINT_ASSERT(off % 4 == 0 && off >= -(INT64_C(1) << 20) && off < (INT64_C(1) << 20));
+    FLINT_ASSERT((unsigned) c < 15);
+    return A64_BCOND | ((uint32_t) (off / 4) & 0x7ffff) << 5 | (uint32_t) c;
+}
+
+static inline uint32_t
+a64_cb(uint32_t op, unsigned rt, int64_t off)
+{
+    FLINT_ASSERT(off % 4 == 0 && off >= -(INT64_C(1) << 20) && off < (INT64_C(1) << 20));
+    return op | ((uint32_t) (off / 4) & 0x7ffff) << 5 | a64_reg(rt);
+}
+
+/* tbz or tbnz rt, #bit */
+static inline uint32_t
+a64_tb(uint32_t op, unsigned rt, unsigned bit, int64_t off)
+{
+    FLINT_ASSERT(bit < 64);
+    FLINT_ASSERT(off % 4 == 0 && off >= -(INT64_C(1) << 15) && off < (INT64_C(1) << 15));
+    return op | (bit >> 5) << 31 | (bit & 31) << 19 | ((uint32_t) (off / 4) & 0x3fff) << 5
+              | a64_reg(rt);
+}
+
+static inline uint32_t
+a64_br(uint32_t op, unsigned rn)
+{
+    return op | a64_reg(rn) << 5;
+}
+
+/* Aliases *******************************************************************/
+
+/* mov rd, rm (not sp) */
+static inline uint32_t a64_mov(unsigned rd, unsigned rm) { return a64_rrr(A64_ORR, rd, A64_ZR, rm); }
+
+/* cmp rn, rm, and cmp rn, #imm */
+static inline uint32_t a64_cmp(unsigned rn, unsigned rm) { return a64_rrr(A64_SUBS, A64_ZR, rn, rm); }
+static inline uint32_t a64_cmp_imm(unsigned rn, unsigned imm) { return a64_addsub_imm(A64_SUBSI, A64_ZR, rn, imm, 0); }
+
+/* rd = c ? 1 : 0, and c ? -1 : 0 */
+static inline uint32_t a64_cset(unsigned rd, a64_cond_t c) { return a64_csel(A64_CSINC, rd, A64_ZR, A64_ZR, A64_INVERT(c)); }
+static inline uint32_t a64_csetm(unsigned rd, a64_cond_t c) { return a64_csel(A64_CSINV, rd, A64_ZR, A64_ZR, A64_INVERT(c)); }
+
+/* shifts by an immediate, 0 <= s < 64 */
+static inline uint32_t a64_lsl(unsigned rd, unsigned rn, unsigned s) { return a64_bfm(A64_UBFM, rd, rn, (64 - s) % 64, 63 - s); }
+static inline uint32_t a64_lsr(unsigned rd, unsigned rn, unsigned s) { return a64_bfm(A64_UBFM, rd, rn, s, 63); }
+static inline uint32_t a64_asr(unsigned rd, unsigned rn, unsigned s) { return a64_bfm(A64_SBFM, rd, rn, s, 63); }
+
+static inline uint32_t a64_mul(unsigned rd, unsigned rn, unsigned rm) { return a64_rrrr(A64_MADD, rd, rn, rm, A64_ZR); }
+static inline uint32_t a64_ret(void) { return a64_br(A64_RET, A64_LR); }
+
+#endif

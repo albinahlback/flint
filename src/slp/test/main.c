@@ -11,6 +11,7 @@
 
 /* Include functions *********************************************************/
 
+#include "t-arm64.c"
 #include "t-compiler.c"
 #include "t-dce.c"
 #include "t-declare.c"
@@ -29,6 +30,7 @@
 
 test_struct tests[] =
 {
+    TEST_FUNCTION(slp_arm64),
     TEST_FUNCTION(slp_compiler),
     TEST_FUNCTION(slp_dce),
     TEST_FUNCTION(slp_declare),

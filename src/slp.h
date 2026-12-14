@@ -598,6 +598,34 @@ void _slp_dce(slp_t q, const slp_t p, slp_arena_ptr a);
 /* As slp_simplify, with scratch memory from a.  q must be empty and not p. */
 void _slp_simplify(slp_t q, const slp_t p, slp_arena_ptr a);
 
+/* Compiled code *************************************************************/
+
+/* Machine code in memory of its own, which is executable but never writable
+ * at the same time.  entry follows the platform calling convention, with
+ * the arguments of the program in order; boxed is called as
+ * boxed(ret, args), with ret and args as for slp_run.  Both are NULL until
+ * code is set. */
+typedef struct
+{
+    void * base;                /* the mapping */
+    size_t size;
+    void * entry;
+    void * boxed;
+}
+slp_code_struct;
+
+typedef slp_code_struct slp_code_t[1];
+typedef slp_code_struct * slp_code_ptr;
+
+void slp_code_init(slp_code_t f);
+void slp_code_clear(slp_code_t f);
+
+/* Replaces the code of f by the len bytes at code, with entry at its start
+ * and boxed at offset boxed (or NULL if boxed is negative).  Returns
+ * SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if executable memory cannot be had
+ * on this system, in which case f is left empty. */
+int _slp_code_set(slp_code_t f, const void * code, size_t len, slong boxed);
+
 /* Random programs ***********************************************************/
 
 /* Presets for slp_randtest_opts_init. */

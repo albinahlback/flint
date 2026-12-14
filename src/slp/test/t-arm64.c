@@ -1,0 +1,382 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include <stdlib.h>
+#include "test_helpers.h"
+#include "ulong_extras.h"
+#include "slp.h"
+#include "../arm64.h"
+
+/* The words of LLVM's assembler (llvm-mc -triple=aarch64) for each. */
+static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
+    { 0x8b020020, "add x0, x1, x2" },
+    { 0xab051c83, "adds x3, x4, x5, lsl #7" },
+    { 0xcb87ffe6, "sub x6, xzr, x7, asr #63" },
+    { 0xeb09011f, "subs xzr, x8, x9" },
+    { 0x8acc056a, "and x10, x11, x12, ror #1" },
+    { 0xaa0e03ed, "orr x13, xzr, x14" },
+    { 0xca51820f, "eor x15, x16, x17, lsr #32" },
+    { 0xea140272, "ands x18, x19, x20" },
+    { 0x8a3702d5, "bic x21, x22, x23" },
+    { 0xaa3a0338, "orn x24, x25, x26" },
+    { 0xca3d039b, "eon x27, x28, x29" },
+    { 0x9a020020, "adc x0, x1, x2" },
+    { 0xba050083, "adcs x3, x4, x5" },
+    { 0xda0800e6, "sbc x6, x7, x8" },
+    { 0xfa0b0149, "sbcs x9, x10, x11" },
+    { 0x9ace09ac, "udiv x12, x13, x14" },
+    { 0x9ad10e0f, "sdiv x15, x16, x17" },
+    { 0x9ad42272, "lsl x18, x19, x20" },
+    { 0x9ad726d5, "lsr x21, x22, x23" },
+    { 0x9ada2b38, "asr x24, x25, x26" },
+    { 0x9add2f9b, "ror x27, x28, x29" },
+    { 0x9bc27c20, "umulh x0, x1, x2" },
+    { 0x9b457c83, "smulh x3, x4, x5" },
+    { 0x9b0824e6, "madd x6, x7, x8, x9" },
+    { 0x9b0cb56a, "msub x10, x11, x12, x13" },
+    { 0xdac011ee, "clz x14, x15" },
+    { 0xdac00230, "rbit x16, x17" },
+    { 0x913fffff, "add sp, sp, #4095" },
+    { 0xb1400420, "adds x0, x1, #1, lsl #12" },
+    { 0xd10043e2, "sub x2, sp, #16" },
+    { 0xf100007f, "subs xzr, x3, #0" },
+    { 0x92401c9f, "and sp, x4, #0xff" },
+    { 0xb200f3e5, "orr x5, xzr, #0x5555555555555555" },
+    { 0xd24104e6, "eor x6, x7, #0x8000000000000001" },
+    { 0xf27ff928, "ands x8, x9, #0xfffffffffffffffe" },
+    { 0x9280000a, "movn x10, #0, lsl #0" },
+    { 0xd2ffffeb, "movz x11, #0xffff, lsl #48" },
+    { 0xf2a2468c, "movk x12, #0x1234, lsl #16" },
+    { 0xd343fdcd, "ubfm x13, x14, #3, #63" },
+    { 0x937ffe0f, "sbfm x15, x16, #63, #63" },
+    { 0x93d33651, "extr x17, x18, x19, #13" },
+    { 0x9a9622b4, "csel x20, x21, x22, hs" },
+    { 0x9a9f17f7, "csinc x23, xzr, xzr, ne" },
+    { 0xda9ab338, "csinv x24, x25, x26, lt" },
+    { 0xda9dc79b, "csneg x27, x28, x29, gt" },
+    { 0xf97fffe0, "ldr x0, [sp, #32760]" },
+    { 0xf9000041, "str x1, [x2]" },
+    { 0xf8500083, "ldur x3, [x4, #-256]" },
+    { 0xf80ff3e5, "stur x5, [sp, #255]" },
+    { 0xf86878e6, "ldr x6, [x7, x8, lsl #3]" },
+    { 0xf82b6949, "str x9, [x10, x11]" },
+    { 0xa8c17bfd, "ldp x29, x30, [sp], #16" },
+    { 0xa9bf7bfd, "stp x29, x30, [sp, #-16]!" },
+    { 0xa95fd3f3, "ldp x19, x20, [sp, #504]" },
+    { 0xa9205af5, "stp x21, x22, [x23, #-512]" },
+    { 0x16000000, "b #-134217728" },
+    { 0x95ffffff, "bl #134217724" },
+    { 0x54800003, "b.lo #-1048576" },
+    { 0xb47fffe0, "cbz x0, #1048572" },
+    { 0xb5ffffff, "cbnz xzr, #-4" },
+    { 0xb6fbffe1, "tbz x1, #63, #32764" },
+    { 0x37040002, "tbnz x2, #0, #-32768" },
+    { 0xd61f0200, "br x16" },
+    { 0xd63f0220, "blr x17" },
+    { 0xd65f03c0, "ret" },
+    { 0xd503201f, "nop" },
+};
+
+static void
+_a64_encode(uint32_t * w)
+{
+    slong n = 0;
+
+    w[n++] = a64_rrr(A64_ADD, 0, 1, 2);
+    w[n++] = a64_rrrs(A64_ADDS, 3, 4, 5, A64_LSL, 7);
+    w[n++] = a64_rrrs(A64_SUB, 6, A64_ZR, 7, A64_ASR, 63);
+    w[n++] = a64_cmp(8, 9);
+    w[n++] = a64_rrrs(A64_AND, 10, 11, 12, A64_ROR, 1);
+    w[n++] = a64_mov(13, 14);
+    w[n++] = a64_rrrs(A64_EOR, 15, 16, 17, A64_LSR, 32);
+    w[n++] = a64_rrr(A64_ANDS, 18, 19, 20);
+    w[n++] = a64_rrr(A64_BIC, 21, 22, 23);
+    w[n++] = a64_rrr(A64_ORN, 24, 25, 26);
+    w[n++] = a64_rrr(A64_EON, 27, 28, 29);
+    w[n++] = a64_rrr(A64_ADC, 0, 1, 2);
+    w[n++] = a64_rrr(A64_ADCS, 3, 4, 5);
+    w[n++] = a64_rrr(A64_SBC, 6, 7, 8);
+    w[n++] = a64_rrr(A64_SBCS, 9, 10, 11);
+    w[n++] = a64_rrr(A64_UDIV, 12, 13, 14);
+    w[n++] = a64_rrr(A64_SDIV, 15, 16, 17);
+    w[n++] = a64_rrr(A64_LSLV, 18, 19, 20);
+    w[n++] = a64_rrr(A64_LSRV, 21, 22, 23);
+    w[n++] = a64_rrr(A64_ASRV, 24, 25, 26);
+    w[n++] = a64_rrr(A64_RORV, 27, 28, 29);
+    w[n++] = a64_rrr(A64_UMULH, 0, 1, 2);
+    w[n++] = a64_rrr(A64_SMULH, 3, 4, 5);
+    w[n++] = a64_rrrr(A64_MADD, 6, 7, 8, 9);
+    w[n++] = a64_rrrr(A64_MSUB, 10, 11, 12, 13);
+    w[n++] = a64_rr(A64_CLZ, 14, 15);
+    w[n++] = a64_rr(A64_RBIT, 16, 17);
+    w[n++] = a64_addsub_imm(A64_ADDI, A64_SP, A64_SP, 4095, 0);
+    w[n++] = a64_addsub_imm(A64_ADDSI, 0, 1, 1, 1);
+    w[n++] = a64_addsub_imm(A64_SUBI, 2, A64_SP, 16, 0);
+    w[n++] = a64_cmp_imm(3, 0);
+    w[n++] = a64_logical_imm(A64_ANDI, A64_SP, 4, 0xff);
+    w[n++] = a64_logical_imm(A64_ORRI, 5, A64_ZR, UINT64_C(0x5555555555555555));
+    w[n++] = a64_logical_imm(A64_EORI, 6, 7, UINT64_C(0x8000000000000001));
+    w[n++] = a64_logical_imm(A64_ANDSI, 8, 9, UINT64_C(0xfffffffffffffffe));
+    w[n++] = a64_mov_imm(A64_MOVN, 10, 0, 0);
+    w[n++] = a64_mov_imm(A64_MOVZ, 11, 0xffff, 3);
+    w[n++] = a64_mov_imm(A64_MOVK, 12, 0x1234, 1);
+    w[n++] = a64_lsr(13, 14, 3);
+    w[n++] = a64_asr(15, 16, 63);
+    w[n++] = a64_extr(17, 18, 19, 13);
+    w[n++] = a64_csel(A64_CSEL, 20, 21, 22, A64_HS);
+    w[n++] = a64_cset(23, A64_EQ);
+    w[n++] = a64_csel(A64_CSINV, 24, 25, 26, A64_LT);
+    w[n++] = a64_csel(A64_CSNEG, 27, 28, 29, A64_GT);
+    w[n++] = a64_ldst(A64_LDR, 0, A64_SP, 32760);
+    w[n++] = a64_ldst(A64_STR, 1, 2, 0);
+    w[n++] = a64_ldst_unscaled(A64_LDUR, 3, 4, -256);
+    w[n++] = a64_ldst_unscaled(A64_STUR, 5, A64_SP, 255);
+    w[n++] = a64_ldst_reg(A64_LDRR, 6, 7, 8, 1);
+    w[n++] = a64_ldst_reg(A64_STRR, 9, 10, 11, 0);
+    w[n++] = a64_ldst_pair(A64_LDP_POST, 29, 30, A64_SP, 16);
+    w[n++] = a64_ldst_pair(A64_STP_PRE, 29, 30, A64_SP, -16);
+    w[n++] = a64_ldst_pair(A64_LDP, 19, 20, A64_SP, 504);
+    w[n++] = a64_ldst_pair(A64_STP, 21, 22, 23, -512);
+    w[n++] = a64_b(A64_B, -(INT64_C(1) << 27));
+    w[n++] = a64_b(A64_BL, (INT64_C(1) << 27) - 4);
+    w[n++] = a64_bcond(A64_LO, -(INT64_C(1) << 20));
+    w[n++] = a64_cb(A64_CBZ, 0, (INT64_C(1) << 20) - 4);
+    w[n++] = a64_cb(A64_CBNZ, A64_ZR, -4);
+    w[n++] = a64_tb(A64_TBZ, 1, 63, 32764);
+    w[n++] = a64_tb(A64_TBNZ, 2, 0, -32768);
+    w[n++] = a64_br(A64_BR, 16);
+    w[n++] = a64_br(A64_BLR, 17);
+    w[n++] = a64_ret();
+    w[n++] = A64_NOP;
+}
+
+/* The value of the bitmask immediate with fields f = N:immr:imms, as the
+ * architecture decodes it; 0 if the fields are reserved. */
+static uint64_t
+_a64_decode_bitmask(int32_t f)
+{
+    unsigned n = (f >> 12) & 1, immr = (f >> 6) & 63, imms = f & 63, len, size, s, r, k;
+    uint64_t e, x = 0, mask;
+
+    /* the element size is given by the highest bit of N:~imms */
+    k = (n << 6) | (~imms & 63);
+    if (k == 0)
+        return 0;
+    for (len = 6; !((k >> len) & 1); len--)
+        ;
+    if (len == 0)
+        return 0;
+
+    size = 1u << len;
+    s = imms & (size - 1);
+    r = immr & (size - 1);
+    if (s == size - 1)
+        return 0;
+
+    mask = (size == 64) ? UINT64_MAX : (UINT64_C(1) << size) - 1;
+    e = (UINT64_C(1) << (s + 1)) - 1;
+    if (r != 0)
+        e = ((e >> r) | (e << (size - r))) & mask;
+    for (k = 0; k < 64; k += size)
+        x |= e << k;
+
+    return x;
+}
+
+static int
+_a64_cmp_u64(const void * a, const void * b)
+{
+    uint64_t x = *(const uint64_t *) a, y = *(const uint64_t *) b;
+
+    return (x > y) - (x < y);
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+
+typedef struct { uint64_t lo, hi; } _a64_pair;
+
+/* Sets f to the n words of w, and checks that this works. */
+#define _A64_SET(f, w, n) \
+    do { \
+        if (_slp_code_set(f, w, 4 * (n), -1) != SLP_SUCCESS || (f)->entry == NULL) \
+            TEST_FUNCTION_FAIL("cannot set code\n"); \
+    } while (0)
+
+#endif
+
+TEST_FUNCTION_START(slp_arm64, state)
+{
+    slong i, n = sizeof(_a64_golden) / sizeof(_a64_golden[0]);
+    uint32_t w[sizeof(_a64_golden) / sizeof(_a64_golden[0])];
+
+    /* encodings agree with LLVM's */
+    _a64_encode(w);
+    for (i = 0; i < n; i++)
+        if (w[i] != _a64_golden[i].ref)
+            TEST_FUNCTION_FAIL("%s: %08x, expected %08x\n", _a64_golden[i].as,
+                    (unsigned) w[i], (unsigned) _a64_golden[i].ref);
+
+    /* the condition codes and their negations */
+    if (A64_INVERT(A64_EQ) != A64_NE || A64_INVERT(A64_HS) != A64_LO
+            || A64_INVERT(A64_HI) != A64_LS || A64_INVERT(A64_GE) != A64_LT
+            || A64_INVERT(A64_LE) != A64_GT)
+        TEST_FUNCTION_FAIL("condition codes\n");
+
+    /* all 5334 bitmask immediates are accepted, with fields that decode to
+       them, and other values are rejected */
+    {
+        uint64_t * all = flint_malloc(5334 * sizeof(uint64_t));
+        slong nr = 0, k;
+        unsigned size, ones, r, j;
+
+        for (size = 2; size <= 64; size *= 2)
+            for (ones = 1; ones < size; ones++)
+                for (r = 0; r < size; r++)
+                {
+                    uint64_t mask = (size == 64) ? UINT64_MAX : (UINT64_C(1) << size) - 1;
+                    uint64_t e = (UINT64_C(1) << ones) - 1, x = 0;
+                    int32_t f;
+
+                    if (r != 0)
+                        e = ((e >> r) | (e << (size - r))) & mask;
+                    for (j = 0; j < 64; j += size)
+                        x |= e << j;
+
+                    f = a64_bitmask(x);
+                    if (f < 0 || _a64_decode_bitmask(f) != x)
+                        TEST_FUNCTION_FAIL("bitmask %016wx: fields %d\n", (ulong) x, (int) f);
+
+                    all[nr++] = x;
+                }
+
+        if (nr != 5334)
+            TEST_FUNCTION_FAIL("%wd bitmasks\n", nr);
+
+        qsort(all, nr, sizeof(uint64_t), _a64_cmp_u64);
+        for (k = 1; k < nr; k++)
+            if (all[k] == all[k - 1])
+                TEST_FUNCTION_FAIL("bitmask %016wx twice\n", (ulong) all[k]);
+
+        for (k = 0; k < 10000 * flint_test_multiplier(); k++)
+        {
+            uint64_t x;
+            int32_t f;
+            int member;
+
+            switch (n_randint(state, 3))
+            {
+                case 0: x = n_randtest(state); break;
+                case 1: x = all[n_randint(state, nr)] ^ (UWORD(1) << n_randint(state, 64)); break;
+                default: x = all[n_randint(state, nr)];
+            }
+
+            f = a64_bitmask(x);
+            member = bsearch(&x, all, nr, sizeof(uint64_t), _a64_cmp_u64) != NULL;
+            if (member != (f >= 0) || (member && _a64_decode_bitmask(f) != x))
+                TEST_FUNCTION_FAIL("bitmask %016wx: fields %d\n", (ulong) x, (int) f);
+        }
+
+        flint_free(all);
+    }
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+    /* code runs, and may be replaced */
+    {
+        slp_code_t f;
+        uint32_t c[32];
+        slong k;
+
+        slp_code_init(f);
+
+        /* (a, b) -> a b mod 2^64 + floor(a b / 2^64) */
+        c[0] = a64_rrr(A64_UMULH, 2, 0, 1);
+        c[1] = a64_mul(0, 0, 1);
+        c[2] = a64_rrr(A64_ADD, 0, 0, 2);
+        c[3] = a64_ret();
+        _A64_SET(f, c, 4);
+        for (k = 0; k < 100; k++)
+        {
+            ulong a = n_randtest(state), b = n_randtest(state), hi, lo;
+            uint64_t (* fn)(uint64_t, uint64_t) = (uint64_t (*)(uint64_t, uint64_t)) f->entry;
+
+            umul_ppmm(hi, lo, a, b);
+            if (fn(a, b) != lo + hi)
+                TEST_FUNCTION_FAIL("mul: wrong value\n");
+        }
+
+        /* the sum of x[0], ..., x[n - 1]: a forward branch and a loop */
+        k = 0;
+        c[k++] = a64_mov(2, A64_ZR);
+        c[k++] = a64_cb(A64_CBZ, 1, 4 * 7);                 /* to the last mov */
+        c[k++] = a64_mov(4, A64_ZR);
+        c[k++] = a64_ldst_reg(A64_LDRR, 3, 0, 4, 1);        /* loop: */
+        c[k++] = a64_rrr(A64_ADD, 2, 2, 3);
+        c[k++] = a64_addsub_imm(A64_ADDI, 4, 4, 1, 0);
+        c[k++] = a64_cmp(4, 1);
+        c[k++] = a64_bcond(A64_NE, -4 * 4);                 /* to loop */
+        c[k++] = a64_mov(0, 2);
+        c[k++] = a64_ret();
+        _A64_SET(f, c, k);
+        {
+            uint64_t x[20], s = 0;
+            uint64_t (* fn)(const uint64_t *, uint64_t) = (uint64_t (*)(const uint64_t *, uint64_t)) f->entry;
+
+            for (k = 0; k <= 20; k++)
+            {
+                if (fn(x, k) != s)
+                    TEST_FUNCTION_FAIL("sum of %wd: wrong value\n", k);
+                if (k < 20)
+                    s += x[k] = n_randtest(state);
+            }
+        }
+
+        /* (a1:a0) + (b1:b0), returned in x0, x1, using x19 with a frame */
+        k = 0;
+        c[k++] = a64_ldst_pair(A64_STP_PRE, 29, 30, A64_SP, -32);
+        c[k++] = a64_addsub_imm(A64_ADDI, 29, A64_SP, 0, 0);
+        c[k++] = a64_ldst(A64_STR, 19, A64_SP, 16);
+        c[k++] = a64_rrr(A64_ADDS, 19, 0, 2);
+        c[k++] = a64_rrr(A64_ADC, 1, 1, 3);
+        c[k++] = a64_mov(0, 19);
+        c[k++] = a64_ldst(A64_LDR, 19, A64_SP, 16);
+        c[k++] = a64_ldst_pair(A64_LDP_POST, 29, 30, A64_SP, 32);
+        c[k++] = a64_ret();
+        _A64_SET(f, c, k);
+        for (k = 0; k < 100; k++)
+        {
+            ulong a0 = n_randtest(state), a1 = n_randtest(state);
+            ulong b0 = n_randtest(state), b1 = n_randtest(state), s0, s1;
+            _a64_pair (* fn)(uint64_t, uint64_t, uint64_t, uint64_t)
+                = (_a64_pair (*)(uint64_t, uint64_t, uint64_t, uint64_t)) f->entry;
+            _a64_pair r = fn(a0, a1, b0, b1);
+
+            add_ssaaaa(s1, s0, a1, a0, b1, b0);
+            if (r.lo != s0 || r.hi != s1)
+                TEST_FUNCTION_FAIL("add: wrong value\n");
+        }
+
+        /* the first code again, in the same object */
+        c[0] = a64_rrr(A64_UMULH, 2, 0, 1);
+        c[1] = a64_mul(0, 0, 1);
+        c[2] = a64_rrr(A64_ADD, 0, 0, 2);
+        c[3] = a64_ret();
+        _A64_SET(f, c, 4);
+        if (((uint64_t (*)(uint64_t, uint64_t)) f->entry)(3, 5) != 15)
+            TEST_FUNCTION_FAIL("replaced code: wrong value\n");
+
+        slp_code_clear(f);
+        if (f->base != NULL || f->entry != NULL)
+            TEST_FUNCTION_FAIL("not cleared\n");
+    }
+#endif
+
+    TEST_FUNCTION_END(state);
+}
