@@ -71,8 +71,6 @@ slp_type_t;
  * over the limb ring or an ordered ring. */
 typedef enum
 {
-    SLP_OP_LOAD,            /* in: i            imm: arr, off */
-    SLP_OP_STORE,           /* in: v, i         imm: arr, off */
     SLP_OP_RETURN,          /* in: v1, v2 (SLP_NONE if absent) */
     SLP_OP_LOOP_BEGIN,      /* in: n, init...   imm: min, mult
                              * out: index, carried... */
@@ -82,8 +80,12 @@ typedef enum
     SLP_OP_ELSE,            /* in: yield...     imm: if (its instruction) */
     SLP_OP_FI,              /* in: yield...     imm: if (its instruction)
                              * out: result... */
-    SLP_OP_SEL,             /* in: c, a, b */
+
+    SLP_OP_LOAD,            /* in: i            imm: arr, off */
+    SLP_OP_STORE,           /* in: v, i         imm: arr, off */
+
     SLP_OP_MOVE,            /* (x) -> x */
+    SLP_OP_SEL,             /* in: c, a, b */
 
     SLP_OP_ADD,
     SLP_OP_SUB,

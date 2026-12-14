@@ -21,16 +21,18 @@
 const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
 {
     /*                        name           imm in out types      flags */
-    [SLP_OP_LOAD]          = {"load",          2, 1, 1, Z | M,     0},
-    [SLP_OP_STORE]         = {"store",         2, 2, 0, Z | M,     0},
     [SLP_OP_RETURN]        = {"return",        0, 2, 0, Z | C | M, L},
     [SLP_OP_LOOP_BEGIN]    = {"loop_begin",    2, V, V, Z | C | M, 0},
     [SLP_OP_LOOP_END]      = {"loop_end",      1, V, V, Z | C | M, 0},
     [SLP_OP_IF]            = {"if",            0, 1, 0, C,         0},
     [SLP_OP_ELSE]          = {"else",          1, V, 0, Z | C | M, 0},
     [SLP_OP_FI]            = {"fi",            1, V, V, Z | C | M, 0},
-    [SLP_OP_SEL]           = {"sel",           0, 3, 1, Z | C | M, 0},
+
+    [SLP_OP_LOAD]          = {"load",          2, 1, 1, Z | M,     0},
+    [SLP_OP_STORE]         = {"store",         2, 2, 0, Z | M,     0},
+
     [SLP_OP_MOVE]          = {"move",          0, 1, 1, Z | C | M, 0},
+    [SLP_OP_SEL]           = {"sel",           0, 3, 1, Z | C | M, 0},
 
     [SLP_OP_ADD]           = {"add",           0, 2, 1, Z | M,     0},
     [SLP_OP_SUB]           = {"sub",           0, 2, 1, Z | M,     0},

@@ -255,7 +255,7 @@ TEST_FUNCTION_START(slp_write, state)
         slp_val z;
         slp_loop l;
         slp_cond h;
-        char * s;
+        char * s, bad_ext[64];
 
         gr_ctx_init_fmpz(ctx);
         slp_init(p, ctx);
@@ -301,7 +301,8 @@ TEST_FUNCTION_START(slp_write, state)
             TEST_FUNCTION_FAIL("%s\n", "fi naming another if");
         if (_check_contains(s, "# not closed"))
             TEST_FUNCTION_FAIL("%s\n", "unclosed loop_begin");
-        if (_check_contains(s, "<bad ext for op 3>"))
+        snprintf(bad_ext, sizeof(bad_ext), "<bad ext for op %d>", (int) SLP_OP_LOOP_BEGIN);
+        if (_check_contains(s, bad_ext))
             TEST_FUNCTION_FAIL("%s\n", "ext out of range");
         flint_free(s);
 
