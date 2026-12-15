@@ -195,6 +195,74 @@ _ret_moves(slp_buf_ptr b, int r0, int r1)
     }
 }
 
+/* Sets register dst[k] to what src[k] holds, for all k at once.  The dst
+ * are distinct.  Moves are made once their destination is read by no
+ * other pending move; what is left then is cycles, each broken by swapping
+ * two registers with three EORs (which leave the flags alone). */
+static void
+_parallel_copy(slp_buf_ptr b, unsigned * dst, unsigned * src, slong n)
+{
+    slong i, j, k;
+
+    /* drop copies to themselves */
+    for (i = k = 0; i < n; i++)
+        if (dst[i] != src[i])
+        {
+            dst[k] = dst[i];
+            src[k] = src[i];
+            k++;
+        }
+    n = k;
+
+    while (n > 0)
+    {
+        int moved = 0;
+
+        for (i = 0; i < n; i++)
+        {
+            for (j = 0; j < n && src[j] != dst[i]; j++)
+                ;
+            if (j == n)
+            {
+                _slp_put32(b, a64_mov(dst[i], src[i]));
+                dst[i] = dst[n - 1];
+                src[i] = src[n - 1];
+                n--;
+                i--;
+                moved = 1;
+            }
+        }
+
+        if (!moved)
+        {
+            /* every dst is the src of exactly one move: a permutation */
+            unsigned d = dst[0], r = src[0];
+
+            _slp_put32(b, a64_rrrs(A64_EOR, d, d, r, A64_LSL, 0));
+            _slp_put32(b, a64_rrrs(A64_EOR, r, r, d, A64_LSL, 0));
+            _slp_put32(b, a64_rrrs(A64_EOR, d, d, r, A64_LSL, 0));
+
+            /* d is done, and what it held is in r; the move into r, which
+               closed the cycle, is now done too if it was from d */
+            dst[0] = dst[n - 1];
+            src[0] = src[n - 1];
+            n--;
+            for (j = 0; j < n; j++)
+            {
+                if (src[j] == d)
+                    src[j] = r;
+                if (src[j] == dst[j])
+                {
+                    dst[j] = dst[n - 1];
+                    src[j] = src[n - 1];
+                    n--;
+                    j--;
+                }
+            }
+        }
+    }
+}
+
 /* rd = rn +- imm, with imm below 2^24 as the op says */
 static uint32_t
 _addi(uint32_t op, unsigned rd, unsigned rn, int64_t imm)
@@ -258,8 +326,8 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
     for (k = 0; k < m->nr_label; k++)
         label[k] = SIZE_MAX;
 
-    /* at most the prologue, and per instruction moves and an epilogue */
-    _slp_buf_fit(b, 4 * (8 + (size_t) m->nr_ins * 12));
+    /* the prologue */
+    _slp_buf_fit(b, 4 * 8);
 
     if (e.frame != 0)
         _slp_put32(b, a64_addsub_imm(A64_SUBI, A64_SP, A64_SP, e.frame, 0));
@@ -273,6 +341,9 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         slp_mins_srcptr x = m->ins + ix;
         const slp_mop_info_struct * info;
         uint32_t w;
+
+        /* the longest besides copies: return moves and an epilogue */
+        _slp_buf_fit(b, 4 * 12);
 
         switch (x->op)
         {
@@ -294,9 +365,30 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 label[x->aux] = b->len;
                 continue;
             case SLP_MIR_COPY:
-                if (_reg(&e, x, 0) != _reg(&e, x, 1))
-                    _slp_put32(b, a64_mov(_reg(&e, x, 0), _reg(&e, x, 1)));
+            {
+                unsigned dst[256], src[256];
+
+                FLINT_ASSERT(x->nr_def == x->nr_use);
+                _slp_buf_fit(b, 4 * (3 * (size_t) x->nr_def + 12));
+                for (k = 0; k < x->nr_def; k++)
+                {
+                    dst[k] = _reg(&e, x, k);
+                    src[k] = _reg(&e, x, x->nr_def + k);
+                }
+#if FLINT_WANT_ASSERT
+                {
+                    uint32_t seen = 0;
+
+                    for (k = 0; k < x->nr_def; k++)
+                    {
+                        FLINT_ASSERT(!((seen >> dst[k]) & 1));
+                        seen |= UINT32_C(1) << dst[k];
+                    }
+                }
+#endif
+                _parallel_copy(b, dst, src, x->nr_def);
                 continue;
+            }
         }
 
         info = _slp_mop_info(m, x->op);

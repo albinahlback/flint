@@ -95,7 +95,7 @@ typedef enum
     SLP_MIR_ARG,                /* def: argument imm of the program */
     SLP_MIR_RET,                /* use: the returned words (0, 1 or 2) */
     SLP_MIR_LABEL,              /* label aux */
-    SLP_MIR_COPY,               /* def = use */
+    SLP_MIR_COPY,               /* def k = use k, for all k at once */
     SLP_MIR_TARGET              /* the first op of a target */
 }
 slp_mir_pseudo_t;

@@ -23,8 +23,8 @@
  * Each pass gets a column of its own, timed on p as generated, without the
  * cost of allocation.
  *
- * Then the arm64 back end, on programs without loops or ifs that it
- * compiles, in nanoseconds per instruction of the optimised program:
+ * Then the arm64 back end, on programs that it compiles, in nanoseconds per
+ * instruction of the optimised program:
  *
  *     isel      _slp_arm64_isel alone, reusing the MIR and arena
  *     assign    _slp_assign alone, on a copy of the virtual registers from
@@ -92,7 +92,8 @@ _walk(const slp_t p)
 static void
 _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
 {
-    static const char * names[] = { "straight", "horner" };
+    static const char * names[] = { "straight", "mixed", "horner" };
+    static const int presets[] = { SLP_RAND_STRAIGHT, SLP_RAND_MIXED };
     static const slong sizes[] = { 30, 300, 3000 };
     slp_target_struct t;
     slp_opts_struct opts = { NULL, 0, NULL };
@@ -115,7 +116,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
     flint_printf("%-9s %6s %8s %6s %9s %9s %9s %9s %9s %6s %6s\n", "preset", "size",
             "ins", "fail", "isel", "assign", "emit", "code", "compile", "mins", "bytes");
 
-    for (i = 0; i < 2; i++)
+    for (i = 0; i < 3; i++)
     {
         for (j = 0; j < 3; j++)
         {
@@ -129,7 +130,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
             volatile ulong h = 0;
 
             slp_randtest_spec_init(spec);
-            slp_randtest_opts_init(&o, ctx, SLP_RAND_STRAIGHT);
+            slp_randtest_opts_init(&o, ctx, presets[FLINT_MIN(i, 1)]);
             o.nr_ins = sizes[j];
             o.nr_ret = -1;
             o.w_op[SLP_OP_INV] = 0;
@@ -141,7 +142,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
                 slp_t r;
 
                 slp_init(r, ctx);
-                if (i == 0)
+                if (i < 2)
                     slp_randtest(r, spec, state, &o);
                 else
                     _horner(r, sizes[j], state);

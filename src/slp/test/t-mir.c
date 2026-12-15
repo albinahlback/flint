@@ -273,6 +273,113 @@ TEST_FUNCTION_START(slp_mir, state)
         gr_ctx_clear(ctx);
     }
 
+    /* parallel copies: random moves of x1, ..., x7 to distinct registers of
+       x1, ..., x12 (cycles, chains and one value to several), each register
+       then stored */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_code_t f;
+        slp_arr out;
+        slong k, iter;
+
+        gr_ctx_init_limb(ctx);
+        slp_init(p, ctx);
+        slp_code_init(f);
+        out = slp_output(p, SLP_Z64);
+        for (k = 1; k < 8; k++)
+            slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, out, slp_scalar(p, SLP_Z64));
+
+        for (iter = 0; iter < 1000; iter++)
+        {
+            uint32_t arg[8], opnd[24];
+            unsigned dst[12], src[12];
+            int64_t x[8], y[12];
+            void * args[9];
+            int64_t len = 12;
+            slong n, j;
+
+            /* n distinct destinations, by a partial shuffle of 1..12 */
+            n = 1 + n_randint(state, 12);
+            for (k = 0; k < 12; k++)
+                dst[k] = k + 1;
+            for (k = 0; k < n; k++)
+            {
+                unsigned t;
+
+                j = k + n_randint(state, 12 - k);
+                t = dst[k]; dst[k] = dst[j]; dst[j] = t;
+                /* mostly from where some other move goes, for cycles */
+                src[k] = (n_randint(state, 2) && dst[k] <= 7) ? dst[k] : 1 + n_randint(state, 7);
+            }
+            if (n_randint(state, 2))
+            {
+                /* a permutation of some of x1, ..., x7 */
+                n = 1 + n_randint(state, 7);
+                for (k = 0; k < 7; k++)
+                    dst[k] = src[k] = k + 1;
+                for (k = 0; k < 7; k++)
+                {
+                    unsigned t;
+
+                    j = k + n_randint(state, 7 - k);
+                    t = src[k]; src[k] = src[j]; src[j] = t;
+                }
+            }
+
+            _slp_mir_reset(&m, SLP_ARCH_ARM64);
+            for (k = 0; k < 8; k++)
+            {
+                arg[k] = _mir_gpr(&m, k);
+                _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(arg[k]))->imm = k;
+            }
+            for (k = 0; k < n; k++)
+            {
+                opnd[k] = _mir_gpr(&m, dst[k]);
+                opnd[n + k] = arg[src[k]];
+            }
+            _mir_op(&m, SLP_MIR_COPY, n, n, opnd);
+            for (k = 0; k < n; k++)
+                _mir_op(&m, A64M_STR, 0, 2, OPS(opnd[k], arg[0]))->imm = 8 * k;
+            _mir_op(&m, SLP_MIR_RET, 0, 0, NULL);
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+            if (_mir_code(f, &m, p) != SLP_SUCCESS)
+                TEST_FUNCTION_FAIL("cannot set code\n");
+
+            args[0] = y;
+            for (k = 1; k < 8; k++)
+            {
+                x[k] = (int64_t) n_randtest(state);
+                args[k] = x + k;
+            }
+            args[8] = &len;
+            ((_mir_boxed_fn) f->boxed)(NULL, args);
+
+            for (k = 0; k < n; k++)
+                if (y[k] != x[src[k]])
+                {
+                    _slp_mir_print(&m);
+                    TEST_FUNCTION_FAIL("copy %wd: x%u = %wd, expected x%u = %wd\n", k,
+                            dst[k], (slong) y[k], src[k], (slong) x[src[k]]);
+                }
+#else
+            {
+                slp_buf_struct b = { NULL, 0, 0 };
+
+                _slp_arena_reset(&a);
+                _slp_arm64_emit(&b, &m, &a);
+                flint_free(b.data);
+            }
+#endif
+        }
+
+        slp_code_clear(f);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
     /* ten arguments, two of them on the stack, kept in callee-saved x19,
        x20 and x30 */
     {

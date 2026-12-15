@@ -107,8 +107,8 @@ TEST_FUNCTION_START(slp_compile, state)
     gr_ctx_init_limb(limb);
     gr_ctx_init_fmpz(zz);
 
-    /* random programs without loops or ifs: what compiles agrees with
-       slp_run (programs needing more registers do not compile, yet) */
+    /* random programs of every preset: what compiles agrees with slp_run
+       (programs needing more registers do not compile, yet) */
     for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
     {
         int over_z = n_randint(state, 4) == 0;
@@ -119,7 +119,7 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_code_t f;
         int status;
 
-        slp_randtest_opts_init(&o, ctx, SLP_RAND_STRAIGHT);
+        slp_randtest_opts_init(&o, ctx, n_randint(state, SLP_RAND_MIXED + 1));
         o.nr_ins = 1 + n_randint(state, 80);
         o.nr_ret = (int) n_randint(state, 4) - 1;
         o.nr_scalars = n_randint(state, 12);
@@ -270,12 +270,11 @@ TEST_FUNCTION_START(slp_compile, state)
         }
     }
 
-    /* not supported (yet): loops, MAIN values over Z, x86-64 */
+    /* not supported (yet): INV, MAIN values over Z, x86-64 */
     {
         slp_t p;
         slp_code_t f;
-        slp_loop l;
-        slp_val r, init, next;
+        slp_val r;
         slp_target_struct t;
         slp_opts_struct opts = { NULL, 0, NULL };
 
@@ -283,14 +282,10 @@ TEST_FUNCTION_START(slp_compile, state)
 
         slp_init(p, limb);
         slp_fit_length(p, 8, 8, 8);
-        r = slp_scalar(p, SLP_Z64);
-        init = slp_const_z64(p, 0);
-        l = slp_loop_begin(p, r, 1, 1, 1, &init);
-        next = slp_add(p, slp_loop_carried(l, 0), slp_loop_index(l));
-        slp_loop_end(p, l, &next, &r);
-        slp_return(p, r);
+        r = slp_scalar(p, SLP_MAIN);
+        slp_return(p, slp_inv(p, r));
         if (slp_compile(f, c, p, NULL) != SLP_ERR_UNSUPPORTED || f->entry != NULL)
-            TEST_FUNCTION_FAIL("loop compiled\n");
+            TEST_FUNCTION_FAIL("inv compiled\n");
         slp_clear(p);
 
         slp_init(p, zz);

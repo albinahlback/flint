@@ -17,7 +17,7 @@ static const slp_mop_info_struct _pseudo_info[] = {
     { "arg",   0, 0, 1, 0, 0 },
     { "ret",   0, 0, 0, 0, SLP_MOP_VARIABLE },
     { "label", 0, 0, 0, 0, 0 },
-    { "copy",  0, 0, 1, 1, 0 },
+    { "copy",  0, 0, 0, 0, SLP_MOP_VARIABLE },
 };
 
 const slp_mop_info_struct *

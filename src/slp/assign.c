@@ -11,28 +11,50 @@
 
 #include "jit.h"
 
-/* Register assignment for code without branches.  The code is in SSA form,
- * so the live ranges are intervals of the instruction order, and giving
- * registers in that order, freeing each at the last use of its value, needs
- * no more registers than are ever live at once.  The uses of an
- * instruction are freed before its defs get registers: one machine
- * instruction reads its operands before it writes. */
+/* Register assignment by linear scan over the order of the instructions.
+ *
+ * Each virtual register gets one interval of that order, from its first def
+ * to its last def or use, in which it keeps one register.  The code is
+ * structured, as made from slp programs: a loop is a label and, later, a
+ * branch back to it, and other branches go forward.  So the interval is
+ * all the register needs, once a register defined before a loop and used
+ * in it (live around the loop) is kept to the branch back.  A register
+ * defined in several places, such as a value carried by a loop or the
+ * result of an if, is live from its first def on.  On a path where it is
+ * not live, as in the else arm of an if whose results the then arm set,
+ * this wastes the register, but is not wrong.
+ *
+ * At each instruction, the registers whose intervals end there are freed
+ * before the defs get theirs (one machine instruction reads its operands
+ * before it writes), except those defined there, freed after. */
 
-/* The registers of a class that may be given, in the order they are tried:
- * those the caller saves first. */
+/* The registers that may be given, in the order they are tried: those the
+ * caller saves first. */
 static const uint8_t _arm64_gpr[] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
     19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30
 };
 
+/* Whether vreg v is a def of x. */
+static int
+_defines(const slp_mir_struct * m, slp_mins_srcptr x, slong v)
+{
+    slong k;
+
+    for (k = 0; k < x->nr_def; k++)
+        if (m->opnd[x->opnd + k] == (uint32_t) v)
+            return 1;
+    return 0;
+}
+
 int
 _slp_assign(slp_mir_ptr m, slp_arena_ptr a)
 {
     const uint8_t * order;
-    slong nr_order, ix, k;
-    slong * last;
+    slong nr_order, nr_vreg = m->nr_vreg, ix, k, v;
+    slong * start, * end, * head, * next, * label;
     uint64_t busy = 0;          /* GPRs holding live values */
-    uint32_t flags = SLP_NONE;  /* the flags register holds this */
+    uint32_t flags = SLP_NONE;  /* the last flags defined */
 
     switch (m->arch)
     {
@@ -44,17 +66,65 @@ _slp_assign(slp_mir_ptr m, slp_arena_ptr a)
             return SLP_ERR_UNSUPPORTED;
     }
 
-    /* the last use of each virtual register, or -1 */
-    last = _slp_arena_alloc(a, FLINT_MAX(m->nr_vreg, 1) * sizeof(slong));
-    for (k = 0; k < m->nr_vreg; k++)
-        last[k] = -1;
+    start = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
+    end = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
+    next = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
+    head = _slp_arena_alloc(a, FLINT_MAX(m->nr_ins, 1) * sizeof(slong));
+    label = _slp_arena_alloc(a, FLINT_MAX(m->nr_label, 1) * sizeof(slong));
+
+    for (v = 0; v < nr_vreg; v++)
+        start[v] = end[v] = -1;
+
+    /* the intervals, and where the labels are */
     for (ix = 0; ix < m->nr_ins; ix++)
     {
         slp_mins_srcptr x = m->ins + ix;
+        const uint32_t * o = m->opnd + x->opnd;
 
-        for (k = 0; k < x->nr_use; k++)
-            last[m->opnd[x->opnd + x->nr_def + k]] = ix;
+        for (k = 0; k < x->nr_def + x->nr_use; k++)
+        {
+            if (start[o[k]] < 0)
+            {
+                /* a use before any def would read nothing */
+                FLINT_ASSERT(k < x->nr_def);
+                start[o[k]] = ix;
+            }
+            end[o[k]] = ix;
+        }
+
+        if (x->op == SLP_MIR_LABEL)
+            label[x->aux] = ix;
     }
+
+    /* Registers live around a loop are kept to its branch back.  Inner
+       loops end first, so what they extend is seen by the loops around
+       them. */
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        slp_mins_srcptr x = m->ins + ix;
+        slong h;
+
+        if (x->op < SLP_MIR_TARGET || !(_slp_mop_info(m, x->op)->flags & SLP_MOP_BRANCH))
+            continue;
+
+        h = label[x->aux];
+        if (h > ix)
+            continue;
+
+        for (v = 0; v < nr_vreg; v++)
+            if (start[v] < h && end[v] >= h && end[v] < ix)
+                end[v] = ix;
+    }
+
+    /* the registers by where their intervals end */
+    for (ix = 0; ix < m->nr_ins; ix++)
+        head[ix] = -1;
+    for (v = 0; v < nr_vreg; v++)
+        if (start[v] >= 0 && m->vreg[v].cls == SLP_RC_GPR)
+        {
+            next[v] = head[end[v]];
+            head[end[v]] = v;
+        }
 
     for (ix = 0; ix < m->nr_ins; ix++)
     {
@@ -62,71 +132,69 @@ _slp_assign(slp_mir_ptr m, slp_arena_ptr a)
         const uint32_t * def = m->opnd + x->opnd;
         const uint32_t * use = def + x->nr_def;
         const slp_mop_info_struct * info = _slp_mop_info(m, x->op);
-        uint64_t dead = 0;
 
-        FLINT_ASSERT(!(info->flags & SLP_MOP_BRANCH) && x->op != SLP_MIR_LABEL);
-
+        /* no flags were defined between a def of flags and its uses */
         for (k = 0; k < x->nr_use; k++)
-        {
-            slp_vreg_struct * v = m->vreg + use[k];
+            FLINT_ASSERT(m->vreg[use[k]].cls != SLP_RC_FLAGS || use[k] == flags);
 
-            if (v->cls == SLP_RC_FLAGS)
+        for (v = head[ix]; v >= 0; v = next[v])
+            if (!_defines(m, x, v))
             {
-                /* no other flags were set since */
-                FLINT_ASSERT(flags == use[k]);
-                continue;
+                FLINT_ASSERT((busy >> m->vreg[v].reg) & 1);
+                busy &= ~(UINT64_C(1) << m->vreg[v].reg);
             }
-
-            FLINT_ASSERT(v->reg != SLP_NOREG && ((busy >> v->reg) & 1));
-            if (last[use[k]] == ix)
-                dead |= UINT64_C(1) << v->reg;
-        }
-
-        /* (after all uses, as a value may be used twice) */
-        busy &= ~dead;
-        dead = 0;
 
         for (k = 0; k < x->nr_def; k++)
         {
-            slp_vreg_struct * v = m->vreg + def[k];
+            slp_vreg_struct * r = m->vreg + def[k];
 
-            if (v->cls == SLP_RC_FLAGS)
+            if (r->cls == SLP_RC_FLAGS)
             {
-                v->reg = 0;
+                r->reg = 0;
                 flags = def[k];
                 continue;
             }
 
-            if (k == 0 && (info->flags & SLP_MOP_TIED))
+            if (start[def[k]] < ix)
             {
-                /* the use is dead here (the code was made so) */
-                FLINT_ASSERT(last[use[0]] == ix);
-                v->reg = m->vreg[use[0]].reg;
+                /* defined again, in its register */
+                FLINT_ASSERT((busy >> r->reg) & 1);
+                continue;
             }
-            else if (v->reg == SLP_NOREG)
+
+            if (r->reg == SLP_NOREG)
             {
+                unsigned want = r->pref;
+                int tied = (k == 0 && (info->flags & SLP_MOP_TIED));
                 slong j;
 
-                if (v->pref != SLP_NOREG && !((busy >> v->pref) & 1))
-                    v->reg = v->pref;
+                if (tied)
+                    want = m->vreg[use[0]].reg;
+                else if (x->op == SLP_MIR_COPY && m->vreg[use[k]].cls == SLP_RC_GPR)
+                    want = m->vreg[use[k]].reg;     /* no move, if free */
+
+                if (want != SLP_NOREG && !((busy >> want) & 1))
+                    r->reg = (uint8_t) want;
                 else
                 {
+                    /* (the code was made so that a tied use is dead) */
+                    FLINT_ASSERT(!tied);
                     for (j = 0; j < nr_order && ((busy >> order[j]) & 1); j++)
                         ;
                     if (j == nr_order)
                         return SLP_ERR_UNSUPPORTED;
-                    v->reg = order[j];
+                    r->reg = order[j];
                 }
             }
 
-            FLINT_ASSERT(!((busy >> v->reg) & 1));
-            busy |= UINT64_C(1) << v->reg;
-            if (last[def[k]] < 0)
-                dead |= UINT64_C(1) << v->reg;
+            FLINT_ASSERT(!((busy >> r->reg) & 1));
+            busy |= UINT64_C(1) << r->reg;
         }
 
-        /* a value never used is written, then freed */
-        busy &= ~dead;
+        /* intervals ending at a def (values never used) */
+        for (v = head[ix]; v >= 0; v = next[v])
+            if (_defines(m, x, v))
+                busy &= ~(UINT64_C(1) << m->vreg[v].reg);
     }
 
     /* (only checked) */
