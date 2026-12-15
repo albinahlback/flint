@@ -80,6 +80,7 @@ typedef struct
     slong depth;
     uint8_t * inv;              /* value of p in flags -> whether it is their negation */
     uint8_t * cin;              /* value of p -> whether it is the carry into ADC (1) or SBB (2) */
+    uint32_t zero;              /* xzr, or SLP_NONE until used */
 }
 a64_isel_struct;
 
@@ -208,6 +209,25 @@ _get(a64_isel_struct * o, slp_val v)
         return d;
     }
     return o->map[v];
+}
+
+/* The register of v of p, or xzr if v is 0: for an operand where register
+ * 31 is xzr (not sp), and not of a copy. */
+static uint32_t
+_getz(a64_isel_struct * o, slp_val v)
+{
+    uint64_t w;
+
+    if (!_const(o, v, &w) || w != 0)
+        return _get(o, v);
+
+    if (o->zero == SLP_NONE)
+    {
+        o->zero = _gpr(o);
+        o->m->vreg[o->zero].reg = A64_ZR;
+        o->m->vreg[o->zero].flags = SLP_VREG_ZERO;
+    }
+    return o->zero;
 }
 
 /* New flags whose condition cc (A64_HS, A64_LO, A64_NE or A64_EQ) is the
@@ -447,9 +467,20 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             slp_val index = s[nr];
             a64_block_struct * B = o->block + --o->depth;
             const uint32_t * c = o->map + index + 1;
-            uint32_t i;
+            uint32_t i, i0 = o->map[index], d1 = i0;
 
-            i = _add_const(o, o->map[index], 1);
+            /* the index stepped in its register, unless a next value is it */
+            for (k = 0; k < nr && o->map[s[k]] != i0; k++)
+                ;
+            if (k == nr)
+            {
+                _op(o, A64M_ADDI, 1, 1, OPS(i0, i0))->imm = 1;
+                i = i0;
+                d1 = SLP_NONE;
+            }
+            else
+                i = _add_const(o, i0, 1);
+
             if (B->flags)
             {
                 /* the index reaches n */
@@ -459,7 +490,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                     _op(o, A64M_SUBI, 1, 1, OPS(t, i))->imm = (int64_t) w;
                 else
                     _op(o, A64M_SUB, 1, 2, OPS(t, i, _get(o, B->n)));
-                _copy(o, c, s, nr, o->map[index], i);
+                _copy(o, c, s, nr, d1, i);
                 _op(o, A64M_CBNZ, 0, 1, OPS(t))->aux = B->head;
             }
             else
@@ -469,7 +500,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                     _op(o, A64M_CMPI, 1, 1, OPS(f, i))->imm = (int64_t) w;
                 else
                     _op(o, A64M_CMP, 1, 2, OPS(f, i, _get(o, B->n)));
-                _copy(o, c, s, nr, o->map[index], i);
+                _copy(o, c, s, nr, d1, i);
                 x = _op(o, A64M_BCOND, 0, 1, OPS(f));
                 x->cc = A64_LT;
                 x->aux = B->head;
@@ -609,7 +640,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             }
             else
             {
-                a = _get(o, s[0]);
+                a = _getz(o, s[0]);
                 if (k == SLP_NONE)
                     _op(o, A64M_STR, 0, 2, OPS(a, base))->imm = byte;
                 else
@@ -634,8 +665,8 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
             /* (the csets and constants of a and b leave the flags alone) */
             f = _cond(o, s[0], &cc);
-            a = _get(o, s[1]);
-            b = _get(o, s[2]);
+            a = _getz(o, s[1]);
+            b = _getz(o, s[2]);
             d = _gpr(o);
             _op(o, A64M_CSEL, 1, 3, OPS(d, a, b, f))->cc = cc;
             o->map[r] = d;
@@ -652,7 +683,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 return SLP_SUCCESS;
             }
             d = _gpr(o);
-            _op(o, (op == SLP_OP_ADD) ? A64M_ADD : A64M_SUB, 1, 2, OPS(d, _get(o, s[0]), _get(o, s[1])));
+            _op(o, (op == SLP_OP_ADD) ? A64M_ADD : A64M_SUB, 1, 2, OPS(d, _getz(o, s[0]), _getz(o, s[1])));
             o->map[r] = d;
             return SLP_SUCCESS;
 
@@ -679,8 +710,8 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_MULHI:
         case SLP_OP_SQR:
             d = _gpr(o);
-            a = _get(o, s[0]);
-            b = (op == SLP_OP_SQR) ? a : _get(o, s[1]);
+            a = _getz(o, s[0]);
+            b = (op == SLP_OP_SQR) ? a : _getz(o, s[1]);
             _op(o, (op == SLP_OP_MULHI) ? A64M_UMULH : A64M_MUL, 1, 2, OPS(d, a, b));
             o->map[r] = d;
             return SLP_SUCCESS;
@@ -698,7 +729,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_FMA:
             d = _gpr(o);
-            _op(o, A64M_MADD, 1, 3, OPS(d, _get(o, s[0]), _get(o, s[1]), _get(o, s[2])));
+            _op(o, A64M_MADD, 1, 3, OPS(d, _getz(o, s[0]), _getz(o, s[1]), _getz(o, s[2])));
             o->map[r] = d;
             return SLP_SUCCESS;
 
@@ -716,14 +747,14 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                     1, 1, OPS(d, _get(o, s[0])))->imm = (int64_t) w;
             else
                 _op(o, (op == SLP_OP_AND) ? A64M_AND : (op == SLP_OP_OR) ? A64M_ORR : A64M_EOR,
-                    1, 2, OPS(d, _get(o, s[0]), _get(o, s[1])));
+                    1, 2, OPS(d, _getz(o, s[0]), _getz(o, s[1])));
             o->map[r] = d;
             return SLP_SUCCESS;
 
         case SLP_OP_MIN:
         case SLP_OP_MAX:
-            a = _get(o, s[0]);
-            b = _get(o, s[1]);
+            a = _getz(o, s[0]);
+            b = _getz(o, s[1]);
             f = _flags(o, SLP_NOCC);
             _op(o, A64M_CMP, 1, 2, OPS(f, a, b));
             d = _gpr(o);
@@ -746,8 +777,8 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             int sbb = (op == SLP_OP_SBB);
             uint32_t f2 = _flags(o, sbb ? A64_LO : A64_HS);
 
-            a = _get(o, s[0]);
-            b = _get(o, s[1]);
+            a = _getz(o, s[0]);
+            b = _getz(o, s[1]);
             d = _gpr(o);
 
             if (_const(o, s[2], &w) && w == 0)
@@ -761,7 +792,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 {
                     /* a carry of 1: cmp a, #0 sets C */
                     f = _flags(o, A64_HS);
-                    _op(o, A64M_CMPI, 1, 1, OPS(f, a))->imm = 0;
+                    _op(o, A64M_CMPI, 1, 1, OPS(f, (a == o->zero) ? _get(o, s[0]) : a))->imm = 0;
                 }
                 else
                     f = _flags_as(o, s[2], sbb ? A64_LO : A64_HS);
@@ -827,6 +858,7 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, slp_arena_ptr a)
     o.a = a;
     o.block = _slp_arena_alloc(a, FLINT_MAX(p->nr_ins, 1) * sizeof(a64_block_struct));
     o.depth = 0;
+    o.zero = SLP_NONE;
     o.inv = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1));
     o.cin = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1));
     o.map = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));

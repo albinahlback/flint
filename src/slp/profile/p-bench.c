@@ -11,6 +11,9 @@
 
 /* The code of the JIT against C compilers and hand-written assembly.
  *
+ * (mul_1 carries its carry limb from one limb to the next; mul_1c chains
+ * the carry flag across the limbs, as GMP does.)
+ *
  * Each kernel is an slp program, run as compiled by slp_compile, as printed
  * as C (emit_c.h) and compiled by each C compiler, and as a reference
  * (GMP, or FLINT's hand-written assembly) where there is one.  All are
@@ -225,6 +228,42 @@ _build_mul_1(slp_t p, gr_ctx_t ctx, slong n, int add)
 }
 
 static void _build_mul1(slp_t p, gr_ctx_t ctx, slong n) { _build_mul_1(p, ctx, n, 0); }
+
+/* rp, ap, n, b -> carry limb, rp = ap * b, with the carry chained across
+ * the limbs (as GMP's assembly does): rp[i] = lo_i + hi_(i-1) + c, the
+ * loop carrying hi and the carry c, which is added to the last hi after */
+static void
+_build_mul1c(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap;
+    slp_val nv, bv, zl, init[2], c, h, a, lo, hi, s, next[2], res[2], t, u;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 24, 48, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    bv = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, ap, nv);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    init[0] = slp_const_carry(p, 0);
+    init[1] = zl;
+
+    l = slp_loop_begin(p, nv, 1, 1, 2, init);
+    c = slp_loop_carried(l, 0);
+    h = slp_loop_carried(l, 1);
+    a = slp_load(p, ap, l.index, 0);
+    slp_mulfull(p, &lo, &hi, a, bv);
+    slp_adc(p, &s, &next[0], lo, h, c);
+    slp_store(p, rp, l.index, 0, s);
+    next[1] = hi;
+    slp_loop_end(p, l, next, res);
+    slp_adc(p, &t, &u, res[1], zl, res[0]);
+    slp_return(p, t);
+}
 static void _build_addmul1(slp_t p, gr_ctx_t ctx, slong n) { _build_mul_1(p, ctx, n, 1); }
 
 /* rp, ap, bp: the 2n limbs of ap * bp, n limbs each, by schoolbook, as
@@ -399,6 +438,8 @@ static const kernel kernels[] = {
     { "sub_n", _build_sub, 0, 4, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_IN, 1 }, { ARG_N, 0 } },
         1, "mpn_sub_n", _ref_sub_n, 1 },
     { "mul_1", _build_mul1, 0, 4, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
+        1, "mpn_mul_1", _ref_mul_1, 1 },
+    { "mul_1c", _build_mul1c, 0, 4, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
         1, "mpn_mul_1", _ref_mul_1, 1 },
     { "addmul_1", _build_addmul1, 0, 4, { { ARG_INOUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
         1, "mpn_addmul_1", _ref_addmul_1, 1 },

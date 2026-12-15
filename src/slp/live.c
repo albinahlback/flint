@@ -37,8 +37,8 @@ _slp_live(slp_live_ptr L, const slp_mir_struct * m, slp_arena_ptr a)
 
         for (k = 0; k < x->nr_def + x->nr_use; k++)
         {
-            /* (in a slot, it needs no range) */
-            if (m->vreg[o[k]].spill != SLP_NONE)
+            /* (in a slot, or zero, it needs no range) */
+            if (m->vreg[o[k]].spill != SLP_NONE || (m->vreg[o[k]].flags & SLP_VREG_ZERO))
                 continue;
 
             if (start[o[k]] < 0)

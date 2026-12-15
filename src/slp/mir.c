@@ -165,6 +165,8 @@ _print_vreg(const slp_mir_struct * m, uint32_t v)
 
     if (x->cls == SLP_RC_FLAGS)
         flint_printf("(flags)");
+    else if (m->arch == SLP_ARCH_ARM64 && (x->flags & SLP_VREG_ZERO))
+        flint_printf("(xzr)");
     else if (m->arch == SLP_ARCH_ARM64)
         flint_printf("(x%d)", (int) x->reg);
     else

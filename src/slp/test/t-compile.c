@@ -995,8 +995,92 @@ TEST_FUNCTION_START(slp_compile, state)
             }
     }
 
+    /* zero as an operand, in xzr: of ADC and SBB (with carries in of 0, 1
+       or a variable, where a carry of 1 compares the first operand), SEL,
+       MIN and MAX, AND, MUL and FMA, and stored */
+    for (iter = 0; iter < 30 * flint_test_multiplier(); iter++)
+    {
+        slp_t p;
+        slp_val x, y, cz, z, zz, r[16], cin, s0, c0;
+        slp_arr A;
+        ulong xx = n_randtest(state), yy = n_randtest(state), out[2] = { 1, 1 };
+        int cc = (int) n_randint(state, 2);
+        int64_t zv = (int64_t) n_randint(state, 3) - 1;
+        void * args[5] = { out, &xx, &yy, &cc, &zv };
+        slong k, nr = 0, which = n_randint(state, 4);
+
+        slp_init(p, limb);
+        slp_fit_length(p, 64, 128, 8);
+        A = slp_output(p, SLP_MAIN);
+        x = slp_scalar(p, SLP_MAIN);
+        y = slp_scalar(p, SLP_MAIN);
+        cz = slp_scalar(p, SLP_CARRY);
+        zz = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, A, slp_const_z64(p, 2));
+        z = slp_const_main(p, (ulong []) { 0 });
+        cin = (which == 0) ? slp_const_carry(p, 0) : (which == 1) ? slp_const_carry(p, 1) : cz;
+
+        slp_adc(p, &r[nr], &c0, z, x, cin); nr++;
+        r[nr++] = slp_sel(p, c0, z, y);
+        slp_adc(p, &r[nr], &c0, x, z, cin); nr++;
+        r[nr++] = slp_sel(p, c0, y, z);
+        slp_sbb(p, &r[nr], &c0, z, x, cin); nr++;
+        r[nr++] = slp_sel(p, c0, x, z);
+        slp_sbb(p, &r[nr], &c0, x, z, cin); nr++;
+        r[nr++] = slp_sel(p, c0, z, x);
+        r[nr++] = slp_max(p, z, x);
+        r[nr++] = slp_min(p, y, z);
+        r[nr++] = slp_and(p, x, slp_add(p, y, z));
+        r[nr++] = slp_fma(p, x, y, z);
+        r[nr++] = slp_mul(p, x, slp_xor(p, y, z));
+        s0 = slp_add(p, slp_max(p, zz, slp_const_z64(p, 0)), slp_min(p, slp_const_z64(p, 0), zz));
+        slp_store(p, A, slp_const_z64(p, 0), 0, z);
+        slp_store(p, A, slp_const_z64(p, 0), 1, r[n_randint(state, nr)]);
+
+        {
+            slp_val t = slp_xor(p, r[0], slp_const_main(p, (ulong []) { 0 }));
+
+            for (k = 1; k < nr; k++)
+                t = slp_add(p, slp_mul(p, t, slp_const_main(p, (ulong []) { 3 })), r[k]);
+            slp_return2(p, t, s0);
+        }
+
+        _compile_check_args(c, p, args, "zero operands");
+        slp_clear(p);
+    }
+
+    /* a loop whose next value is its index (which is then stepped into a
+       new register, not in place) */
+    {
+        int64_t nn;
+
+        for (nn = 1; nn <= 4; nn++)
+        {
+            slp_t p;
+            slp_val n, init[2], next[2], res[2], one;
+            slp_loop l;
+            void * args[1] = { &nn };
+
+            slp_init(p, limb);
+            slp_fit_length(p, 16, 32, 8);
+            n = slp_scalar(p, SLP_Z64);
+            one = slp_const_z64(p, 1);
+            init[0] = slp_const_z64(p, 7);
+            init[1] = one;
+            l = slp_loop_begin(p, n, 1, 1, 2, init);
+            next[0] = l.index;
+            next[1] = slp_add(p, slp_mul(p, slp_loop_carried(l, 1), slp_const_z64(p, 3)), l.index);
+            slp_loop_end(p, l, next, res);
+            slp_return2(p, res[0], res[1]);
+
+            _compile_check_args(c, p, args, "next is the index");
+            slp_clear(p);
+        }
+    }
+
     /* an add or subtract of n limbs as a loop keeps its carry in the flags:
-       the loop has one adcs or sbcs, and no cset or compare */
+       the loop has one adcs or sbcs, and no cset, compare or constant made,
+       steps its index in place and moves no register at its end */
     {
         int sub;
 
@@ -1007,7 +1091,7 @@ TEST_FUNCTION_START(slp_compile, state)
             slp_val len, cy, a, b, r, res;
             slp_loop l;
             slp_code_t f;
-            slong k, head = -1, nr_carry = 0, nr_bad = 0;
+            slong k, head = -1, nr_carry = 0, nr_bad = 0, nr_step = 0;
             ulong xa[5], xb[5], xr[5];
             int64_t n = 5;
             void * args[4] = { xr, xa, xb, &n };
@@ -1046,12 +1130,29 @@ TEST_FUNCTION_START(slp_compile, state)
                 if (head < 0)
                     continue;
                 nr_carry += (op == A64M_ADCS || op == A64M_SBCS);
-                nr_bad += (op == A64M_CSET || op == A64M_CMP || op == A64M_CMPI || op == A64M_CMPZ);
+                nr_bad += (op == A64M_CSET || op == A64M_CMP || op == A64M_CMPI || op == A64M_CMPZ
+                           || op == A64M_MOVZ || op == A64M_MOVN || op == A64M_MOVI);
+                /* the index stepped in its register */
+                if (op == A64M_ADDI)
+                {
+                    const uint32_t * o = c->mir.opnd + c->mir.ins[k].opnd;
+
+                    nr_step += (o[0] == o[1]);
+                }
+                /* the copy at the end moves no register */
+                if (op == SLP_MIR_COPY)
+                {
+                    const slp_mins_struct * y = c->mir.ins + k;
+                    slong j;
+
+                    for (j = 0; j < y->nr_def; j++)
+                        nr_bad += (c->mir.vreg[c->mir.opnd[y->opnd + j]].cls == SLP_RC_GPR);
+                }
                 if (op == A64M_CBNZ || op == A64M_BCOND)
                     break;
             }
             if (head < 0 || k == c->mir.nr_ins || c->mir.ins[k].op != A64M_CBNZ
-                    || nr_carry != 1 || nr_bad != 0)
+                    || nr_carry != 1 || nr_bad != 0 || nr_step != 1)
             {
                 _slp_mir_print(&c->mir);
                 TEST_FUNCTION_FAIL("add_n loop (sub %d): carry not kept in the flags\n", sub);
@@ -1067,6 +1168,61 @@ TEST_FUNCTION_START(slp_compile, state)
             slp_code_clear(f);
             slp_clear(p);
         }
+    }
+
+    /* a loop of mul_1 (limbs times a limb, carrying a limb) makes no
+       constant: its zeros are xzr */
+    {
+        slp_t p;
+        slp_arr A, R;
+        slp_val len, b, zl, zc, cy, lo, hi, sl, c1, t, u, res;
+        slp_loop l;
+        slp_code_t f;
+        slong k, head = -1, nr_bad = 0;
+        ulong xa[3] = { 5, UWORD_MAX, 7 }, xr[3], xb = UWORD_MAX - 2;
+        int64_t n = 3;
+        void * args[4] = { xr, xa, &n, &xb };
+
+        slp_init(p, limb);
+        slp_fit_length(p, 16, 32, 8);
+        R = slp_output(p, SLP_MAIN);
+        A = slp_input(p, SLP_MAIN);
+        len = slp_scalar(p, SLP_Z64);
+        b = slp_scalar(p, SLP_MAIN);
+        slp_arr_len(p, R, len);
+        slp_arr_len(p, A, len);
+        zl = slp_const_main(p, (ulong []) { 0 });
+        zc = slp_const_carry(p, 0);
+        l = slp_loop_begin(p, len, 1, 1, 1, &zl);
+        cy = slp_loop_carried(l, 0);
+        slp_mulfull(p, &lo, &hi, slp_load(p, A, l.index, 0), b);
+        slp_adc(p, &sl, &c1, lo, cy, zc);
+        slp_adc(p, &t, &u, hi, zl, c1);
+        slp_store(p, R, l.index, 0, sl);
+        slp_loop_end(p, l, &t, &res);
+        slp_return(p, res);
+
+        slp_code_init(f);
+        if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("mul_1 loop: not compiled\n");
+        for (k = 0; k < c->mir.nr_ins; k++)
+        {
+            unsigned op = c->mir.ins[k].op;
+
+            if (op == SLP_MIR_LABEL)
+                head = k;
+            if (head >= 0)
+                nr_bad += (op == A64M_MOVZ || op == A64M_MOVN || op == A64M_MOVI);
+        }
+        if (head < 0 || nr_bad != 0)
+        {
+            _slp_mir_print(&c->mir);
+            TEST_FUNCTION_FAIL("mul_1 loop: constants made in the loop\n");
+        }
+        _compile_check_args(c, p, args, "mul_1 loop");
+
+        slp_code_clear(f);
+        slp_clear(p);
     }
 
     /* not supported (yet): INV, MAIN values over Z, x86-64 */

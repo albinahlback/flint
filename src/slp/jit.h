@@ -102,6 +102,9 @@ _slp_set32(slp_buf_ptr b, size_t off, uint32_t x)
 
 /* Flags of a virtual register. */
 #define SLP_VREG_TEMP   1       /* made by spilling, live around one instruction */
+#define SLP_VREG_ZERO   2       /* the zero register of the target, read only:
+                                   its reg is given by isel, and it has no
+                                   live range */
 
 /* Pseudo ops, for every target; the ops of a target follow. */
 typedef enum

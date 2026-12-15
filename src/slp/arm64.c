@@ -200,7 +200,8 @@ _reg(const a64_emit_struct * e, slp_mins_srcptr x, slong k)
     const slp_vreg_struct * v = e->m->vreg + e->m->opnd[x->opnd + k];
 
     FLINT_ASSERT(v->reg != SLP_NOREG);
-    FLINT_ASSERT(v->cls != SLP_RC_GPR || (v->reg < 31 && v->reg != 18 && v->reg != 29));
+    FLINT_ASSERT(v->cls != SLP_RC_GPR || (v->reg < 31 && v->reg != 18 && v->reg != 29)
+                 || (v->reg == A64_ZR && (v->flags & SLP_VREG_ZERO)));
     return v->reg;
 }
 
