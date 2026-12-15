@@ -36,7 +36,11 @@ enum
     F_STX,                      /* ; rt, rn, rm */
     F_B,                        /* aux */
     F_BCOND,                    /* ; f, cc, aux */
-    F_CB                        /* ; rt, aux */
+    F_CB,                       /* ; rt, aux */
+    F_NEG,                      /* rd; rm, with rn = xzr */
+    F_CMPZ,                     /* f; rm, into xzr from xzr */
+    F_CSELZ,                    /* rd; rn, f, cc, with rm = xzr */
+    F_MOVI                      /* rd; imm, with rn = xzr */
 };
 
 #define LD SLP_MOP_LOAD
@@ -103,6 +107,11 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "b.",    A64_BCOND, F_BCOND, 0, 1, BR },
     { "cbz",   A64_CBZ,   F_CB,   0, 1, BR },
     { "cbnz",  A64_CBNZ,  F_CB,   0, 1, BR },
+    { "neg",   A64_SUB,   F_NEG,  1, 1, 0 },
+    { "mvn",   A64_ORN,   F_NEG,  1, 1, 0 },
+    { "cmpz",  A64_SUBS,  F_CMPZ, 1, 1, 0 },
+    { "cselz", A64_CSEL,  F_CSELZ, 1, 2, 0 },
+    { "movi",  A64_ORRI,  F_MOVI, 1, 0, 0 },
 };
 
 #undef LD
@@ -152,6 +161,38 @@ _epilogue(a64_emit_struct * e)
     if (e->frame != 0)
         _slp_put32(b, a64_addsub_imm(A64_ADDI, A64_SP, A64_SP, e->frame, 0));
     _slp_put32(b, a64_ret());
+}
+
+/* Moves the returned words, in r0 and r1 (or -1), to x0 and x1.  Only
+ * they are live, so x16 is free for a swap. */
+static void
+_ret_moves(slp_buf_ptr b, int r0, int r1)
+{
+    if (r1 < 0)
+    {
+        if (r0 > 0)
+            _slp_put32(b, a64_mov(0, r0));
+    }
+    else if (r0 == 1 && r1 == 0)
+    {
+        _slp_put32(b, a64_mov(16, 0));
+        _slp_put32(b, a64_mov(0, 1));
+        _slp_put32(b, a64_mov(1, 16));
+    }
+    else if (r1 == 0)
+    {
+        /* x0 is read for x1 before it is written */
+        _slp_put32(b, a64_mov(1, 0));
+        if (r0 != 0)
+            _slp_put32(b, a64_mov(0, r0));
+    }
+    else
+    {
+        if (r0 != 0)
+            _slp_put32(b, a64_mov(0, r0));
+        if (r1 != 1)
+            _slp_put32(b, a64_mov(1, r1));
+    }
 }
 
 /* rd = rn +- imm, with imm below 2^24 as the op says */
@@ -217,8 +258,8 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
     for (k = 0; k < m->nr_label; k++)
         label[k] = SIZE_MAX;
 
-    /* at most the prologue, and per instruction an epilogue */
-    _slp_buf_fit(b, 4 * (8 + (size_t) m->nr_ins * 9));
+    /* at most the prologue, and per instruction moves and an epilogue */
+    _slp_buf_fit(b, 4 * (8 + (size_t) m->nr_ins * 12));
 
     if (e.frame != 0)
         _slp_put32(b, a64_addsub_imm(A64_SUBI, A64_SP, A64_SP, e.frame, 0));
@@ -245,8 +286,8 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 continue;
             case SLP_MIR_RET:
                 FLINT_ASSERT(x->nr_use <= 2);
-                for (k = 0; k < x->nr_use; k++)
-                    FLINT_ASSERT(_reg(&e, x, k) == (unsigned) k);
+                _ret_moves(b, (x->nr_use >= 1) ? (int) _reg(&e, x, 0) : -1,
+                              (x->nr_use >= 2) ? (int) _reg(&e, x, 1) : -1);
                 _epilogue(&e);
                 continue;
             case SLP_MIR_LABEL:
@@ -290,6 +331,10 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_LDX:  w = a64_ldst_reg(info->base, D, U(0), U(1), 1); break;
             case F_ST:   w = _ldst(A64_STR, A64_STUR, U(0), U(1), x->imm); break;
             case F_STX:  w = a64_ldst_reg(info->base, U(0), U(1), U(2), 1); break;
+            case F_NEG:  w = a64_rrr(info->base, D, A64_ZR, U(0)); break;
+            case F_CMPZ: w = a64_rrr(info->base, A64_ZR, A64_ZR, U(0)); break;
+            case F_CSELZ: w = a64_csel(info->base, D, U(0), A64_ZR, (a64_cond_t) x->cc); break;
+            case F_MOVI: w = a64_logical_imm(info->base, D, A64_ZR, (uint64_t) x->imm); break;
             default:
                 /* a branch, resolved below */
                 fix_at[nr_fix] = b->len;

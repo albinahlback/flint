@@ -368,8 +368,11 @@ typedef struct
 {
     slp_binding_srcptr bind;
     slong nr_bind;
+    const slp_target_struct * target;   /* NULL for the host */
 }
 slp_opts_struct;
+
+typedef const slp_opts_struct * slp_opts_srcptr;
 
 /* Op information ************************************************************/
 
@@ -642,7 +645,8 @@ typedef struct
     slp_struct work;            /* the program being transformed */
     slp_struct tmp;             /* the output of a pass, before work */
     slp_mir_struct mir;
-    slp_buf_struct code;
+    slp_buf_struct code;        /* the machine code of the last compilation */
+    slp_target_struct host;     /* detected at init */
 }
 slp_compiler_struct;
 
@@ -692,6 +696,15 @@ void slp_code_clear(slp_code_t f);
  * SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if executable memory cannot be had
  * on this system, in which case f is left empty. */
 int _slp_code_set(slp_code_t f, const void * code, size_t len, slong boxed);
+
+/* Compiles p into f, for the target of opts (which may be NULL), or the
+ * host.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p, its ring or the
+ * target is not supported (yet), in which case f is left as it was.  The
+ * code is also left in c->code, with the native entry at offset 0; for a
+ * target that is not the host, only there, and f is left as it was.  p
+ * must be valid; the compiled code has no checks, so it is undefined what
+ * it does where slp_run in debug mode would fail. */
+int slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts);
 
 /* Random programs ***********************************************************/
 

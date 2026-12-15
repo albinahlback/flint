@@ -143,6 +143,13 @@ slp_mins_ptr _slp_mir_add(slp_mir_ptr m, unsigned op, slong nr_def, slong nr_use
 
 void _slp_mir_print(const slp_mir_struct * m);
 
+/* Gives every virtual register of m without one a register, in the order
+ * of the instructions, which must have no branches (for now).  Registers
+ * already given are kept, a def tied to a use gets its register, and a
+ * preferred register is taken if free.  Returns SLP_SUCCESS, or
+ * SLP_ERR_UNSUPPORTED if there are not enough registers. */
+int _slp_assign(slp_mir_ptr m, slp_arena_ptr a);
+
 /* arm64 *********************************************************************/
 
 /* The ops, with their operands as defs; uses.  A flags operand f is a
@@ -183,15 +190,28 @@ typedef enum
     A64M_B,                                 /* aux the label */
     A64M_BCOND,                             /* ; f, cc, aux */
     A64M_CBZ, A64M_CBNZ,                    /* ; rt, aux */
+    /* with the zero register as an operand */
+    A64M_NEG,                               /* rd; rm: 0 - rm */
+    A64M_MVN,                               /* rd; rm: ~rm */
+    A64M_CMPZ,                              /* f; rm: cmp xzr, rm */
+    A64M_CSELZ,                             /* rd; rn, f, cc: cc ? rn : 0 */
+    A64M_MOVI,                              /* rd; imm a bitmask immediate */
     A64M_END
 }
 a64_mop_t;
 
+/* Appends to m, which must be empty, the machine code of p on virtual
+ * registers, with arguments 0 to 7 in x0 to x7.  For now p must have no
+ * loops or ifs, nor UDIVREM_2BY1 or INV, and its MAIN values must be
+ * limbs.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p has what is not
+ * supported.  Scratch memory comes from a. */
+int _slp_arm64_isel(slp_mir_ptr m, const slp_t p, slp_arena_ptr a);
+
 /* Appends the machine code of m, whose registers are assigned, to b.
- * Registers x18 and x29 must not be used; arguments 0 to 7 and the
- * returned words must be in x0, x1, ...  Callee-saved registers that are
- * used are saved.  Labels and branches are resolved.  Scratch memory comes
- * from a. */
+ * Registers x18 and x29 must not be used, and arguments 0 to 7 must be in
+ * x0 to x7; returned words are moved to x0 and x1.  Callee-saved registers
+ * that are used are saved.  Labels and branches are resolved.  Scratch
+ * memory comes from a. */
 void _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a);
 
 /* Appends to b the boxed entry for p, which calls the native entry at

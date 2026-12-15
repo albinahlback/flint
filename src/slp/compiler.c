@@ -107,6 +107,7 @@ slp_compiler_init(slp_compiler_t c)
     c->code.data = NULL;
     c->code.len = 0;
     c->code.alloc = 0;
+    slp_target_host(&c->host);
 }
 
 void
@@ -151,4 +152,36 @@ slp_compiler_optimize(slp_compiler_t c, const slp_t p)
     _slp_reset(&c->work, p->ctx);
     _slp_dce(&c->work, &c->tmp, &c->arena);
     _check(&c->work, "slp_dce");
+}
+
+int
+slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
+{
+    const slp_target_struct * t = (opts != NULL && opts->target != NULL) ? opts->target : &c->host;
+    size_t boxed;
+    int status;
+
+    if (opts != NULL && opts->nr_bind != 0)
+        return SLP_ERR_UNSUPPORTED;
+    if (t->arch != SLP_ARCH_ARM64)
+        return SLP_ERR_UNSUPPORTED;
+
+    slp_compiler_optimize(c, p);
+
+    _slp_arena_reset(&c->arena);
+    _slp_mir_reset(&c->mir, t->arch);
+    status = _slp_arm64_isel(&c->mir, &c->work, &c->arena);
+    if (status == SLP_SUCCESS)
+        status = _slp_assign(&c->mir, &c->arena);
+    if (status != SLP_SUCCESS)
+        return status;
+
+    c->code.len = 0;
+    _slp_arm64_emit(&c->code, &c->mir, &c->arena);
+    boxed = _slp_arm64_boxed(&c->code, &c->work, 0);
+
+    if (t->arch != c->host.arch)
+        return SLP_SUCCESS;
+
+    return _slp_code_set(f, c->code.data, c->code.len, (slong) boxed);
 }

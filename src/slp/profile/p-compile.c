@@ -21,13 +21,30 @@
  *               compiler
  *
  * Each pass gets a column of its own, timed on p as generated, without the
- * cost of allocation.  Pass a seed as the argument for other programs. */
+ * cost of allocation.
+ *
+ * Then the arm64 back end, on programs without loops or ifs that it
+ * compiles, in nanoseconds per instruction of the optimised program:
+ *
+ *     isel      _slp_arm64_isel alone, reusing the MIR and arena
+ *     assign    _slp_assign alone, on a copy of the virtual registers from
+ *               isel (the copying included)
+ *     emit      _slp_arm64_emit and _slp_arm64_boxed, reusing the buffer
+ *     code      _slp_code_set, reusing the mapping (arm64 hosts only)
+ *     compile   slp_compile for arm64, end to end, with a reused compiler
+ *
+ * fail is the share of generated programs not compiled (for needing more
+ * registers than there are), mins the machine instructions and bytes the
+ * length of the code, per instruction.  Pass a seed as the argument for
+ * other programs. */
 
 #include <stdlib.h>
+#include <string.h>
 #include "profiler.h"
 #include "ulong_extras.h"
 #include "gr.h"
 #include "slp.h"
+#include "../jit.h"
 
 #define NR_PROGS 32
 #define NR_PRESETS 4
@@ -69,6 +86,157 @@ _walk(const slp_t p)
     }
 
     return h;
+}
+
+/* The back-end table. */
+static void
+_back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
+{
+    static const char * names[] = { "straight", "horner" };
+    static const slong sizes[] = { 30, 300, 3000 };
+    slp_target_struct t;
+    slp_opts_struct opts = { NULL, 0, NULL };
+    slp_arena_struct a;
+    slp_buf_struct b = { NULL, 0, 0 };
+    slp_code_t f;
+    slong i, j, k;
+    int host;
+
+    slp_target_host(&t);
+    host = (t.arch == SLP_ARCH_ARM64);
+    t.arch = SLP_ARCH_ARM64;
+    t.features = 0;
+    opts.target = &t;
+
+    _slp_arena_init(&a);
+    slp_code_init(f);
+
+    flint_printf("\narm64 back end, ns per instruction (of the optimised program)\n\n");
+    flint_printf("%-9s %6s %8s %6s %9s %9s %9s %9s %9s %6s %6s\n", "preset", "size",
+            "ins", "fail", "isel", "assign", "emit", "code", "compile", "mins", "bytes");
+
+    for (i = 0; i < 2; i++)
+    {
+        for (j = 0; j < 3; j++)
+        {
+            slp_t p[NR_PROGS];
+            slp_mir_struct m[NR_PROGS];
+            slp_vreg_struct * v[NR_PROGS];
+            slp_randtest_opts_struct o;
+            slp_randtest_spec_t spec;
+            slong nr = 0, tries = 0, nr_ins = 0, nr_mins = 0, nr_bytes = 0;
+            double tcpu, tisel, tassign, temit, tcode = 0, tcompile;
+            volatile ulong h = 0;
+
+            slp_randtest_spec_init(spec);
+            slp_randtest_opts_init(&o, ctx, SLP_RAND_STRAIGHT);
+            o.nr_ins = sizes[j];
+            o.nr_ret = -1;
+            o.w_op[SLP_OP_INV] = 0;
+            o.w_op[SLP_OP_UDIVREM_2BY1] = 0;
+
+            /* NR_PROGS programs that compile, optimised, and their MIR */
+            while (nr < NR_PROGS)
+            {
+                slp_t r;
+
+                slp_init(r, ctx);
+                if (i == 0)
+                    slp_randtest(r, spec, state, &o);
+                else
+                    _horner(r, sizes[j], state);
+                tries++;
+
+                if (slp_compile(f, c, r, &opts) == SLP_SUCCESS)
+                {
+                    slp_init(p[nr], ctx);
+                    _slp_arena_reset(&a);
+                    _slp_dce(p[nr], &c->work, &a);
+                    nr_ins += p[nr]->nr_ins;
+                    nr_bytes += c->code.len;
+
+                    _slp_mir_init(&m[nr]);
+                    _slp_mir_reset(&m[nr], SLP_ARCH_ARM64);
+                    _slp_arena_reset(&a);
+                    _slp_arm64_isel(&m[nr], p[nr], &a);
+                    nr_mins += m[nr].nr_ins;
+                    v[nr] = flint_malloc(FLINT_MAX(m[nr].nr_vreg, 1) * sizeof(slp_vreg_struct));
+                    memcpy(v[nr], m[nr].vreg, m[nr].nr_vreg * sizeof(slp_vreg_struct));
+                    nr++;
+                }
+
+                slp_clear(r);
+            }
+
+            TIMEIT_START
+            for (k = 0; k < NR_PROGS; k++)
+            {
+                _slp_arena_reset(&a);
+                _slp_mir_reset(&c->mir, SLP_ARCH_ARM64);
+                h += _slp_arm64_isel(&c->mir, p[k], &a);
+            }
+            TIMEIT_STOP_VALUES(tcpu, tisel);
+
+            TIMEIT_START
+            for (k = 0; k < NR_PROGS; k++)
+            {
+                _slp_arena_reset(&a);
+                memcpy(m[k].vreg, v[k], m[k].nr_vreg * sizeof(slp_vreg_struct));
+                h += _slp_assign(&m[k], &a);
+            }
+            TIMEIT_STOP_VALUES(tcpu, tassign);
+
+            TIMEIT_START
+            for (k = 0; k < NR_PROGS; k++)
+            {
+                _slp_arena_reset(&a);
+                b.len = 0;
+                _slp_arm64_emit(&b, &m[k], &a);
+                h += _slp_arm64_boxed(&b, p[k], 0);
+            }
+            TIMEIT_STOP_VALUES(tcpu, temit);
+
+            if (host)
+            {
+                TIMEIT_START
+                for (k = 0; k < NR_PROGS; k++)
+                    h += _slp_code_set(f, b.data, b.len, 0);
+                TIMEIT_STOP_VALUES(tcpu, tcode);
+            }
+
+            TIMEIT_START
+            for (k = 0; k < NR_PROGS; k++)
+                h += slp_compile(f, c, p[k], &opts);
+            TIMEIT_STOP_VALUES(tcpu, tcompile);
+
+            (void) tcpu;
+            (void) h;
+
+#define NS(t) (1e9 * (t) / nr_ins)
+            flint_printf("%-9s %6wd %8.0f %5.0f%% %9.2f %9.2f %9.2f ", names[i], sizes[j],
+                    (double) nr_ins / NR_PROGS, 100.0 * (tries - NR_PROGS) / tries,
+                    NS(tisel), NS(tassign), NS(temit));
+            if (host)
+                flint_printf("%9.2f ", NS(tcode));
+            else
+                flint_printf("%9s ", "-");
+            flint_printf("%9.2f %6.2f %6.2f\n", NS(tcompile),
+                    (double) nr_mins / nr_ins, (double) nr_bytes / nr_ins);
+#undef NS
+
+            for (k = 0; k < NR_PROGS; k++)
+            {
+                slp_clear(p[k]);
+                _slp_mir_clear(&m[k]);
+                flint_free(v[k]);
+            }
+            slp_randtest_spec_clear(spec);
+        }
+    }
+
+    flint_free(b.data);
+    slp_code_clear(f);
+    _slp_arena_clear(&a);
 }
 
 int
@@ -182,6 +350,8 @@ main(int argc, char ** argv)
             slp_randtest_spec_clear(spec);
         }
     }
+
+    _back_end(state, ctx, c);
 
     slp_clear(q);
     _slp_arena_clear(&a);
