@@ -266,6 +266,47 @@ _build_mul1c(slp_t p, gr_ctx_t ctx, slong n)
 }
 static void _build_addmul1(slp_t p, gr_ctx_t ctx, slong n) { _build_mul_1(p, ctx, n, 1); }
 
+/* rp, ap, n, b -> carry limb, rp = rp + ap * b, with both carries chained
+ * across the limbs: s = lo_i + hi_(i-1) + c1, rp[i] = rp[i] + s + c2, the
+ * loop carrying hi, c1 and c2, which are added to the last hi after */
+static void
+_build_addmul1c(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap;
+    slp_val nv, bv, zl, init[3], c1, c2, h, a, r, lo, hi, s, t, next[3], res[3], u, v, w;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 24, 48, 8);
+    rp = slp_inplace(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    bv = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, ap, nv);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    init[0] = slp_const_carry(p, 0);
+    init[1] = init[0];
+    init[2] = zl;
+
+    l = slp_loop_begin(p, nv, 1, 1, 3, init);
+    c1 = slp_loop_carried(l, 0);
+    c2 = slp_loop_carried(l, 1);
+    h = slp_loop_carried(l, 2);
+    a = slp_load(p, ap, l.index, 0);
+    r = slp_load(p, rp, l.index, 0);
+    slp_mulfull(p, &lo, &hi, a, bv);
+    slp_adc(p, &s, &next[0], lo, h, c1);
+    slp_adc(p, &t, &next[1], r, s, c2);
+    slp_store(p, rp, l.index, 0, t);
+    next[2] = hi;
+    slp_loop_end(p, l, next, res);
+    slp_adc(p, &u, &v, res[2], zl, res[0]);
+    slp_adc(p, &w, &v, u, zl, res[1]);
+    slp_return(p, w);
+}
+
 /* rp, ap, bp: the 2n limbs of ap * bp, n limbs each, by schoolbook, as
  * straight-line code */
 static void
@@ -442,6 +483,8 @@ static const kernel kernels[] = {
     { "mul_1c", _build_mul1c, 0, 4, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
         1, "mpn_mul_1", _ref_mul_1, 1 },
     { "addmul_1", _build_addmul1, 0, 4, { { ARG_INOUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
+        1, "mpn_addmul_1", _ref_addmul_1, 1 },
+    { "addmul_1c", _build_addmul1c, 0, 4, { { ARG_INOUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
         1, "mpn_addmul_1", _ref_addmul_1, 1 },
     { "mul", _build_mul_fixed, 1, 3, { { ARG_OUT, 2 }, { ARG_IN, 1 }, { ARG_IN, 1 } },
         0, "flint_mpn_mul", _ref_mul_n, 0 },

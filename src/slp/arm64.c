@@ -40,7 +40,9 @@ enum
     F_NEG,                      /* rd; rm, with rn = xzr */
     F_CMPZ,                     /* f; rm, into xzr from xzr */
     F_CSELZ,                    /* rd; rn, f, cc, with rm = xzr */
-    F_MOVI                      /* rd; imm, with rn = xzr */
+    F_MOVI,                     /* rd; imm, with rn = xzr */
+    F_LDP,                      /* rt, rt2; rn, imm */
+    F_STP                       /* ; rt, rt2, rn, imm */
 };
 
 #define LD SLP_MOP_LOAD
@@ -113,6 +115,8 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "cmpz",  A64_SUBS,  F_CMPZ, 1, 1, FL },
     { "cselz", A64_CSEL,  F_CSELZ, 1, 2, FL },
     { "movi",  A64_ORRI,  F_MOVI, 1, 0, 0 },
+    { "ldp",   A64_LDP,   F_LDP,  2, 1, LD },
+    { "stp",   A64_STP,   F_STP,  0, 3, ST },
 };
 
 #undef LD
@@ -626,6 +630,11 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_CMPZ: w = a64_rrr(info->base, A64_ZR, A64_ZR, U(0)); break;
             case F_CSELZ: w = a64_csel(info->base, D, U(0), A64_ZR, (a64_cond_t) x->cc); break;
             case F_MOVI: w = a64_logical_imm(info->base, D, A64_ZR, (uint64_t) x->imm); break;
+            case F_LDP:
+                FLINT_ASSERT(D != _reg(&e, x, 1));
+                w = a64_ldst_pair(info->base, D, _reg(&e, x, 1), U(0), (int) x->imm);
+                break;
+            case F_STP:  w = a64_ldst_pair(info->base, U(0), U(1), U(2), (int) x->imm); break;
             default:
                 /* a branch, resolved below */
                 fix_at[nr_fix] = b->len;

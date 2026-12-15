@@ -280,6 +280,109 @@ _flags_block(_flags_gen * g, int depth)
     }
 }
 
+/* A random loop for unrolling: a straight body loading from inputs A[0]
+ * and A[1] and in-place A[3], and storing to output A[2] and A[3], at the
+ * index plus small offsets (rarely too far for unrolling), with ADC and
+ * SBB chains through a carried carry, products, selects and compares; its
+ * trip count n has random loop facts.  The arrays hold n + 32 limbs. */
+static void
+_unroll_program(slp_t p, gr_ctx_t limb, flint_rand_t state, int32_t * min, int32_t * mult)
+{
+    slp_arr A[4];
+    slp_val n, len, x, cin, lv[64], cv[64], init[3], next[3], res[3], r, cy, ret[2];
+    slong nl = 0, nc = 0, nr, k, steps, i;
+    int type[3];
+    slp_loop l;
+
+    slp_init(p, limb);
+    slp_fit_length(p, 256, 512, 64);
+    A[0] = slp_input(p, SLP_MAIN);
+    A[1] = slp_input(p, SLP_MAIN);
+    A[2] = slp_output(p, SLP_MAIN);
+    A[3] = slp_inplace(p, SLP_MAIN);
+    n = slp_scalar(p, SLP_Z64);
+    len = slp_scalar(p, SLP_Z64);
+    x = slp_scalar(p, SLP_MAIN);
+    cin = slp_scalar(p, SLP_CARRY);
+    for (k = 0; k < 4; k++)
+        slp_arr_len(p, A[k], len);
+
+    *min = 1 + (int32_t) n_randint(state, 5);
+    *mult = (int32_t) 1 << n_randint(state, 4);
+    nr = n_randint(state, 4);
+    for (k = 0; k < nr; k++)
+    {
+        type[k] = (k == 0) ? (int) n_randint(state, 4) != 0 : (int) n_randint(state, 2);
+        init[k] = type[k] ? (n_randint(state, 2) ? cin : slp_const_carry(p, (int) n_randint(state, 2)))
+                          : (n_randint(state, 2) ? x : slp_const_main(p, (ulong []) { n_randtest(state) }));
+    }
+    l = slp_loop_begin(p, n, *min, *mult, nr, init);
+    lv[nl++] = x;
+    lv[nl++] = slp_const_main(p, (ulong []) { 0 });
+    cv[nc++] = cin;
+    for (k = 0; k < nr; k++)
+    {
+        if (type[k])
+            cv[nc++] = slp_loop_carried(l, k);
+        else
+            lv[nl++] = slp_loop_carried(l, k);
+    }
+
+#define LIMB lv[n_randint(state, nl)]
+#define CARRY (n_randint(state, 2) ? cv[nc - 1] : cv[n_randint(state, nc)])
+#define OFF ((int32_t) (n_randint(state, 16) ? n_randint(state, 4) : 28 + n_randint(state, 4)))
+    steps = 1 + n_randint(state, n_randint(state, 2) ? 8 : 30);
+    for (i = 0; i < steps && nl < 60 && nc < 60; i++)
+    {
+        switch (n_randint(state, 9))
+        {
+            case 0: case 1:
+                r = slp_load(p, A[(slong []) { 0, 1, 3 }[n_randint(state, 3)]], l.index, OFF);
+                lv[nl++] = r;
+                break;
+            case 2:
+                slp_store(p, A[2 + n_randint(state, 2)], l.index, OFF, LIMB);
+                break;
+            case 3: case 4:
+                if (n_randint(state, 2))
+                    slp_adc(p, &r, &cy, LIMB, LIMB, CARRY);
+                else
+                    slp_sbb(p, &r, &cy, LIMB, LIMB, CARRY);
+                lv[nl++] = r;
+                cv[nc++] = cy;
+                break;
+            case 5:
+                slp_mulfull(p, &r, &cy, LIMB, LIMB);
+                lv[nl++] = r;
+                lv[nl++] = cy;
+                break;
+            case 6:
+                r = n_randint(state, 2) ? slp_add(p, LIMB, LIMB) : slp_xor(p, LIMB, LIMB);
+                lv[nl++] = r;
+                break;
+            case 7:
+                r = slp_sel(p, CARRY, LIMB, LIMB);
+                lv[nl++] = r;
+                break;
+            default:
+                cy = slp_lt(p, LIMB, LIMB);
+                cv[nc++] = cy;
+        }
+    }
+    for (k = 0; k < nr; k++)
+        next[k] = type[k] ? CARRY : LIMB;
+    slp_loop_end(p, l, next, res);
+    for (k = 0; k < 2; k++)
+        ret[k] = (k < nr && n_randint(state, 4)) ? res[k] : x;
+    for (k = 0; k < 2; k++)
+        if (p->vals[ret[k]].type == SLP_CARRY)
+            ret[k] = slp_sel(p, ret[k], slp_const_main(p, (ulong []) { 1 }), slp_const_main(p, (ulong []) { 0 }));
+    slp_return2(p, ret[0], ret[1]);
+#undef LIMB
+#undef CARRY
+#undef OFF
+}
+
 TEST_FUNCTION_START(slp_compile, state)
 {
     slp_compiler_t c;
@@ -995,6 +1098,138 @@ TEST_FUNCTION_START(slp_compile, state)
             }
     }
 
+    /* random loops for unrolling, with trip counts meeting their facts:
+       the arrays and returned values agree with slp_run */
+    for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
+    {
+        slp_t p;
+        int32_t min, mult;
+        slong t, k;
+
+        _unroll_program(p, limb, state, &min, &mult);
+
+        for (t = 0; t < 4; t++)
+        {
+            ulong arr[2][4][64 + 32], xs = n_randtest(state);
+            int64_t n, len;
+            int cs = (int) n_randint(state, 2);
+            uint64_t ret[2][2] = { { 0, 0 }, { 0, 0 } };
+            slp_code_t f;
+            slong j;
+
+            do
+                n = mult * (int64_t) (1 + n_randint(state, 64 / mult));
+            while (n < min);
+            len = n + 32;
+            for (k = 0; k < 4; k++)
+                for (j = 0; j < 64 + 32; j++)
+                    arr[0][k][j] = arr[1][k][j] = n_randtest(state);
+
+            slp_code_init(f);
+            if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+            {
+                slp_print(p);
+                TEST_FUNCTION_FAIL("unrolled loop: not compiled\n");
+            }
+            if (_COMPILE_RUNS)
+            {
+                for (j = 0; j < 2; j++)
+                {
+                    void * args[8] = { arr[j][0], arr[j][1], arr[j][2], arr[j][3], &n, &len, &xs, &cs };
+
+                    if (j == 0)
+                        slp_run(ret[0], p, args, SLP_RUN_DEBUG);
+                    else
+                        ((_compile_boxed_fn) f->boxed)(ret[1], args);
+                }
+                if (memcmp(arr[0], arr[1], sizeof(arr[0])) != 0
+                        || ret[0][0] != ret[1][0] || ret[0][1] != ret[1][1])
+                {
+                    slp_print(p);
+                    flint_printf("\n");
+                    _slp_mir_print(&c->mir);
+                    TEST_FUNCTION_FAIL("unrolled loop: disagrees with slp_run (n = %wd)\n", (slong) n);
+                }
+            }
+            slp_code_clear(f);
+        }
+        slp_clear(p);
+    }
+
+    /* pairs made in an unrolled body cover two words, which an access
+       moving past them must respect: stores to 5, 6, 6 and 7 (the first
+       two pair, and the third must not move past them to pair with the
+       fourth), and a store to 5, a load from 7, a store to 6 and a load
+       from 6 (the stores pair, and the load from 6 must not move up past
+       them to pair with that from 7) */
+    {
+        int which;
+
+        for (which = 0; which < 2; which++)
+        {
+            slp_t p;
+            slp_arr A;
+            slp_val n, len, a, b, res;
+            slp_loop l;
+            int64_t nn, ln;
+            slong k;
+
+            slp_init(p, limb);
+            slp_fit_length(p, 32, 64, 8);
+            A = slp_inplace(p, SLP_MAIN);
+            n = slp_scalar(p, SLP_Z64);
+            len = slp_scalar(p, SLP_Z64);
+            slp_arr_len(p, A, len);
+            l = slp_loop_begin(p, n, 1, 1, 0, NULL);
+            a = slp_load(p, A, l.index, 0);
+            b = slp_load(p, A, l.index, 1);
+            if (which == 0)
+            {
+                slp_store(p, A, l.index, 5, a);
+                slp_store(p, A, l.index, 6, b);
+                slp_store(p, A, l.index, 6, slp_xor(p, a, b));
+                slp_store(p, A, l.index, 7, slp_add(p, a, b));
+            }
+            else
+            {
+                slp_store(p, A, l.index, 5, a);
+                res = slp_load(p, A, l.index, 7);
+                slp_store(p, A, l.index, 6, b);
+                slp_store(p, A, l.index, 2, slp_xor(p, res, slp_load(p, A, l.index, 6)));
+            }
+            slp_loop_end(p, l, NULL, NULL);
+
+            for (nn = 1; nn <= 9; nn++)
+            {
+                ulong arr[2][9 + 8];
+                uint64_t ret[2];
+                slp_code_t f;
+
+                ln = nn + 8;
+                for (k = 0; k < ln; k++)
+                    arr[0][k] = arr[1][k] = n_randtest(state);
+                slp_code_init(f);
+                if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+                    TEST_FUNCTION_FAIL("pairs: not compiled\n");
+                if (_COMPILE_RUNS)
+                {
+                    void * a0[2] = { arr[0], &nn }, * a1[2] = { arr[1], &nn };
+                    void * x0[3] = { a0[0], a0[1], &ln }, * x1[3] = { a1[0], a1[1], &ln };
+
+                    slp_run(ret, p, x0, SLP_RUN_DEBUG);
+                    ((_compile_boxed_fn) f->boxed)(ret, x1);
+                    if (memcmp(arr[0], arr[1], ln * sizeof(ulong)) != 0)
+                    {
+                        _slp_mir_print(&c->mir);
+                        TEST_FUNCTION_FAIL("pairs (%d): disagree with slp_run (n = %wd)\n", which, (slong) nn);
+                    }
+                }
+                slp_code_clear(f);
+            }
+            slp_clear(p);
+        }
+    }
+
     /* zero as an operand, in xzr: of ADC and SBB (with carries in of 0, 1
        or a variable, where a carry of 1 compares the first operand), SEL,
        MIN and MAX, AND, MUL and FMA, and stored */
@@ -1078,9 +1313,11 @@ TEST_FUNCTION_START(slp_compile, state)
         }
     }
 
-    /* an add or subtract of n limbs as a loop keeps its carry in the flags:
-       the loop has one adcs or sbcs, and no cset, compare or constant made,
-       steps its index in place and moves no register at its end */
+    /* an add or subtract of n limbs as a loop is unrolled 4 times and keeps
+       its carry in the flags: the main loop has 4 adcs or sbcs, loads and
+       stores in pairs, and no cset, compare, constant made or copy of a
+       register; it steps its 3 pointers and counter in place, and ends
+       with sub and cbnz */
     {
         int sub;
 
@@ -1091,9 +1328,9 @@ TEST_FUNCTION_START(slp_compile, state)
             slp_val len, cy, a, b, r, res;
             slp_loop l;
             slp_code_t f;
-            slong k, head = -1, nr_carry = 0, nr_bad = 0, nr_step = 0;
-            ulong xa[5], xb[5], xr[5];
-            int64_t n = 5;
+            slong k, head = -1, end = -1, nr_carry = 0, nr_bad = 0, nr_step = 0, nr_pair = 0;
+            ulong xa[9], xb[9], xr[9];
+            int64_t n;
             void * args[4] = { xr, xa, xb, &n };
 
             slp_init(p, limb);
@@ -1121,24 +1358,26 @@ TEST_FUNCTION_START(slp_compile, state)
             if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("add_n loop: not compiled\n");
 
+            /* the main loop: from the label the last cbnz goes to */
             for (k = 0; k < c->mir.nr_ins; k++)
+                if (c->mir.ins[k].op == A64M_CBNZ)
+                    end = k;
+            for (k = 0; end >= 0 && k < end; k++)
+                if (c->mir.ins[k].op == SLP_MIR_LABEL && c->mir.ins[k].aux == c->mir.ins[end].aux)
+                    head = k;
+            for (k = head + 1; head >= 0 && k < end; k++)
             {
                 unsigned op = c->mir.ins[k].op;
+                const uint32_t * o = c->mir.opnd + c->mir.ins[k].opnd;
 
-                if (op == SLP_MIR_LABEL)
-                    head = k;
-                if (head < 0)
-                    continue;
                 nr_carry += (op == A64M_ADCS || op == A64M_SBCS);
+                nr_pair += (op == A64M_LDP || op == A64M_STP);
                 nr_bad += (op == A64M_CSET || op == A64M_CMP || op == A64M_CMPI || op == A64M_CMPZ
-                           || op == A64M_MOVZ || op == A64M_MOVN || op == A64M_MOVI);
-                /* the index stepped in its register */
-                if (op == A64M_ADDI)
-                {
-                    const uint32_t * o = c->mir.opnd + c->mir.ins[k].opnd;
-
+                           || op == A64M_MOVZ || op == A64M_MOVN || op == A64M_MOVI
+                           || op == A64M_LDR || op == A64M_STR || op == A64M_LDRX || op == A64M_STRX);
+                /* the pointers and counter stepped in their registers */
+                if (op == A64M_ADDI || op == A64M_SUBI)
                     nr_step += (o[0] == o[1]);
-                }
                 /* the copy at the end moves no register */
                 if (op == SLP_MIR_COPY)
                 {
@@ -1148,26 +1387,125 @@ TEST_FUNCTION_START(slp_compile, state)
                     for (j = 0; j < y->nr_def; j++)
                         nr_bad += (c->mir.vreg[c->mir.opnd[y->opnd + j]].cls == SLP_RC_GPR);
                 }
-                if (op == A64M_CBNZ || op == A64M_BCOND)
-                    break;
             }
-            if (head < 0 || k == c->mir.nr_ins || c->mir.ins[k].op != A64M_CBNZ
-                    || nr_carry != 1 || nr_bad != 0 || nr_step != 1)
+            if (head < 0 || c->mir.ins[end - 1].op != A64M_SUBI
+                    || nr_carry != 4 || nr_pair != 6 || nr_bad != 0 || nr_step != 4)
             {
                 _slp_mir_print(&c->mir);
-                TEST_FUNCTION_FAIL("add_n loop (sub %d): carry not kept in the flags\n", sub);
+                TEST_FUNCTION_FAIL("add_n loop (sub %d): not unrolled with the carry in the flags\n", sub);
             }
 
-            for (k = 0; k < 5; k++)
+            for (n = 1; n <= 9; n++)
             {
-                xa[k] = n_randtest(state);
-                xb[k] = n_randtest(state);
+                for (k = 0; k < 9; k++)
+                {
+                    xa[k] = n_randtest(state);
+                    xb[k] = n_randtest(state);
+                }
+                _compile_check_args(c, p, args, "add_n loop");
             }
-            _compile_check_args(c, p, args, "add_n loop");
 
             slp_code_clear(f);
             slp_clear(p);
         }
+    }
+
+    /* a loop of addmul_1 that chains both carries (as two carried values)
+       is unrolled 8 times, with its carry chains one after the other: the
+       main loop has 16 adcs, and trades the flags between the chains once
+       (2 csets and 2 compares at most, and no copy of a register) */
+    {
+        slp_t p;
+        slp_arr A, R;
+        slp_val len, b, zl, init[3], c1, c2, h, a, r, lo, hi, s, t, next[3], res[3], u, v, w;
+        slp_loop l;
+        slp_code_t f;
+        slong k, head = -1, end = -1, nr_carry = 0, nr_cset = 0, nr_cmp = 0;
+        ulong xa[24], xr[24], xr2[24], xb;
+        int64_t n;
+        void * args[4] = { xr, xa, &n, &xb };
+
+        slp_init(p, limb);
+        slp_fit_length(p, 24, 48, 8);
+        R = slp_inplace(p, SLP_MAIN);
+        A = slp_input(p, SLP_MAIN);
+        len = slp_scalar(p, SLP_Z64);
+        b = slp_scalar(p, SLP_MAIN);
+        slp_arr_len(p, R, len);
+        slp_arr_len(p, A, len);
+        zl = slp_const_main(p, (ulong []) { 0 });
+        init[0] = init[1] = slp_const_carry(p, 0);
+        init[2] = zl;
+        l = slp_loop_begin(p, len, 1, 1, 3, init);
+        c1 = slp_loop_carried(l, 0);
+        c2 = slp_loop_carried(l, 1);
+        h = slp_loop_carried(l, 2);
+        a = slp_load(p, A, l.index, 0);
+        r = slp_load(p, R, l.index, 0);
+        slp_mulfull(p, &lo, &hi, a, b);
+        slp_adc(p, &s, &next[0], lo, h, c1);
+        slp_adc(p, &t, &next[1], r, s, c2);
+        slp_store(p, R, l.index, 0, t);
+        next[2] = hi;
+        slp_loop_end(p, l, next, res);
+        slp_adc(p, &u, &v, res[2], zl, res[0]);
+        slp_adc(p, &w, &v, u, zl, res[1]);
+        slp_return(p, w);
+
+        slp_code_init(f);
+        if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("addmul_1c loop: not compiled\n");
+
+        for (k = 0; k < c->mir.nr_ins; k++)
+            if (c->mir.ins[k].op == A64M_CBNZ)
+                end = k;
+        for (k = 0; end >= 0 && k < end; k++)
+            if (c->mir.ins[k].op == SLP_MIR_LABEL && c->mir.ins[k].aux == c->mir.ins[end].aux)
+                head = k;
+        for (k = head + 1; head >= 0 && k < end; k++)
+        {
+            unsigned op = c->mir.ins[k].op;
+
+            nr_carry += (op == A64M_ADCS);
+            nr_cset += (op == A64M_CSET);
+            nr_cmp += (op == A64M_CMP || op == A64M_CMPI || op == A64M_CMPZ);
+            /* (the carry in a register is set there by its cset, not copied) */
+            if (op == SLP_MIR_COPY)
+            {
+                const slp_mins_struct * y = c->mir.ins + k;
+                slong j;
+
+                for (j = 0; j < y->nr_def; j++)
+                    nr_cset += 3 * (c->mir.vreg[c->mir.opnd[y->opnd + j]].cls == SLP_RC_GPR);
+            }
+        }
+        if (head < 0 || nr_carry != 16 || nr_cset > 2 || nr_cmp > 2)
+        {
+            _slp_mir_print(&c->mir);
+            TEST_FUNCTION_FAIL("addmul_1c loop: %wd adcs, %wd csets, %wd compares\n",
+                nr_carry, nr_cset, nr_cmp);
+        }
+
+        for (n = 1; n <= 20 && _COMPILE_RUNS; n++)
+        {
+            uint64_t ret[2][2] = { { 0, 0 }, { 0, 0 } };
+
+            for (k = 0; k < 24; k++)
+            {
+                xa[k] = n_randtest(state);
+                xr[k] = xr2[k] = n_randtest(state);
+            }
+            xb = n_randtest(state);
+            slp_run(ret[0], p, args, SLP_RUN_DEBUG);
+            args[0] = xr2;
+            ((_compile_boxed_fn) f->boxed)(ret[1], args);
+            args[0] = xr;
+            if (memcmp(xr, xr2, sizeof(xr)) != 0 || ret[0][0] != ret[1][0])
+                TEST_FUNCTION_FAIL("addmul_1c loop: disagrees with slp_run (n = %wd)\n", (slong) n);
+        }
+
+        slp_code_clear(f);
+        slp_clear(p);
     }
 
     /* a loop of mul_1 (limbs times a limb, carrying a limb) makes no

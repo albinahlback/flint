@@ -454,7 +454,8 @@ void _slp_reset(slp_t p, gr_ctx_t ctx);
 /* Arguments *****************************************************************/
 
 /* Arguments appear in the signature in the order they are declared.  These
- * reserve their own space. */
+ * reserve their own space.  Distinct array arguments must not overlap: an
+ * array that is both read and written is one in-place array. */
 slp_val slp_scalar(slp_t p, slp_type_t type);
 slp_arr slp_input(slp_t p, slp_type_t type);
 slp_arr slp_output(slp_t p, slp_type_t type);
