@@ -42,7 +42,11 @@ enum
     F_CSELZ,                    /* rd; rn, f, cc, with rm = xzr */
     F_MOVI,                     /* rd; imm, with rn = xzr */
     F_LDP,                      /* rt, rt2; rn, imm */
-    F_STP                       /* ; rt, rt2, rn, imm */
+    F_STP,                      /* ; rt, rt2, rn, imm */
+    F_LDPOST,                   /* rn, rt; rn, imm */
+    F_STPOST,                   /* rn; rn, rt, imm */
+    F_LDPPOST,                  /* rn, rt, rt2; rn, imm */
+    F_STPPOST                   /* rn; rn, rt, rt2, imm */
 };
 
 #define LD SLP_MOP_LOAD
@@ -117,6 +121,10 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "movi",  A64_ORRI,  F_MOVI, 1, 0, 0 },
     { "ldp",   A64_LDP,   F_LDP,  2, 1, LD },
     { "stp",   A64_STP,   F_STP,  0, 3, ST },
+    { "ldrpost", A64_LDR_POST, F_LDPOST, 2, 1, LD | SLP_MOP_TIED },
+    { "strpost", A64_STR_POST, F_STPOST, 1, 2, ST | SLP_MOP_TIED },
+    { "ldppost", A64_LDP_POST, F_LDPPOST, 3, 1, LD | SLP_MOP_TIED },
+    { "stppost", A64_STP_POST, F_STPPOST, 1, 3, ST | SLP_MOP_TIED },
 };
 
 #undef LD
@@ -635,6 +643,23 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 w = a64_ldst_pair(info->base, D, _reg(&e, x, 1), U(0), (int) x->imm);
                 break;
             case F_STP:  w = a64_ldst_pair(info->base, U(0), U(1), U(2), (int) x->imm); break;
+            case F_LDPOST:
+                FLINT_ASSERT(D == U(0) && _reg(&e, x, 1) != D);
+                w = a64_ldst_post(info->base, _reg(&e, x, 1), D, (int) x->imm);
+                break;
+            case F_STPOST:
+                FLINT_ASSERT(D == U(0) && U(1) != D);
+                w = a64_ldst_post(info->base, U(1), D, (int) x->imm);
+                break;
+            case F_LDPPOST:
+                FLINT_ASSERT(D == U(0) && _reg(&e, x, 1) != D && _reg(&e, x, 2) != D
+                             && _reg(&e, x, 1) != _reg(&e, x, 2));
+                w = a64_ldst_pair(info->base, _reg(&e, x, 1), _reg(&e, x, 2), D, (int) x->imm);
+                break;
+            case F_STPPOST:
+                FLINT_ASSERT(D == U(0) && U(1) != D && U(2) != D);
+                w = a64_ldst_pair(info->base, U(1), U(2), D, (int) x->imm);
+                break;
             default:
                 /* a branch, resolved below */
                 fix_at[nr_fix] = b->len;

@@ -121,6 +121,9 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_STP     UINT32_C(0xa9000000)
 #define A64_LDP_POST UINT32_C(0xa8c00000)  /* [rn], then rn += 8 imm7 */
 #define A64_STP_PRE UINT32_C(0xa9800000)   /* rn += 8 imm7, then [rn] */
+#define A64_STP_POST UINT32_C(0xa8800000)  /* [rn], then rn += 8 imm7 */
+#define A64_LDR_POST UINT32_C(0xf8400400)  /* [rn], then rn += imm9 */
+#define A64_STR_POST UINT32_C(0xf8000400)
 
 /* loads and stores of the 64-bit SIMD&FP register dt (with a64_ldst), and
    moves between it and a GPR (with a64_rr) */
@@ -336,6 +339,14 @@ a64_ldr_w(unsigned rt, unsigned rn, unsigned off)
 /* ldur or stur rt, [rn + off], -256 <= off < 256 */
 static inline uint32_t
 a64_ldst_unscaled(uint32_t op, unsigned rt, unsigned rn, int off)
+{
+    FLINT_ASSERT(off >= -256 && off < 256);
+    return a64_rr(op, rt, rn) | ((uint32_t) off & 0x1ff) << 12;
+}
+
+/* ldr or str rt, [rn], #off (post-index: rn += off after), -256 <= off < 256 */
+static inline uint32_t
+a64_ldst_post(uint32_t op, unsigned rt, unsigned rn, int off)
 {
     FLINT_ASSERT(off >= -256 && off < 256);
     return a64_rr(op, rt, rn) | ((uint32_t) off & 0x1ff) << 12;

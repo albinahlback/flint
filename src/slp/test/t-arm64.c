@@ -73,6 +73,9 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0xa9bf7bfd, "stp x29, x30, [sp, #-16]!" },
     { 0xa95fd3f3, "ldp x19, x20, [sp, #504]" },
     { 0xa9205af5, "stp x21, x22, [x23, #-512]" },
+    { 0xf84ff447, "ldr x7, [x2], #255" },
+    { 0xf8100405, "str x5, [x0], #-256" },
+    { 0xa8a01404, "stp x4, x5, [x0], #-512" },
     { 0x16000000, "b #-134217728" },
     { 0x95ffffff, "bl #134217724" },
     { 0x54800003, "b.lo #-1048576" },
@@ -147,6 +150,9 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_ldst_pair(A64_STP_PRE, 29, 30, A64_SP, -16);
     w[n++] = a64_ldst_pair(A64_LDP, 19, 20, A64_SP, 504);
     w[n++] = a64_ldst_pair(A64_STP, 21, 22, 23, -512);
+    w[n++] = a64_ldst_post(A64_LDR_POST, 7, 2, 255);
+    w[n++] = a64_ldst_post(A64_STR_POST, 5, 0, -256);
+    w[n++] = a64_ldst_pair(A64_STP_POST, 4, 5, 0, -512);
     w[n++] = a64_b(A64_B, -(INT64_C(1) << 27));
     w[n++] = a64_b(A64_BL, (INT64_C(1) << 27) - 4);
     w[n++] = a64_bcond(A64_LO, -(INT64_C(1) << 20));

@@ -379,6 +379,15 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
         return 1;
     }
 
+    if ((w & 0xffa00c00) == 0xf8000400)
+    {
+        int ld = (w >> 22) & 1;
+
+        snprintf(s, n, "%s %s, [%s], #%lld", ld ? "ldr" : "str", _x(&nm, RD, 0), _x(&nm, RN, 1),
+                (long long) _sext(w >> 12, 9));
+        return 1;
+    }
+
     if ((w & 0xffa00c00) == 0xf8000000)
     {
         int ld = (w >> 22) & 1;

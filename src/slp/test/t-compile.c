@@ -1316,8 +1316,8 @@ TEST_FUNCTION_START(slp_compile, state)
     /* an add or subtract of n limbs as a loop is unrolled 4 times and keeps
        its carry in the flags: the main loop has 4 adcs or sbcs, loads and
        stores in pairs, and no cset, compare, constant made or copy of a
-       register; it steps its 3 pointers and counter in place, and ends
-       with sub and cbnz */
+       register; its 3 pointers are stepped by their first ldp or stp
+       (post-index), and it ends with sub and cbnz */
     {
         int sub;
 
@@ -1328,7 +1328,7 @@ TEST_FUNCTION_START(slp_compile, state)
             slp_val len, cy, a, b, r, res;
             slp_loop l;
             slp_code_t f;
-            slong k, head = -1, end = -1, nr_carry = 0, nr_bad = 0, nr_step = 0, nr_pair = 0;
+            slong k, head = -1, end = -1, nr_carry = 0, nr_bad = 0, nr_step = 0, nr_pair = 0, nr_post = 0;
             ulong xa[9], xb[9], xr[9];
             int64_t n;
             void * args[4] = { xr, xa, xb, &n };
@@ -1372,6 +1372,7 @@ TEST_FUNCTION_START(slp_compile, state)
 
                 nr_carry += (op == A64M_ADCS || op == A64M_SBCS);
                 nr_pair += (op == A64M_LDP || op == A64M_STP);
+                nr_post += (op == A64M_LDPPOST || op == A64M_STPPOST);
                 nr_bad += (op == A64M_CSET || op == A64M_CMP || op == A64M_CMPI || op == A64M_CMPZ
                            || op == A64M_MOVZ || op == A64M_MOVN || op == A64M_MOVI
                            || op == A64M_LDR || op == A64M_STR || op == A64M_LDRX || op == A64M_STRX);
@@ -1389,7 +1390,7 @@ TEST_FUNCTION_START(slp_compile, state)
                 }
             }
             if (head < 0 || c->mir.ins[end - 1].op != A64M_SUBI
-                    || nr_carry != 4 || nr_pair != 6 || nr_bad != 0 || nr_step != 4)
+                    || nr_carry != 4 || nr_pair != 3 || nr_post != 3 || nr_bad != 0 || nr_step != 1)
             {
                 _slp_mir_print(&c->mir);
                 TEST_FUNCTION_FAIL("add_n loop (sub %d): not unrolled with the carry in the flags\n", sub);

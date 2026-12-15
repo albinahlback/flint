@@ -292,6 +292,11 @@ typedef enum
     A64M_MOVI,                              /* rd; imm a bitmask immediate */
     A64M_LDP,                               /* rt, rt2; rn, imm the offset */
     A64M_STP,                               /* ; rt, rt2, rn, imm the offset */
+    /* post-index: [rn], then rn += imm (rn tied, the first def) */
+    A64M_LDRPOST,                           /* rn, rt; rn, imm */
+    A64M_STRPOST,                           /* rn; rn, rt, imm */
+    A64M_LDPPOST,                           /* rn, rt, rt2; rn, imm */
+    A64M_STPPOST,                           /* rn; rn, rt, rt2, imm */
     A64M_END
 }
 a64_mop_t;

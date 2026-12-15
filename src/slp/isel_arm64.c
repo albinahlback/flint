@@ -1420,14 +1420,100 @@ _pair(a64_isel_struct * o, slong top)
     m->nr_ins = top + j;
 }
 
-/* Steps the n pointers ptr by c bytes. */
-static void
-_step(a64_isel_struct * o, const uint32_t * ptr, slong n, int64_t c)
+/* The operand that is the base of memory access op (an index into its
+ * operands), or -1 if op is not one with an immediate offset. */
+static int
+_base_at(unsigned op)
 {
-    slong k;
+    switch (op)
+    {
+        case A64M_LDR: return 1;
+        case A64M_STR: return 1;
+        case A64M_LDP: return 2;
+        case A64M_STP: return 2;
+        default: return -1;
+    }
+}
+
+/* Whether memory access op reaches byte offset c from its base. */
+static int
+_reaches(unsigned op, int64_t c)
+{
+    if (op == A64M_LDP || op == A64M_STP)
+        return c >= -512 && c <= 504 && (c & 7) == 0;
+    return (c >= -256 && c < 256) || (c >= 0 && c < 32768 && (c & 7) == 0);
+}
+
+/* Steps the n pointers ptr by c bytes, at the end of the body from MIR
+ * instruction top (straight, without labels or branches): a pointer whose
+ * first access in it is at offset 0 is stepped by that access, made
+ * post-index ([ptr], then ptr += c), and the accesses after it are at c
+ * less; one whose accesses do not allow that is stepped by an add. */
+static void
+_step(a64_isel_struct * o, slong top, const uint32_t * ptr, slong n, int64_t c)
+{
+    slp_mir_ptr m = o->m;
+    slong k, ix, j, first;
 
     for (k = 0; k < n; k++)
-        _op(o, A64M_ADDI, 1, 1, OPS(ptr[k], ptr[k]))->imm = c;
+    {
+        uint32_t p = ptr[k];
+        int ok = (c >= -256 && c < 256);
+
+        /* p only a base, the first access at 0, the later ones reached */
+        first = -1;
+        for (ix = top; ix < m->nr_ins && ok; ix++)
+        {
+            const slp_mins_struct * x = m->ins + ix;
+            const uint32_t * op = m->opnd + x->opnd;
+            int b = _base_at(x->op);
+
+            for (j = 0; j < x->nr_def + x->nr_use; j++)
+                if (op[j] == p && j != b)
+                    ok = 0;
+            if (b < 0 || op[b] != p || !ok)
+                continue;
+            if (first < 0)
+            {
+                first = ix;
+                ok = (x->imm == 0);
+            }
+            else
+                ok = _reaches(x->op, x->imm - c);
+        }
+
+        if (!ok || first < 0)
+        {
+            _op(o, A64M_ADDI, 1, 1, OPS(p, p))->imm = c;
+            continue;
+        }
+
+        for (ix = first + 1; ix < m->nr_ins; ix++)
+        {
+            slp_mins_struct * x = m->ins + ix;
+            int b = _base_at(x->op);
+
+            if (b >= 0 && m->opnd[x->opnd + b] == p)
+                x->imm -= c;
+        }
+        {
+            slp_mins_struct * x = m->ins + first;
+            const uint32_t * op = m->opnd + x->opnd;
+            slp_mins_struct t;
+
+            /* (made at the end, and moved to the place of the access) */
+            switch (x->op)
+            {
+                case A64M_LDR: _op(o, A64M_LDRPOST, 2, 1, OPS(p, op[0], p)); break;
+                case A64M_STR: _op(o, A64M_STRPOST, 1, 2, OPS(p, p, op[0])); break;
+                case A64M_LDP: _op(o, A64M_LDPPOST, 3, 1, OPS(p, op[0], op[1], p)); break;
+                default:       _op(o, A64M_STPPOST, 1, 3, OPS(p, p, op[0], op[1])); break;
+            }
+            t = m->ins[--m->nr_ins];
+            t.imm = c;
+            m->ins[first] = t;
+        }
+    }
 }
 
 /* The loop at LOOP_BEGIN ins (operands s, carried registers c) unrolled into u copies of its body (u a power
@@ -1523,7 +1609,7 @@ _unrolled(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s,
         status = _body(o, o->ix, end, 0);
         if (status != SLP_SUCCESS)
             return status;
-        _step(o, ptr, nr_ptr, 8);
+        _step(o, top, ptr, nr_ptr, 8);
         _coalesce(o, top, c, e, nr);
         _copy(o, c, e, nr, SLP_NONE, SLP_NONE);
         _op(o, A64M_SUBI, 1, 1, OPS(rem, rem))->imm = 1;
@@ -1561,7 +1647,7 @@ _unrolled(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s,
         _schedule(o, top, cin, out, nr);
     }
     _pair(o, top);
-    _step(o, ptr, nr_ptr, 8 * u);
+    _step(o, top, ptr, nr_ptr, 8 * u);
     _coalesce(o, top, c, e, nr);
     _copy(o, c, e, nr, SLP_NONE, SLP_NONE);
     _op(o, A64M_SUBI, 1, 1, OPS(cnt, cnt))->imm = u;
