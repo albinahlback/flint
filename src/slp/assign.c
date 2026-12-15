@@ -60,7 +60,6 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
     slong nr_vreg = m->nr_vreg, ix, k, v;
     slong * head, * next;
     uint64_t busy = 0;
-    uint32_t flags = SLP_NONE;  /* the last flags defined */
 
     if (nr_order == 0)
         return SLP_ERR_UNSUPPORTED;
@@ -85,10 +84,6 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
         const uint32_t * use = def + x->nr_def;
         const slp_mop_info_struct * info = _slp_mop_info(m, x->op);
 
-        /* no flags were defined between a def of flags and its uses */
-        for (k = 0; k < x->nr_use; k++)
-            FLINT_ASSERT(m->vreg[use[k]].cls != SLP_RC_FLAGS || use[k] == flags);
-
         for (v = head[ix]; v >= 0; v = next[v])
             if (!_defines(m, x, v))
                 busy &= ~(UINT64_C(1) << m->vreg[v].reg);
@@ -99,10 +94,10 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
             unsigned want;
             slong j;
 
+            /* (the flags are one register, which _slp_flags has seen to) */
             if (r->cls == SLP_RC_FLAGS)
             {
                 r->reg = 0;
-                flags = def[k];
                 continue;
             }
 
@@ -156,8 +151,6 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
             if (_defines(m, x, v))
                 busy &= ~(UINT64_C(1) << m->vreg[v].reg);
     }
-
-    (void) flags;
 
     return SLP_SUCCESS;
 }

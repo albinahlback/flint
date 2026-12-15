@@ -89,6 +89,12 @@ _slp_set32(slp_buf_ptr b, size_t off, uint32_t x)
 
 #define SLP_NOREG       UINT8_C(0xff)
 
+/* Flags (a virtual register of class SLP_RC_FLAGS) that are a CARRY value
+   have the condition, of the target, that is that value; others, read
+   only by the instruction after their def (as a compare for a select),
+   have none. */
+#define SLP_NOCC        UINT8_C(0xff)
+
 /* At most this many arguments are compiled for arm64: the boxed entry
    loads them from offsets below 32768, and passes those from 8 on in an
    area below 2^24 bytes. */
@@ -117,6 +123,9 @@ slp_mir_pseudo_t;
 #define SLP_MOP_BRANCH      4   /* to label aux */
 #define SLP_MOP_TIED        8   /* def 0 is in the register of use 0 */
 #define SLP_MOP_VARIABLE    16  /* nr_use is given by the instruction */
+#define SLP_MOP_JUMP        32  /* a branch always taken */
+#define SLP_MOP_FLAGS       64  /* has a flags operand (a target op that
+                                   writes the flags defines them) */
 
 typedef struct
 {
@@ -148,6 +157,9 @@ _slp_mir_label(slp_mir_ptr m)
     return (uint32_t) m->nr_label++;
 }
 
+/* Ensures room for n instructions. */
+void _slp_mir_fit_ins(slp_mir_ptr m, slong n);
+
 /* Appends op with operands defs then uses (nr_def + nr_use of them), and
  * returns it with cc, aux and imm zero. */
 slp_mins_ptr _slp_mir_add(slp_mir_ptr m, unsigned op, slong nr_def, slong nr_use, const uint32_t * opnd);
@@ -167,6 +179,18 @@ void _slp_code_print(const void * code, size_t len, slp_arch_t arch);
  * branches, labels and returns, and so on, as removing one may leave more
  * unused.  Scratch memory comes from a. */
 void _slp_mir_dce(slp_mir_ptr m, slp_arena_ptr a);
+
+/* Keeps values in the flags where nothing writes the flags between their
+ * defs and uses, and elsewhere moves them to general registers: an
+ * instruction that writes the flags (defines flags) ends what other flags
+ * are live there, which are then set to a general register after each def
+ * and made again from it before each use.  Liveness is exact here, on the
+ * paths of the code, as a value carried in the flags by a loop is not live
+ * between its use and the def of its next.  Also, an instruction whose
+ * flags are unused becomes one that does not set them.  Returns
+ * SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if flags with no condition would
+ * have to be moved.  Scratch memory comes from a. */
+int _slp_flags(slp_mir_ptr m, slp_arena_ptr a);
 
 /* Register allocation is three passes: _slp_live finds the live ranges,
  * _slp_spill puts values in stack slots until the registers suffice, and
@@ -267,10 +291,26 @@ typedef enum
 }
 a64_mop_t;
 
+/* The compare that, from a register g that is 0 or 1, makes flags whose
+ * condition cc (A64_HS, A64_LO, A64_NE or A64_EQ) is g: cmp g, #imm
+ * (A64M_CMPI) or cmp xzr, g (A64M_CMPZ). */
+static inline unsigned
+_slp_a64_test(int cc, int64_t * imm)
+{
+    *imm = (cc == A64_NE) ? 0 : 1;
+    FLINT_ASSERT(cc == A64_HS || cc == A64_LO || cc == A64_NE || cc == A64_EQ);
+    return (cc == A64_LO) ? A64M_CMPZ : A64M_CMPI;
+}
+
+/* If op, of arm64, sets the flags besides what else it does, the op doing
+ * the rest, which defines no flags (and takes the same operands but
+ * those); else 0. */
+unsigned _slp_arm64_no_flags(unsigned op);
+
 /* Appends to m, which must be empty, the machine code of p on virtual
  * registers, with arguments 0 to 7 in x0 to x7.  For now p must have no
- * loops or ifs, nor UDIVREM_2BY1 or INV, and its MAIN values must be
- * limbs.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p has what is not
+ * UDIVREM_2BY1 or INV, its loops must run at least once (min >= 1), and
+ * its MAIN values must be limbs.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p has what is not
  * supported.  Scratch memory comes from a. */
 int _slp_arm64_isel(slp_mir_ptr m, const slp_t p, slp_arena_ptr a);
 

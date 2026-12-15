@@ -99,6 +99,187 @@ _compile_check_args(slp_compiler_t c, const slp_t p, void * const * args, const 
     slp_code_clear(f);
 }
 
+/* Random code on carries: chains of ADC and SBB, with compares, selects,
+ * min and max (which write the flags) between, and loops carrying carries
+ * and ifs choosing them, nested; the values are drawn from the pools. */
+typedef struct
+{
+    slp_ptr p;
+    flint_rand_struct * state;
+    slp_val n;                  /* a trip count, from 1 on */
+    slp_val limb[256];
+    slong nr_limb;
+    slp_val carry[256];
+    uint8_t chain[256];         /* made by ADC or SBB */
+    slong nr_carry;
+}
+_flags_gen;
+
+static slp_val
+_flags_limb(_flags_gen * g)
+{
+    return g->limb[n_randint(g->state, g->nr_limb)];
+}
+
+static slp_val
+_flags_carry(_flags_gen * g)
+{
+    /* (often the last, for chains) */
+    slp_val c = g->carry[n_randint(g->state, 2) ? g->nr_carry - 1 : n_randint(g->state, g->nr_carry)];
+
+    switch (n_randint(g->state, 6))
+    {
+        case 0: return slp_not(g->p, c);
+        case 1: return slp_const_carry(g->p, (int) n_randint(g->state, 2));
+        default: return c;
+    }
+}
+
+static slp_val
+_flags_any(_flags_gen * g, int carry)
+{
+    return carry ? _flags_carry(g) : _flags_limb(g);
+}
+
+/* The last carry made by ADC or SBB (or its negation), often, as the next
+ * value of a loop (which then may have to be made again in the flags
+ * before the end, or moved under the other condition). */
+static slp_val
+_flags_next(_flags_gen * g)
+{
+    slong k;
+
+    if (n_randint(g->state, 2))
+        for (k = g->nr_carry - 1; k >= 0; k--)
+            if (g->chain[k])
+                return n_randint(g->state, 3) ? g->carry[k] : slp_not(g->p, g->carry[k]);
+    return _flags_carry(g);
+}
+
+static void
+_flags_push(_flags_gen * g, slp_val v)
+{
+    if (g->p->vals[v].type == SLP_CARRY)
+    {
+        if (g->nr_carry < 256)
+        {
+            g->chain[g->nr_carry] = 0;
+            g->carry[g->nr_carry++] = v;
+        }
+    }
+    else if (g->nr_limb < 256)
+        g->limb[g->nr_limb++] = v;
+}
+
+static void
+_flags_block(_flags_gen * g, int depth)
+{
+    slp_ptr p = g->p;
+    flint_rand_struct * state = g->state;
+    slong steps = 1 + n_randint(state, 6), i, k;
+
+    for (i = 0; i < steps; i++)
+    {
+        slp_val r, c;
+        ulong kind = n_randint(state, (depth < 2) ? 10 : 8);
+
+        slp_fit_length(p, 64, 128, 16);
+        switch (kind)
+        {
+            case 0: case 1: case 2:
+                if (n_randint(state, 2))
+                    slp_adc(p, &r, &c, _flags_limb(g), _flags_limb(g), _flags_carry(g));
+                else
+                    slp_sbb(p, &r, &c, _flags_limb(g), _flags_limb(g), _flags_carry(g));
+                _flags_push(g, r);
+                _flags_push(g, c);
+                if (g->nr_carry > 0 && g->carry[g->nr_carry - 1] == c)
+                    g->chain[g->nr_carry - 1] = 1;
+                break;
+            case 3:
+                switch (n_randint(state, 4))
+                {
+                    case 0: c = slp_lt(p, _flags_limb(g), _flags_limb(g)); break;
+                    case 1: c = slp_le(p, _flags_limb(g), _flags_limb(g)); break;
+                    case 2: c = slp_eq(p, _flags_limb(g), _flags_limb(g)); break;
+                    default: c = slp_ne(p, _flags_limb(g), _flags_limb(g));
+                }
+                _flags_push(g, c);
+                break;
+            case 4:
+                if (n_randint(state, 4))
+                    _flags_push(g, slp_sel(p, _flags_carry(g), _flags_limb(g), _flags_limb(g)));
+                else
+                    _flags_push(g, slp_sel(p, _flags_carry(g), _flags_carry(g), _flags_carry(g)));
+                break;
+            case 5:
+                r = n_randint(state, 2) ? slp_min(p, _flags_limb(g), _flags_limb(g))
+                                        : slp_max(p, _flags_limb(g), _flags_limb(g));
+                _flags_push(g, r);
+                break;
+            case 6: case 7:
+                _flags_push(g, slp_xor(p, _flags_limb(g), _flags_limb(g)));
+                break;
+            case 8:
+            {
+                /* a loop, its first carried values carries */
+                slong nr = 1 + n_randint(state, 3), nl = g->nr_limb, nc = g->nr_carry;
+                slp_val init[3], next[3], res[3], trip;
+                int type[3];
+                slp_loop l;
+
+                for (k = 0; k < nr; k++)
+                {
+                    type[k] = (k == 0 || n_randint(state, 2));
+                    init[k] = _flags_any(g, type[k]);
+                }
+                trip = n_randint(state, 2) ? g->n : slp_const_z64(p, 1 + n_randint(state, 3));
+                l = slp_loop_begin(p, trip, 1, 1, nr, init);
+                for (k = 0; k < nr; k++)
+                    _flags_push(g, slp_loop_carried(l, k));
+                _flags_block(g, depth + 1);
+                for (k = 0; k < nr; k++)
+                    next[k] = type[k] ? _flags_next(g) : _flags_limb(g);
+                slp_fit_length(p, 8, 16, 8);
+                slp_loop_end(p, l, next, res);
+                g->nr_limb = nl;
+                g->nr_carry = nc;
+                for (k = 0; k < nr; k++)
+                    _flags_push(g, res[k]);
+                break;
+            }
+            default:
+            {
+                /* an if, on a carry */
+                slong nr = 1 + n_randint(state, 2), nl = g->nr_limb, nc = g->nr_carry;
+                slp_val yield[2], res[2];
+                int type[2];
+                slp_cond h;
+
+                for (k = 0; k < nr; k++)
+                    type[k] = (int) n_randint(state, 2);
+                h = slp_if(p, _flags_carry(g), nr);
+                _flags_block(g, depth + 1);
+                for (k = 0; k < nr; k++)
+                    yield[k] = _flags_any(g, type[k]);
+                g->nr_limb = nl;
+                g->nr_carry = nc;
+                slp_fit_length(p, 8, 16, 8);
+                slp_else(p, h, yield);
+                _flags_block(g, depth + 1);
+                for (k = 0; k < nr; k++)
+                    yield[k] = _flags_any(g, type[k]);
+                g->nr_limb = nl;
+                g->nr_carry = nc;
+                slp_fit_length(p, 8, 16, 8);
+                slp_fi(p, h, yield, res);
+                for (k = 0; k < nr; k++)
+                    _flags_push(g, res[k]);
+            }
+        }
+    }
+}
+
 TEST_FUNCTION_START(slp_compile, state)
 {
     slp_compiler_t c;
@@ -691,6 +872,197 @@ TEST_FUNCTION_START(slp_compile, state)
                 _slp_mir_print(&c->mir);
                 TEST_FUNCTION_FAIL("add_n %wd: %wd csets, %wd adds\n", n, nr_cset, nr_add);
             }
+
+            slp_code_clear(f);
+            slp_clear(p);
+        }
+    }
+
+    /* carries kept in the flags, and moved out where something writes
+       them in between: random code on carries, with loops and ifs */
+    for (iter = 0; iter < 2000 * flint_test_multiplier(); iter++)
+    {
+        slp_t p;
+        _flags_gen g;
+        ulong xx[4];
+        int cc;
+        int64_t nn = 1 + n_randint(state, 4);
+        void * args[6];
+        slong k;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 16, 32, 8);
+        g.p = p;
+        g.state = state;
+        g.nr_limb = g.nr_carry = 0;
+        for (k = 0; k < 4; k++)
+        {
+            _flags_push(&g, slp_scalar(p, SLP_MAIN));
+            xx[k] = n_randtest(state);
+            args[k] = xx + k;
+        }
+        _flags_push(&g, slp_scalar(p, SLP_CARRY));
+        cc = (int) n_randint(state, 2);
+        args[4] = &cc;
+        g.n = slp_scalar(p, SLP_Z64);
+        args[5] = &nn;
+
+        _flags_block(&g, 0);
+        slp_fit_length(p, 8, 16, 0);
+        slp_return2(p, g.limb[g.nr_limb - 1 - n_randint(state, FLINT_MIN(g.nr_limb, 3))],
+                _flags_carry(&g));
+
+        _compile_check_args(c, p, args, "flags");
+        slp_clear(p);
+    }
+
+    /* a loop carrying a carry, in every way it may be kept in the flags or
+       moved out: bit 0, ADC or SBB reads it (so it is in the flags as
+       carry or borrow); bit 1, the next is made by ADC or SBB; bit 2, the
+       next is its NOT; bit 3, a compare before it is read; bit 4, it is
+       read again after the next is made; bit 5, a min after the next is
+       made; bits 6 and 7, it starts as 0, 1, an argument or its NOT; bit 8,
+       an ADC reads the result, else it is returned; bit 9, it starts as the
+       carry of an ADC before, read again after */
+    {
+        slong mask, t;
+
+        for (mask = 0; mask < 1024; mask++)
+            for (t = 0; t < 4; t++)
+            {
+                slp_t p;
+                slp_val x, y, ca, n, init[2], next[2], res[2], cy, v, r, c1, r2, c2;
+                slp_loop l;
+                ulong xx = n_randtest(state), yy = n_randtest(state);
+                int cc = (int) n_randint(state, 2);
+                int64_t nn = 1 + t + (t == 3);
+                void * args[4] = { &xx, &yy, &cc, &nn };
+
+                slp_init(p, limb);
+                slp_fit_length(p, 32, 64, 8);
+                x = slp_scalar(p, SLP_MAIN);
+                y = slp_scalar(p, SLP_MAIN);
+                ca = slp_scalar(p, SLP_CARRY);
+                n = slp_scalar(p, SLP_Z64);
+                switch ((mask >> 6) & 3)
+                {
+                    case 0: init[0] = slp_const_carry(p, 0); break;
+                    case 1: init[0] = slp_const_carry(p, 1); break;
+                    case 2: init[0] = ca; break;
+                    default: init[0] = slp_not(p, ca);
+                }
+                if (mask & 512)
+                {
+                    slp_val u;
+
+                    slp_adc(p, &u, &init[0], x, y, init[0]);
+                }
+                init[1] = x;
+                l = slp_loop_begin(p, n, 1, 1, 2, init);
+                cy = slp_loop_carried(l, 0);
+                v = slp_loop_carried(l, 1);
+                if (mask & 8)
+                    v = slp_sel(p, slp_lt(p, v, y), y, v);
+                if (mask & 1)
+                    slp_sbb(p, &r, &c1, v, y, cy);
+                else
+                    slp_adc(p, &r, &c1, v, y, cy);
+                if (mask & 2)
+                    slp_sbb(p, &r2, &c2, r, x, c1);
+                else
+                    slp_adc(p, &r2, &c2, r, x, c1);
+                if (mask & 16)
+                    r2 = slp_sel(p, cy, r2, slp_xor(p, r2, y));
+                if (mask & 32)
+                    r2 = slp_min(p, r2, slp_xor(p, x, y));
+                next[0] = (mask & 4) ? slp_not(p, c2) : c2;
+                next[1] = r2;
+                slp_loop_end(p, l, next, res);
+                if (mask & 512)
+                    res[1] = slp_sel(p, init[0], res[1], slp_add(p, res[1], x));
+                if (mask & 256)
+                {
+                    slp_val s, sc;
+
+                    slp_adc(p, &s, &sc, res[1], y, res[0]);
+                    slp_return2(p, s, sc);
+                }
+                else
+                    slp_return2(p, res[1], res[0]);
+
+                _compile_check_args(c, p, args, "carried carry");
+                slp_clear(p);
+            }
+    }
+
+    /* an add or subtract of n limbs as a loop keeps its carry in the flags:
+       the loop has one adcs or sbcs, and no cset or compare */
+    {
+        int sub;
+
+        for (sub = 0; sub < 2; sub++)
+        {
+            slp_t p;
+            slp_arr A, B, R;
+            slp_val len, cy, a, b, r, res;
+            slp_loop l;
+            slp_code_t f;
+            slong k, head = -1, nr_carry = 0, nr_bad = 0;
+            ulong xa[5], xb[5], xr[5];
+            int64_t n = 5;
+            void * args[4] = { xr, xa, xb, &n };
+
+            slp_init(p, limb);
+            slp_fit_length(p, 16, 32, 8);
+            R = slp_output(p, SLP_MAIN);
+            A = slp_input(p, SLP_MAIN);
+            B = slp_input(p, SLP_MAIN);
+            len = slp_scalar(p, SLP_Z64);
+            slp_arr_len(p, R, len);
+            slp_arr_len(p, A, len);
+            slp_arr_len(p, B, len);
+            cy = slp_const_carry(p, 0);
+            l = slp_loop_begin(p, len, 1, 1, 1, &cy);
+            a = slp_load(p, A, l.index, 0);
+            b = slp_load(p, B, l.index, 0);
+            if (sub)
+                slp_sbb(p, &r, &cy, a, b, slp_loop_carried(l, 0));
+            else
+                slp_adc(p, &r, &cy, a, b, slp_loop_carried(l, 0));
+            slp_store(p, R, l.index, 0, r);
+            slp_loop_end(p, l, &cy, &res);
+            slp_return(p, res);
+
+            slp_code_init(f);
+            if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+                TEST_FUNCTION_FAIL("add_n loop: not compiled\n");
+
+            for (k = 0; k < c->mir.nr_ins; k++)
+            {
+                unsigned op = c->mir.ins[k].op;
+
+                if (op == SLP_MIR_LABEL)
+                    head = k;
+                if (head < 0)
+                    continue;
+                nr_carry += (op == A64M_ADCS || op == A64M_SBCS);
+                nr_bad += (op == A64M_CSET || op == A64M_CMP || op == A64M_CMPI || op == A64M_CMPZ);
+                if (op == A64M_CBNZ || op == A64M_BCOND)
+                    break;
+            }
+            if (head < 0 || k == c->mir.nr_ins || c->mir.ins[k].op != A64M_CBNZ
+                    || nr_carry != 1 || nr_bad != 0)
+            {
+                _slp_mir_print(&c->mir);
+                TEST_FUNCTION_FAIL("add_n loop (sub %d): carry not kept in the flags\n", sub);
+            }
+
+            for (k = 0; k < 5; k++)
+            {
+                xa[k] = n_randtest(state);
+                xb[k] = n_randtest(state);
+            }
+            _compile_check_args(c, p, args, "add_n loop");
 
             slp_code_clear(f);
             slp_clear(p);

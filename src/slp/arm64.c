@@ -46,6 +46,7 @@ enum
 #define LD SLP_MOP_LOAD
 #define ST SLP_MOP_STORE
 #define BR SLP_MOP_BRANCH
+#define FL SLP_MOP_FLAGS
 
 const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "add",   A64_ADD,   F_RRRS, 1, 2, 0 },
@@ -56,10 +57,10 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "bic",   A64_BIC,   F_RRRS, 1, 2, 0 },
     { "orn",   A64_ORN,   F_RRRS, 1, 2, 0 },
     { "eon",   A64_EON,   F_RRRS, 1, 2, 0 },
-    { "adds",  A64_ADDS,  F_RRRS, 2, 2, 0 },
-    { "subs",  A64_SUBS,  F_RRRS, 2, 2, 0 },
-    { "ands",  A64_ANDS,  F_RRRS, 2, 2, 0 },
-    { "cmp",   A64_SUBS,  F_CMP,  1, 2, 0 },
+    { "adds",  A64_ADDS,  F_RRRS, 2, 2, FL },
+    { "subs",  A64_SUBS,  F_RRRS, 2, 2, FL },
+    { "ands",  A64_ANDS,  F_RRRS, 2, 2, FL },
+    { "cmp",   A64_SUBS,  F_CMP,  1, 2, FL },
     { "udiv",  A64_UDIV,  F_RRR,  1, 2, 0 },
     { "sdiv",  A64_SDIV,  F_RRR,  1, 2, 0 },
     { "lslv",  A64_LSLV,  F_RRR,  1, 2, 0 },
@@ -69,23 +70,23 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "umulh", A64_UMULH, F_RRR,  1, 2, 0 },
     { "smulh", A64_SMULH, F_RRR,  1, 2, 0 },
     { "mul",   A64_MADD,  F_MUL,  1, 2, 0 },
-    { "adc",   A64_ADC,   F_RRR,  1, 3, 0 },
-    { "sbc",   A64_SBC,   F_RRR,  1, 3, 0 },
-    { "adcs",  A64_ADCS,  F_RRR,  2, 3, 0 },
-    { "sbcs",  A64_SBCS,  F_RRR,  2, 3, 0 },
+    { "adc",   A64_ADC,   F_RRR,  1, 3, FL },
+    { "sbc",   A64_SBC,   F_RRR,  1, 3, FL },
+    { "adcs",  A64_ADCS,  F_RRR,  2, 3, FL },
+    { "sbcs",  A64_SBCS,  F_RRR,  2, 3, FL },
     { "madd",  A64_MADD,  F_RRRR, 1, 3, 0 },
     { "msub",  A64_MSUB,  F_RRRR, 1, 3, 0 },
     { "clz",   A64_CLZ,   F_RR,   1, 1, 0 },
     { "rbit",  A64_RBIT,  F_RR,   1, 1, 0 },
     { "addi",  A64_ADDI,  F_ADDI, 1, 1, 0 },
     { "subi",  A64_SUBI,  F_ADDI, 1, 1, 0 },
-    { "addsi", A64_ADDSI, F_ADDI, 2, 1, 0 },
-    { "subsi", A64_SUBSI, F_ADDI, 2, 1, 0 },
-    { "cmpi",  A64_SUBSI, F_CMPI, 1, 1, 0 },
+    { "addsi", A64_ADDSI, F_ADDI, 2, 1, FL },
+    { "subsi", A64_SUBSI, F_ADDI, 2, 1, FL },
+    { "cmpi",  A64_SUBSI, F_CMPI, 1, 1, FL },
     { "andi",  A64_ANDI,  F_LOGI, 1, 1, 0 },
     { "orri",  A64_ORRI,  F_LOGI, 1, 1, 0 },
     { "eori",  A64_EORI,  F_LOGI, 1, 1, 0 },
-    { "andsi", A64_ANDSI, F_LOGI, 2, 1, 0 },
+    { "andsi", A64_ANDSI, F_LOGI, 2, 1, FL },
     { "movz",  A64_MOVZ,  F_MOVW, 1, 0, 0 },
     { "movn",  A64_MOVN,  F_MOVW, 1, 0, 0 },
     { "movk",  A64_MOVK,  F_MOVW, 1, 1, SLP_MOP_TIED },
@@ -93,34 +94,52 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "lsri",  A64_UBFM,  F_LSRI, 1, 1, 0 },
     { "asri",  A64_SBFM,  F_ASRI, 1, 1, 0 },
     { "extr",  A64_EXTR,  F_EXTR, 1, 2, 0 },
-    { "csel",  A64_CSEL,  F_CSEL, 1, 3, 0 },
-    { "csinc", A64_CSINC, F_CSEL, 1, 3, 0 },
-    { "csinv", A64_CSINV, F_CSEL, 1, 3, 0 },
-    { "csneg", A64_CSNEG, F_CSEL, 1, 3, 0 },
-    { "cset",  A64_CSINC, F_CSET, 1, 1, 0 },
-    { "csetm", A64_CSINV, F_CSET, 1, 1, 0 },
+    { "csel",  A64_CSEL,  F_CSEL, 1, 3, FL },
+    { "csinc", A64_CSINC, F_CSEL, 1, 3, FL },
+    { "csinv", A64_CSINV, F_CSEL, 1, 3, FL },
+    { "csneg", A64_CSNEG, F_CSEL, 1, 3, FL },
+    { "cset",  A64_CSINC, F_CSET, 1, 1, FL },
+    { "csetm", A64_CSINV, F_CSET, 1, 1, FL },
     { "ldr",   A64_LDR,   F_LD,   1, 1, LD },
     { "ldrx",  A64_LDRR,  F_LDX,  1, 2, LD },
     { "str",   A64_STR,   F_ST,   0, 2, ST },
     { "strx",  A64_STRR,  F_STX,  0, 3, ST },
-    { "b",     A64_B,     F_B,    0, 0, BR },
-    { "b.",    A64_BCOND, F_BCOND, 0, 1, BR },
+    { "b",     A64_B,     F_B,    0, 0, BR | SLP_MOP_JUMP },
+    { "b.",    A64_BCOND, F_BCOND, 0, 1, BR | FL },
     { "cbz",   A64_CBZ,   F_CB,   0, 1, BR },
     { "cbnz",  A64_CBNZ,  F_CB,   0, 1, BR },
     { "neg",   A64_SUB,   F_NEG,  1, 1, 0 },
     { "mvn",   A64_ORN,   F_NEG,  1, 1, 0 },
-    { "cmpz",  A64_SUBS,  F_CMPZ, 1, 1, 0 },
-    { "cselz", A64_CSEL,  F_CSELZ, 1, 2, 0 },
+    { "cmpz",  A64_SUBS,  F_CMPZ, 1, 1, FL },
+    { "cselz", A64_CSEL,  F_CSELZ, 1, 2, FL },
     { "movi",  A64_ORRI,  F_MOVI, 1, 0, 0 },
 };
 
 #undef LD
 #undef ST
 #undef BR
+#undef FL
 
 /* (one entry per op) */
 STATIC_ASSERT(sizeof(_slp_arm64_mop_info) / sizeof(_slp_arm64_mop_info[0])
               == A64M_END - SLP_MIR_TARGET);
+
+unsigned
+_slp_arm64_no_flags(unsigned op)
+{
+    switch (op)
+    {
+        case A64M_ADDS: return A64M_ADD;
+        case A64M_SUBS: return A64M_SUB;
+        case A64M_ANDS: return A64M_AND;
+        case A64M_ADCS: return A64M_ADC;
+        case A64M_SBCS: return A64M_SBC;
+        case A64M_ADDSI: return A64M_ADDI;
+        case A64M_SUBSI: return A64M_SUBI;
+        case A64M_ANDSI: return A64M_ANDI;
+        default: return 0;
+    }
+}
 
 /* Emission ******************************************************************/
 
@@ -351,6 +370,18 @@ _move(const a64_emit_struct * e, uint32_t d, uint32_t s)
 }
 
 /* Whether an operand of x is in a slot. */
+/* Whether the pair k of the copy x is of flags (to the flags: nothing to
+ * do). */
+static int
+_is_flags(const a64_emit_struct * e, slp_mins_srcptr x, slong k)
+{
+    const slp_mir_struct * m = e->m;
+    int f = (m->vreg[m->opnd[x->opnd + k]].cls == SLP_RC_FLAGS);
+
+    FLINT_ASSERT(f == (m->vreg[m->opnd[x->opnd + x->nr_def + k]].cls == SLP_RC_FLAGS));
+    return f;
+}
+
 static int
 _has_slot(const a64_emit_struct * e, slp_mins_srcptr x)
 {
@@ -378,6 +409,8 @@ _copy_mem(const a64_emit_struct * e, slp_mins_srcptr x)
 
     for (i = k = 0; i < n; i++)
     {
+        if (_is_flags(e, x, i))
+            continue;
         dst[k] = _loc(e, x, i);
         src[k] = _loc(e, x, x->nr_def + i);
         if (dst[k] != src[k])
@@ -529,26 +562,29 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 }
             {
                 unsigned dst[256], src[256];
+                slong n = 0;
 
                 FLINT_ASSERT(x->nr_def == x->nr_use);
                 _slp_buf_fit(b, 4 * (3 * (size_t) x->nr_def + 12));
                 for (k = 0; k < x->nr_def; k++)
-                {
-                    dst[k] = _reg(&e, x, k);
-                    src[k] = _reg(&e, x, x->nr_def + k);
-                }
+                    if (!_is_flags(&e, x, k))
+                    {
+                        dst[n] = _reg(&e, x, k);
+                        src[n] = _reg(&e, x, x->nr_def + k);
+                        n++;
+                    }
 #if FLINT_WANT_ASSERT
                 {
                     uint32_t seen = 0;
 
-                    for (k = 0; k < x->nr_def; k++)
+                    for (k = 0; k < n; k++)
                     {
                         FLINT_ASSERT(!((seen >> dst[k]) & 1));
                         seen |= UINT32_C(1) << dst[k];
                     }
                 }
 #endif
-                _parallel_copy(b, dst, src, x->nr_def);
+                _parallel_copy(b, dst, src, n);
                 continue;
             }
         }

@@ -87,8 +87,19 @@ _slp_mir_vreg(slp_mir_ptr m, int cls)
     v->reg = SLP_NOREG;
     v->pref = SLP_NOREG;
     v->flags = 0;
+    v->cc = SLP_NOCC;
     v->spill = SLP_NONE;
     return (uint32_t) m->nr_vreg++;
+}
+
+void
+_slp_mir_fit_ins(slp_mir_ptr m, slong n)
+{
+    if (n > m->alloc_ins)
+    {
+        m->alloc_ins = _grow(m->alloc_ins, n);
+        m->ins = flint_realloc(m->ins, m->alloc_ins * sizeof(slp_mins_struct));
+    }
 }
 
 slp_mins_ptr

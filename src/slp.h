@@ -578,6 +578,8 @@ typedef struct
     uint8_t reg;                /* SLP_NOREG until assigned */
     uint8_t pref;               /* preferred register, or SLP_NOREG */
     uint8_t flags;              /* SLP_VREG_* */
+    uint8_t cc;                 /* of flags: the condition that is its value,
+                                   or SLP_NOCC */
     uint32_t spill;             /* stack slot, or SLP_NONE */
 }
 slp_vreg_struct;
