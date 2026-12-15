@@ -95,7 +95,7 @@ _slp_set32(slp_buf_ptr b, size_t off, uint32_t x)
 #define SLP_A64_MAX_ARGS 4000
 
 /* Flags of a virtual register. */
-#define SLP_VREG_TEMP   1       /* made by register assignment; not spilled */
+#define SLP_VREG_TEMP   1       /* made by spilling, live around one instruction */
 
 /* Pseudo ops, for every target; the ops of a target follow. */
 typedef enum
@@ -103,9 +103,8 @@ typedef enum
     SLP_MIR_ARG,                /* def: argument imm of the program */
     SLP_MIR_RET,                /* use: the returned words (0, 1 or 2) */
     SLP_MIR_LABEL,              /* label aux */
-    SLP_MIR_COPY,               /* def k = use k, for all k at once; defs
-                                   beyond the uses are scratch registers,
-                                   given where an operand is spilled */
+    SLP_MIR_COPY,               /* def k = use k, for all k at once; an
+                                   operand may be in a stack slot */
     SLP_MIR_SPILL,              /* use: stored to slot imm */
     SLP_MIR_RELOAD,             /* def: loaded from slot imm */
     SLP_MIR_TARGET              /* the first op of a target */
@@ -169,12 +168,54 @@ void _slp_code_print(const void * code, size_t len, slp_arch_t arch);
  * unused.  Scratch memory comes from a. */
 void _slp_mir_dce(slp_mir_ptr m, slp_arena_ptr a);
 
+/* Register allocation is three passes: _slp_live finds the live ranges,
+ * _slp_spill puts values in stack slots until the registers suffice, and
+ * _slp_assign gives the registers. */
+
+/* The registers that may be given for arch, in the order they are tried;
+ * returns their number. */
+slong _slp_regs(const uint8_t ** order, slp_arch_t arch);
+
+/* Live ranges, in the order of the instructions: virtual register v is
+ * live from start[v], its first def, to end[v], its last def or use, or the
+ * branch back of a loop it is live around (defined before the loop, and
+ * live in it).  A register defined in several places (a value carried by a
+ * loop, or the result of an if) has one range, from its first def on.
+ * start[v] = end[v] = -1 for registers in a stack slot, or of no
+ * instruction. */
+typedef struct
+{
+    slong * start;
+    slong * end;
+}
+slp_live_struct;
+
+typedef slp_live_struct * slp_live_ptr;
+
+/* Sets L to the live ranges of the GPRs of m (and the flags), with arrays
+ * from a. */
+void _slp_live(slp_live_ptr L, const slp_mir_struct * m, slp_arena_ptr a);
+
+/* Puts virtual registers of m in stack slots, and rewrites m for them, so
+ * that at no instruction more values need registers than there are:
+ * a spilled value is stored to its slot after each def and loaded into a
+ * new (temporary) register before each instruction using it, but a
+ * parallel copy reads and writes slots itself.  Updates L, which must be
+ * the live ranges of m, to those of the new m.  The values spilled are
+ * chosen where there are too many, by least cost (their defs and uses,
+ * weighted by 8 to the depth of the loops they are in) per instruction of
+ * their live ranges left.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if
+ * that needs too many slots, or an instruction needs too many registers by
+ * itself. */
+int _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a);
+
 /* Gives every virtual register of m without one a register, in the order
- * of the instructions, which must have no branches (for now).  Registers
+ * of the instructions, keeping it for its live range in L.  Registers
  * already given are kept, a def tied to a use gets its register, and a
- * preferred register is taken if free.  Returns SLP_SUCCESS, or
- * SLP_ERR_UNSUPPORTED if there are not enough registers. */
-int _slp_assign(slp_mir_ptr m, slp_arena_ptr a);
+ * preferred register (or a copy's source's) is taken if free.  After
+ * _slp_spill, there are enough registers; returns SLP_SUCCESS, or
+ * SLP_ERR_UNSUPPORTED if not. */
+int _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a);
 
 /* arm64 *********************************************************************/
 

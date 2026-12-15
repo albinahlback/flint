@@ -299,7 +299,10 @@ _parallel_copy(slp_buf_ptr b, unsigned * dst, unsigned * src, slong n)
     }
 }
 
-/* A location of a copy: a register below 32, or slot k as 32 + k. */
+/* A location of a copy: a register below 31, d30 (for breaking cycles) as
+ * _LOC_C, or slot k as 32 + k. */
+#define _LOC_C 31
+
 static uint32_t
 _loc(const a64_emit_struct * e, slp_mins_srcptr x, slong k)
 {
@@ -310,47 +313,73 @@ _loc(const a64_emit_struct * e, slp_mins_srcptr x, slong k)
     return _reg(e, x, k);
 }
 
-/* d = s, for locations, through register t from slot to slot */
+/* d = s, for locations; from slot to slot through d31 */
 static void
-_move(const a64_emit_struct * e, uint32_t d, uint32_t s, unsigned t)
+_move(const a64_emit_struct * e, uint32_t d, uint32_t s)
 {
     slp_buf_ptr b = e->b;
 
-    if (d < 32 && s < 32)
-        _slp_put32(b, a64_mov(d, s));
-    else if (d < 32)
-        _slp_put32(b, a64_ldst(A64_LDR, d, A64_SP, _slot(e, s - 32)));
-    else if (s < 32)
-        _slp_put32(b, a64_ldst(A64_STR, s, A64_SP, _slot(e, d - 32)));
+    FLINT_ASSERT(d != s);
+    if (d < _LOC_C)
+    {
+        if (s < _LOC_C)
+            _slp_put32(b, a64_mov(d, s));
+        else if (s == _LOC_C)
+            _slp_put32(b, a64_rr(A64_FMOV_XD, d, 30));
+        else
+            _slp_put32(b, a64_ldst(A64_LDR, d, A64_SP, _slot(e, s - 32)));
+    }
+    else if (d == _LOC_C)
+    {
+        if (s < _LOC_C)
+            _slp_put32(b, a64_rr(A64_FMOV_DX, 30, s));
+        else
+            _slp_put32(b, a64_ldst(A64_LDRD, 30, A64_SP, _slot(e, s - 32)));
+    }
     else
     {
-        _slp_put32(b, a64_ldst(A64_LDR, t, A64_SP, _slot(e, s - 32)));
-        _slp_put32(b, a64_ldst(A64_STR, t, A64_SP, _slot(e, d - 32)));
+        if (s < _LOC_C)
+            _slp_put32(b, a64_ldst(A64_STR, s, A64_SP, _slot(e, d - 32)));
+        else if (s == _LOC_C)
+            _slp_put32(b, a64_ldst(A64_STRD, 30, A64_SP, _slot(e, d - 32)));
+        else
+        {
+            _slp_put32(b, a64_ldst(A64_LDRD, 31, A64_SP, _slot(e, s - 32)));
+            _slp_put32(b, a64_ldst(A64_STRD, 31, A64_SP, _slot(e, d - 32)));
+        }
     }
 }
 
-/* A parallel copy whose operands may be in slots, with scratch registers
- * (the defs after the n copied) c, for breaking cycles, and t, for moves
- * from slot to slot.  As _parallel_copy, but a cycle is broken by saving
- * the location of one move in c, and reading it from there; c is free
- * again once that cycle is done, before any other is broken. */
+/* Whether an operand of x is in a slot. */
+static int
+_has_slot(const a64_emit_struct * e, slp_mins_srcptr x)
+{
+    slong k;
+
+    for (k = 0; k < x->nr_def + x->nr_use; k++)
+        if (e->m->vreg[e->m->opnd[x->opnd + k]].spill != SLP_NONE)
+            return 1;
+    return 0;
+}
+
+/* A parallel copy whose operands may be in slots.  As _parallel_copy, but
+ * a cycle is broken by saving the location of one move in d30, and reading
+ * it from there; d30 is free again once that cycle is done, before any
+ * other is broken.  Moves from slot to slot go through d31.  (d30 and d31
+ * are caller-saved, and not given to values.) */
 static void
 _copy_mem(const a64_emit_struct * e, slp_mins_srcptr x)
 {
     uint32_t dst[256], src[256];
     slong n = x->nr_use, i, j, k;
-    unsigned c, t;
 
-    FLINT_ASSERT(x->nr_def == n + 2);
-    c = _reg(e, x, n);
-    t = _reg(e, x, n + 1);
+    FLINT_ASSERT(x->nr_def == n);
     _slp_buf_fit(e->b, 4 * (3 * (size_t) n + 12));
 
     for (i = k = 0; i < n; i++)
     {
         dst[k] = _loc(e, x, i);
         src[k] = _loc(e, x, x->nr_def + i);
-        FLINT_ASSERT(dst[k] != c && dst[k] != t && src[k] != c && src[k] != t);
         if (dst[k] != src[k])
             k++;
     }
@@ -366,7 +395,7 @@ _copy_mem(const a64_emit_struct * e, slp_mins_srcptr x)
                 ;
             if (j == n)
             {
-                _move(e, dst[i], src[i], t);
+                _move(e, dst[i], src[i]);
                 dst[i] = dst[n - 1];
                 src[i] = src[n - 1];
                 n--;
@@ -379,10 +408,10 @@ _copy_mem(const a64_emit_struct * e, slp_mins_srcptr x)
         {
             uint32_t d = dst[0];
 
-            _move(e, c, d, t);
+            _move(e, _LOC_C, d);
             for (j = 0; j < n; j++)
                 if (src[j] == d)
-                    src[j] = c;
+                    src[j] = _LOC_C;
         }
     }
 }
@@ -493,7 +522,7 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 _slp_put32(b, a64_ldst(A64_LDR, _reg(&e, x, 0), A64_SP, _slot(&e, x->imm)));
                 continue;
             case SLP_MIR_COPY:
-                if (x->nr_def > x->nr_use)
+                if (_has_slot(&e, x))
                 {
                     _copy_mem(&e, x);
                     continue;

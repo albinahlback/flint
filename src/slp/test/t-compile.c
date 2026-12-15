@@ -403,6 +403,53 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_clear(p);
     }
 
+    /* spilling, how much: a loop rotating K carried values needs K + 3
+       registers in it (with n, the index and the next index), so there is
+       nothing to spill up to K = 26, and little past it */
+    {
+        static const slong sizes[] = { 8, 20, 26, 27, 28, 29, 30 };
+        slong s;
+
+        for (s = 0; s < (slong) (sizeof(sizes) / sizeof(sizes[0])); s++)
+        {
+            slp_t p;
+            slp_val cv[30], next[30], res[30], init[30], n, t;
+            slong k, K = sizes[s];
+            int64_t nn = 3;
+            ulong x[30];
+            void * args[31];
+            slp_loop l;
+
+            slp_init(p, limb);
+            slp_fit_length(p, 4 * K + 16, 8 * K + 32, 4 * K + 8);
+            n = slp_scalar(p, SLP_Z64);
+            for (k = 0; k < K; k++)
+                init[k] = slp_scalar(p, SLP_MAIN);
+            l = slp_loop_begin(p, n, 1, 1, K, init);
+            for (k = 0; k < K; k++)
+                cv[k] = slp_loop_carried(l, k);
+            for (k = 0; k < K; k++)
+                next[k] = cv[(k + 1) % K];
+            slp_loop_end(p, l, next, res);
+            t = res[0];
+            for (k = 1; k < K; k++)
+                t = slp_xor(p, slp_mul(p, t, slp_const_main(p, (ulong []) { 3 })), res[k]);
+            slp_return(p, t);
+
+            args[0] = &nn;
+            for (k = 0; k < K; k++)
+            {
+                x[k] = n_randtest(state);
+                args[1 + k] = x + k;
+            }
+
+            _compile_check_args(c, p, args, "rotating loop");
+            if (c->mir.nr_slot > FLINT_MAX(0, 2 * (K + 3 - 29)))
+                TEST_FUNCTION_FAIL("rotating loop of %wd: %wd slots\n", K, c->mir.nr_slot);
+            slp_clear(p);
+        }
+    }
+
     /* spilling: K values all live at once (made in order, used in reverse,
        each changing the result), for frames past 4095 bytes; past the slots
        there may be, unsupported */

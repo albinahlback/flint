@@ -343,13 +343,34 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
         return 1;
     }
 
+    /* moves between SIMD&FP and general registers */
+    if ((w & 0xfffffc00) == 0x9e670000)
+    {
+        snprintf(s, n, "fmov d%u, %s", RD, _x(&nm, RN, 0));
+        return 1;
+    }
+    if ((w & 0xfffffc00) == 0x9e660000)
+    {
+        snprintf(s, n, "fmov %s, d%u", _x(&nm, RD, 0), RN);
+        return 1;
+    }
+
     /* loads and stores */
     if ((w & 0xffc00000) == 0xf9400000 || (w & 0xffc00000) == 0xf9000000
-            || (w & 0xffc00000) == 0xb9400000)
+            || (w & 0xffc00000) == 0xb9400000
+            || (w & 0xffc00000) == 0xfd400000 || (w & 0xffc00000) == 0xfd000000)
     {
         int ld = (w >> 22) & 1, word = (top == 0xb9);
         unsigned off = ((w >> 10) & 0xfff) * (word ? 4 : 8);
-        const char * rt = word ? _w(&nm, RD) : _x(&nm, RD, 0);
+        const char * rt;
+
+        if (top == 0xfd)
+        {
+            snprintf(t, sizeof(t), "d%u", RD);
+            rt = t;
+        }
+        else
+            rt = word ? _w(&nm, RD) : _x(&nm, RD, 0);
 
         if (off == 0)
             snprintf(s, n, "%s %s, [%s]", ld ? "ldr" : "str", rt, _x(&nm, RN, 1));

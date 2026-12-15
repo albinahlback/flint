@@ -122,6 +122,13 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_LDP_POST UINT32_C(0xa8c00000)  /* [rn], then rn += 8 imm7 */
 #define A64_STP_PRE UINT32_C(0xa9800000)   /* rn += 8 imm7, then [rn] */
 
+/* loads and stores of the 64-bit SIMD&FP register dt (with a64_ldst), and
+   moves between it and a GPR (with a64_rr) */
+#define A64_LDRD    UINT32_C(0xfd400000)   /* [rn + 8 imm12] */
+#define A64_STRD    UINT32_C(0xfd000000)
+#define A64_FMOV_DX UINT32_C(0x9e670000)   /* fmov dd, xn */
+#define A64_FMOV_XD UINT32_C(0x9e660000)   /* fmov xd, dn */
+
 /* branches */
 #define A64_B       UINT32_C(0x14000000)
 #define A64_BL      UINT32_C(0x94000000)

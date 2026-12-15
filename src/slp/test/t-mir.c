@@ -431,9 +431,8 @@ TEST_FUNCTION_START(slp_mir, state)
     }
 
     /* parallel copies over stack slots: as above, but each of the twelve
-       locations is register x(l + 1) or slot l, at random, with scratch
-       registers x14 and x15; the values are put in the slots by spills,
-       and read from them by reloads into x13 */
+       locations is register x(l + 1) or slot l, at random; the values are
+       put in the slots by spills, and read from them by reloads into x13 */
     {
         gr_ctx_t ctx;
         slp_t p;
@@ -511,11 +510,9 @@ TEST_FUNCTION_START(slp_mir, state)
             for (k = 0; k < n; k++)
             {
                 opnd[k] = loc[dst[k]];
-                opnd[n + 2 + k] = loc[src[k]];
+                opnd[n + k] = loc[src[k]];
             }
-            opnd[n] = _mir_gpr(&m, 14);
-            opnd[n + 1] = _mir_gpr(&m, 15);
-            _mir_op(&m, SLP_MIR_COPY, n + 2, n, opnd);
+            _mir_op(&m, SLP_MIR_COPY, n, n, opnd);
             r13 = _mir_gpr(&m, 13);
             for (k = 0; k < n; k++)
             {
@@ -590,7 +587,7 @@ TEST_FUNCTION_START(slp_mir, state)
 
         for (iter = 0; iter < 100; iter++)
         {
-            uint32_t arg[8], loc[NR_FAR], opnd[2 * 3 + 2], s19, r;
+            uint32_t arg[8], loc[NR_FAR], opnd[2 * 3], s19, r;
             unsigned slot[NR_FAR], imm[NR_FAR], order[NR_FAR], cyc[3];
             int64_t x[8], y[NR_FAR + 1], want[NR_FAR];
             void * args[9];
@@ -644,11 +641,9 @@ TEST_FUNCTION_START(slp_mir, state)
             for (k = 0; k < 3; k++)
             {
                 opnd[k] = loc[cyc[k]];
-                opnd[5 + k] = loc[cyc[(k + 1) % 3]];
+                opnd[3 + k] = loc[cyc[(k + 1) % 3]];
             }
-            opnd[3] = _mir_gpr(&m, 14);
-            opnd[4] = _mir_gpr(&m, 15);
-            _mir_op(&m, SLP_MIR_COPY, 5, 3, opnd);
+            _mir_op(&m, SLP_MIR_COPY, 3, 3, opnd);
             {
                 int64_t w = want[cyc[0]];
 
