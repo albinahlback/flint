@@ -143,6 +143,11 @@ slp_mins_ptr _slp_mir_add(slp_mir_ptr m, unsigned op, slong nr_def, slong nr_use
 
 void _slp_mir_print(const slp_mir_struct * m);
 
+/* Removes the instructions of m whose defs are all unused, besides stores,
+ * branches, labels and returns, and so on, as removing one may leave more
+ * unused.  Scratch memory comes from a. */
+void _slp_mir_dce(slp_mir_ptr m, slp_arena_ptr a);
+
 /* Gives every virtual register of m without one a register, in the order
  * of the instructions, which must have no branches (for now).  Registers
  * already given are kept, a def tied to a use gets its register, and a

@@ -200,3 +200,54 @@ _slp_mir_print(const slp_mir_struct * m)
         flint_printf("\n");
     }
 }
+
+/* Dead code *****************************************************************/
+
+void
+_slp_mir_dce(slp_mir_ptr m, slp_arena_ptr a)
+{
+    slong * nr_use = _slp_arena_alloc(a, FLINT_MAX(m->nr_vreg, 1) * sizeof(slong));
+    uint8_t * dead = _slp_arena_alloc(a, FLINT_MAX(m->nr_ins, 1));
+    slong ix, k, j;
+
+    for (k = 0; k < m->nr_vreg; k++)
+        nr_use[k] = 0;
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        slp_mins_srcptr x = m->ins + ix;
+
+        for (k = 0; k < x->nr_use; k++)
+            nr_use[m->opnd[x->opnd + x->nr_def + k]]++;
+    }
+
+    /* Backwards, so a value is seen unused once the instructions after its
+       def are; those using it before (in a loop, around the branch back)
+       keep it. */
+    for (ix = m->nr_ins - 1; ix >= 0; ix--)
+    {
+        slp_mins_srcptr x = m->ins + ix;
+        const uint32_t * o = m->opnd + x->opnd;
+
+        dead[ix] = 0;
+
+        if (x->op == SLP_MIR_RET || x->op == SLP_MIR_LABEL || x->nr_def == 0)
+            continue;
+        if (x->op >= SLP_MIR_TARGET
+                && (_slp_mop_info(m, x->op)->flags & (SLP_MOP_STORE | SLP_MOP_BRANCH)))
+            continue;
+
+        for (k = 0; k < x->nr_def && nr_use[o[k]] == 0; k++)
+            ;
+        if (k < x->nr_def)
+            continue;
+
+        dead[ix] = 1;
+        for (k = 0; k < x->nr_use; k++)
+            nr_use[o[x->nr_def + k]]--;
+    }
+
+    for (ix = j = 0; ix < m->nr_ins; ix++)
+        if (!dead[ix])
+            m->ins[j++] = m->ins[ix];
+    m->nr_ins = j;
+}

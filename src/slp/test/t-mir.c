@@ -273,6 +273,56 @@ TEST_FUNCTION_START(slp_mir, state)
         gr_ctx_clear(ctx);
     }
 
+    /* dead code: a chain of unused values and unused flags go; stores,
+       branches, labels, returns and a value used before its def (around a
+       loop) stay */
+    {
+        uint32_t x0, x1, t1, t2, s, f, c, d, f2;
+        static const unsigned want[] = {
+            SLP_MIR_ARG, SLP_MIR_ARG, A64M_ADD, A64M_STR, A64M_MOVZ, SLP_MIR_LABEL,
+            A64M_ADD, SLP_MIR_COPY, A64M_CBNZ, SLP_MIR_RET
+        };
+        slong k;
+
+        _slp_mir_reset(&m, SLP_ARCH_ARM64);
+        x0 = _slp_mir_vreg(&m, SLP_RC_GPR);
+        x1 = _slp_mir_vreg(&m, SLP_RC_GPR);
+        t1 = _slp_mir_vreg(&m, SLP_RC_GPR);
+        t2 = _slp_mir_vreg(&m, SLP_RC_GPR);
+        s = _slp_mir_vreg(&m, SLP_RC_GPR);
+        c = _slp_mir_vreg(&m, SLP_RC_GPR);
+        d = _slp_mir_vreg(&m, SLP_RC_GPR);
+        f = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        f2 = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+
+        _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(x0))->imm = 0;
+        _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(x1))->imm = 1;
+        _mir_op(&m, A64M_ADD, 1, 2, OPS(t1, x0, x1));
+        _mir_op(&m, A64M_ADD, 1, 2, OPS(t2, t1, x0));
+        _mir_op(&m, A64M_ADD, 1, 2, OPS(s, x0, x1));
+        _mir_op(&m, A64M_STR, 0, 2, OPS(s, x0))->imm = 0;
+        _mir_op(&m, A64M_CMP, 1, 2, OPS(f, x0, x1));
+        _mir_op(&m, A64M_MOVZ, 1, 0, OPS(c))->imm = 0;
+        _mir_op(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = _slp_mir_label(&m);
+        _mir_op(&m, A64M_ADD, 1, 2, OPS(d, c, x0));
+        _mir_op(&m, A64M_CMP, 1, 2, OPS(f2, d, x1));
+        _mir_op(&m, SLP_MIR_COPY, 1, 1, OPS(c, d));
+        _mir_op(&m, A64M_CBNZ, 0, 1, OPS(x1))->aux = 0;
+        _mir_op(&m, SLP_MIR_RET, 0, 0, NULL);
+
+        _slp_arena_reset(&a);
+        _slp_mir_dce(&m, &a);
+
+        for (k = 0; k < m.nr_ins && k < (slong) (sizeof(want) / sizeof(want[0])); k++)
+            if (m.ins[k].op != want[k])
+                break;
+        if (m.nr_ins != (slong) (sizeof(want) / sizeof(want[0])) || k != m.nr_ins)
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("dce: instruction %wd\n", k);
+        }
+    }
+
     /* parallel copies: random moves of x1, ..., x7 to distinct registers of
        x1, ..., x12 (cycles, chains and one value to several), each register
        then stored */

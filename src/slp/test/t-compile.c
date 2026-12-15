@@ -270,6 +270,156 @@ TEST_FUNCTION_START(slp_compile, state)
         }
     }
 
+    /* chains of ADC and SBB, with carries in from the carry before (in
+       the flags, of either polarity), its negation, constants, an argument
+       or a compare between */
+    for (iter = 0; iter < 200 * flint_test_multiplier(); iter++)
+    {
+        slp_t p;
+        slp_val x[4], cy, acc, t;
+        ulong xx[4];
+        int cc;
+        void * args[5];
+        slong k, n = 1 + n_randint(state, 12);
+
+        slp_init(p, limb);
+        slp_fit_length(p, 6 * n + 8, 12 * n + 16, 0);
+        for (k = 0; k < 4; k++)
+            x[k] = slp_scalar(p, SLP_MAIN);
+        cy = slp_scalar(p, SLP_CARRY);
+        acc = x[0];
+
+        for (k = 0; k < n; k++)
+        {
+            slp_val cin;
+
+            switch (n_randint(state, 6))
+            {
+                case 0: cin = cy; break;
+                case 1: cin = slp_not(p, cy); break;
+                case 2: cin = slp_const_carry(p, (int) n_randint(state, 2)); break;
+                case 3: cin = slp_lt(p, acc, x[n_randint(state, 4)]); break;
+                case 4: t = slp_eq(p, acc, x[1]); cin = cy; acc = slp_sel(p, t, acc, x[2]); break;
+                default: cin = cy;
+            }
+
+            if (n_randint(state, 2))
+                slp_adc(p, &acc, &cy, acc, x[n_randint(state, 4)], cin);
+            else
+                slp_sbb(p, &acc, &cy, x[n_randint(state, 4)], acc, cin);
+        }
+        slp_return2(p, slp_sel(p, cy, acc, slp_not(p, acc)), cy);
+
+        for (k = 0; k < 4; k++)
+        {
+            xx[k] = n_randtest(state);
+            args[k] = xx + k;
+        }
+        cc = (int) n_randint(state, 2);
+        args[4] = &cc;
+
+        _compile_check_args(c, p, args, "carry chain");
+        slp_clear(p);
+    }
+
+    /* do loops on a compare made just before (so on its flags), stepping
+       by more than 1 so that the conditions differ: x = s, 2s, ... while
+       x < b, x <= b, not b < x, not b <= x, x == b or not x != b (all of
+       which end; NOT inverts the condition on the flags) */
+    {
+        slong i;
+
+        for (i = 0; i < 6; i++)
+            {
+                int64_t st, bound;
+
+                for (st = 1; st <= 4; st++)
+                    for (bound = -1; bound <= 13; bound++)
+                    {
+                        slp_t p;
+                        slp_val s, b, x, cond, zero;
+                        slp_do d;
+                        void * args[2] = { &st, &bound };
+
+                        slp_init(p, limb);
+                        slp_fit_length(p, 16, 16, 8);
+                        s = slp_scalar(p, SLP_Z64);
+                        b = slp_scalar(p, SLP_Z64);
+                        zero = slp_const_z64(p, 0);
+                        d = slp_do_begin(p, 1, &zero);
+                        x = slp_add(p, slp_do_carried(d, 0), s);
+                        switch (i)
+                        {
+                            case 0: cond = slp_lt(p, x, b); break;
+                            case 1: cond = slp_le(p, x, b); break;
+                            case 2: cond = slp_not(p, slp_lt(p, b, x)); break;
+                            case 3: cond = slp_not(p, slp_le(p, b, x)); break;
+                            case 4: cond = slp_eq(p, x, b); break;
+                            default: cond = slp_not(p, slp_ne(p, x, b)); break;
+                        }
+                        slp_do_end(p, d, cond, &x, &x);
+                        slp_return(p, x);
+
+                        _compile_check_args(c, p, args, "do on flags");
+                        slp_clear(p);
+                    }
+            }
+    }
+
+    /* an n-limb add is three arguments (the length is unused), n times two
+       loads, adds or adcs and a store, then a cset for the carry and ret */
+    {
+        slong n, k, nr_cset, nr_add;
+
+        for (n = 1; n <= 8; n++)
+        {
+            slp_t p;
+            slp_arr A, B, R;
+            slp_val len, cy;
+            slp_code_t f;
+
+            slp_init(p, limb);
+            slp_fit_length(p, 8 * n + 8, 8 * n + 16, 0);
+            A = slp_input(p, SLP_MAIN);
+            B = slp_input(p, SLP_MAIN);
+            R = slp_output(p, SLP_MAIN);
+            len = slp_scalar(p, SLP_Z64);
+            slp_arr_len(p, A, len);
+            slp_arr_len(p, B, len);
+            slp_arr_len(p, R, len);
+            cy = slp_const_carry(p, 0);
+            for (k = 0; k < n; k++)
+            {
+                slp_val r, i = slp_const_z64(p, k);
+
+                slp_adc(p, &r, &cy, slp_load(p, A, i, 0), slp_load(p, B, i, 0), cy);
+                slp_store(p, R, i, 0, r);
+            }
+            slp_return(p, cy);
+
+            slp_code_init(f);
+            if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+                TEST_FUNCTION_FAIL("add_n: not compiled\n");
+
+            nr_cset = nr_add = 0;
+            for (k = 0; k < c->mir.nr_ins; k++)
+            {
+                unsigned op = c->mir.ins[k].op;
+
+                nr_cset += (op == A64M_CSET);
+                nr_add += (op == A64M_ADDS || op == A64M_ADCS);
+            }
+            if (nr_cset != 1 || nr_add != n || c->mir.nr_ins != 4 * n + 5)
+            {
+                _slp_mir_print(&c->mir);
+                TEST_FUNCTION_FAIL("add_n %wd: %wd csets, %wd adds\n", n, nr_cset, nr_add);
+            }
+
+            slp_code_clear(f);
+            slp_clear(p);
+        }
+    }
+
     /* not supported (yet): INV, MAIN values over Z, x86-64 */
     {
         slp_t p;

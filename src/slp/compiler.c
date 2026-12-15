@@ -172,7 +172,10 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     _slp_mir_reset(&c->mir, t->arch);
     status = _slp_arm64_isel(&c->mir, &c->work, &c->arena);
     if (status == SLP_SUCCESS)
+    {
+        _slp_mir_dce(&c->mir, &c->arena);
         status = _slp_assign(&c->mir, &c->arena);
+    }
     if (status != SLP_SUCCESS)
         return status;
 
