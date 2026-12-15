@@ -1,0 +1,967 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+/* The code of the JIT against C compilers and hand-written assembly.
+ *
+ * Each kernel is an slp program, run as compiled by slp_compile, as printed
+ * as C (emit_c.h) and compiled by each C compiler, and as a reference
+ * (GMP, or FLINT's hand-written assembly) where there is one.  All are
+ * first checked against slp_run, then timed in cycles per limb (loops) or
+ * per call (fixed sizes): after spinning a while (the system may have
+ * moved this thread to a slow core while it waited for a compiler), the
+ * best of several runs of many calls, the versions taking turns; the calls
+ * are independent but for what they store and load.  Cycles are
+ * calibrated by a chain of dependent adds.  Then the time to compile: the
+ * JIT's in microseconds, each C compiler's (the whole process) in
+ * milliseconds.
+ *
+ * The C compilers are taken from SLP_BENCH_CC, as "label=command;...",
+ * by default "clang=clang;gcc=gcc"; they get -O3 and the host's CPU.
+ *
+ *     p-bench            the kernels
+ *     p-bench check N    checks the C emitter: N random programs of each
+ *                        preset, compiled by the first compiler, against
+ *                        slp_run */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <dlfcn.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+# include <pthread.h>
+# include <sys/qos.h>
+#endif
+#include "profiler.h"
+#include "ulong_extras.h"
+#include "mpn_extras.h"
+#include "gr.h"
+#include "slp.h"
+#include "emit_c.h"
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+# define BENCH_CPU "-mcpu=native"
+#else
+# define BENCH_CPU "-march=native"
+#endif
+
+/* The returned words, as slp_c_ret, in registers on arm64 and x86-64. */
+typedef struct { uint64_t r0, r1; } bench_ret;
+
+/* Every function is called as one with eight integer arguments: on arm64
+ * and x86-64 the arguments go in the same registers whatever their
+ * number, and those beyond its own are ignored.  (Not C, but what both
+ * ABIs do.) */
+typedef bench_ret (* fn8_t)(uint64_t, uint64_t, uint64_t, uint64_t,
+                            uint64_t, uint64_t, uint64_t, uint64_t);
+
+static double
+_now(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return 1e9 * (double) t.tv_sec + (double) t.tv_nsec;
+}
+
+static void _warm_up(double ms);
+
+/* Cycles per nanosecond, by a chain of dependent adds (one cycle each), or
+ * 0 off arm64 and x86-64. */
+static double
+_ghz(void)
+{
+#if defined(__aarch64__) || defined(__x86_64__)
+    double best = 0;
+    int r;
+
+    _warm_up(200);
+    for (r = 0; r < 5; r++)
+    {
+        uint64_t x = 0, n = 10000000;
+        double t0 = _now(), t;
+
+#if defined(__aarch64__)
+        __asm__ volatile(
+            "1:\n"
+            "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
+            "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
+            "subs %1, %1, #1\n"
+            "b.ne 1b\n" : "+r" (x), "+r" (n) : : "cc");
+#else
+        __asm__ volatile(
+            "1:\n"
+            "add $1, %0\n add $1, %0\n add $1, %0\n add $1, %0\n"
+            "add $1, %0\n add $1, %0\n add $1, %0\n add $1, %0\n"
+            "sub $1, %1\n"
+            "jnz 1b\n" : "+r" (x), "+r" (n) : : "cc");
+#endif
+        t = _now() - t0;
+        best = FLINT_MAX(best, 8e7 / t);
+    }
+    return best;
+#else
+    return 0;
+#endif
+}
+
+/* Kernels *******************************************************************/
+
+/* How the harness makes an argument. */
+typedef enum
+{
+    ARG_IN,         /* array of len limbs, random */
+    ARG_OUT,        /* array of len limbs, written */
+    ARG_INOUT,      /* array of len limbs, random, written */
+    ARG_ZIN,        /* array of len Z64, random in [-1000, 1000] */
+    ARG_N,          /* the size n */
+    ARG_LIMB,       /* a random limb */
+    ARG_Z64         /* the Z64 value len (as a bound) */
+}
+arg_kind;
+
+typedef struct
+{
+    arg_kind kind;
+    int len;        /* in units of n (arrays), or the value (ARG_Z64) */
+}
+arg_spec;
+
+typedef struct
+{
+    const char * name;
+    void (* build)(slp_t p, gr_ctx_t ctx, slong n);
+    int fixed;              /* a size of its own: report per call */
+    int nr_args;
+    arg_spec args[6];
+    int nr_ret;             /* words returned */
+    const char * ref_name;
+    void * (* ref)(slong n);    /* the reference for size n, or NULL */
+    int ref_ret;            /* of its words, those to compare */
+}
+kernel;
+
+/* (s, c) = a + b + c over arrays: rp, ap, bp, n -> carry */
+static void
+_build_add_n(slp_t p, gr_ctx_t ctx, slong n, int sub)
+{
+    slp_arr rp, ap, bp;
+    slp_val nv, zero, cy, a, b, s, c, res;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, ap, nv);
+    slp_arr_len(p, bp, nv);
+    zero = slp_const_carry(p, 0);
+
+    l = slp_loop_begin(p, nv, 1, 1, 1, &zero);
+    cy = slp_loop_carried(l, 0);
+    a = slp_load(p, ap, l.index, 0);
+    b = slp_load(p, bp, l.index, 0);
+    if (sub)
+        slp_sbb(p, &s, &c, a, b, cy);
+    else
+        slp_adc(p, &s, &c, a, b, cy);
+    slp_store(p, rp, l.index, 0, s);
+    slp_loop_end(p, l, &c, &res);
+    slp_return(p, res);
+}
+
+static void _build_add(slp_t p, gr_ctx_t ctx, slong n) { _build_add_n(p, ctx, n, 0); }
+static void _build_sub(slp_t p, gr_ctx_t ctx, slong n) { _build_add_n(p, ctx, n, 1); }
+
+/* rp, ap, n, b -> carry limb, rp = ap * b (+ rp, if add) */
+static void
+_build_mul_1(slp_t p, gr_ctx_t ctx, slong n, int add)
+{
+    slp_arr rp, ap;
+    slp_val nv, bv, zl, zc, cy, a, lo, hi, s, c, c2, t, u, res;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 24, 48, 8);
+    rp = add ? slp_inplace(p, SLP_MAIN) : slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    bv = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, ap, nv);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+
+    l = slp_loop_begin(p, nv, 1, 1, 1, &zl);
+    cy = slp_loop_carried(l, 0);
+    a = slp_load(p, ap, l.index, 0);
+    slp_mulfull(p, &lo, &hi, a, bv);
+    slp_adc(p, &s, &c, lo, cy, zc);
+    slp_adc(p, &t, &u, hi, zl, c);
+    if (add)
+    {
+        slp_val r = slp_load(p, rp, l.index, 0);
+
+        slp_adc(p, &s, &c2, s, r, zc);
+        slp_adc(p, &t, &u, t, zl, c2);
+    }
+    slp_store(p, rp, l.index, 0, s);
+    slp_loop_end(p, l, &t, &res);
+    slp_return(p, res);
+}
+
+static void _build_mul1(slp_t p, gr_ctx_t ctx, slong n) { _build_mul_1(p, ctx, n, 0); }
+static void _build_addmul1(slp_t p, gr_ctx_t ctx, slong n) { _build_mul_1(p, ctx, n, 1); }
+
+/* rp, ap, bp: the 2n limbs of ap * bp, n limbs each, by schoolbook, as
+ * straight-line code */
+static void
+_build_mul_fixed(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap, bp;
+    slp_val len, len2, i0, zl, zc, a[16], b[16], r[32];
+    slong i, j;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16 * n * n + 64, 32 * n * n + 64, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    len = slp_const_z64(p, n);
+    len2 = slp_const_z64(p, 2 * n);
+    slp_arr_len(p, rp, len2);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, bp, len);
+    i0 = slp_const_z64(p, 0);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+
+    for (i = 0; i < n; i++)
+    {
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+        b[i] = slp_load(p, bp, i0, (int32_t) i);
+    }
+
+    /* r = a * b[0] */
+    {
+        slp_val cy = zl;
+
+        for (i = 0; i < n; i++)
+        {
+            slp_val lo, hi, c, u;
+
+            slp_mulfull(p, &lo, &hi, a[i], b[0]);
+            slp_adc(p, &r[i], &c, lo, cy, zc);
+            slp_adc(p, &cy, &u, hi, zl, c);
+        }
+        r[n] = cy;
+    }
+
+    /* r += a * b[j] 2^(64 j) */
+    for (j = 1; j < n; j++)
+    {
+        slp_val cy = zl;
+
+        for (i = 0; i < n; i++)
+        {
+            slp_val lo, hi, c, c2, u, s;
+
+            slp_mulfull(p, &lo, &hi, a[i], b[j]);
+            slp_adc(p, &s, &c, lo, cy, zc);
+            slp_adc(p, &hi, &u, hi, zl, c);
+            slp_adc(p, &r[i + j], &c2, r[i + j], s, zc);
+            slp_adc(p, &cy, &u, hi, zl, c2);
+        }
+        r[n + j] = cy;
+    }
+
+    for (i = 0; i < 2 * n; i++)
+        slp_store(p, rp, i0, (int32_t) i, r[i]);
+}
+
+/* cp, n, x -> sum of cp[i] x^(n - 1 - i), by Horner */
+static void
+_build_horner(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr cp;
+    slp_val nv, x, zl, acc, c, res;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 8);
+    cp = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    x = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, cp, nv);
+    zl = slp_const_main(p, (ulong []) { 0 });
+
+    l = slp_loop_begin(p, nv, 1, 1, 1, &zl);
+    acc = slp_loop_carried(l, 0);
+    c = slp_load(p, cp, l.index, 0);
+    acc = slp_fma(p, acc, x, c);
+    slp_loop_end(p, l, &acc, &res);
+    slp_return(p, res);
+}
+
+/* ap, bp, n -> the sum of ap[i] bp[i], modulo 2^128 */
+static void
+_build_dot(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr ap, bp;
+    slp_val nv, zl, zc, init[2], s0, s1, a, b, lo, hi, c, u, next[2], res[2];
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 8);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, ap, nv);
+    slp_arr_len(p, bp, nv);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+    init[0] = init[1] = zl;
+
+    l = slp_loop_begin(p, nv, 1, 1, 2, init);
+    s0 = slp_loop_carried(l, 0);
+    s1 = slp_loop_carried(l, 1);
+    a = slp_load(p, ap, l.index, 0);
+    b = slp_load(p, bp, l.index, 0);
+    slp_mulfull(p, &lo, &hi, a, b);
+    slp_adc(p, &next[0], &c, s0, lo, zc);
+    slp_adc(p, &next[1], &u, s1, hi, c);
+    slp_loop_end(p, l, next, res);
+    slp_return2(p, res[0], res[1]);
+}
+
+/* ap (Z64), n, lo, hi -> the sum of ap[i] clamped to [lo, hi] */
+static void
+_build_clamp(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr ap;
+    slp_val nv, lo, hi, z, s, a, res;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 8);
+    ap = slp_input(p, SLP_Z64);
+    nv = slp_scalar(p, SLP_Z64);
+    lo = slp_scalar(p, SLP_Z64);
+    hi = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, ap, nv);
+    z = slp_const_z64(p, 0);
+
+    l = slp_loop_begin(p, nv, 1, 1, 1, &z);
+    s = slp_loop_carried(l, 0);
+    a = slp_load(p, ap, l.index, 0);
+    a = slp_min(p, slp_max(p, a, lo), hi);
+    s = slp_add(p, s, a);
+    slp_loop_end(p, l, &s, &res);
+    slp_return(p, res);
+}
+
+static void * _ref_add_n(slong n) { (void) n; return (void *) mpn_add_n; }
+static void * _ref_sub_n(slong n) { (void) n; return (void *) mpn_sub_n; }
+static void * _ref_mul_1(slong n) { (void) n; return (void *) mpn_mul_1; }
+static void * _ref_addmul_1(slong n) { (void) n; return (void *) mpn_addmul_1; }
+/* (called with n after its three arguments, which the tables of arm64 take) */
+static void * _ref_mul_n(slong n)
+{
+    if (!FLINT_HAVE_MUL_N_FUNC(n))
+        return NULL;
+#ifdef FLINT_MPN_MUL_FUNC_N_TAB_WIDTH
+    return (void *) flint_mpn_mul_func_n_tab[n];
+#else
+    return (void *) flint_mpn_mul_n_func_tab[n];
+#endif
+}
+
+static const kernel kernels[] = {
+    { "add_n", _build_add, 0, 4, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_IN, 1 }, { ARG_N, 0 } },
+        1, "mpn_add_n", _ref_add_n, 1 },
+    { "sub_n", _build_sub, 0, 4, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_IN, 1 }, { ARG_N, 0 } },
+        1, "mpn_sub_n", _ref_sub_n, 1 },
+    { "mul_1", _build_mul1, 0, 4, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
+        1, "mpn_mul_1", _ref_mul_1, 1 },
+    { "addmul_1", _build_addmul1, 0, 4, { { ARG_INOUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
+        1, "mpn_addmul_1", _ref_addmul_1, 1 },
+    { "mul", _build_mul_fixed, 1, 3, { { ARG_OUT, 2 }, { ARG_IN, 1 }, { ARG_IN, 1 } },
+        0, "flint_mpn_mul", _ref_mul_n, 0 },
+    { "horner", _build_horner, 0, 3, { { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
+        1, NULL, NULL, 0 },
+    { "dot", _build_dot, 0, 3, { { ARG_IN, 1 }, { ARG_IN, 1 }, { ARG_N, 0 } },
+        2, NULL, NULL, 0 },
+    { "clamp", _build_clamp, 0, 4, { { ARG_ZIN, 1 }, { ARG_N, 0 }, { ARG_Z64, -300 }, { ARG_Z64, 300 } },
+        1, NULL, NULL, 0 },
+};
+
+#define NR_KERNELS ((slong) (sizeof(kernels) / sizeof(kernels[0])))
+
+/* C compilers ***************************************************************/
+
+typedef struct
+{
+    char label[32];
+    char cmd[256];
+}
+compiler;
+
+static int
+_compilers(compiler * cc, int max)
+{
+    const char * s = getenv("SLP_BENCH_CC");
+    char buf[1024], * tok, * save;
+    int n = 0;
+
+    snprintf(buf, sizeof(buf), "%s", (s != NULL) ? s : "clang=clang;gcc=gcc");
+    for (tok = strtok_r(buf, ";", &save); tok != NULL && n < max; tok = strtok_r(NULL, ";", &save))
+    {
+        char * eq = strchr(tok, '=');
+
+        if (eq == NULL)
+            continue;
+        *eq = '\0';
+        snprintf(cc[n].label, sizeof(cc[n].label), "%s", tok);
+        snprintf(cc[n].cmd, sizeof(cc[n].cmd), "%s", eq + 1);
+        n++;
+    }
+    return n;
+}
+
+/* Compiles the C file src to a shared library lib with c; returns the
+ * time it took in milliseconds, or -1. */
+static double
+_cc(const compiler * c, const char * src, const char * lib)
+{
+    char cmd[1024];
+    double t0 = _now();
+
+    snprintf(cmd, sizeof(cmd), "%s -O3 " BENCH_CPU " -w -shared -fPIC -o %s %s", c->cmd, lib, src);
+    if (system(cmd) != 0)
+        return -1;
+    return (_now() - t0) / 1e6;
+}
+
+/* Running and timing ********************************************************/
+
+typedef struct
+{
+    slong n;
+    slong nr;                   /* arguments */
+    arg_spec spec[6];
+    uint64_t * arr[6];          /* the arrays */
+    uint64_t * init[6];         /* their first contents */
+    slong len[6];
+    uint64_t scalar[6];
+    uint64_t word[8];           /* the arguments, as words */
+    void * ptr[6];              /* as for slp_run */
+}
+bench_args;
+
+static void
+_args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
+{
+    slong k, i;
+
+    A->n = n;
+    A->nr = K->nr_args;
+    for (k = 0; k < 8; k++)
+        A->word[k] = 0;
+    for (k = 0; k < K->nr_args; k++)
+    {
+        const arg_spec * s = K->args + k;
+
+        A->spec[k] = *s;
+        A->arr[k] = A->init[k] = NULL;
+        switch (s->kind)
+        {
+            case ARG_IN: case ARG_OUT: case ARG_INOUT: case ARG_ZIN:
+                A->len[k] = s->len * n;
+                A->arr[k] = flint_malloc(A->len[k] * sizeof(uint64_t));
+                A->init[k] = flint_malloc(A->len[k] * sizeof(uint64_t));
+                for (i = 0; i < A->len[k]; i++)
+                    A->init[k][i] = (s->kind == ARG_ZIN) ? (uint64_t) ((int64_t) n_randint(state, 2001) - 1000)
+                                                         : n_randtest(state);
+                A->word[k] = (uint64_t) (uintptr_t) A->arr[k];
+                A->ptr[k] = A->arr[k];
+                break;
+            case ARG_N:
+                A->scalar[k] = (uint64_t) n;
+                break;
+            case ARG_LIMB:
+                A->scalar[k] = n_randtest(state);
+                break;
+            case ARG_Z64:
+                A->scalar[k] = (uint64_t) (int64_t) s->len;
+                break;
+        }
+        if (A->arr[k] == NULL)
+        {
+            A->word[k] = A->scalar[k];
+            A->ptr[k] = A->scalar + k;
+        }
+    }
+
+    /* n after the arguments (for references taking it) */
+    A->word[K->nr_args] = (uint64_t) n;
+}
+
+static void
+_args_reset(bench_args * A)
+{
+    slong k;
+
+    for (k = 0; k < A->nr; k++)
+        if (A->arr[k] != NULL)
+            memcpy(A->arr[k], A->init[k], A->len[k] * sizeof(uint64_t));
+}
+
+static void
+_args_clear(bench_args * A)
+{
+    slong k;
+
+    for (k = 0; k < A->nr; k++)
+    {
+        flint_free(A->arr[k]);
+        flint_free(A->init[k]);
+    }
+}
+
+/* The written arrays and nr returned words, for comparing. */
+typedef struct
+{
+    uint64_t * w;
+    slong len;
+}
+bench_result;
+
+static void
+_result(bench_result * R, const bench_args * A, const uint64_t * ret, int nr_ret)
+{
+    slong k, len = nr_ret;
+
+    for (k = 0; k < A->nr; k++)
+        if (A->arr[k] != NULL && A->spec[k].kind != ARG_IN && A->spec[k].kind != ARG_ZIN)
+            len += A->len[k];
+    R->w = flint_malloc(FLINT_MAX(len, 1) * sizeof(uint64_t));
+    R->len = 0;
+    for (k = 0; k < A->nr; k++)
+        if (A->arr[k] != NULL && A->spec[k].kind != ARG_IN && A->spec[k].kind != ARG_ZIN)
+        {
+            memcpy(R->w + R->len, A->arr[k], A->len[k] * sizeof(uint64_t));
+            R->len += A->len[k];
+        }
+    for (k = 0; k < nr_ret; k++)
+        R->w[R->len++] = ret[k];
+}
+
+static int
+_result_equal(const bench_result * a, const bench_result * b)
+{
+    return a->len == b->len && memcmp(a->w, b->w, a->len * sizeof(uint64_t)) == 0;
+}
+
+static void
+_call(fn8_t f, const bench_args * A, uint64_t * ret)
+{
+    const uint64_t * w = A->word;
+    bench_ret r = f(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+
+    ret[0] = r.r0;
+    ret[1] = r.r1;
+}
+
+/* Spins for about ms milliseconds, for the system to give this thread a
+ * fast core at full clock (it may have moved it while waiting for a
+ * compiler). */
+static void
+_warm_up(double ms)
+{
+    double t0 = _now();
+    volatile uint64_t x = 0;
+
+    while (_now() - t0 < 1e6 * ms)
+    {
+        int k;
+
+        for (k = 0; k < 10000; k++)
+            x = x + 1;
+    }
+}
+
+/* t[i] = the nanoseconds a call to f[i] takes: after warming up, the best
+ * of 9 runs of reps calls (about 2 ms a run), the functions taking turns so
+ * that changes of clock hit all alike. */
+static void
+_time_all(double * t, fn8_t * f, int nf, bench_args * A)
+{
+    const uint64_t * w = A->word;
+    slong reps[8], r, i;
+    int j;
+
+    _warm_up(200);
+
+    for (j = 0; j < nf; j++)
+    {
+        reps[j] = 1;
+        for (;;)
+        {
+            double t0 = _now();
+
+            for (i = 0; i < reps[j]; i++)
+                f[j](w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+            if (_now() - t0 > 2e6 || reps[j] > (WORD(1) << 30))
+                break;
+            reps[j] *= 2;
+        }
+        t[j] = 1e300;
+    }
+
+    for (r = 0; r < 9; r++)
+        for (j = 0; j < nf; j++)
+        {
+            double t0 = _now();
+
+            for (i = 0; i < reps[j]; i++)
+                f[j](w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+            t[j] = FLINT_MIN(t[j], (_now() - t0) / (double) reps[j]);
+        }
+}
+
+/* The kernels ***************************************************************/
+
+#define MAX_CC 4
+
+static void
+_bench(const char * dir, flint_rand_t state)
+{
+    static const slong loop_sizes[] = { 16, 256 };
+    static const slong fixed_sizes[] = { 2, 4, 8 };
+    compiler cc[MAX_CC];
+    int nr_cc = _compilers(cc, MAX_CC), j;
+    double ghz = _ghz(), unit = (ghz > 0) ? ghz : 1;
+    gr_ctx_t ctx;
+    slp_compiler_t comp;
+    slong ki, si;
+
+    gr_ctx_init_limb(ctx);
+    slp_compiler_init(comp);
+
+    if (ghz > 0)
+        flint_printf("cycles per limb (loops, by n) or per call (fixed sizes), at %.2f GHz;\n", ghz);
+    else
+        flint_printf("nanoseconds per limb (loops, by n) or per call (fixed sizes);\n");
+    flint_printf("compile times: the JIT's in us, the C compilers' (whole process) in ms\n\n");
+
+    flint_printf("%-9s %5s %9s", "kernel", "n", "jit");
+    for (j = 0; j < nr_cc; j++)
+        flint_printf(" %9s", cc[j].label);
+    flint_printf(" %9s  %-14s %9s", "ref", "", "jit us");
+    for (j = 0; j < nr_cc; j++)
+        flint_printf(" %6s ms", cc[j].label);
+    flint_printf("\n");
+
+    for (ki = 0; ki < NR_KERNELS; ki++)
+    {
+        const kernel * K = kernels + ki;
+        const slong * sizes = K->fixed ? fixed_sizes : loop_sizes;
+        slong nr_sizes = K->fixed ? 3 : 2;
+
+        for (si = 0; si < nr_sizes; si++)
+        {
+            slong n = sizes[si];
+            slp_t p;
+            slp_code_t f;
+            bench_args A;
+            bench_result want, got;
+            uint64_t ret[2];
+            void * lib[MAX_CC];
+            fn8_t fn[MAX_CC];
+            double tcc[MAX_CC], tjit, scale = K->fixed ? 1.0 : (double) n;
+            char src[512], so[512];
+            FILE * out;
+            fn8_t ref = (K->ref != NULL) ? (fn8_t) K->ref(n) : NULL;
+            slong r;
+
+            K->build(p, ctx, n);
+            slp_code_init(f);
+            _args_init(&A, K, n, state);
+
+            /* what it should do */
+            _args_reset(&A);
+            ret[0] = ret[1] = 0;
+            if (slp_run(ret, p, A.ptr, SLP_RUN_DEBUG) != GR_SUCCESS)
+                flint_abort();
+            _result(&want, &A, ret, K->nr_ret);
+
+            /* the JIT */
+            if (slp_compile(f, comp, p, NULL) != SLP_SUCCESS)
+            {
+                flint_printf("%s: not compiled\n", K->name);
+                flint_abort();
+            }
+            {
+                double t0 = _now();
+
+                for (r = 0; r < 100; r++)
+                    slp_compile(f, comp, p, NULL);
+                tjit = (_now() - t0) / 100 / 1e3;
+            }
+            _args_reset(&A);
+            _call((fn8_t) f->entry, &A, ret);
+            _result(&got, &A, ret, K->nr_ret);
+            if (!_result_equal(&want, &got))
+            {
+                flint_printf("%s %wd: the JIT's code disagrees\n", K->name, n);
+                flint_abort();
+            }
+            flint_free(got.w);
+
+            /* the C compilers */
+            snprintf(src, sizeof(src), "%s/%s_%ld.c", dir, K->name, (long) n);
+            out = fopen(src, "w");
+            slp_emit_c_prelude(out);
+            slp_emit_c(out, p, "kernel");
+            fclose(out);
+            for (j = 0; j < nr_cc; j++)
+            {
+                snprintf(so, sizeof(so), "%s/%s_%ld_%s.so", dir, K->name, (long) n, cc[j].label);
+                tcc[j] = _cc(cc + j, src, so);
+                lib[j] = NULL;
+                fn[j] = NULL;
+                if (tcc[j] < 0 || (lib[j] = dlopen(so, RTLD_NOW | RTLD_LOCAL)) == NULL
+                        || (fn[j] = (fn8_t) dlsym(lib[j], "kernel")) == NULL)
+                    continue;
+
+                _args_reset(&A);
+                _call(fn[j], &A, ret);
+                _result(&got, &A, ret, K->nr_ret);
+                if (!_result_equal(&want, &got))
+                {
+                    flint_printf("%s %wd: %s's code disagrees\n", K->name, n, cc[j].label);
+                    flint_abort();
+                }
+                flint_free(got.w);
+            }
+
+            /* the reference: the arrays, and its words that mean the same */
+            if (ref != NULL)
+            {
+                bench_result w2;
+
+                _args_reset(&A);
+                _call(ref, &A, ret);
+                _result(&got, &A, ret, K->ref_ret);
+                w2 = want;
+                w2.len = want.len - K->nr_ret + K->ref_ret;
+                if (!_result_equal(&w2, &got))
+                {
+                    flint_printf("%s %wd: %s disagrees\n", K->name, n, K->ref_name);
+                    flint_abort();
+                }
+                flint_free(got.w);
+            }
+            flint_free(want.w);
+
+            /* the times: the JIT, the compilers', the reference */
+            {
+                fn8_t all[2 + MAX_CC];
+                double t[2 + MAX_CC];
+                int nf = 0, at[MAX_CC];
+
+                all[nf++] = (fn8_t) f->entry;
+                for (j = 0; j < nr_cc; j++)
+                    if (fn[j] != NULL)
+                    {
+                        at[j] = nf;
+                        all[nf++] = fn[j];
+                    }
+                if (ref != NULL)
+                    all[nf++] = ref;
+
+                _args_reset(&A);
+                _time_all(t, all, nf, &A);
+
+                flint_printf("%-9s %5wd %9.2f", K->name, n, t[0] * unit / scale);
+                for (j = 0; j < nr_cc; j++)
+                {
+                    if (fn[j] != NULL)
+                        flint_printf(" %9.2f", t[at[j]] * unit / scale);
+                    else
+                        flint_printf(" %9s", "-");
+                }
+                if (ref != NULL)
+                    flint_printf(" %9.2f  %-14s", t[nf - 1] * unit / scale, K->ref_name);
+                else
+                    flint_printf(" %9s  %-14s", "-", "");
+            }
+            flint_printf(" %9.1f", tjit);
+            for (j = 0; j < nr_cc; j++)
+                flint_printf(" %9.0f", tcc[j]);
+            flint_printf("\n");
+
+            for (j = 0; j < nr_cc; j++)
+                if (lib[j] != NULL)
+                    dlclose(lib[j]);
+            _args_clear(&A);
+            slp_code_clear(f);
+            slp_clear(p);
+        }
+    }
+
+    slp_compiler_clear(comp);
+    gr_ctx_clear(ctx);
+}
+
+/* Checking the C emitter ****************************************************/
+
+typedef void (* boxed_fn)(uint64_t *, void * const *);
+
+#define CHECK_BATCH 25
+
+static void
+_check(const char * dir, slong nr, flint_rand_t state)
+{
+    compiler cc[MAX_CC];
+    int nr_cc = _compilers(cc, MAX_CC);
+    gr_ctx_t ctx;
+    slong preset, done, nr_checked = 0, nr_skipped = 0;
+
+    if (nr_cc == 0)
+        flint_abort();
+    gr_ctx_init_limb(ctx);
+
+    for (preset = 0; preset <= SLP_RAND_MIXED; preset++)
+    {
+        for (done = 0; done < nr; done += CHECK_BATCH)
+        {
+            slp_t p[CHECK_BATCH];
+            slp_randtest_spec_t spec[CHECK_BATCH];
+            int ok[CHECK_BATCH];
+            slong b, nb = FLINT_MIN(CHECK_BATCH, nr - done);
+            char src[512], so[512], name[32];
+            FILE * out;
+            void * lib;
+
+            snprintf(src, sizeof(src), "%s/check.c", dir);
+            snprintf(so, sizeof(so), "%s/check_%ld_%ld.so", dir, (long) preset, (long) done);
+            out = fopen(src, "w");
+            slp_emit_c_prelude(out);
+
+            for (b = 0; b < nb; b++)
+            {
+                slp_randtest_opts_struct o;
+
+                slp_randtest_opts_init(&o, ctx, (int) preset);
+                o.nr_ins = 10 + n_randint(state, 300);
+                o.nr_ret = (int) n_randint(state, 3);
+                slp_init(p[b], ctx);
+                slp_randtest_spec_init(spec[b]);
+                slp_randtest(p[b], spec[b], state, &o);
+                snprintf(name, sizeof(name), "f%ld", (long) b);
+                ok[b] = (slp_emit_c(out, p[b], name) == 0);
+            }
+            fclose(out);
+
+            if (_cc(cc, src, so) < 0 || (lib = dlopen(so, RTLD_NOW | RTLD_LOCAL)) == NULL)
+            {
+                flint_printf("check: %s did not compile %s\n", cc[0].label, src);
+                flint_abort();
+            }
+
+            for (b = 0; b < nb; b++)
+            {
+                slp_randtest_args_t x, y;
+                boxed_fn g;
+                slong t;
+
+                if (!ok[b])
+                {
+                    nr_skipped++;
+                    continue;
+                }
+                snprintf(name, sizeof(name), "f%ld_boxed", (long) b);
+                g = (boxed_fn) dlsym(lib, name);
+
+                slp_randtest_args_init(x, p[b]);
+                slp_randtest_args_init(y, p[b]);
+                for (t = 0; t < 4; t++)
+                {
+                    uint64_t ra[2] = { 0, 0 }, rb[2] = { 0, 0 };
+
+                    slp_randtest_args_rand(x, p[b], spec[b], state);
+                    slp_randtest_args_set(y, x);
+                    if (slp_run(ra, p[b], x->ptr, SLP_RUN_DEBUG) != GR_SUCCESS)
+                        continue;
+                    g(rb, y->ptr);
+                    if (!slp_randtest_args_equal(x, y) || ra[0] != rb[0] || ra[1] != rb[1])
+                    {
+                        slp_print(p[b]);
+                        flint_printf("\ncheck: %s disagrees with slp_run (preset %wd, program %wd, in %s)\n",
+                                name, preset, b, src);
+                        flint_abort();
+                    }
+                }
+                nr_checked++;
+                slp_randtest_args_clear(x);
+                slp_randtest_args_clear(y);
+            }
+
+            dlclose(lib);
+            for (b = 0; b < nb; b++)
+            {
+                slp_clear(p[b]);
+                slp_randtest_spec_clear(spec[b]);
+            }
+        }
+    }
+
+    flint_printf("check: %wd programs agree with slp_run (%wd not supported)\n", nr_checked, nr_skipped);
+    gr_ctx_clear(ctx);
+}
+
+int
+main(int argc, char ** argv)
+{
+    char dir[512];
+    const char * tmp = getenv("TMPDIR");
+    flint_rand_t state;
+
+#if defined(__APPLE__)
+    /* (for the fast cores) */
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+
+    snprintf(dir, sizeof(dir), "%s/slp-bench-XXXXXX", (tmp != NULL) ? tmp : "/tmp");
+    if (mkdtemp(dir) == NULL)
+        flint_abort();
+    flint_rand_init(state);
+
+    if (argc > 1 && strcmp(argv[1], "check") == 0)
+        _check(dir, (argc > 2) ? strtol(argv[2], NULL, 10) : 100, state);
+    else
+        _bench(dir, state);
+
+    flint_printf("\n(the C files and libraries are in %s)\n", dir);
+    flint_rand_clear(state);
+    flint_cleanup_master();
+    return 0;
+}
