@@ -505,6 +505,19 @@ TEST_FUNCTION_START(slp_verify, state)
         TEST_FUNCTION_FAIL("\n");
     slp_clear(p);
 
+    /* assume takes a carry */
+    slp_init(p, zz);
+    slp_fit_length(p, 8, 8, 0);
+    n = slp_scalar(p, SLP_Z64);
+    c = slp_lt(p, n, n);
+    slp_assume(p, c);
+    if (_check_verify(p, SLP_SUCCESS, -1, "assume"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_assume(p, n);
+    if (_check_verify(p, SLP_ERR_TYPE, 2, "assume of a z64"))
+        TEST_FUNCTION_FAIL("\n");
+    slp_clear(p);
+
     gr_ctx_clear(limb);
     gr_ctx_clear(zz);
     gr_ctx_clear(zn);

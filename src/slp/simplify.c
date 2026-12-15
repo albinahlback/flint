@@ -29,6 +29,10 @@
  *    that is visible here: before the innermost loop or if around it, or in
  *    the same arm.
  *
+ * An ASSUME that is not known to hold is kept, and what it says is used in
+ * the rest of its block (see _learn): the values it fixes are constants
+ * there.
+ *
  * Constants are merged too, except MAIN constants of rings that are not the
  * limb ring.  Loops and ifs are copied as they are, with all their carried
  * values and results; what becomes unused is left to slp_dce. */
@@ -68,6 +72,7 @@ typedef struct
     }
     h;
     slong mark;
+    slong learnt;               /* nr_learnt when it was opened */
 }
 slp_simplify_block;
 
@@ -82,6 +87,10 @@ typedef struct
     slp_cse_table cst;          /* word constants of q */
     slp_simplify_block * blk;
     slong nr_blk;
+    slp_val * known;            /* value of q -> the constant it is known to
+                                   be (from an ASSUME), or SLP_NONE */
+    slp_val * learnt;           /* the values of q with known set, in order */
+    slong nr_learnt;
 }
 slp_simplify_struct;
 
@@ -282,7 +291,7 @@ _val(slp_simplify_struct * o, uint32_t v)
         return SLP_NONE;
 
     if (o->map[v] != SLP_NONE)
-        return o->map[v];
+        return (o->known[o->map[v]] != SLP_NONE) ? o->known[o->map[v]] : o->map[v];
 
     info = p->vals + v;
     if (info->kind != SLP_VAL_CONST)
@@ -296,6 +305,63 @@ _val(slp_simplify_struct * o, uint32_t v)
         o->map[v] = slp_const_main(o->q, GR_ENTRY(p->cst, info->aux, o->ctx->sizeof_elem));
 
     return o->map[v];
+}
+
+/* Assumptions ***************************************************************/
+
+/* Learns that the CARRY value v of q is bit (0 or 1), where it is used
+ * from here to the end of the block: and what follows, that the operand of
+ * a NOT is the other, the operands of an AND that is 1 are 1, those of an
+ * OR that is 0 are 0, and a word that EQ finds equal to a constant (or NE
+ * not unequal) is that constant. */
+static void
+_learn(slp_simplify_struct * o, slp_val v, int bit)
+{
+    slp_ptr q = o->q;
+    slp_ins_srcptr x;
+    slp_val c;
+    slong k;
+
+    if (q->vals[v].kind == SLP_VAL_CONST || o->known[v] != SLP_NONE)
+        return;
+    c = _const_small(o, SLP_CARRY, bit);
+    o->known[v] = c;
+    o->learnt[o->nr_learnt++] = v;
+
+    if (q->vals[v].kind != SLP_VAL_INS)
+        return;
+    x = q->ins + q->vals[v].aux;
+    FLINT_ASSERT(slp_ins_nr_slots(x) <= 4);
+
+    if (x->op == SLP_OP_NOT)
+        _learn(o, x->in[0], !bit);
+    else if ((x->op == SLP_OP_AND && bit) || (x->op == SLP_OP_OR && !bit))
+        for (k = 0; k < 2; k++)
+            _learn(o, x->in[k], bit);
+    else if ((x->op == SLP_OP_EQ && bit) || (x->op == SLP_OP_NE && !bit))
+    {
+        slp_val a = x->in[0], b = x->in[1];
+        uint64_t w;
+
+        if (q->vals[a].kind == SLP_VAL_CONST)
+            FLINT_SWAP(slp_val, a, b);
+        if (q->vals[a].type == SLP_CARRY && _word_const(o, b, &w))
+            _learn(o, a, (int) w);
+        else if (q->vals[a].kind != SLP_VAL_CONST && o->known[a] == SLP_NONE
+                && _word_const(o, b, &w) && (q->vals[a].type != SLP_MAIN || o->limb))
+        {
+            o->known[a] = b;
+            o->learnt[o->nr_learnt++] = a;
+        }
+    }
+}
+
+/* Forgets what was learnt since there were mark facts. */
+static void
+_forget(slp_simplify_struct * o, slong mark)
+{
+    while (o->nr_learnt > mark)
+        o->known[o->learnt[--o->nr_learnt]] = SLP_NONE;
 }
 
 /* Instructions **************************************************************/
@@ -625,6 +691,7 @@ static void
 _open(slp_simplify_struct * o)
 {
     o->blk[o->nr_blk].mark = o->ins.nr_entry;
+    o->blk[o->nr_blk].learnt = o->nr_learnt;
     o->nr_blk++;
 }
 
@@ -704,8 +771,10 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
                 for (k = 0; k < nr_in; k++)
                     a[k] = _val(o, s[k]);
 
-                /* entries of the block are not visible after it */
+                /* entries of the block are not visible after it, nor
+                   what was learnt in it */
                 _pop(&o->ins, top->mark);
+                _forget(o, top->learnt);
                 o->nr_blk--;
                 if (ins->op == SLP_OP_FI)
                     top->h.cond.nr_res = nr_in;
@@ -722,9 +791,20 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
 
                 /* nor are those of the then arm in the else arm */
                 _pop(&o->ins, top->mark);
+                _forget(o, top->learnt);
                 top->h.cond.nr_res = nr_in;
 
                 slp_else(q, top->h.cond, a);
+                break;
+
+            /* kept unless it is known to hold, and its fact learnt */
+            case SLP_OP_ASSUME:
+                c = _val(o, s[0]);
+                if (!_is(o, c, 1))
+                {
+                    _emit(o, SLP_OP_ASSUME, ins, s, &c);
+                    _learn(o, c, 1);
+                }
                 break;
 
             default:
@@ -790,6 +870,11 @@ _slp_simplify(slp_t q, const slp_t p, slp_arena_ptr a)
     /* a block takes at least two instructions */
     o.blk = _slp_arena_alloc(a, (p->nr_ins / 2 + 1) * sizeof(slp_simplify_block));
     o.nr_blk = 0;
+
+    o.known = _slp_arena_alloc(a, (p->nr_vals + 2 * p->nr_ins) * sizeof(slp_val));
+    memset(o.known, 0xff, (p->nr_vals + 2 * p->nr_ins) * sizeof(slp_val));
+    o.learnt = _slp_arena_alloc(a, (p->nr_vals + 2 * p->nr_ins) * sizeof(slp_val));
+    o.nr_learnt = 0;
 
     _signature(&o);
     _rebuild(&o, a);

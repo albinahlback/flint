@@ -75,6 +75,12 @@ slp_type_t;
  * UDIVREM_2BY1 divides the two-limb hi * 2^FLINT_BITS + lo by d, where d is
  * normalised (its top bit is set), hi < d and dinv = n_preinvert_limb(d).
  *
+ * ASSUME states that its CARRY operand is 1 whenever it is reached: it is
+ * undefined behaviour otherwise.  It computes nothing, but passes may use
+ * the fact after it, in its block and the blocks inside (in a loop, for
+ * each iteration; in an arm of an if, on that arm).  An ASSUME of the
+ * constant 0 marks code that is never reached.
+ *
  * Limbs are MAIN values over the limb ring (gr_ctx_init_limb).  Ops flagged
  * SLP_OP_LIMB in slp_op_info act on MAIN values only over the limb ring;
  * ops flagged SLP_OP_ORDERED (comparing unsigned over the limb ring) only
@@ -97,6 +103,7 @@ typedef enum
 
     SLP_OP_LOAD,            /* in: i            imm: arr, off */
     SLP_OP_STORE,           /* in: v, i         imm: arr, off */
+    SLP_OP_ASSUME,          /* in: c */
 
     SLP_OP_MOVE,            /* (x) -> x */
     SLP_OP_SEL,             /* in: c, a, b */
@@ -513,7 +520,8 @@ int slp_verify(slong * where, const slp_t p);
  * case the outputs are unspecified.  With SLP_RUN_DEBUG, p is verified first
  * and undefined behaviour (array index out of range, a trip count violating
  * its loop facts, division by zero, Z64 overflow, a bad shift count, an
- * operand violating a precondition) throws, naming the instruction. */
+ * operand violating a precondition, a false ASSUME) throws, naming the
+ * instruction. */
 int slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags);
 
 /* Evaluates op (MOVE to INV) as slp_run does.  type gives the types of its
@@ -1065,6 +1073,20 @@ SLP_INLINE void slp_store(slp_t p, slp_arr arr, slp_val i, int32_t off, slp_val 
     ins->in[1] = i;
     ins->in[2] = arr;
     ins->in[3] = off;
+
+    p->nr_ins++;
+}
+
+/* Assumes that the CARRY value c is 1 from here on (see ASSUME). */
+SLP_INLINE void slp_assume(slp_t p, slp_val c)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+
+    ins->op = SLP_OP_ASSUME;
+    ins->nr_in = 1;
+    ins->nr_out = 0;
+    ins->out0 = SLP_NONE;
+    ins->in[0] = c;
 
     p->nr_ins++;
 }

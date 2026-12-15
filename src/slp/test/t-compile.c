@@ -1509,6 +1509,71 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_clear(p);
     }
 
+    /* addmul_1 carrying only the high limb, with assumes that adding the
+       carries to it does not overflow: compiled, it agrees with slp_run
+       (in debug mode, which checks the assumes) */
+    {
+        slp_t p;
+        slp_arr A, R;
+        slp_val len, b, zl, zc, h, a, r, lo, hi, s, c1, t, c2, h1, z1, h2, z2, res;
+        slp_loop l;
+        slp_code_t f;
+        slong k;
+        ulong xa[24], xr[24], xr2[24], xb;
+        int64_t n;
+        void * args[4] = { xr, xa, &n, &xb };
+
+        slp_init(p, limb);
+        slp_fit_length(p, 24, 48, 8);
+        R = slp_inplace(p, SLP_MAIN);
+        A = slp_input(p, SLP_MAIN);
+        len = slp_scalar(p, SLP_Z64);
+        b = slp_scalar(p, SLP_MAIN);
+        slp_arr_len(p, R, len);
+        slp_arr_len(p, A, len);
+        zl = slp_const_main(p, (ulong []) { 0 });
+        zc = slp_const_carry(p, 0);
+        l = slp_loop_begin(p, len, 1, 1, 1, &zl);
+        h = slp_loop_carried(l, 0);
+        a = slp_load(p, A, l.index, 0);
+        r = slp_load(p, R, l.index, 0);
+        slp_mulfull(p, &lo, &hi, a, b);
+        slp_adc(p, &s, &c1, lo, h, zc);
+        slp_adc(p, &t, &c2, r, s, zc);
+        slp_store(p, R, l.index, 0, t);
+        slp_adc(p, &h1, &z1, hi, zl, c1);
+        slp_assume(p, slp_not(p, z1));
+        slp_adc(p, &h2, &z2, h1, zl, c2);
+        slp_assume(p, slp_not(p, z2));
+        slp_loop_end(p, l, &h2, &res);
+        slp_return(p, res);
+
+        slp_code_init(f);
+        if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("addmul_1 with assumes: not compiled\n");
+
+        for (n = 1; n <= 20 && _COMPILE_RUNS; n++)
+        {
+            uint64_t ret[2][2] = { { 0, 0 }, { 0, 0 } };
+
+            for (k = 0; k < 24; k++)
+            {
+                xa[k] = n_randtest(state);
+                xr[k] = xr2[k] = n_randtest(state);
+            }
+            xb = n_randtest(state);
+            slp_run(ret[0], p, args, SLP_RUN_DEBUG);
+            args[0] = xr2;
+            ((_compile_boxed_fn) f->boxed)(ret[1], args);
+            args[0] = xr;
+            if (memcmp(xr, xr2, sizeof(xr)) != 0 || ret[0][0] != ret[1][0])
+                TEST_FUNCTION_FAIL("addmul_1 with assumes: disagrees with slp_run (n = %wd)\n", (slong) n);
+        }
+
+        slp_code_clear(f);
+        slp_clear(p);
+    }
+
     /* a loop of mul_1 (limbs times a limb, carrying a limb) makes no
        constant: its zeros are xzr */
     {

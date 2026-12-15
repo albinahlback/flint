@@ -249,6 +249,7 @@ _decode(slp_runner * R, int64_t * stack)
         switch (op)
         {
             case SLP_OP_RETURN:
+            case SLP_OP_ASSUME:
                 break;
             case SLP_OP_LOOP_BEGIN:
             case SLP_OP_DO_BEGIN:
@@ -870,6 +871,11 @@ _run(uint64_t * ret, slp_runner * R, int debug)
             case CODE(CLS_MAIN, SLP_OP_STORE):
                 k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], debug);
                 TRY(gr_set(GR_ENTRY(R->base[s[2]], k, R->sz), M(s[0]), R->ctx));
+                ix++;
+                break;
+
+            case CODE(CLS_NONE, SLP_OP_ASSUME):
+                CHECK(W(s[0]) != 0, "false assumption");
                 ix++;
                 break;
 

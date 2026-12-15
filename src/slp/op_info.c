@@ -32,6 +32,7 @@ const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
 
     [SLP_OP_LOAD]          = {"load",          2, 1, 1, Z | M,     0},
     [SLP_OP_STORE]         = {"store",         2, 2, 0, Z | M,     0},
+    [SLP_OP_ASSUME]        = {"assume",        0, 1, 0, C,         0},
 
     [SLP_OP_MOVE]          = {"move",          0, 1, 1, Z | C | M, 0},
     [SLP_OP_SEL]           = {"sel",           0, 3, 1, Z | C | M, 0},

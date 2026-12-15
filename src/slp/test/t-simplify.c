@@ -441,5 +441,112 @@ TEST_FUNCTION_START(slp_simplify, state)
         gr_ctx_clear(limb);
     }
 
+    /* what an assume says holds in its block, and not after: limbs x, y
+     * and a Z64 k, with c = x < y, d = k == 3, e = c | d and g = c & d,
+     *
+     *     if c { assume c; u = sel(c, x, y) } else { assume !c; u = sel(c, x, y) }
+     *     if e { assume e; v = sel(c, x, y) } else { assume !e; v = sel(c, x, y) + sel(d, x, y) }
+     *     if g { assume g; v2 = sel(c, x, y) + sel(d, x, y) } else { assume !g; v2 = sel(c, x, y) }
+     *     if d { assume d; w = k + k } else { assume !d; w = k * k }
+     *     (h, z) = adc(x, 0, c); assume !z; t = sel(z, x, y)
+     *     return u + v + v2 + sel(c, x, y) + t, w + k
+     *
+     * the selects of c or d where an assume fixes them, and of z, become
+     * their operands, and k + k is 6, but the selects of c where e is 1 or
+     * g is 0, and after the ifs, are kept; q agrees with p for inputs where
+     * the assumes hold (x < 2^64 - 1, so the add of c to x does not
+     * overflow) */
+    {
+        gr_ctx_t limb;
+        slp_t p, q;
+        slp_val x, y, k, c, d, e, g, u, v, v2, w, h, z, t, r, ry, a[1];
+        slp_cond hc;
+
+        gr_ctx_init_limb(limb);
+        slp_init(p, limb);
+        slp_init(q, limb);
+        slp_fit_length(p, 64, 64, 64);
+        x = slp_scalar(p, SLP_MAIN);
+        y = slp_scalar(p, SLP_MAIN);
+        k = slp_scalar(p, SLP_Z64);
+        c = slp_lt(p, x, y);
+        d = slp_eq(p, k, slp_const_z64(p, 3));
+        e = slp_or(p, c, d);
+        g = slp_and(p, c, d);
+
+        hc = slp_if(p, c, 1);
+        slp_assume(p, c);
+        a[0] = slp_sel(p, c, x, y);
+        slp_else(p, hc, a);
+        slp_assume(p, slp_not(p, c));
+        a[0] = slp_sel(p, c, x, y);
+        slp_fi(p, hc, a, &u);
+
+        hc = slp_if(p, e, 1);
+        slp_assume(p, e);
+        a[0] = slp_sel(p, c, x, y);
+        slp_else(p, hc, a);
+        slp_assume(p, slp_not(p, e));
+        a[0] = slp_add(p, slp_sel(p, c, x, y), slp_sel(p, d, x, y));
+        slp_fi(p, hc, a, &v);
+
+        hc = slp_if(p, g, 1);
+        slp_assume(p, g);
+        a[0] = slp_add(p, slp_sel(p, c, x, y), slp_sel(p, d, x, y));
+        slp_else(p, hc, a);
+        slp_assume(p, slp_not(p, g));
+        a[0] = slp_sel(p, c, x, y);
+        slp_fi(p, hc, a, &v2);
+
+        hc = slp_if(p, d, 1);
+        slp_assume(p, d);
+        a[0] = slp_add(p, k, k);
+        slp_else(p, hc, a);
+        slp_assume(p, slp_not(p, d));
+        a[0] = slp_mul(p, k, k);
+        slp_fi(p, hc, a, &w);
+
+        slp_adc(p, &h, &z, x, slp_const_main(p, (ulong []) { 0 }), c);
+        slp_assume(p, slp_not(p, z));
+        t = slp_sel(p, z, x, y);
+
+        r = slp_add(p, slp_add(p, slp_add(p, u, v), v2), slp_add(p, slp_sel(p, c, x, y), t));
+        ry = slp_add(p, w, k);
+        slp_return2(p, r, ry);
+
+        _simplify_p = p;
+        _simplify_q = q;
+        _simplify_dce(q, p);
+
+        /* sel(c, x, y) where e is 1, where g is 0 and after the ifs; adds:
+           x + y where g is 1, y + y where e is 0, the 5 of the returns,
+           and none of k + k */
+        if (_simplify_count(q, SLP_OP_SEL) != 3 || _simplify_count(q, SLP_OP_ASSUME) != 9
+                || _simplify_count(q, SLP_OP_ADD) != 7)
+            TEST_FUNCTION_FAIL("assume: %wd selects, %wd assumes, %wd adds\n",
+                    _simplify_count(q, SLP_OP_SEL), _simplify_count(q, SLP_OP_ASSUME),
+                    _simplify_count(q, SLP_OP_ADD));
+
+        for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
+        {
+            ulong xv = n_randtest(state), yv = n_randtest(state);
+            int64_t kv = (int64_t) n_randint(state, 6);
+            uint64_t rp[2], rq[2];
+            void * args[3] = { &xv, &yv, &kv };
+
+            if (xv == UWORD_MAX)
+                xv--;
+            if (slp_run(rp, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                    || slp_run(rq, q, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                    || rp[0] != rq[0] || rp[1] != rq[1])
+                TEST_FUNCTION_FAIL("assume: x = %wu, y = %wu, k = %wd\n", xv, yv, (slong) kv);
+        }
+
+        _simplify_p = _simplify_q = NULL;
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(limb);
+    }
+
     TEST_FUNCTION_END(state);
 }

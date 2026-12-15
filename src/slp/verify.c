@@ -408,6 +408,11 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
             return SLP_SUCCESS;
         }
 
+        case SLP_OP_ASSUME:
+            if (t[0] != SLP_CARRY)
+                return SLP_ERR_TYPE;
+            return SLP_SUCCESS;
+
         case SLP_OP_SEL:
             if (t[0] != SLP_CARRY || t[1] != t[2])
                 return SLP_ERR_TYPE;

@@ -307,6 +307,44 @@ _build_addmul1c(slp_t p, gr_ctx_t ctx, slong n)
     slp_return(p, w);
 }
 
+/* rp, ap, n, b -> carry limb, rp = rp + ap * b, carrying only the high
+ * limb: s = lo_i + h, rp[i] = rp[i] + s, and the two carries are added to
+ * hi_i for the next h, which assumes say do not overflow */
+static void
+_build_addmul1a(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap;
+    slp_val nv, bv, zl, zc, h, a, r, lo, hi, s, c1, t, c2, h1, z1, h2, z2, res;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 24, 48, 8);
+    rp = slp_inplace(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    bv = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, ap, nv);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+
+    l = slp_loop_begin(p, nv, 1, 1, 1, &zl);
+    h = slp_loop_carried(l, 0);
+    a = slp_load(p, ap, l.index, 0);
+    r = slp_load(p, rp, l.index, 0);
+    slp_mulfull(p, &lo, &hi, a, bv);
+    slp_adc(p, &s, &c1, lo, h, zc);
+    slp_adc(p, &t, &c2, r, s, zc);
+    slp_store(p, rp, l.index, 0, t);
+    slp_adc(p, &h1, &z1, hi, zl, c1);
+    slp_assume(p, slp_not(p, z1));
+    slp_adc(p, &h2, &z2, h1, zl, c2);
+    slp_assume(p, slp_not(p, z2));
+    slp_loop_end(p, l, &h2, &res);
+    slp_return(p, res);
+}
+
 /* rp, ap, bp: the 2n limbs of ap * bp, n limbs each, by schoolbook, as
  * straight-line code */
 static void
@@ -485,6 +523,8 @@ static const kernel kernels[] = {
     { "addmul_1", _build_addmul1, 0, 4, { { ARG_INOUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
         1, "mpn_addmul_1", _ref_addmul_1, 1 },
     { "addmul_1c", _build_addmul1c, 0, 4, { { ARG_INOUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
+        1, "mpn_addmul_1", _ref_addmul_1, 1 },
+    { "addmul_1a", _build_addmul1a, 0, 4, { { ARG_INOUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
         1, "mpn_addmul_1", _ref_addmul_1, 1 },
     { "mul", _build_mul_fixed, 1, 3, { { ARG_OUT, 2 }, { ARG_IN, 1 }, { ARG_IN, 1 } },
         0, "flint_mpn_mul", _ref_mul_n, 0 },

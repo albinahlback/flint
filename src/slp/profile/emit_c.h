@@ -357,6 +357,11 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
                         (int) (int32_t) s[3], (unsigned) s[0]);
                 break;
 
+            case SLP_OP_ASSUME:
+                _c_indent(out, depth);
+                fprintf(out, "if (!v%u) __builtin_unreachable();\n", (unsigned) s[0]);
+                break;
+
             case SLP_OP_MOVE:
                 _c_indent(out, depth);
                 fprintf(out, "v%u = v%u;\n", (unsigned) r, (unsigned) s[0]);

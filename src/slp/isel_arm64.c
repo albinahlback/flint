@@ -763,6 +763,10 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             return SLP_SUCCESS;
         }
 
+        /* (a fact for the passes before, with no code) */
+        case SLP_OP_ASSUME:
+            return SLP_SUCCESS;
+
         case SLP_OP_LOAD:
         case SLP_OP_STORE:
         {

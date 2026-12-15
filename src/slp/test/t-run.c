@@ -891,6 +891,31 @@ TEST_FUNCTION_START(slp_run, state)
         slp_clear(p);
     }
 
+    /* a false assume throws in debug mode, and is ignored otherwise */
+    {
+        slp_val x, c;
+        int64_t xv;
+        uint64_t ret[2];
+        void * args[1] = { &xv };
+
+        slp_init(p, zz);
+        slp_fit_length(p, 4, 4, 0);
+        x = slp_scalar(p, SLP_Z64);
+        c = slp_lt(p, x, slp_const_z64(p, 10));
+        slp_assume(p, c);
+        slp_return(p, x);
+
+        for (xv = 8; xv <= 11; xv++)
+        {
+            if (_run_throws(p, args) != (xv >= 10))
+                TEST_FUNCTION_FAIL("assume: x = %wd\n", (slong) xv);
+            if (slp_run(ret, p, args, 0) != GR_SUCCESS || ret[0] != (uint64_t) xv)
+                TEST_FUNCTION_FAIL("assume, without debug: x = %wd\n", (slong) xv);
+        }
+
+        slp_clear(p);
+    }
+
     gr_ctx_clear(limb);
     gr_ctx_clear(zz);
 
