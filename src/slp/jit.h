@@ -89,13 +89,25 @@ _slp_set32(slp_buf_ptr b, size_t off, uint32_t x)
 
 #define SLP_NOREG       UINT8_C(0xff)
 
+/* At most this many arguments are compiled for arm64: the boxed entry
+   loads them from offsets below 32768, and passes those from 8 on in an
+   area below 2^24 bytes. */
+#define SLP_A64_MAX_ARGS 4000
+
+/* Flags of a virtual register. */
+#define SLP_VREG_TEMP   1       /* made by register assignment; not spilled */
+
 /* Pseudo ops, for every target; the ops of a target follow. */
 typedef enum
 {
     SLP_MIR_ARG,                /* def: argument imm of the program */
     SLP_MIR_RET,                /* use: the returned words (0, 1 or 2) */
     SLP_MIR_LABEL,              /* label aux */
-    SLP_MIR_COPY,               /* def k = use k, for all k at once */
+    SLP_MIR_COPY,               /* def k = use k, for all k at once; defs
+                                   beyond the uses are scratch registers,
+                                   given where an operand is spilled */
+    SLP_MIR_SPILL,              /* use: stored to slot imm */
+    SLP_MIR_RELOAD,             /* def: loaded from slot imm */
     SLP_MIR_TARGET              /* the first op of a target */
 }
 slp_mir_pseudo_t;

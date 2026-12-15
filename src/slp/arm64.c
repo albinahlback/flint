@@ -133,9 +133,46 @@ typedef struct
     const slp_mir_struct * m;
     uint8_t save[11];           /* the callee-saved registers used */
     int nr_save;
-    unsigned frame;             /* bytes below the incoming sp */
+    unsigned frame;             /* bytes below the incoming sp: the saved
+                                   registers, then the slots */
 }
 a64_emit_struct;
+
+/* The offset from sp of slot k. */
+static unsigned
+_slot(const a64_emit_struct * e, slong k)
+{
+    FLINT_ASSERT(k >= 0 && k < e->m->nr_slot);
+    return 8 * (e->nr_save + (unsigned) k);
+}
+
+/* ldr rt, [sp, #off], for off a multiple of 8 below 2^24: past what one
+ * load reaches, through rt, as rt = sp + (off rounded down to 4096). */
+static void
+_ldr_sp(slp_buf_ptr b, unsigned rt, unsigned off)
+{
+    FLINT_ASSERT(off % 8 == 0 && off < (1u << 24) && rt != A64_SP);
+    if (off < 32768)
+        _slp_put32(b, a64_ldst(A64_LDR, rt, A64_SP, off));
+    else
+    {
+        _slp_put32(b, a64_addsub_imm(A64_ADDI, rt, A64_SP, off >> 12, 1));
+        _slp_put32(b, a64_ldst(A64_LDR, rt, rt, off & 0xfff));
+    }
+}
+
+/* sp -= frame, or sp += frame */
+static void
+_sp_adjust(slp_buf_ptr b, unsigned frame, int down)
+{
+    uint32_t op = down ? A64_SUBI : A64_ADDI;
+
+    FLINT_ASSERT(frame < (1u << 24));
+    if (frame >> 12)
+        _slp_put32(b, a64_addsub_imm(op, A64_SP, A64_SP, frame >> 12, 1));
+    if (frame & 0xfff)
+        _slp_put32(b, a64_addsub_imm(op, A64_SP, A64_SP, frame & 0xfff, 0));
+}
 
 /* The register of operand k of x, a GPR or flags. */
 static unsigned
@@ -158,8 +195,7 @@ _epilogue(a64_emit_struct * e)
         _slp_put32(b, a64_ldst_pair(A64_LDP, e->save[k], e->save[k + 1], A64_SP, 8 * k));
     if (k < e->nr_save)
         _slp_put32(b, a64_ldst(A64_LDR, e->save[k], A64_SP, 8 * k));
-    if (e->frame != 0)
-        _slp_put32(b, a64_addsub_imm(A64_ADDI, A64_SP, A64_SP, e->frame, 0));
+    _sp_adjust(b, e->frame, 0);
     _slp_put32(b, a64_ret());
 }
 
@@ -263,6 +299,94 @@ _parallel_copy(slp_buf_ptr b, unsigned * dst, unsigned * src, slong n)
     }
 }
 
+/* A location of a copy: a register below 32, or slot k as 32 + k. */
+static uint32_t
+_loc(const a64_emit_struct * e, slp_mins_srcptr x, slong k)
+{
+    const slp_vreg_struct * v = e->m->vreg + e->m->opnd[x->opnd + k];
+
+    if (v->spill != SLP_NONE)
+        return 32 + v->spill;
+    return _reg(e, x, k);
+}
+
+/* d = s, for locations, through register t from slot to slot */
+static void
+_move(const a64_emit_struct * e, uint32_t d, uint32_t s, unsigned t)
+{
+    slp_buf_ptr b = e->b;
+
+    if (d < 32 && s < 32)
+        _slp_put32(b, a64_mov(d, s));
+    else if (d < 32)
+        _slp_put32(b, a64_ldst(A64_LDR, d, A64_SP, _slot(e, s - 32)));
+    else if (s < 32)
+        _slp_put32(b, a64_ldst(A64_STR, s, A64_SP, _slot(e, d - 32)));
+    else
+    {
+        _slp_put32(b, a64_ldst(A64_LDR, t, A64_SP, _slot(e, s - 32)));
+        _slp_put32(b, a64_ldst(A64_STR, t, A64_SP, _slot(e, d - 32)));
+    }
+}
+
+/* A parallel copy whose operands may be in slots, with scratch registers
+ * (the defs after the n copied) c, for breaking cycles, and t, for moves
+ * from slot to slot.  As _parallel_copy, but a cycle is broken by saving
+ * the location of one move in c, and reading it from there; c is free
+ * again once that cycle is done, before any other is broken. */
+static void
+_copy_mem(const a64_emit_struct * e, slp_mins_srcptr x)
+{
+    uint32_t dst[256], src[256];
+    slong n = x->nr_use, i, j, k;
+    unsigned c, t;
+
+    FLINT_ASSERT(x->nr_def == n + 2);
+    c = _reg(e, x, n);
+    t = _reg(e, x, n + 1);
+    _slp_buf_fit(e->b, 4 * (3 * (size_t) n + 12));
+
+    for (i = k = 0; i < n; i++)
+    {
+        dst[k] = _loc(e, x, i);
+        src[k] = _loc(e, x, x->nr_def + i);
+        FLINT_ASSERT(dst[k] != c && dst[k] != t && src[k] != c && src[k] != t);
+        if (dst[k] != src[k])
+            k++;
+    }
+    n = k;
+
+    while (n > 0)
+    {
+        int moved = 0;
+
+        for (i = 0; i < n; i++)
+        {
+            for (j = 0; j < n && src[j] != dst[i]; j++)
+                ;
+            if (j == n)
+            {
+                _move(e, dst[i], src[i], t);
+                dst[i] = dst[n - 1];
+                src[i] = src[n - 1];
+                n--;
+                i--;
+                moved = 1;
+            }
+        }
+
+        if (!moved)
+        {
+            uint32_t d = dst[0];
+
+            _move(e, c, d, t);
+            for (j = 0; j < n; j++)
+                if (src[j] == d)
+                    src[j] = c;
+        }
+    }
+}
+
 /* rd = rn +- imm, with imm below 2^24 as the op says */
 static uint32_t
 _addi(uint32_t op, unsigned rd, unsigned rn, int64_t imm)
@@ -318,7 +442,7 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
     for (k = 0; k < (slong) sizeof(_saved); k++)
         if ((used >> _saved[k]) & 1)
             e.save[e.nr_save++] = _saved[k];
-    e.frame = 16 * ((e.nr_save + 1) / 2);
+    e.frame = 16 * ((e.nr_save + m->nr_slot + 1) / 2);
 
     label = _slp_arena_alloc(a, FLINT_MAX(m->nr_label, 1) * sizeof(size_t));
     fix_at = _slp_arena_alloc(a, FLINT_MAX(m->nr_ins, 1) * sizeof(slong));
@@ -329,8 +453,7 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
     /* the prologue */
     _slp_buf_fit(b, 4 * 8);
 
-    if (e.frame != 0)
-        _slp_put32(b, a64_addsub_imm(A64_SUBI, A64_SP, A64_SP, e.frame, 0));
+    _sp_adjust(b, e.frame, 1);
     for (k = 0; k + 1 < e.nr_save; k += 2)
         _slp_put32(b, a64_ldst_pair(A64_STP, e.save[k], e.save[k + 1], A64_SP, 8 * k));
     if (k < e.nr_save)
@@ -352,8 +475,7 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 if (x->imm < 8)
                     FLINT_ASSERT(_reg(&e, x, 0) == (unsigned) x->imm);
                 else
-                    _slp_put32(b, a64_ldst(A64_LDR, _reg(&e, x, 0), A64_SP,
-                                           e.frame + 8 * (x->imm - 8)));
+                    _ldr_sp(b, _reg(&e, x, 0), e.frame + 8 * (x->imm - 8));
                 continue;
             case SLP_MIR_RET:
                 FLINT_ASSERT(x->nr_use <= 2);
@@ -364,7 +486,18 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case SLP_MIR_LABEL:
                 label[x->aux] = b->len;
                 continue;
+            case SLP_MIR_SPILL:
+                _slp_put32(b, a64_ldst(A64_STR, _reg(&e, x, 0), A64_SP, _slot(&e, x->imm)));
+                continue;
+            case SLP_MIR_RELOAD:
+                _slp_put32(b, a64_ldst(A64_LDR, _reg(&e, x, 0), A64_SP, _slot(&e, x->imm)));
+                continue;
             case SLP_MIR_COPY:
+                if (x->nr_def > x->nr_use)
+                {
+                    _copy_mem(&e, x);
+                    continue;
+                }
             {
                 unsigned dst[256], src[256];
 
@@ -477,7 +610,7 @@ _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
     int nr_ret = _nr_ret(p);
     size_t start;
 
-    FLINT_ASSERT(b->len % 4 == 0 && stack < 4096 && 8 * n < 32768);
+    FLINT_ASSERT(b->len % 4 == 0 && n <= SLP_A64_MAX_ARGS);
 
     _slp_buf_fit(b, 4 * (16 + 3 * (size_t) n));
     start = b->len;
@@ -487,8 +620,7 @@ _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
     _slp_put32(b, a64_ldst_pair(A64_STP, 19, 20, A64_SP, 16));
     _slp_put32(b, a64_mov(19, 0));
     _slp_put32(b, a64_mov(20, 1));
-    if (stack != 0)
-        _slp_put32(b, a64_addsub_imm(A64_SUBI, A64_SP, A64_SP, stack, 0));
+    _sp_adjust(b, stack, 1);
 
     /* from the last argument down, so that x0, ... are set last */
     for (k = n - 1; k >= 0; k--)
@@ -517,8 +649,7 @@ _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
 
     _slp_put32(b, a64_b(A64_BL, (int64_t) entry - (int64_t) b->len));
 
-    if (stack != 0)
-        _slp_put32(b, a64_addsub_imm(A64_ADDI, A64_SP, A64_SP, stack, 0));
+    _sp_adjust(b, stack, 0);
     if (nr_ret >= 1)
         _slp_put32(b, a64_ldst(A64_STR, 0, 19, 0));
     if (nr_ret == 2)

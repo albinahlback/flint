@@ -577,7 +577,7 @@ typedef struct
     uint8_t cls;                /* SLP_RC_* */
     uint8_t reg;                /* SLP_NOREG until assigned */
     uint8_t pref;               /* preferred register, or SLP_NOREG */
-    uint8_t _unused;
+    uint8_t flags;              /* SLP_VREG_* */
     uint32_t spill;             /* stack slot, or SLP_NONE */
 }
 slp_vreg_struct;
@@ -595,6 +595,7 @@ typedef struct
     slong nr_vreg;
     slong alloc_vreg;
     slong nr_label;
+    slong nr_slot;              /* stack slots of spilled registers */
 }
 slp_mir_struct;
 

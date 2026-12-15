@@ -326,6 +326,232 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_clear(p);
     }
 
+    /* spilling: loops and do loops carrying more values than there are
+       registers, passed on permuted (so their copies, in slots, have
+       cycles) or mixed, from arguments (most on the stack) */
+    for (iter = 0; iter < 20 * flint_test_multiplier(); iter++)
+    {
+        slp_t p;
+        slp_val cv[65], next[65], res[65], init[65], n, t, u;
+        ulong x[64];
+        int64_t nn = 1 + n_randint(state, 4);
+        void * args[65];
+        slong k, K = 8 + n_randint(state, 57), perm[64];
+        int do_loop = n_randint(state, 2);
+
+        for (k = 0; k < K; k++)
+            perm[k] = k;
+        for (k = 0; k < K; k++)
+        {
+            slong j = k + n_randint(state, K - k), tt = perm[k];
+
+            perm[k] = perm[j];
+            perm[j] = tt;
+        }
+
+        slp_init(p, limb);
+        slp_fit_length(p, 4 * K + 16, 8 * K + 32, 4 * K + 8);
+        n = slp_scalar(p, SLP_Z64);
+        for (k = 0; k < K; k++)
+            init[k] = slp_scalar(p, SLP_MAIN);
+
+        if (do_loop)
+        {
+            /* the last carried value counts down from n */
+            slp_do d;
+
+            init[K] = n;
+            d = slp_do_begin(p, K + 1, init);
+            for (k = 0; k < K; k++)
+                cv[k] = slp_do_carried(d, k);
+            for (k = 0; k < K; k++)
+                next[k] = (k % 3 == 0) ? slp_add(p, cv[perm[k]], cv[k]) : cv[perm[k]];
+            next[K] = slp_sub(p, slp_do_carried(d, K), slp_const_z64(p, 1));
+            slp_do_end(p, d, slp_lt(p, slp_const_z64(p, 0), next[K]), next, res);
+        }
+        else
+        {
+            slp_loop l = slp_loop_begin(p, n, 1, 1, K, init);
+
+            for (k = 0; k < K; k++)
+                cv[k] = slp_loop_carried(l, k);
+            for (k = 0; k < K; k++)
+                next[k] = (k % 3 == 0) ? slp_add(p, cv[perm[k]], cv[k]) : cv[perm[k]];
+            slp_loop_end(p, l, next, res);
+        }
+
+        /* all of them, weighted, so that each is seen */
+        t = res[0];
+        u = res[0];
+        for (k = 1; k < K; k++)
+        {
+            t = slp_add(p, slp_mul(p, t, slp_const_main(p, (ulong []) { 3 })), res[k]);
+            u = slp_xor(p, u, res[k]);
+        }
+        slp_return2(p, t, u);
+
+        args[0] = &nn;
+        for (k = 0; k < K; k++)
+        {
+            x[k] = n_randtest(state);
+            args[1 + k] = x + k;
+        }
+
+        _compile_check_args(c, p, args, do_loop ? "wide do loop" : "wide loop");
+        if (K > 32 && c->mir.nr_slot == 0)
+            TEST_FUNCTION_FAIL("wide loop of %wd: no spills\n", K);
+        slp_clear(p);
+    }
+
+    /* spilling: K values all live at once (made in order, used in reverse,
+       each changing the result), for frames past 4095 bytes; past the slots
+       there may be, unsupported */
+    for (iter = 0; iter < 2 * flint_test_multiplier() + 5; iter++)
+    {
+        /* first: over the slots, then frames of 1, 3, 5 and 6 segments
+           (and as many arguments as can be) */
+        static const slong sizes[] = { 4000, 700, 1600, 2600, 3300 };
+        slp_t p;
+        slp_val x[4], * v, t;
+        ulong xv[4];
+        void * args[4];
+        slong k, K = (iter < 5) ? sizes[iter] : 20 + n_randint(state, 3200);
+        int status;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 6 * K + 16, 6 * K + 16, 0);
+        v = flint_malloc(K * sizeof(slp_val));
+        for (k = 0; k < 4; k++)
+            x[k] = slp_scalar(p, SLP_MAIN);
+        for (k = 0; k < K; k++)
+            v[k] = slp_mul(p, x[k % 4], slp_const_main(p, (ulong []) { 2 * k + 3 }));
+        t = v[K - 1];
+        for (k = K - 2; k >= 0; k--)
+            t = slp_xor(p, slp_mul(p, t, slp_const_main(p, (ulong []) { 3 })), v[k]);
+        slp_return(p, t);
+
+        for (k = 0; k < 4; k++)
+        {
+            xv[k] = n_randtest(state);
+            args[k] = xv + k;
+        }
+
+        if (K > 3600)
+        {
+            slp_code_t f;
+
+            slp_code_init(f);
+            status = slp_compile(f, c, p, NULL);
+            if (status != SLP_ERR_UNSUPPORTED)
+                TEST_FUNCTION_FAIL("%wd live values: status %d\n", K, status);
+            slp_code_clear(f);
+        }
+        else
+        {
+            _compile_check_args(c, p, args, "many live values");
+            if (8 * c->mir.nr_slot < 4096 * ((K - 30) / 512))
+                TEST_FUNCTION_FAIL("%wd live values: %wd slots\n", K, c->mir.nr_slot);
+        }
+
+        flint_free(v);
+        slp_clear(p);
+    }
+
+    /* many arguments, all live to the end, and each changing the result
+       (t = 3t ^ v[k]): those from 8 on are loaded from
+       above a frame of many slots, beyond what one load reaches; past the
+       arguments there may be, unsupported */
+    for (iter = 0; iter < flint_test_multiplier() + 5; iter++)
+    {
+        static const slong sizes[] = { SLP_A64_MAX_ARGS + 1, 9, 600, 1500, 3000 };
+        slp_t p;
+        slp_val * v, t;
+        ulong * xv;
+        void ** args;
+        slong k, N = (iter < 5) ? sizes[iter] : 9 + n_randint(state, 3000);
+
+        slp_init(p, limb);
+        slp_fit_length(p, 5 * N + 16, 5 * N + 16, 0);
+        v = flint_malloc(N * sizeof(slp_val));
+        xv = flint_malloc(N * sizeof(ulong));
+        args = flint_malloc(N * sizeof(void *));
+        for (k = 0; k < N; k++)
+            v[k] = slp_scalar(p, SLP_MAIN);
+        t = v[N - 1];
+        for (k = N - 2; k >= 0; k--)
+            t = slp_xor(p, slp_mul(p, t, slp_const_main(p, (ulong []) { 3 })), v[k]);
+        slp_return(p, t);
+
+        for (k = 0; k < N; k++)
+        {
+            xv[k] = n_randtest(state);
+            args[k] = xv + k;
+        }
+
+        if (N > SLP_A64_MAX_ARGS)
+        {
+            slp_code_t f;
+            int status;
+
+            slp_code_init(f);
+            status = slp_compile(f, c, p, NULL);
+            if (status != SLP_ERR_UNSUPPORTED)
+                TEST_FUNCTION_FAIL("%wd arguments: status %d\n", N, status);
+            slp_code_clear(f);
+        }
+        else
+            _compile_check_args(c, p, args, "many arguments");
+
+        flint_free(v);
+        flint_free(xv);
+        flint_free(args);
+        slp_clear(p);
+    }
+
+    /* spilling: large random programs of every preset, with operands drawn
+       from all values, so that many are live */
+    {
+        slong nr_spilled = 0;
+
+        for (iter = 0; iter < 10 * flint_test_multiplier(); iter++)
+        {
+            slp_randtest_opts_struct o;
+            slp_randtest_spec_t spec;
+            slp_t p;
+            slp_code_t f;
+
+            slp_randtest_opts_init(&o, limb, n_randint(state, SLP_RAND_MIXED + 1));
+            o.nr_ins = 100 + n_randint(state, 400);
+            o.nr_ret = (int) n_randint(state, 3);
+            o.locality = n_randint(state, 200);
+            o.w_op[SLP_OP_INV] = 0;
+            o.w_op[SLP_OP_UDIVREM_2BY1] = 0;
+
+            slp_init(p, limb);
+            slp_randtest_spec_init(spec);
+            slp_code_init(f);
+            slp_randtest(p, spec, state, &o);
+
+            if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+                TEST_FUNCTION_FAIL("large program not compiled\n");
+            nr_spilled += (c->mir.nr_slot != 0);
+            if (_COMPILE_RUNS && !_compile_agrees(f, p, spec, state, 2))
+            {
+                slp_print(p);
+                flint_printf("\n");
+                _slp_code_print(c->code.data, c->code.len, SLP_ARCH_ARM64);
+                TEST_FUNCTION_FAIL("large program disagrees\n");
+            }
+
+            slp_code_clear(f);
+            slp_clear(p);
+            slp_randtest_spec_clear(spec);
+        }
+
+        if (nr_spilled == 0)
+            TEST_FUNCTION_FAIL("no large program spilled\n");
+    }
+
     /* do loops on a compare made just before (so on its flags), stepping
        by more than 1 so that the conditions differ: x = s, 2s, ... while
        x < b, x <= b, not b < x, not b <= x, x == b or not x != b (all of

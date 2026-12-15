@@ -18,6 +18,8 @@ static const slp_mop_info_struct _pseudo_info[] = {
     { "ret",   0, 0, 0, 0, SLP_MOP_VARIABLE },
     { "label", 0, 0, 0, 0, 0 },
     { "copy",  0, 0, 0, 0, SLP_MOP_VARIABLE },
+    { "spill", 0, 0, 0, 1, 0 },
+    { "reload", 0, 0, 1, 0, 0 },
 };
 
 const slp_mop_info_struct *
@@ -60,6 +62,7 @@ _slp_mir_reset(slp_mir_ptr m, slp_arch_t arch)
     m->nr_opnd = 0;
     m->nr_vreg = 0;
     m->nr_label = 0;
+    m->nr_slot = 0;
 }
 
 static slong
@@ -83,7 +86,7 @@ _slp_mir_vreg(slp_mir_ptr m, int cls)
     v->cls = cls;
     v->reg = SLP_NOREG;
     v->pref = SLP_NOREG;
-    v->_unused = 0;
+    v->flags = 0;
     v->spill = SLP_NONE;
     return (uint32_t) m->nr_vreg++;
 }
@@ -141,6 +144,11 @@ _print_vreg(const slp_mir_struct * m, uint32_t v)
     const slp_vreg_struct * x = m->vreg + v;
 
     flint_printf("%%%u", (unsigned) v);
+    if (x->spill != SLP_NONE)
+    {
+        flint_printf("[#%u]", (unsigned) x->spill);
+        return;
+    }
     if (x->reg == SLP_NOREG)
         return;
 

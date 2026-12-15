@@ -758,6 +758,10 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, slp_arena_ptr a)
     slong ix, k;
     int status = SLP_SUCCESS;
 
+    /* (so that the offsets of the arguments stay in what loads reach) */
+    if (p->nr_args > SLP_A64_MAX_ARGS)
+        return SLP_ERR_UNSUPPORTED;
+
     /* MAIN values must be limbs */
     if (p->ctx->which_ring != GR_CTX_LIMB)
         for (k = 0; k < p->nr_vals; k++)

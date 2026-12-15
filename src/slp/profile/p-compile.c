@@ -29,8 +29,8 @@
  *     isel      _slp_arm64_isel alone, reusing the MIR and arena
  *     mdce      _slp_mir_dce alone, on a copy of the instructions from isel
  *               (the copying included)
- *     assign    _slp_assign alone, on a copy of the virtual registers from
- *               isel (the copying included)
+ *     assign    _slp_assign alone, on a copy of the machine IR from mdce
+ *               (the copying included; it spills by rewriting it)
  *     emit      _slp_arm64_emit and _slp_arm64_boxed, reusing the buffer
  *     code      _slp_code_set, reusing the mapping (arm64 hosts only)
  *     compile   slp_compile for arm64, end to end, with a reused compiler
@@ -125,8 +125,9 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
             slp_t p[NR_PROGS];
             slp_mir_struct m[NR_PROGS];
             slp_vreg_struct * v[NR_PROGS];
-            slp_mins_struct * ins[NR_PROGS];
-            slong nr_isel[NR_PROGS];
+            slp_mins_struct * ins[NR_PROGS], * dins[NR_PROGS];
+            uint32_t * opnd[NR_PROGS];
+            slong nr_isel[NR_PROGS], nr_dce[NR_PROGS], nr_opnd[NR_PROGS], nr_vreg[NR_PROGS];
             slp_randtest_opts_struct o;
             slp_randtest_spec_t spec;
             slong nr = 0, tries = 0, nr_ins = 0, nr_mins = 0, nr_bytes = 0;
@@ -170,6 +171,13 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
                     _slp_arena_reset(&a);
                     _slp_mir_dce(&m[nr], &a);
                     nr_mins += m[nr].nr_ins;
+                    nr_dce[nr] = m[nr].nr_ins;
+                    dins[nr] = flint_malloc(FLINT_MAX(m[nr].nr_ins, 1) * sizeof(slp_mins_struct));
+                    memcpy(dins[nr], m[nr].ins, m[nr].nr_ins * sizeof(slp_mins_struct));
+                    nr_opnd[nr] = m[nr].nr_opnd;
+                    opnd[nr] = flint_malloc(FLINT_MAX(m[nr].nr_opnd, 1) * sizeof(uint32_t));
+                    memcpy(opnd[nr], m[nr].opnd, m[nr].nr_opnd * sizeof(uint32_t));
+                    nr_vreg[nr] = m[nr].nr_vreg;
                     v[nr] = flint_malloc(FLINT_MAX(m[nr].nr_vreg, 1) * sizeof(slp_vreg_struct));
                     memcpy(v[nr], m[nr].vreg, m[nr].nr_vreg * sizeof(slp_vreg_struct));
                     nr++;
@@ -192,7 +200,9 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
             {
                 _slp_arena_reset(&a);
                 memcpy(m[k].ins, ins[k], nr_isel[k] * sizeof(slp_mins_struct));
+                memcpy(m[k].opnd, opnd[k], nr_opnd[k] * sizeof(uint32_t));
                 m[k].nr_ins = nr_isel[k];
+                m[k].nr_opnd = nr_opnd[k];
                 _slp_mir_dce(&m[k], &a);
                 h += m[k].nr_ins;
             }
@@ -202,7 +212,13 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
             for (k = 0; k < NR_PROGS; k++)
             {
                 _slp_arena_reset(&a);
-                memcpy(m[k].vreg, v[k], m[k].nr_vreg * sizeof(slp_vreg_struct));
+                memcpy(m[k].ins, dins[k], nr_dce[k] * sizeof(slp_mins_struct));
+                memcpy(m[k].opnd, opnd[k], nr_opnd[k] * sizeof(uint32_t));
+                memcpy(m[k].vreg, v[k], nr_vreg[k] * sizeof(slp_vreg_struct));
+                m[k].nr_ins = nr_dce[k];
+                m[k].nr_opnd = nr_opnd[k];
+                m[k].nr_vreg = nr_vreg[k];
+                m[k].nr_slot = 0;
                 h += _slp_assign(&m[k], &a);
             }
             TIMEIT_STOP_VALUES(tcpu, tassign);
@@ -251,6 +267,8 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
                 _slp_mir_clear(&m[k]);
                 flint_free(v[k]);
                 flint_free(ins[k]);
+                flint_free(dins[k]);
+                flint_free(opnd[k]);
             }
             slp_randtest_spec_clear(spec);
         }
