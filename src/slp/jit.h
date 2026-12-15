@@ -143,6 +143,15 @@ slp_mins_ptr _slp_mir_add(slp_mir_ptr m, unsigned op, slong nr_def, slong nr_use
 
 void _slp_mir_print(const slp_mir_struct * m);
 
+/* Writes the text of the arm64 instruction w to s, of n bytes, as LLVM
+ * prints it (branch targets are offsets from w).  Returns 1, or 0 and
+ * ".inst 0x..." if w is not an instruction the encoder of arm64.h makes
+ * (or one of a few more). */
+int _slp_arm64_disasm(char * s, size_t n, uint32_t w);
+
+/* Prints the len bytes of code for arch, an instruction a line. */
+void _slp_code_print(const void * code, size_t len, slp_arch_t arch);
+
 /* Removes the instructions of m whose defs are all unused, besides stores,
  * branches, labels and returns, and so on, as removing one may leave more
  * unused.  Scratch memory comes from a. */

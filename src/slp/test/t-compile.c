@@ -89,6 +89,8 @@ _compile_check_args(slp_compiler_t c, const slp_t p, void * const * args, const 
         if (ra[0] != rb[0] || ra[1] != rb[1])
         {
             slp_print(p);
+            flint_printf("\n");
+            _slp_code_print(c->code.data, c->code.len, SLP_ARCH_ARM64);
             flint_throw(FLINT_ERROR, "%s: returned %wx, %wx, expected %wx, %wx\n", what,
                     (ulong) rb[0], (ulong) rb[1], (ulong) ra[0], (ulong) ra[1]);
         }
@@ -146,6 +148,8 @@ TEST_FUNCTION_START(slp_compile, state)
                 slp_print(&c->work);
                 flint_printf("\n");
                 _slp_mir_print(&c->mir);
+                flint_printf("\n");
+                _slp_code_print(c->code.data, c->code.len, SLP_ARCH_ARM64);
                 TEST_FUNCTION_FAIL("compiled code disagrees\n");
             }
             if (!_COMPILE_RUNS && (f->entry != NULL || c->code.len == 0))
