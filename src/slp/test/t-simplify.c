@@ -441,6 +441,73 @@ TEST_FUNCTION_START(slp_simplify, state)
         gr_ctx_clear(limb);
     }
 
+    /* adds and subtracts with borrow of limbs: x + 0 + 0 (either way round)
+       and x - 0 - 0 are x, carrying nothing, which then folds the next
+       x + 0 + carry; x + 0 + c, x + y + 0 and 0 - x - 0 are kept */
+    {
+        gr_ctx_t limb;
+        slong kind;
+
+        gr_ctx_init_limb(limb);
+        for (kind = 0; kind < 6; kind++)
+        {
+            slp_t p, q;
+            slp_val x, y, c, zw, zc, s0, c0, s1, c1;
+            slong nr;
+            int folds = (kind <= 2);
+            ulong xv, yv;
+            uint64_t ret[2][2];
+
+            slp_init(p, limb);
+            slp_init(q, limb);
+            slp_fit_length(p, 8, 16, 0);
+            x = slp_scalar(p, SLP_MAIN);
+            y = slp_scalar(p, SLP_MAIN);
+            zw = slp_const_main(p, (ulong []) { 0 });
+            zc = slp_const_carry(p, 0);
+            c = slp_lt(p, x, y);
+            if (kind == 0)
+                slp_adc(p, &s0, &c0, x, zw, zc);
+            else if (kind == 1)
+                slp_adc(p, &s0, &c0, zw, x, zc);
+            else if (kind == 2)
+                slp_sbb(p, &s0, &c0, x, zw, zc);
+            else if (kind == 3)
+                slp_adc(p, &s0, &c0, x, zw, c);
+            else if (kind == 4)
+                slp_adc(p, &s0, &c0, x, y, zc);
+            else
+                slp_sbb(p, &s0, &c0, zw, x, zc);
+            /* (then y + 0 + that carry) */
+            slp_adc(p, &s1, &c1, y, zw, c0);
+            slp_return2(p, s0, s1);
+
+            _simplify_p = p;
+            _simplify_q = q;
+            _simplify_dce(q, p);
+            nr = _simplify_count(q, SLP_OP_ADC) + _simplify_count(q, SLP_OP_SBB);
+            if (nr != (folds ? 0 : 2))
+                TEST_FUNCTION_FAIL("adc/sbb with zeros (kind %wd): %wd left\n", kind, nr);
+
+            for (nr = 0; nr < 8; nr++)
+            {
+                void * args[2] = { &xv, &yv };
+
+                xv = n_randtest(state);
+                yv = n_randtest(state);
+                if (slp_run(ret[0], p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || slp_run(ret[1], q, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || ret[0][0] != ret[1][0] || ret[0][1] != ret[1][1])
+                    TEST_FUNCTION_FAIL("adc/sbb with zeros (kind %wd): differs\n", kind);
+            }
+
+            _simplify_p = _simplify_q = NULL;
+            slp_clear(p);
+            slp_clear(q);
+        }
+        gr_ctx_clear(limb);
+    }
+
     /* what an assume says holds in its block, and not after: limbs x, y
      * and a Z64 k, with c = x < y, d = k == 3, e = c | d and g = c & d,
      *

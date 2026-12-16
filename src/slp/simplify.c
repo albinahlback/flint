@@ -22,7 +22,8 @@
  *    with constants second, and otherwise by value;
  *  - folded, if its operands are constants and _slp_eval succeeds;
  *  - simplified, if an identity (x + 0 = x, x - x = 0, ...) gives one of
- *    its operands or a constant;
+ *    its operands or a constant, or for ADC and SBB, x + 0 + 0 = x and
+ *    x - 0 - 0 = x with no carry out;
  *  - reduced, if it multiplies or divides by a power of two: to a shift,
  *    or for a remainder to a mask, where these agree for all operands;
  *  - merged with an earlier instruction with the same op and operands, if
@@ -657,6 +658,15 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
     if (c == (1u << nr_in) - 1 && _fold(o, ins, t))
         return;
+
+    /* x + 0 + 0 and x - 0 - 0: x, carrying nothing */
+    if ((op == SLP_OP_ADC || op == SLP_OP_SBB) && (c & 6) == 6
+            && _is(o, t[1], 0) && _is(o, t[2], 0))
+    {
+        o->map[ins->out0] = t[0];
+        o->map[ins->out0 + 1] = _const_word(o, SLP_CARRY, 0);
+        return;
+    }
 
     if (ins->nr_out == 1 && _may_simplify(op, t, c))
     {
