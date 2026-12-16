@@ -150,6 +150,8 @@ typedef struct
     const char * ref_name;
     void * (* ref)(slong n);    /* the reference for size n, or NULL */
     int ref_ret;            /* of its words, those to compare */
+    const slong * sizes;    /* the sizes of a fixed kernel, ending in 0;
+                               NULL for 2, 4 and 8 */
 }
 kernel;
 
@@ -436,6 +438,27 @@ _build_horner(slp_t p, gr_ctx_t ctx, slong n)
     slp_return(p, res);
 }
 
+/* cp, x -> sum of cp[i] x^(n - 1 - i), by Horner, as straight-line code */
+static void
+_build_horner_fixed(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr cp;
+    slp_val x, i0, acc;
+    slong i;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 2 * n + 16, 2 * n + 32, 8);
+    cp = slp_input(p, SLP_MAIN);
+    x = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, cp, slp_const_z64(p, n));
+    i0 = slp_const_z64(p, 0);
+
+    acc = slp_load(p, cp, i0, 0);
+    for (i = 1; i < n; i++)
+        acc = slp_fma(p, acc, x, slp_load(p, cp, i0, (int32_t) i));
+    slp_return(p, acc);
+}
+
 /* ap, bp, n -> the sum of ap[i] bp[i], modulo 2^128 */
 static void
 _build_dot(slp_t p, gr_ctx_t ctx, slong n)
@@ -511,6 +534,8 @@ static void * _ref_mul_n(slong n)
 #endif
 }
 
+static const slong horner_sizes[] = { 16, 0 };
+
 static const kernel kernels[] = {
     { "add_n", _build_add, 0, 4, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_IN, 1 }, { ARG_N, 0 } },
         1, "mpn_add_n", _ref_add_n, 1 },
@@ -530,6 +555,8 @@ static const kernel kernels[] = {
         0, "flint_mpn_mul", _ref_mul_n, 0 },
     { "horner", _build_horner, 0, 3, { { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
         1, NULL, NULL, 0 },
+    { "horner_s", _build_horner_fixed, 1, 2, { { ARG_IN, 1 }, { ARG_LIMB, 0 } },
+        1, NULL, NULL, 0, horner_sizes },
     { "dot", _build_dot, 0, 3, { { ARG_IN, 1 }, { ARG_IN, 1 }, { ARG_N, 0 } },
         2, NULL, NULL, 0 },
     { "clamp", _build_clamp, 0, 4, { { ARG_ZIN, 1 }, { ARG_N, 0 }, { ARG_Z64, -300 }, { ARG_Z64, 300 } },
@@ -806,8 +833,12 @@ _bench(const char * dir, flint_rand_t state)
     for (ki = 0; ki < NR_KERNELS; ki++)
     {
         const kernel * K = kernels + ki;
-        const slong * sizes = K->fixed ? fixed_sizes : loop_sizes;
-        slong nr_sizes = K->fixed ? 3 : 2;
+        const slong * sizes = !K->fixed ? loop_sizes : (K->sizes != NULL) ? K->sizes : fixed_sizes;
+        slong nr_sizes = !K->fixed ? 2 : (K->sizes != NULL) ? 0 : 3;
+
+        if (K->sizes != NULL)
+            while (K->sizes[nr_sizes] != 0)
+                nr_sizes++;
 
         for (si = 0; si < nr_sizes; si++)
         {

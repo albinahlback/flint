@@ -284,9 +284,11 @@ _flags_block(_flags_gen * g, int depth)
  * and A[1] and in-place A[3], and storing to output A[2] and A[3], at the
  * index plus small offsets (rarely too far for unrolling), with ADC and
  * SBB chains through a carried carry, products, selects and compares; its
- * trip count n has random loop facts.  The arrays hold n + 32 limbs. */
+ * trip count n has random loop facts, and is the constant *cn if that is
+ * set (to at least 0).  The arrays hold n + 32 limbs. */
 static void
-_unroll_program(slp_t p, gr_ctx_t limb, flint_rand_t state, int32_t * min, int32_t * mult)
+_unroll_program(slp_t p, gr_ctx_t limb, flint_rand_t state, int32_t * min, int32_t * mult,
+        int64_t * cn)
 {
     slp_arr A[4];
     slp_val n, len, x, cin, lv[64], cv[64], init[3], next[3], res[3], r, cy, ret[2];
@@ -307,8 +309,16 @@ _unroll_program(slp_t p, gr_ctx_t limb, flint_rand_t state, int32_t * min, int32
     for (k = 0; k < 4; k++)
         slp_arr_len(p, A[k], len);
 
-    *min = 1 + (int32_t) n_randint(state, 5);
+    *min = (int32_t) n_randint(state, 6);
     *mult = (int32_t) 1 << n_randint(state, 4);
+    *cn = -1;
+    if (n_randint(state, 4) == 0)
+    {
+        do
+            *cn = *mult * (int64_t) n_randint(state, 64 / *mult + 1);
+        while (*cn < *min);
+        n = slp_const_z64(p, *cn);
+    }
     nr = n_randint(state, 4);
     for (k = 0; k < nr; k++)
     {
@@ -1104,9 +1114,10 @@ TEST_FUNCTION_START(slp_compile, state)
     {
         slp_t p;
         int32_t min, mult;
+        int64_t cn;
         slong t, k;
 
-        _unroll_program(p, limb, state, &min, &mult);
+        _unroll_program(p, limb, state, &min, &mult, &cn);
 
         for (t = 0; t < 4; t++)
         {
@@ -1118,8 +1129,10 @@ TEST_FUNCTION_START(slp_compile, state)
             slong j;
 
             do
-                n = mult * (int64_t) (1 + n_randint(state, 64 / mult));
+                n = mult * (int64_t) n_randint(state, 64 / mult + 1);
             while (n < min);
+            if (cn >= 0)
+                n = cn;
             len = n + 32;
             for (k = 0; k < 4; k++)
                 for (j = 0; j < 64 + 32; j++)

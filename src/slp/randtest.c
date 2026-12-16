@@ -1609,7 +1609,7 @@ _trip(slp_gen * g, int32_t * min, int32_t * mult, slp_val * tri)
         int64_t d = 1 + _n_randint(state, c);
 
         n = _z64_const(g, c);
-        *min = 1 + _n_randint(state, c);
+        *min = _n_randint(state, c + 1);
         *mult = (c % d == 0) ? d : 1;
         return n;
     }
@@ -1621,7 +1621,7 @@ _trip(slp_gen * g, int32_t * min, int32_t * mult, slp_val * tri)
 
     n = pool[k];
     g->used[n] = 1;
-    *min = 1 + _n_randint(state, g->lo[n]);
+    *min = _n_randint(state, g->lo[n] + 1);
 
     if (_arg_spec(g, n) != NULL && _arg_spec(g, n)->kind == SLP_RAND_ARG_SIZE)
     {

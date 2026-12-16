@@ -453,7 +453,7 @@ TEST_FUNCTION_START(slp_run, state)
             TEST_FUNCTION_FAIL("addmul_1: trip count below min not caught\n");
 
         n = 4;
-        p->ins[0].in[2] = 0;                /* invalid program */
+        p->ins[0].in[2] = (uint32_t) -1;    /* invalid program: min < 0 */
         if (!_run_throws(p, args))
             TEST_FUNCTION_FAIL("addmul_1: invalid program not caught\n");
     }

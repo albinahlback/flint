@@ -681,6 +681,12 @@ void _slp_dce(slp_t q, const slp_t p, slp_arena_ptr a);
 /* As slp_simplify, with scratch memory from a.  q must be empty and not p. */
 void _slp_simplify(slp_t q, const slp_t p, slp_arena_ptr a);
 
+/* Sets q to p with its short straight loops unrolled (see unroll.c), which
+ * slp_compile does after slp_compiler_optimize, and returns how many were;
+ * if none, q is left empty.  Scratch memory comes from a.  q must be empty
+ * and not p. */
+slong _slp_unroll(slp_t q, const slp_t p, slp_arena_ptr a);
+
 /* Compiled code *************************************************************/
 
 /* Machine code in memory of its own, which is executable but never writable
@@ -1119,7 +1125,9 @@ SLP_INLINE void slp_return2(slp_t p, slp_val a, slp_val b)
     p->nr_ins++;
 }
 
-/* The index runs over 0, 1, ..., n - 1, where n >= min and mult divides n.
+/* The index runs over 0, 1, ..., n - 1, where n >= min >= 0 and mult >= 1
+ * divides n (with min = 0, the loop may run no times: its results are
+ * then the initial values).
  * Uses 3 + nr_carried operand slots. */
 SLP_INLINE slp_loop
 slp_loop_begin(slp_t p, slp_val n, int32_t min, int32_t mult,

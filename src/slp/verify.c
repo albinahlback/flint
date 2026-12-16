@@ -270,7 +270,7 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
         case SLP_OP_LOOP_BEGIN:
             if (t[0] != SLP_Z64)
                 return SLP_ERR_TYPE;
-            if ((int32_t) s[nr_in] < 1 || (int32_t) s[nr_in + 1] < 1)
+            if ((int32_t) s[nr_in] < 0 || (int32_t) s[nr_in + 1] < 1)
                 return SLP_ERR_LOOP;
             res[0] = SLP_Z64;
             for (k = 1; k < nr_in; k++)

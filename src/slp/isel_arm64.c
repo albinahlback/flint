@@ -73,8 +73,23 @@ typedef struct
     int has_else;
     int flags;                  /* a loop carries a value in the flags */
     slong top;                  /* the first instruction of a loop body */
+    int ptrs;                   /* a loop reaches its arrays through pointers */
+    uint32_t cnt;               /* ... and counts down in cnt */
+    uint32_t exit;              /* label after a loop that may run no times */
 }
 a64_block_struct;
+
+/* A pointer of a loop: to the elements of array arr at index addr (a value
+ * of p), stepped by step bytes an iteration, in register reg. */
+typedef struct
+{
+    slp_val addr;
+    slp_val x;                  /* it starts at element x, or 0 if SLP_NONE */
+    slong arr;
+    uint32_t reg;
+    int64_t step;
+}
+a64_ptr_struct;
 
 typedef struct
 {
@@ -89,9 +104,16 @@ typedef struct
     uint8_t * cin;              /* value of p -> whether it is the carry into ADC (1) or SBB (2) */
     uint32_t zero;              /* xzr, or SLP_NONE until used */
     slong ix;                   /* the instruction of p being selected */
-    slp_val uidx;               /* the index of the loop being unrolled, or SLP_NONE */
-    int64_t uoff;               /* the copy of its body being made */
-    uint32_t * ptr;             /* array of p -> its pointer in that loop, or SLP_NONE */
+    a64_ptr_struct * pt;        /* the pointers of the loop being made */
+    slong nr_pt;
+    a64_ptr_struct * ends;      /* pointers left by the pointer loop just
+                                   made, at element addr (its trip count) */
+    slong nr_ends;
+    uint8_t * role;             /* value of p -> its part in an address, for
+                                   _pointers (0 if none) */
+    slp_val * ax;               /* ... the value x added to it, or SLP_NONE */
+    int64_t * astep;            /* ... its step in bytes */
+    char * skip;                /* instruction of p -> made by the pointers */
 }
 a64_isel_struct;
 
@@ -545,9 +567,11 @@ _carried(a64_isel_struct * o, a64_block_struct * B, slp_val r, slong nr)
     return c;
 }
 
-static int _unroll_factor(const a64_isel_struct * o, slong ix, slong * end);
-static int _unrolled(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s,
-        const uint32_t * c, slong u, slong end);
+static int _pointers(a64_isel_struct * o, slong ix);
+static const a64_ptr_struct * _ptr_of(const a64_isel_struct * o, slong arr, slp_val addr);
+static void _schedule(a64_isel_struct * o, slong top, uint32_t cin, const uint32_t * out, slong nr);
+static void _pair(a64_isel_struct * o, slong top);
+static void _step(a64_isel_struct * o, slong top);
 
 /* Instructions **************************************************************/
 
@@ -567,31 +591,53 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     if (op <= SLP_OP_FI && ins->nr_in >= 255)
         return SLP_ERR_UNSUPPORTED;
 
+    /* (an address that the pointers of the loop make) */
+    if (o->skip[o->ix])
+        return SLP_SUCCESS;
+
+    /* (the pointers left by a loop are for the loop right after it) */
+    if (op <= SLP_OP_FI && op != SLP_OP_LOOP_BEGIN && op != SLP_OP_LOOP_END)
+        o->nr_ends = 0;
+
     switch (op)
     {
         case SLP_OP_LOOP_BEGIN:
         {
-            slong k, nr = ins->nr_in - 1, u, end;
-            uint32_t * c, index;
+            slong k, nr = ins->nr_in - 1;
+            int32_t min = (int32_t) s[ins->nr_in];
+            uint32_t * c, index = SLP_NONE, t;
             a64_block_struct * B = o->block + o->depth++;
 
-            /* (a loop that may run no times is tested at its end) */
-            if ((int32_t) s[ins->nr_in] < 1)
-                return SLP_ERR_UNSUPPORTED;
-
             c = _carried(o, B, r, nr);
-            u = _unroll_factor(o, o->ix, &end);
-            if (u > 1)
+            B->n = s[0];
+            B->exit = SLP_NONE;
+            B->cnt = SLP_NONE;
+            B->ptrs = _pointers(o, o->ix);
+            o->nr_ends = 0;
+            if (B->ptrs)
             {
-                o->depth--;
-                return _unrolled(o, ins, s, c, u, end);
+                /* the pointers are made, and the counter counts down */
+                B->cnt = _gpr(o);
+                _copy(o, c, s + 1, nr, B->cnt, _get(o, s[0]));
+                t = B->cnt;
+            }
+            else
+            {
+                index = _gpr(o);
+                _op(o, A64M_MOVZ, 1, 0, OPS(index))->imm = 0;
+                _copy(o, c, s + 1, nr, SLP_NONE, SLP_NONE);
+                t = SLP_NONE;
             }
 
-            index = _gpr(o);
-            _op(o, A64M_MOVZ, 1, 0, OPS(index))->imm = 0;
-            _copy(o, c, s + 1, nr, SLP_NONE, SLP_NONE);
+            /* a loop that may run no times is tested before it (which
+               leaves the flags alone) */
+            if (min < 1 && !(_const(o, s[0], &w) && w != 0))
+            {
+                B->exit = _slp_mir_label(o->m);
+                _op(o, A64M_CBZ, 0, 1, OPS((t != SLP_NONE) ? t : _get(o, s[0])))->aux = B->exit;
+            }
+
             B->head = _slp_mir_label(o->m);
-            B->n = s[0];
             _label(o, B->head);
             B->top = o->m->nr_ins;
 
@@ -607,47 +653,86 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             slp_val index = s[nr];
             a64_block_struct * B = o->block + --o->depth;
             const uint32_t * c = o->map + index + 1;
-            uint32_t i, i0 = o->map[index], d1 = i0;
 
-            _coalesce(o, B->top, c, s, nr);
-
-            /* the index stepped in its register, unless a next value is it */
-            for (k = 0; k < nr && o->map[s[k]] != i0; k++)
-                ;
-            if (k == nr)
+            if (B->ptrs)
             {
-                _op(o, A64M_ADDI, 1, 1, OPS(i0, i0))->imm = 1;
-                i = i0;
-                d1 = SLP_NONE;
+                uint32_t * out = _slp_arena_alloc(o->a, FLINT_MAX(nr, 1) * sizeof(uint32_t));
+                uint32_t cin = SLP_NONE;
+
+                /* the body is straight: its carry chains are scheduled,
+                   its loads and stores paired, and its pointers stepped */
+                for (k = 0; k < nr; k++)
+                {
+                    out[k] = _const(o, s[k], &w) ? SLP_NONE : o->map[s[k]];
+                    if (o->m->vreg[c[k]].cls == SLP_RC_FLAGS)
+                        cin = c[k];
+                }
+                _schedule(o, B->top, cin, out, nr);
+                _pair(o, B->top);
+                _step(o, B->top);
+                _coalesce(o, B->top, c, s, nr);
+                _copy(o, c, s, nr, SLP_NONE, SLP_NONE);
+                _op(o, A64M_SUBI, 1, 1, OPS(B->cnt, B->cnt))->imm = 1;
+                _op(o, A64M_CBNZ, 0, 1, OPS(B->cnt))->aux = B->head;
+
+                /* a pointer from the element 0 by one element is left at
+                   element n (also when the loop runs no times) */
+                o->nr_ends = 0;
+                o->ends = _slp_arena_alloc(o->a, FLINT_MAX(o->nr_pt, 1) * sizeof(a64_ptr_struct));
+                for (k = 0; k < o->nr_pt; k++)
+                    if (o->pt[k].x == SLP_NONE && o->pt[k].step == 8)
+                    {
+                        o->ends[o->nr_ends] = o->pt[k];
+                        o->ends[o->nr_ends++].addr = B->n;
+                    }
+                o->nr_pt = 0;
             }
             else
-                i = _add_const(o, i0, 1);
-
-            if (B->flags)
             {
-                /* the index reaches n */
-                uint32_t t = _gpr(o);
+                uint32_t i, i0 = o->map[index], d1 = i0;
 
-                /* (the copy first, so that the sub and cbnz fuse) */
-                _copy(o, c, s, nr, d1, i);
-                if (_const(o, B->n, &w) && w < 4096)
-                    _op(o, A64M_SUBI, 1, 1, OPS(t, i))->imm = (int64_t) w;
+                _coalesce(o, B->top, c, s, nr);
+
+                /* the index stepped in its register, unless a next value is it */
+                for (k = 0; k < nr && o->map[s[k]] != i0; k++)
+                    ;
+                if (k == nr)
+                {
+                    _op(o, A64M_ADDI, 1, 1, OPS(i0, i0))->imm = 1;
+                    i = i0;
+                    d1 = SLP_NONE;
+                }
                 else
-                    _op(o, A64M_SUB, 1, 2, OPS(t, i, _get(o, B->n)));
-                _op(o, A64M_CBNZ, 0, 1, OPS(t))->aux = B->head;
-            }
-            else
-            {
-                _copy(o, c, s, nr, d1, i);
-                f = _flags(o, SLP_NOCC);
-                if (_const(o, B->n, &w) && w < 4096)
-                    _op(o, A64M_CMPI, 1, 1, OPS(f, i))->imm = (int64_t) w;
+                    i = _add_const(o, i0, 1);
+
+                if (B->flags)
+                {
+                    /* the index reaches n */
+                    uint32_t t = _gpr(o);
+
+                    /* (the copy first, so that the sub and cbnz fuse) */
+                    _copy(o, c, s, nr, d1, i);
+                    if (_const(o, B->n, &w) && w < 4096)
+                        _op(o, A64M_SUBI, 1, 1, OPS(t, i))->imm = (int64_t) w;
+                    else
+                        _op(o, A64M_SUB, 1, 2, OPS(t, i, _get(o, B->n)));
+                    _op(o, A64M_CBNZ, 0, 1, OPS(t))->aux = B->head;
+                }
                 else
-                    _op(o, A64M_CMP, 1, 2, OPS(f, i, _get(o, B->n)));
-                x = _op(o, A64M_BCOND, 0, 1, OPS(f));
-                x->cc = A64_LT;
-                x->aux = B->head;
+                {
+                    _copy(o, c, s, nr, d1, i);
+                    f = _flags(o, SLP_NOCC);
+                    if (_const(o, B->n, &w) && w < 4096)
+                        _op(o, A64M_CMPI, 1, 1, OPS(f, i))->imm = (int64_t) w;
+                    else
+                        _op(o, A64M_CMP, 1, 2, OPS(f, i, _get(o, B->n)));
+                    x = _op(o, A64M_BCOND, 0, 1, OPS(f));
+                    x->cc = A64_LT;
+                    x->aux = B->head;
+                }
             }
+            if (B->exit != SLP_NONE)
+                _label(o, B->exit);
 
             for (k = 0; k < nr; k++)
                 _set(o, r + k, c[k]);
@@ -774,12 +859,13 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             slp_val i = s[load ? 0 : 1];
             uint32_t base = o->base[s[load ? 1 : 2]], k;
             int64_t byte = 0;
+            const a64_ptr_struct * e = _ptr_of(o, s[load ? 1 : 2], i);
 
-            if (i == o->uidx)
+            if (e != NULL)
             {
-                /* the element at the pointer, in this copy of the body */
-                base = o->ptr[s[load ? 1 : 2]];
-                byte = 8 * ((int32_t) s[load ? 2 : 3] + o->uoff);
+                /* the element at a pointer of the loop */
+                base = e->reg;
+                byte = 8 * (int64_t) (int32_t) s[load ? 2 : 3];
                 k = SLP_NONE;
             }
             else
@@ -992,99 +1078,161 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     }
 }
 
-/* Unrolling *****************************************************************/
+/* Pointer loops *************************************************************/
 
-/* The most instructions of a loop body that is unrolled, and the most it
- * may be for 4 copies (else 2). */
-#define UNROLL_BODY     32
-#define UNROLL_BODY_4   8
-
-/* The most instructions of a loop body unrolled into 8 copies, if it
- * carries two carries or more: the flags then trade between their chains
- * once a run of the copies. */
-#define UNROLL_BODY_8   6
-
-/* The farthest offset from the index of a load or store in a loop that is
- * unrolled: the bytes of the copies are then in what ldr, stur, ldp and
- * stp reach. */
-#define UNROLL_OFF      28
-
-/* How many copies of the body of the loop at instruction ix of p to make
- * in its unrolled loop (2, 4 or 8), 1 if it is not unrolled; *end is then set to its
- * LOOP_END.  A body is unrolled if it is straight (no loop or if) and
- * short, and uses the index only to load and store, at small offsets. */
+/* Whether v of p is defined before instruction ix: an argument, a
+ * constant, or made by an instruction before it. */
 static int
-_unroll_factor(const a64_isel_struct * o, slong ix, slong * end)
+_before(slp_srcptr p, slp_val v, slong ix)
+{
+    return p->vals[v].kind != SLP_VAL_INS || (slong) p->vals[v].aux < ix;
+}
+
+/* The pointer of the loop being made to the elements of arr at index
+ * addr, or NULL. */
+static const a64_ptr_struct *
+_ptr_of(const a64_isel_struct * o, slong arr, slp_val addr)
+{
+    slong k;
+
+    for (k = 0; k < o->nr_pt; k++)
+        if (o->pt[k].addr == addr && o->pt[k].arr == arr)
+            return o->pt + k;
+    return NULL;
+}
+
+/* A copy of the pointer that the loop before left at the element x of
+ * arr, or SLP_NONE. */
+static uint32_t
+_end_at(a64_isel_struct * o, slong arr, slp_val x)
+{
+    slong k;
+
+    for (k = 0; k < o->nr_ends; k++)
+        if (o->ends[k].arr == arr && o->ends[k].addr == x)
+        {
+            uint32_t r = _gpr(o);
+
+            _op(o, SLP_MIR_COPY, 1, 1, OPS(r, o->ends[k].reg));
+            return r;
+        }
+    return SLP_NONE;
+}
+
+/* Whether the loop at LOOP_BEGIN ix of p reaches its arrays through
+ * pointers, which are then made (before it).  It does if its body is
+ * straight (no loop or if) and its index k is only used in addresses: as
+ * the index of a load or store, or in k << s (0 <= s < 8) or x + k or
+ * x + (k << s) with x from before the loop, which are only used as such
+ * indices, at offsets of -32 to 4000.  Then a pointer for each array and
+ * address starts at the element x of the array (or 0), is stepped by
+ * 2^s elements an iteration, and the instructions making the addresses
+ * are left out. */
+static int
+_pointers(a64_isel_struct * o, slong ix)
 {
     slp_srcptr p = o->p;
-    slp_val index = p->ins[ix].out0;
-    slong e, k;
+    slp_val k = p->ins[ix].out0, * touched;
+    slong j, x, end, nr_t = 0;
+    int ok = 1;
+    uint64_t w;
 
-    for (e = ix + 1; e < p->nr_ins && e - ix <= UNROLL_BODY + 1; e++)
+    for (end = ix + 1; end < p->nr_ins && p->ins[end].op != SLP_OP_LOOP_END; end++)
+        if (p->ins[end].op <= SLP_OP_FI)
+            return 0;
+    if (end == p->nr_ins)
+        return 0;
+
+    touched = _slp_arena_alloc(o->a, (end - ix + 1) * sizeof(slp_val));
+    o->role[k] = 1;
+    o->ax[k] = SLP_NONE;
+    o->astep[k] = 8;
+    touched[nr_t++] = k;
+
+    for (j = ix + 1; j <= end && ok; j++)
     {
-        slp_ins_srcptr ins = p->ins + e;
+        slp_ins_srcptr ins = p->ins + j;
         const uint32_t * s = _slots(p, ins);
         unsigned op = ins->op;
         int i = (op == SLP_OP_LOAD) ? 0 : (op == SLP_OP_STORE) ? 1 : -1;
 
-        for (k = 0; k < ins->nr_in; k++)
-            if (s[k] == index && k != i)
-                return 1;
-        if (op == SLP_OP_LOOP_END)
+        if (op == SLP_OP_MUL_2EXP && o->role[s[0]] == 1 && _const(o, s[1], &w) && w < 8)
         {
-            slong nc = 0;
-
-            *end = e;
-            for (k = 1; k < p->ins[ix].nr_in; k++)
-                nc += (o->cin[index + k] != 0);
-            return (e - ix - 1 <= UNROLL_BODY_8 && nc >= 2) ? 8
-                : (e - ix - 1 <= UNROLL_BODY_4) ? 4 : 2;
+            o->role[ins->out0] = 2;
+            o->ax[ins->out0] = SLP_NONE;
+            o->astep[ins->out0] = INT64_C(8) << w;
+            touched[nr_t++] = ins->out0;
+            continue;
         }
-        if (op <= SLP_OP_FI)
-            return 1;
-        if (i >= 0 && s[i] == index
-                && ((int32_t) s[i + 2] < -UNROLL_OFF || (int32_t) s[i + 2] > UNROLL_OFF))
-            return 1;
+        if (op == SLP_OP_ADD)
+        {
+            int a = (o->role[s[0]] == 1 || o->role[s[0]] == 2) ? 0
+                  : (o->role[s[1]] == 1 || o->role[s[1]] == 2) ? 1 : -1;
+
+            if (a >= 0 && o->role[s[1 - a]] == 0 && _before(p, s[1 - a], ix))
+            {
+                o->role[ins->out0] = 3;
+                o->ax[ins->out0] = s[1 - a];
+                o->astep[ins->out0] = o->astep[s[a]];
+                touched[nr_t++] = ins->out0;
+                continue;
+            }
+        }
+
+        for (x = 0; x < ins->nr_in && ok; x++)
+            if (o->role[s[x]] != 0 && (x != i || (int32_t) s[i + 2] < -32
+                                       || (int32_t) s[i + 2] > 4000))
+                ok = 0;
     }
-    return 1;
-}
 
-/* Sets the carried values r + 1, ... of a loop to the next values e (of
- * the copy of the body just made), for the next copy. */
-static void
-_carry_on(a64_isel_struct * o, slp_val r, const slp_val * e, slong nr)
-{
-    uint32_t * v = _slp_arena_alloc(o->a, 2 * FLINT_MAX(nr, 1) * sizeof(uint32_t));
-    slong k;
-
-    /* (all read first: a next value may be a carried value) */
-    for (k = 0; k < nr; k++)
+    if (ok)
     {
-        uint64_t w;
+        o->pt = _slp_arena_alloc(o->a, (end - ix) * sizeof(a64_ptr_struct));
+        o->nr_pt = 0;
+        for (j = ix + 1; j < end; j++)
+        {
+            slp_ins_srcptr ins = p->ins + j;
+            const uint32_t * s = _slots(p, ins);
+            unsigned op = ins->op;
+            int i = (op == SLP_OP_LOAD) ? 0 : (op == SLP_OP_STORE) ? 1 : -1;
+            a64_ptr_struct * e;
+            uint32_t base;
+            slp_val xv;
 
-        v[k] = _const(o, e[k], &w) ? _get(o, e[k]) : o->map[e[k]];
-        v[nr + k] = _const(o, e[k], &w) ? 0 : o->inv[e[k]];
+            if ((op == SLP_OP_MUL_2EXP || op == SLP_OP_ADD) && o->role[ins->out0] != 0)
+            {
+                o->skip[j] = 1;
+                continue;
+            }
+            if (i < 0 || o->role[s[i]] == 0 || _ptr_of(o, s[i + 1], s[i]) != NULL)
+                continue;
+
+            e = o->pt + o->nr_pt++;
+            e->addr = s[i];
+            e->arr = s[i + 1];
+            e->step = o->astep[s[i]];
+            base = o->base[e->arr];
+            xv = e->x = o->ax[s[i]];
+            if (xv != SLP_NONE && (e->reg = _end_at(o, e->arr, xv)) != SLP_NONE)
+                ;
+            else if (xv != SLP_NONE && _const(o, xv, &w) && w != 0)
+                e->reg = _add_const(o, base, 8 * (int64_t) w);
+            else if (xv != SLP_NONE && !_const(o, xv, &w))
+            {
+                e->reg = _gpr(o);
+                _op(o, A64M_ADD, 1, 2, OPS(e->reg, base, _get(o, xv)))->imm = 3;
+            }
+            else
+            {
+                e->reg = _gpr(o);
+                _op(o, SLP_MIR_COPY, 1, 1, OPS(e->reg, base));
+            }
+        }
     }
-    for (k = 0; k < nr; k++)
-    {
-        o->map[r + 1 + k] = v[k];
-        o->inv[r + 1 + k] = (uint8_t) v[nr + k];
-    }
-}
 
-/* Selects the body of the loop at instruction ix of p (to its LOOP_END at
- * end) for the elements at the pointers plus uoff. */
-static int
-_body(a64_isel_struct * o, slong ix, slong end, int64_t uoff)
-{
-    slp_srcptr p = o->p;
-    slong i;
-    int status = SLP_SUCCESS;
-
-    o->uoff = uoff;
-    for (i = ix + 1; i < end && status == SLP_SUCCESS; i++)
-        status = _instruction(o, p->ins + i, _slots(p, p->ins + i));
-    return status;
+    for (j = 0; j < nr_t; j++)
+        o->role[touched[j]] = 0;
+    return ok;
 }
 
 /* The array of p whose base or pointer is the register v, or -1. */
@@ -1094,8 +1242,11 @@ _array_of(const a64_isel_struct * o, uint32_t v)
     slong k;
 
     for (k = 0; k < o->p->nr_arrs; k++)
-        if (o->base[k] == v || o->ptr[k] == v)
+        if (o->base[k] == v)
             return k;
+    for (k = 0; k < o->nr_pt; k++)
+        if (o->pt[k].reg == v)
+            return o->pt[k].arr;
     return -1;
 }
 
@@ -1448,20 +1599,21 @@ _reaches(unsigned op, int64_t c)
     return (c >= -256 && c < 256) || (c >= 0 && c < 32768 && (c & 7) == 0);
 }
 
-/* Steps the n pointers ptr by c bytes, at the end of the body from MIR
- * instruction top (straight, without labels or branches): a pointer whose
+/* Steps the pointers of the loop by their steps c, at the end of the body
+ * from MIR instruction top (straight, without labels or branches): a pointer whose
  * first access in it is at offset 0 is stepped by that access, made
  * post-index ([ptr], then ptr += c), and the accesses after it are at c
  * less; one whose accesses do not allow that is stepped by an add. */
 static void
-_step(a64_isel_struct * o, slong top, const uint32_t * ptr, slong n, int64_t c)
+_step(a64_isel_struct * o, slong top)
 {
     slp_mir_ptr m = o->m;
     slong k, ix, j, first;
 
-    for (k = 0; k < n; k++)
+    for (k = 0; k < o->nr_pt; k++)
     {
-        uint32_t p = ptr[k];
+        uint32_t p = o->pt[k].reg;
+        int64_t c = o->pt[k].step;
         int ok = (c >= -256 && c < 256);
 
         /* p only a base, the first access at 0, the later ones reached */
@@ -1520,155 +1672,6 @@ _step(a64_isel_struct * o, slong top, const uint32_t * ptr, slong n, int64_t c)
     }
 }
 
-/* The loop at LOOP_BEGIN ins (operands s, carried registers c) unrolled into u copies of its body (u a power
- * of 2), with its LOOP_END at instruction end of p.  It has no index: an
- * array the body reaches through it gets a pointer, stepped at the end of
- * the body, and a counter counts down to 0.  With r and cnt the trip
- * count mod u and the rest,
- *
- *         copy carried, ... <- init, ...; copy ptr, ... <- base, ...
- *         cbz r, main
- *     rest:
- *         body at the ptr
- *         ptr = ptr + 8, ...
- *         copy carried, ... <- next, ...
- *         r = r - 1; cbnz r, rest
- *     main:
- *         cbz cnt, exit
- *     head:
- *         body at the ptr, body at the ptr + 8, ..., body at the ptr + 8 (u - 1)
- *         ptr = ptr + 8 u, ...
- *         copy carried, ... <- next, ...
- *         cnt = cnt - u; cbnz cnt, head
- *     exit:
- *
- * where the rest is left out if u divides mult, and the cbz cnt if the
- * trip count is at least u.  Loads and stores at neighbouring words are
- * paired in the copies (_pair), and next values made in their carried
- * registers where they can (_coalesce).  The copies of the body chain
- * their carried values, flags included. */
-static int
-_unrolled(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s,
-        const uint32_t * c, slong u, slong end)
-{
-    slp_srcptr p = o->p;
-    slong k, j, nr = ins->nr_in - 1, nr_ptr = 0, top;
-    slp_val r = ins->out0;
-    int32_t min = (int32_t) s[nr + 1], mult = (int32_t) s[nr + 2];
-    slp_ins_srcptr E = p->ins + end;
-    const slp_val * e = _slots(p, E);
-    uint32_t * ptr, * base, nv, cnt = _gpr(o), rem = SLP_NONE, exit = SLP_NONE, head;
-    int status = SLP_SUCCESS;
-
-    /* the arrays reached through the index get pointers */
-    ptr = _slp_arena_alloc(o->a, 2 * (end - o->ix) * sizeof(uint32_t));
-    base = ptr + (end - o->ix);
-    for (j = o->ix + 1; j < end; j++)
-    {
-        slp_ins_srcptr x = p->ins + j;
-        const uint32_t * t = _slots(p, x);
-        int i = (x->op == SLP_OP_LOAD) ? 0 : (x->op == SLP_OP_STORE) ? 1 : -1;
-
-        if (i >= 0 && t[i] == r && o->ptr[t[i + 1]] == SLP_NONE)
-        {
-            o->ptr[t[i + 1]] = ptr[nr_ptr] = _gpr(o);
-            base[nr_ptr++] = o->base[t[i + 1]];
-        }
-    }
-
-    nv = _get(o, s[0]);
-    if (mult < 1 || mult % u != 0)
-    {
-        rem = _gpr(o);
-        _op(o, A64M_ANDI, 1, 1, OPS(rem, nv))->imm = u - 1;
-        _op(o, A64M_ANDI, 1, 1, OPS(cnt, nv))->imm = (int64_t) ~(uint64_t) (u - 1);
-        _copy(o, c, s + 1, nr, SLP_NONE, SLP_NONE);
-    }
-    else
-        _copy(o, c, s + 1, nr, cnt, nv);
-    if (nr_ptr != 0)
-    {
-        uint32_t * opnd = _slp_arena_alloc(o->a, 2 * nr_ptr * sizeof(uint32_t));
-
-        for (k = 0; k < nr_ptr; k++)
-        {
-            opnd[k] = ptr[k];
-            opnd[nr_ptr + k] = base[k];
-        }
-        _op(o, SLP_MIR_COPY, nr_ptr, nr_ptr, opnd);
-    }
-
-    o->uidx = r;
-    o->map[r] = SLP_NONE;
-    for (k = 0; k < nr; k++)
-        _set(o, r + 1 + k, c[k]);
-
-    if (rem != SLP_NONE)
-    {
-        uint32_t main = _slp_mir_label(o->m), rest = _slp_mir_label(o->m);
-
-        _op(o, A64M_CBZ, 0, 1, OPS(rem))->aux = main;
-        _label(o, rest);
-        top = o->m->nr_ins;
-        status = _body(o, o->ix, end, 0);
-        if (status != SLP_SUCCESS)
-            return status;
-        _step(o, top, ptr, nr_ptr, 8);
-        _coalesce(o, top, c, e, nr);
-        _copy(o, c, e, nr, SLP_NONE, SLP_NONE);
-        _op(o, A64M_SUBI, 1, 1, OPS(rem, rem))->imm = 1;
-        _op(o, A64M_CBNZ, 0, 1, OPS(rem))->aux = rest;
-        _label(o, main);
-
-        if (min < u)
-        {
-            exit = _slp_mir_label(o->m);
-            _op(o, A64M_CBZ, 0, 1, OPS(cnt))->aux = exit;
-        }
-    }
-
-    head = _slp_mir_label(o->m);
-    _label(o, head);
-    top = o->m->nr_ins;
-    for (j = 0; j < u && status == SLP_SUCCESS; j++)
-    {
-        if (j > 0)
-            _carry_on(o, r, e, nr);
-        status = _body(o, o->ix, end, j);
-    }
-    if (status != SLP_SUCCESS)
-        return status;
-    {
-        uint32_t * out = _slp_arena_alloc(o->a, FLINT_MAX(nr, 1) * sizeof(uint32_t)), cin = SLP_NONE;
-        uint64_t w;
-
-        for (k = 0; k < nr; k++)
-        {
-            out[k] = _const(o, e[k], &w) ? SLP_NONE : o->map[e[k]];
-            if (o->m->vreg[c[k]].cls == SLP_RC_FLAGS)
-                cin = c[k];
-        }
-        _schedule(o, top, cin, out, nr);
-    }
-    _pair(o, top);
-    _step(o, top, ptr, nr_ptr, 8 * u);
-    _coalesce(o, top, c, e, nr);
-    _copy(o, c, e, nr, SLP_NONE, SLP_NONE);
-    _op(o, A64M_SUBI, 1, 1, OPS(cnt, cnt))->imm = u;
-    _op(o, A64M_CBNZ, 0, 1, OPS(cnt))->aux = head;
-    if (exit != SLP_NONE)
-        _label(o, exit);
-
-    for (k = 0; k < nr; k++)
-        _set(o, E->out0 + k, c[k]);
-    for (k = 0; k < nr_ptr; k++)
-        o->ptr[_array_of(o, ptr[k])] = SLP_NONE;
-    o->uidx = SLP_NONE;
-    o->uoff = 0;
-    o->ix = end;
-    return SLP_SUCCESS;
-}
-
 int
 _slp_arm64_isel(slp_mir_ptr m, const slp_t p, slp_arena_ptr a)
 {
@@ -1696,11 +1699,15 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, slp_arena_ptr a)
     o.cin = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1));
     o.map = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
     o.base = _slp_arena_alloc(a, FLINT_MAX(p->nr_arrs, 1) * sizeof(uint32_t));
-    o.ptr = _slp_arena_alloc(a, FLINT_MAX(p->nr_arrs, 1) * sizeof(uint32_t));
-    for (k = 0; k < p->nr_arrs; k++)
-        o.ptr[k] = SLP_NONE;
-    o.uidx = SLP_NONE;
-    o.uoff = 0;
+    o.pt = NULL;
+    o.nr_pt = 0;
+    o.nr_ends = 0;
+    o.role = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1));
+    memset(o.role, 0, FLINT_MAX(p->nr_vals, 1));
+    o.ax = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val));
+    o.astep = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(int64_t));
+    o.skip = _slp_arena_alloc(a, FLINT_MAX(p->nr_ins, 1));
+    memset(o.skip, 0, FLINT_MAX(p->nr_ins, 1));
     for (k = 0; k < p->nr_vals; k++)
     {
         o.map[k] = SLP_NONE;

@@ -168,6 +168,15 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
 
     slp_compiler_optimize(c, p);
 
+    /* (what unroll makes needs no simplifying) */
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->tmp, p->ctx);
+    if (_slp_unroll(&c->tmp, &c->work, &c->arena) != 0)
+    {
+        _check(&c->tmp, "_slp_unroll");
+        FLINT_SWAP(slp_struct, c->work, c->tmp);
+    }
+
     _slp_arena_reset(&c->arena);
     _slp_mir_reset(&c->mir, t->arch);
     status = _slp_arm64_isel(&c->mir, &c->work, &c->arena);

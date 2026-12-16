@@ -178,7 +178,7 @@ TEST_FUNCTION_START(slp_verify, state)
     MUTATE(p->ins[3].in[0] = 0x999, SLP_ERR_HANDLE, 3, "undefined value");
     MUTATE(p->ins[10].in[0] = 0x10, SLP_ERR_SCOPE, 10, "value used after its loop");
     MUTATE(p->ins[9].in[1] = 0x05, SLP_ERR_LOOP, 9, "loop_end naming another loop");
-    MUTATE(p->ins[0].in[2] = 0, SLP_ERR_LOOP, 0, "min = 0");
+    MUTATE(p->ins[0].in[2] = (uint32_t) -1, SLP_ERR_LOOP, 0, "min < 0");
     MUTATE(p->ins[0].in[3] = (uint32_t) -2, SLP_ERR_LOOP, 0, "mult < 0");
     MUTATE(p->ins[2].nr_out = 1, SLP_ERR_FORMAT, 2, "wrong nr_out");
     MUTATE(p->ins[2].op = 200, SLP_ERR_FORMAT, 2, "bad opcode");

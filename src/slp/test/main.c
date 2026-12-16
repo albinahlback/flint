@@ -27,6 +27,7 @@
 #include "t-simplify.c"
 #include "t-target.c"
 #include "t-verify.c"
+#include "t-unroll.c"
 #include "t-write.c"
 
 /* Array of test functions ***************************************************/
@@ -48,6 +49,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_run),
     TEST_FUNCTION(slp_simplify),
     TEST_FUNCTION(slp_target),
+    TEST_FUNCTION(slp_unroll),
     TEST_FUNCTION(slp_verify),
     TEST_FUNCTION(slp_write),
 };
