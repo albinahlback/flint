@@ -85,6 +85,201 @@ _ut_add_n(slp_t p, gr_ctx_t limb, int32_t min, int32_t mult, int64_t cn)
     slp_return(p, out);
 }
 
+/* A multiply of n limbs by b carrying h, of kind:
+ *
+ *     0  h = hi + c, hi the high word of a full product: deferred
+ *     1  h = mulhi + c: deferred
+ *     2  h = a word loaded + c: not deferred (it may wrap)
+ *     3  the same, with an ASSUME that it does not: deferred
+ *     4  h = (hi + a word) + c, a sum of a second chain: not deferred
+ *     5  h also stored (to s): not deferred
+ *     6  h added with a carry other than 0: not deferred
+ *     7  the carry out of hi + c also used: not deferred
+ *     8  h also added to a word, stored to s: not deferred */
+static void
+_ut_mul_1(slp_t p, gr_ctx_t limb, int kind)
+{
+    slp_arr r, s, a;
+    slp_val n, len, b, zl, zc, h, x, w, lo, hi, d, cd, t, u, out;
+    slp_loop l;
+
+    slp_init(p, limb);
+    slp_fit_length(p, 32, 64, 16);
+    r = slp_output(p, SLP_MAIN);
+    s = slp_output(p, SLP_MAIN);
+    a = slp_input(p, SLP_MAIN);
+    n = slp_scalar(p, SLP_Z64);
+    len = slp_scalar(p, SLP_Z64);
+    b = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, r, len);
+    slp_arr_len(p, s, len);
+    slp_arr_len(p, a, len);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+
+    l = slp_loop_begin(p, n, 0, 1, 1, &b);
+    h = slp_loop_carried(l, 0);
+    x = slp_load(p, a, l.index, 0);
+    w = slp_load(p, a, l.index, 1);
+    slp_mulfull(p, &lo, &hi, x, b);
+    slp_adc(p, &d, &cd, lo, h, (kind == 6) ? slp_lt(p, x, b) : zc);
+    slp_store(p, r, l.index, 0, d);
+    if (kind == 1)
+        hi = slp_mulhi(p, x, b);
+    else if (kind == 2 || kind == 3)
+        hi = w;
+    else if (kind == 4)
+        slp_adc(p, &hi, &u, hi, w, zc);
+    slp_adc(p, &t, &u, hi, zl, cd);
+    if (kind == 3)
+        slp_assume(p, slp_not(p, u));
+    if (kind == 5)
+        slp_store(p, s, l.index, 0, h);
+    if (kind == 8)
+    {
+        slp_val v, vc;
+
+        slp_adc(p, &v, &vc, h, x, zc);
+        slp_store(p, s, l.index, 0, v);
+    }
+    if (kind == 7)
+    {
+        slp_val v, vc;
+
+        slp_adc(p, &v, &vc, x, x, u);
+        slp_store(p, s, l.index, 0, v);
+    }
+    slp_loop_end(p, l, &t, &out);
+    slp_return(p, out);
+}
+
+/* rp += ap b with carries c1, c2 and the high word h carried apart (as
+ * p-bench's addmul_1c), of kind:
+ *
+ *     0  added up after the loop as h + c1, then + c2: merged
+ *     1  added up as h + c2, then + c1, with the chains' carries carried
+ *        the other way round: merged
+ *     2  nothing used after the loop: merged
+ *     3  c1 starting at 1: not merged
+ *     4  c1 also added to b after the loop: not merged
+ *     5  a third chain, adding tp at i with a carry c3: not merged (the
+ *        sum may take three words)
+ *     6  the sum of the first chain also stored (to tp): not merged
+ *     7  the next h a word loaded, not the high word: not merged
+ *     8  the carry out of the first chain also used: not merged
+ *     9  one chain, as mpn_mul_1 with its carry carried: not merged (one
+ *        carry stays in the flags)
+ *    10  only h + c1 used after the loop: not merged
+ *    11  c1 also added in the body (to tp): not merged */
+static void
+_ut_addmul_c(slp_t p, gr_ctx_t limb, int kind)
+{
+    slp_arr rp, ap, tp;
+    slp_val n, len, b, zl, init[4], c1, c2, c3 = SLP_NONE, h, a, r, lo, hi, s, t, next[4], res[4], u, v, w;
+    slp_loop l;
+    slong nr = (kind == 5) ? 4 : 3, i1 = (kind == 1) ? 1 : 0, i2 = 1 - i1;
+
+    slp_init(p, limb);
+    slp_fit_length(p, 48, 96, 16);
+    rp = slp_inplace(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    tp = (kind == 6 || kind == 11) ? slp_output(p, SLP_MAIN) : slp_inplace(p, SLP_MAIN);
+    n = slp_scalar(p, SLP_Z64);
+    len = slp_scalar(p, SLP_Z64);
+    b = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, len);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, tp, len);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    init[0] = init[1] = init[3] = slp_const_carry(p, 0);
+    if (kind == 3)
+        init[i1] = slp_const_carry(p, 1);
+    init[2] = zl;
+
+    if (kind == 9)
+    {
+        init[1] = zl;
+        l = slp_loop_begin(p, n, 0, 1, 2, init);
+        c1 = slp_loop_carried(l, 0);
+        h = slp_loop_carried(l, 1);
+        a = slp_load(p, ap, l.index, 0);
+        slp_mulfull(p, &lo, &hi, a, b);
+        slp_adc(p, &s, &next[0], lo, h, c1);
+        slp_store(p, rp, l.index, 0, s);
+        next[1] = hi;
+        slp_loop_end(p, l, next, res);
+        slp_adc(p, &w, &v, res[1], zl, res[0]);
+        slp_return(p, w);
+        return;
+    }
+
+    l = slp_loop_begin(p, n, 0, 1, nr, init);
+    c1 = slp_loop_carried(l, i1);
+    c2 = slp_loop_carried(l, i2);
+    h = slp_loop_carried(l, 2);
+    if (kind == 5)
+        c3 = slp_loop_carried(l, 3);
+    a = slp_load(p, ap, l.index, 0);
+    r = slp_load(p, rp, l.index, 0);
+    slp_mulfull(p, &lo, &hi, a, b);
+    slp_adc(p, &s, &next[i1], lo, h, c1);
+    slp_adc(p, &t, &next[i2], r, s, c2);
+    if (kind == 5)
+        slp_adc(p, &t, &next[3], t, slp_load(p, tp, l.index, 0), c3);
+    if (kind == 6)
+        slp_store(p, tp, l.index, 0, s);
+    if (kind == 11)
+    {
+        slp_val x, xc;
+
+        slp_adc(p, &x, &xc, a, a, c1);
+        slp_store(p, tp, l.index, 0, x);
+    }
+    if (kind == 8)
+    {
+        slp_val x, xc;
+
+        slp_adc(p, &x, &xc, a, a, next[i1]);
+        slp_store(p, tp, l.index, 0, x);
+    }
+    slp_store(p, rp, l.index, 0, t);
+    next[2] = (kind == 7) ? slp_load(p, tp, l.index, 1) : hi;
+    slp_loop_end(p, l, next, res);
+
+    if (kind == 2)
+    {
+        slp_return(p, zl);
+        return;
+    }
+    if (kind == 10)
+    {
+        slp_adc(p, &u, &v, res[2], zl, res[i1]);
+        slp_return(p, u);
+        return;
+    }
+    if (kind == 1)
+    {
+        slp_adc(p, &u, &v, res[2], zl, res[i2]);
+        slp_adc(p, &w, &v, u, zl, res[i1]);
+    }
+    else
+    {
+        slp_adc(p, &u, &v, res[2], zl, res[i1]);
+        slp_adc(p, &w, &v, u, zl, res[i2]);
+    }
+    if (kind == 5)
+        slp_adc(p, &w, &v, w, zl, res[3]);
+    if (kind == 4)
+    {
+        slp_val x;
+
+        slp_adc(p, &x, &v, b, zl, res[i1]);
+        slp_return2(p, w, x);
+    }
+    else
+        slp_return(p, w);
+}
+
 TEST_FUNCTION_START(slp_unroll, state)
 {
     slong iter, nr_unrolled = 0;
@@ -227,6 +422,145 @@ TEST_FUNCTION_START(slp_unroll, state)
                 if (memcmp(r[0], r[1], sizeof(r[0])) != 0 || ret[0][0] != ret[1][0])
                     TEST_FUNCTION_FAIL("add_n (min %d, mult %d): differs at n = %wd\n",
                             (int) min, (int) mult, (slong) n);
+            }
+
+            _ut_p = _ut_q = NULL;
+            slp_clear(q);
+            slp_clear(p);
+        }
+        gr_ctx_clear(limb);
+    }
+
+    /* a carried word h = x + c is carried as x and c when that may be (see
+       _ut_mul_1), and the multiply is as before for every n, with words
+       all B - 1 at times (and small for an ASSUME) */
+    {
+        gr_ctx_t limb;
+        int kind;
+
+        gr_ctx_init_limb(limb);
+        for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
+        {
+            slp_t p, q;
+            slong nr, where, j, carried;
+            int64_t n = (int64_t) n_randint(state, 21), len = 24;
+            ulong r[2][2][24], x[24], b;
+            uint64_t ret[2] = { 0, 0 };
+            int ones = (n_randint(state, 4) == 0);
+
+            kind = (int) n_randint(state, 9);
+            _ut_mul_1(p, limb, kind);
+            slp_init(q, limb);
+            _slp_arena_reset(&a);
+            _ut_p = p;
+            _ut_q = q;
+            nr = _slp_unroll(q, p, &a);
+            if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("mul_1 (kind %d): %wd loops unrolled, or invalid\n", kind, nr);
+            }
+            carried = 0;
+            for (j = 0; j < q->nr_ins; j++)
+                if (q->ins[j].op == SLP_OP_LOOP_BEGIN)
+                    carried = FLINT_MAX(carried, q->ins[j].nr_in - 1);
+            if ((carried == 2) != (kind == 0 || kind == 1 || kind == 3) || carried < 1)
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("mul_1 (kind %d): %wd carried\n", kind, carried);
+            }
+
+            b = ones ? UWORD_MAX : n_randtest(state);
+            for (j = 0; j < 24; j++)
+            {
+                x[j] = ones ? UWORD_MAX : n_randtest(state);
+                r[0][0][j] = r[0][1][j] = n_randtest(state);
+            }
+            if (kind == 3)
+            {
+                b >>= 2;
+                for (j = 0; j < 24; j++)
+                    x[j] >>= 2;
+            }
+            memcpy(r[1], r[0], sizeof(r[0]));
+            for (j = 0; j < 2; j++)
+            {
+                void * args[6] = { r[j][0], r[j][1], x, &n, &len, &b };
+
+                if (slp_run(ret + j, j ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                    TEST_FUNCTION_FAIL("mul_1 (kind %d): run failed\n", kind);
+            }
+            if (memcmp(r[0], r[1], sizeof(r[0])) != 0 || ret[0] != ret[1])
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("mul_1 (kind %d): differs at n = %wd\n", kind, (slong) n);
+            }
+
+            _ut_p = _ut_q = NULL;
+            slp_clear(q);
+            slp_clear(p);
+        }
+        gr_ctx_clear(limb);
+    }
+
+    /* carries carried beside a word are merged into it when that may be
+       (see _ut_addmul_c), and the sum is as before for every n, with words
+       all B - 1 at times */
+    {
+        gr_ctx_t limb;
+        int kind;
+
+        gr_ctx_init_limb(limb);
+        for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
+        {
+            slp_t p, q;
+            slong nr, where, j, carried;
+            int64_t n = (int64_t) n_randint(state, 21), len = 24;
+            ulong r[2][2][24], x[24], b;
+            uint64_t ret[2][2] = { { 0, 0 }, { 0, 0 } };
+            int ones = (n_randint(state, 3) == 0);
+
+            kind = (int) n_randint(state, 12);
+            _ut_addmul_c(p, limb, kind);
+            slp_init(q, limb);
+            _slp_arena_reset(&a);
+            _ut_p = p;
+            _ut_q = q;
+            nr = _slp_unroll(q, p, &a);
+            if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("addmul_1c (kind %d): %wd loops unrolled, or invalid\n", kind, nr);
+            }
+            carried = 0;
+            for (j = 0; j < q->nr_ins; j++)
+                if (q->ins[j].op == SLP_OP_LOOP_BEGIN)
+                    carried = FLINT_MAX(carried, q->ins[j].nr_in - 1);
+            if ((carried == 1) != (kind <= 2))
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("addmul_1c (kind %d): %wd carried\n", kind, carried);
+            }
+
+            b = ones ? UWORD_MAX : n_randtest(state);
+            for (j = 0; j < 24; j++)
+            {
+                x[j] = ones ? UWORD_MAX : n_randtest(state);
+                r[0][0][j] = ones ? UWORD_MAX : n_randtest(state);
+                r[0][1][j] = ones ? UWORD_MAX : n_randtest(state);
+            }
+            memcpy(r[1], r[0], sizeof(r[0]));
+            for (j = 0; j < 2; j++)
+            {
+                void * args[6] = { r[j][0], x, r[j][1], &n, &len, &b };
+
+                if (slp_run(ret[j], j ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                    TEST_FUNCTION_FAIL("addmul_1c (kind %d): run failed\n", kind);
+            }
+            if (memcmp(r[0], r[1], sizeof(r[0])) != 0 || ret[0][0] != ret[1][0] || ret[0][1] != ret[1][1])
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("addmul_1c (kind %d): differs at n = %wd\n", kind, (slong) n);
             }
 
             _ut_p = _ut_q = NULL;

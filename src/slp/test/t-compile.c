@@ -1425,9 +1425,9 @@ TEST_FUNCTION_START(slp_compile, state)
     }
 
     /* a loop of addmul_1 that chains both carries (as two carried values)
-       is unrolled 8 times, with its carry chains one after the other: the
-       main loop has 16 adcs, and trades the flags between the chains once
-       (2 csets and 2 compares at most, and no copy of a register) */
+       has them merged into its carried word, and is then rechained as
+       addmul_1: its main loop has no cset or compare (and no copy of a
+       register), with adcs for its carries */
     {
         slp_t p;
         slp_arr A, R;
@@ -1493,7 +1493,7 @@ TEST_FUNCTION_START(slp_compile, state)
                     nr_cset += 3 * (c->mir.vreg[c->mir.opnd[y->opnd + j]].cls == SLP_RC_GPR);
             }
         }
-        if (head < 0 || nr_carry != 16 || nr_cset > 2 || nr_cmp > 2)
+        if (head < 0 || nr_carry < 4 || nr_cset != 0 || nr_cmp != 0)
         {
             _slp_mir_print(&c->mir);
             TEST_FUNCTION_FAIL("addmul_1c loop: %wd adcs, %wd csets, %wd compares\n",

@@ -28,6 +28,8 @@
  *
  *     unroll    _slp_unroll alone, on the program from slp_compiler_optimize,
  *               reusing its output and arena
+ *     columns   _slp_columns alone, on the program from _slp_unroll (or
+ *               slp_compiler_optimize), reusing its output and arena
  *     isel      _slp_arm64_isel alone, reusing the MIR and arena
  *     mdce      _slp_mir_dce alone, on a copy of the instructions from isel
  *               (the copying included)
@@ -122,15 +124,15 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
     slp_code_init(f);
 
     flint_printf("\narm64 back end, ns per instruction (of the optimised program)\n\n");
-    flint_printf("%-9s %6s %8s %6s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %6s %6s\n", "preset", "size",
-            "ins", "fail", "unroll", "isel", "mdce", "flags", "live", "spill", "assign", "emit", "code", "compile",
+    flint_printf("%-9s %6s %8s %6s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %6s %6s\n", "preset", "size",
+            "ins", "fail", "unroll", "columns", "isel", "mdce", "flags", "live", "spill", "assign", "emit", "code", "compile",
             "mins", "bytes");
 
     for (i = 0; i < 3; i++)
     {
         for (j = 0; j < 3; j++)
         {
-            slp_t p[NR_PROGS], u[NR_PROGS];                 /* u: before unroll */
+            slp_t p[NR_PROGS], u[NR_PROGS], w[NR_PROGS];    /* u: before unroll, w: before columns */
             slp_mir_struct m[NR_PROGS];
             slp_vreg_struct * v[NR_PROGS];
             slp_mins_struct * ins[NR_PROGS], * dins[NR_PROGS];
@@ -148,7 +150,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
             slp_randtest_opts_struct o;
             slp_randtest_spec_t spec;
             slong nr = 0, tries = 0, nr_ins = 0, nr_mins = 0, nr_bytes = 0;
-            double tcpu, tunroll, tisel, tdce, tflags, tlive, tspill, tassign, temit, tcode = 0, tcompile;
+            double tcpu, tunroll, tcolumns, tisel, tdce, tflags, tlive, tspill, tassign, temit, tcode = 0, tcompile;
             volatile ulong h = 0;
 
             slp_randtest_spec_init(spec);
@@ -174,6 +176,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
                 {
                     slp_init(p[nr], ctx);
                     slp_init(u[nr], ctx);
+                    slp_init(w[nr], ctx);
                     _slp_arena_reset(&a);
                     _slp_dce(p[nr], &c->work, &a);
                     nr_ins += p[nr]->nr_ins;
@@ -181,6 +184,12 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
                     slp_compiler_optimize(c, r);
                     _slp_arena_reset(&a);
                     _slp_dce(u[nr], &c->work, &a);
+                    _slp_arena_reset(&a);
+                    _slp_reset(&c->tmp, ctx);
+                    if (_slp_unroll(&c->tmp, u[nr], &a) != 0)
+                        _slp_dce(w[nr], &c->tmp, &a);
+                    else
+                        _slp_dce(w[nr], u[nr], &a);
 
                     _slp_mir_init(&m[nr]);
                     _slp_mir_reset(&m[nr], SLP_ARCH_ARM64);
@@ -242,6 +251,15 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
                 h += _slp_unroll(&c->tmp, u[k], &a);
             }
             TIMEIT_STOP_VALUES(tcpu, tunroll);
+
+            TIMEIT_START
+            for (k = 0; k < NR_PROGS; k++)
+            {
+                _slp_arena_reset(&a);
+                _slp_reset(&c->tmp, ctx);
+                h += _slp_columns(&c->tmp, w[k], &a);
+            }
+            TIMEIT_STOP_VALUES(tcpu, tcolumns);
 
             TIMEIT_START
             for (k = 0; k < NR_PROGS; k++)
@@ -354,9 +372,9 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
             (void) h;
 
 #define NS(t) (1e9 * (t) / nr_ins)
-            flint_printf("%-9s %6wd %8.0f %5.0f%% %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f ", names[i], sizes[j],
+            flint_printf("%-9s %6wd %8.0f %5.0f%% %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f ", names[i], sizes[j],
                     (double) nr_ins / NR_PROGS, 100.0 * (tries - NR_PROGS) / tries,
-                    NS(tunroll), NS(tisel), NS(tdce), NS(tflags), NS(tlive), NS(tspill), NS(tassign), NS(temit));
+                    NS(tunroll), NS(tcolumns), NS(tisel), NS(tdce), NS(tflags), NS(tlive), NS(tspill), NS(tassign), NS(temit));
             if (host)
                 flint_printf("%9.2f ", NS(tcode));
             else
@@ -369,6 +387,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
             {
                 slp_clear(p[k]);
                 slp_clear(u[k]);
+                slp_clear(w[k]);
                 _slp_mir_clear(&m[k]);
                 flint_free(v[k]);
                 flint_free(ins[k]);

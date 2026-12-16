@@ -117,6 +117,7 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "neg",   A64_SUB,   F_NEG,  1, 1, 0 },
     { "mvn",   A64_ORN,   F_NEG,  1, 1, 0 },
     { "cmpz",  A64_SUBS,  F_CMPZ, 1, 1, FL },
+    { "cmnz",  A64_ADDS,  F_CMPZ, 1, 1, FL },
     { "cselz", A64_CSEL,  F_CSELZ, 1, 2, FL },
     { "movi",  A64_ORRI,  F_MOVI, 1, 0, 0 },
     { "ldp",   A64_LDP,   F_LDP,  2, 1, LD },

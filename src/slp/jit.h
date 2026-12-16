@@ -288,6 +288,7 @@ typedef enum
     A64M_NEG,                               /* rd; rm: 0 - rm */
     A64M_MVN,                               /* rd; rm: ~rm */
     A64M_CMPZ,                              /* f; rm: cmp xzr, rm */
+    A64M_CMNZ,                              /* f; rm: cmn xzr, rm */
     A64M_CSELZ,                             /* rd; rn, f, cc: cc ? rn : 0 */
     A64M_MOVI,                              /* rd; imm a bitmask immediate */
     A64M_LDP,                               /* rt, rt2; rn, imm the offset */

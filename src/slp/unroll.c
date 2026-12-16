@@ -10,12 +10,13 @@
 */
 
 #include <string.h>
+#include "longlong.h"
 #include "gr.h"
 #include "slp.h"
 
 /* A loop whose body is straight (no loop, if or return) and short, and
  * uses its index only as the index of loads and stores, at small offsets,
- * is unrolled into u copies of its body (u = 2, 4 or 8):
+ * is unrolled into u copies of its body (u = 2 or 4):
  *
  *     rem = n & (u - 1)
  *     loop rem (min 0): body                  (the rest)
@@ -26,14 +27,47 @@
  * where the rest is left out (and i = k << log2(u)) if u divides mult, or
  * n is a constant that it divides.  A copy reads the next values of the
  * copy before it for the carried values, and its loads and stores are at
- * the offsets plus its number.  Everything else is copied as it is. */
+ * the offsets plus its number.  Everything else is copied as it is.
+ *
+ * A carried word h of such a loop is carried as a word x and a carry c
+ * instead when its next value is the sum of an ADC x + 0 + c whose carry
+ * out is 0 (x the high word of a product, or an ASSUME says so) and only
+ * ASSUMEs use, and the body uses h once, in an ADC adding it with carry
+ * 0: that ADC adds x with carry c, and h = x + c (an ADC) after the loop.
+ * The carry then stays in the flags around the loop, as mpn_mul_1 has it,
+ * instead of being added into a word at the end of each run of the copies
+ * (one step more on the chain a run).  An x made by an ADC or SBB is left
+ * alone: that sum is of a second chain, for _slp_columns to rechain.
+ *
+ * Two carries or more c_1, ..., c_k carried beside a word h are merged
+ * into it, carrying h + c_1 + ... + c_k instead, when they add up with it
+ * in one network N of ADCs of the body:
+ *
+ *   - h is used once in the body, as a word an ADC of N adds, and each
+ *     c_j once, as the carry into an ADC of N;
+ *   - N is the ADCs linked to that one by their sums, each sum used only
+ *     by the next ADC of N, but for one (the digit), and the carry into
+ *     each is a c_j or 0;
+ *   - the carry out of each ADC of N is only the next value of a c_j;
+ *   - the c_j start at 0;
+ *   - after the loop, h and the c_j are only added up, by ADCs
+ *     h + 0 + c_j and then on, whose carries out only ASSUMEs use.
+ *
+ * Then the words N adds, with the carries into it, sum to T = d + B s,
+ * for its digit d and the sum s of its carries out, and the next h is
+ * w + s, for its next value w, if that does not wrap: so it is merged if
+ * B w + T < B^2 for any words N adds, the product (B - 1)^2 for a high
+ * word w and its low word, and B - 1 for h with the c_j (as merged).  The
+ * next h is then made by ADCs w + 0 + c_j (with ASSUMEs that they carry
+ * nothing), and the sum after the loop is the merged h.  This is
+ * mpn_addmul_1 with its two carry chains carried apart, which
+ * _slp_columns may then rechain as one. */
 
 /* The most instructions of a body that is unrolled, and the most it may
- * have for 4 copies (else 2), or 8 if it carries two carries or more: the
- * flags then trade between their chains once a run of the copies. */
+ * have for 4 copies (else 2).  ASSUMEs, and NOTs only feeding ASSUMEs, are
+ * not counted. */
 #define UNROLL_BODY     32
 #define UNROLL_BODY_4   8
-#define UNROLL_BODY_8   6
 
 /* The farthest offset from the index of a load or store in a loop that is
  * unrolled: the copies are then in what loads and stores at a pointer
@@ -47,6 +81,16 @@ typedef struct
     slp_val * map;              /* value of p -> value of q */
     uint32_t * imap;            /* instruction of p -> of q, for begins */
     uint32_t * tmp;             /* room for the operands of an instruction */
+    unsigned char * skip;       /* instruction of p -> not copied */
+
+    /* the carried values of the loop being unrolled, deferred or not */
+    slong nr, nd;               /* carried values of p, of them deferred */
+    slong * dix, * eix;         /* carried value -> its ADCs x + 0 + c and
+                                   h + y + 0, or -1 if not deferred */
+    slong * pos;                /* carried value -> its carry, deferred */
+    slong * slot;               /* carried value -> of q, or -1 if merged */
+    slong mh;                   /* the word merged into, or -1 */
+    slp_val zc, zw;             /* 0, as a carry and as a word of q */
 }
 slp_unroll_struct;
 
@@ -54,6 +98,20 @@ static const uint32_t *
 _slots(slp_srcptr p, slp_ins_srcptr ins)
 {
     return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
+}
+
+/* Whether v of p is the constant 0. */
+static int
+_is_zero(slp_srcptr p, slp_val v)
+{
+    slp_val_info_srcptr info = p->vals + v;
+
+    if (v == SLP_NONE || info->kind != SLP_VAL_CONST)
+        return 0;
+    if (info->type == SLP_MAIN)
+        return p->ctx->which_ring == GR_CTX_LIMB
+            && *(const ulong *) GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem) == 0;
+    return p->cst64[info->aux] == 0;
 }
 
 /* The value of q for v of p, making constants as needed. */
@@ -157,6 +215,28 @@ _copy_ins(slp_unroll_struct * o, slong ix, slp_val index, slp_val i, int32_t del
     q->nr_ins++;
 }
 
+/* Whether instruction ix of p (before end) is only a fact: an ASSUME, or
+ * a NOT whose value only ASSUMEs (before end) use. */
+static int
+_fact(slp_srcptr p, slong ix, slong end)
+{
+    slong j, k;
+
+    if (p->ins[ix].op == SLP_OP_ASSUME)
+        return 1;
+    if (p->ins[ix].op != SLP_OP_NOT)
+        return 0;
+    for (j = ix + 1; j < end; j++)
+    {
+        const uint32_t * s = _slots(p, p->ins + j);
+
+        for (k = 0; k < p->ins[j].nr_in; k++)
+            if (s[k] == p->ins[ix].out0 && p->ins[j].op != SLP_OP_ASSUME)
+                return 0;
+    }
+    return 1;
+}
+
 /* How many copies of the body of the loop at instruction ix of p to make,
  * or 1 if it is not unrolled; *end is then set to its LOOP_END. */
 static int
@@ -165,7 +245,7 @@ _factor(const slp_unroll_struct * o, slong ix, slong * end)
     slp_srcptr p = o->p;
     slp_ins_srcptr B = p->ins + ix;
     slp_val index = B->out0;
-    slong e, k, nc = 0;
+    slong e, k, size = 0;
 
     for (e = ix + 1; e < p->nr_ins && e - ix <= UNROLL_BODY + 1; e++)
     {
@@ -180,19 +260,9 @@ _factor(const slp_unroll_struct * o, slong ix, slong * end)
         if (op == SLP_OP_LOOP_END)
         {
             *end = e;
-            for (k = 1; k < B->nr_in; k++)
-            {
-                slong j;
-
-                /* a carried value that is the carry into an ADC or SBB */
-                for (j = ix + 1; j < e; j++)
-                    if ((p->ins[j].op == SLP_OP_ADC || p->ins[j].op == SLP_OP_SBB)
-                            && p->ins[j].in[2] == index + k)
-                        break;
-                nc += (j < e);
-            }
-            return (e - ix - 1 <= UNROLL_BODY_8 && nc >= 2) ? 8
-                : (e - ix - 1 <= UNROLL_BODY_4) ? 4 : 2;
+            for (k = ix + 1; k < e; k++)
+                size += !_fact(p, k, e);
+            return (size <= UNROLL_BODY_4) ? 4 : 2;
         }
         if (op <= SLP_OP_FI)
             return 1;
@@ -203,9 +273,343 @@ _factor(const slp_unroll_struct * o, slong ix, slong * end)
     return 1;
 }
 
+/* Whether carried value j of the loop at instruction ix of p (to end) is
+ * deferred (see above); its ADCs are then written to *dix and *eix. */
+static int
+_defer(slp_srcptr p, slong ix, slong end, slong j, slong * dix, slong * eix)
+{
+    slp_ins_srcptr B = p->ins + ix;
+    slp_val h = B->out0 + 1 + (slp_val) j, v = _slots(p, p->ins + end)[j], w, cy;
+    slong d, e = -1, x, k, nh = 0, nf = 0;
+
+    if (p->ctx->which_ring != GR_CTX_LIMB || p->vals[v].kind != SLP_VAL_INS)
+        return 0;
+    d = p->vals[v].aux;
+    if (d <= ix || d >= end || p->ins[d].op != SLP_OP_ADC || p->ins[d].out0 != v)
+        return 0;
+    w = _is_zero(p, p->ins[d].in[1]) ? p->ins[d].in[0]
+        : _is_zero(p, p->ins[d].in[0]) ? p->ins[d].in[1] : SLP_NONE;
+    if (w == SLP_NONE || w == h)
+        return 0;
+    cy = v + 1;
+
+    for (x = ix + 1; x <= end; x++)
+    {
+        slp_ins_srcptr ins = p->ins + x;
+        const uint32_t * s = _slots(p, ins);
+
+        for (k = 0; k < ins->nr_in; k++)
+        {
+            if (s[k] == h)
+            {
+                if (x == end || x == d || ins->op != SLP_OP_ADC || k == 2
+                        || s[1 - k] == h || !_is_zero(p, s[2]))
+                    return 0;
+                nh++;
+                e = x;
+            }
+            if (s[k] == v && !(x == end && k == j))
+                return 0;
+            if (s[k] == cy)
+            {
+                if (ins->op != SLP_OP_NOT || !_fact(p, x, end))
+                    return 0;
+                nf++;
+            }
+        }
+    }
+    if (nh != 1)
+        return 0;
+
+    /* the carry out of x + 0 + c is 0 */
+    if (p->vals[w].kind == SLP_VAL_INS)
+    {
+        slp_ins_srcptr y = p->ins + p->vals[w].aux;
+
+        if (y->op == SLP_OP_ADC || y->op == SLP_OP_SBB)
+            return 0;
+        if ((y->op == SLP_OP_MULFULL && w == y->out0 + 1) || y->op == SLP_OP_MULHI)
+            nf++;
+    }
+    if (nf == 0)
+        return 0;
+
+    *dix = d;
+    *eix = e;
+    return 1;
+}
+
+/* The number of uses of v in instructions from to to of p (inclusive); the
+ * last is written to *at, and its slot to *k. */
+static slong
+_uses_of(slp_srcptr p, slp_val v, slong from, slong to, slong * at, slong * k)
+{
+    slong x, j, n = 0;
+
+    for (x = from; x <= to; x++)
+    {
+        const uint32_t * s = _slots(p, p->ins + x);
+
+        for (j = 0; j < p->ins[x].nr_in; j++)
+            if (s[j] == v)
+            {
+                n++;
+                *at = x;
+                *k = j;
+            }
+    }
+    return n;
+}
+
+/* The defining instruction of v of p in (ix, end), or -1. */
+static slong
+_def_in(slp_srcptr p, slp_val v, slong ix, slong end)
+{
+    slong d;
+
+    if (v == SLP_NONE || p->vals[v].kind != SLP_VAL_INS)
+        return -1;
+    d = p->vals[v].aux;
+    return (d > ix && d < end) ? d : -1;
+}
+
+/* acc += (hi B + lo), over three words */
+static void
+_acc_add(ulong * acc, ulong hi, ulong lo)
+{
+    add_sssaaaaaa(acc[2], acc[1], acc[0], acc[2], acc[1], acc[0], 0, hi, lo);
+}
+
+/* A bound of the word v of p. */
+static ulong
+_word_bound(slp_srcptr p, slp_val v)
+{
+    slp_val_info_srcptr info = p->vals + v;
+
+    if (info->kind == SLP_VAL_CONST && info->type == SLP_MAIN)
+        return *(const ulong *) GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem);
+    return UWORD_MAX;
+}
+
+/* Whether carries of the loop at instruction ix of p (to end) are merged
+ * into a carried word (see above): then mc[j] is set for each carry j
+ * merged, and the word written to *kh; the ADCs adding them up after the
+ * loop, and the facts on their carries, are marked in skip, and the last
+ * written to *fin (or -1 if there are none). */
+static int
+_merge(slp_srcptr p, slong ix, slong end, unsigned char * mc, slong * kh,
+        slong * fin, unsigned char * skip)
+{
+    slp_ins_srcptr B = p->ins + ix, E = p->ins + end;
+    const uint32_t * e = _slots(p, E);
+    slong nr = B->nr_in - 1, len = end - ix - 1, k;
+    slp_val c0 = B->out0 + 1;
+    unsigned char * in;
+    int ok = 0;
+
+    if (p->ctx->which_ring != GR_CTX_LIMB || nr < 3)
+        return 0;
+    in = flint_malloc(len + 1);
+
+    for (k = 0; k < nr && !ok; k++)
+    {
+        slp_val h = c0 + (slp_val) k, w = e[k];
+        slong at = -1, at2 = -1, j, x, y, nk, nroot, nn, changed;
+        ulong acc[3] = { 0, 0, 0 };
+        int paired = 0;
+
+        if (p->vals[h].type != SLP_MAIN
+                || _uses_of(p, h, ix + 1, end, &at, &j) != 1
+                || at == end || p->ins[at].op != SLP_OP_ADC || j == 2)
+            continue;
+
+        /* N: the ADCs linked to that one by sums */
+        memset(in, 0, len + 1);
+        in[at - ix - 1] = 1;
+        do
+        {
+            changed = 0;
+            for (x = ix + 1; x < end; x++)
+            {
+                const uint32_t * s = p->ins[x].in;
+
+                if (!in[x - ix - 1] || p->ins[x].op != SLP_OP_ADC)
+                    continue;
+                for (j = 0; j < 2; j++)
+                {
+                    slong d = _def_in(p, s[j], ix, end);
+
+                    if (d >= 0 && p->ins[d].op == SLP_OP_ADC && p->ins[d].out0 == s[j]
+                            && !in[d - ix - 1])
+                        in[d - ix - 1] = changed = 1;
+                }
+                for (y = ix + 1; y < end; y++)
+                    if (!in[y - ix - 1] && p->ins[y].op == SLP_OP_ADC
+                            && (p->ins[y].in[0] == p->ins[x].out0 || p->ins[y].in[1] == p->ins[x].out0))
+                        in[y - ix - 1] = changed = 1;
+            }
+        }
+        while (changed);
+
+        /* its carries in, carries out and sums */
+        memset(mc, 0, nr);
+        nk = nroot = 0;
+        for (x = ix + 1; x < end && nroot >= 0; x++)
+        {
+            slp_ins_srcptr A = p->ins + x;
+            slp_val cin = A->in[2], co = A->out0 + 1;
+            slong nu;
+
+            if (!in[x - ix - 1])
+                continue;
+            if (cin >= c0 && cin < c0 + (slp_val) nr && p->vals[cin].type == SLP_CARRY)
+            {
+                j = cin - c0;
+                if (mc[j] || _uses_of(p, cin, ix + 1, end, &at2, &y) != 1
+                        || !_is_zero(p, _slots(p, B)[1 + j]))
+                    nroot = -1;
+                mc[j] = 1;
+                nk++;
+            }
+            else if (!_is_zero(p, cin))
+                nroot = -1;
+            /* (the carry out is the next value of a merged carry) */
+            if (_uses_of(p, co, ix + 1, end, &at2, &y) != 1 || at2 != end
+                    || p->vals[c0 + y].type != SLP_CARRY)
+                nroot = -1;
+            nu = _uses_of(p, A->out0, ix + 1, end, &at2, &y);
+            if (nu == 1 && at2 != end && in[at2 - ix - 1] && y < 2)
+                ;
+            else if (nroot >= 0)
+                nroot++;
+        }
+        if (nroot != 1 || nk < 2)
+            continue;
+        /* (each carry out goes to a merged carry, each merged carry's next
+           value is a carry out of N) */
+        for (j = 0; j < nr; j++)
+        {
+            slong d = _def_in(p, e[j], ix, end);
+
+            if (mc[j] && (d < 0 || !in[d - ix - 1] || e[j] != p->ins[d].out0 + 1))
+                break;
+            if (!mc[j] && d >= 0 && in[d - ix - 1] && e[j] == p->ins[d].out0 + 1)
+                break;
+        }
+        if (j < nr || w == h || mc[k])
+            continue;
+
+        /* the bound: B w + T < B^2 */
+        {
+            slong dw = _def_in(p, w, ix, end);
+            slp_val lo = (dw >= 0 && p->ins[dw].op == SLP_OP_MULFULL && w == p->ins[dw].out0 + 1)
+                ? p->ins[dw].out0 : SLP_NONE;
+
+            for (x = ix + 1; x < end; x++)
+            {
+                if (!in[x - ix - 1])
+                    continue;
+                for (j = 0; j < 2; j++)
+                {
+                    slp_val v = p->ins[x].in[j];
+                    slong d = _def_in(p, v, ix, end);
+
+                    if (d >= 0 && in[d - ix - 1] && p->ins[d].out0 == v)
+                        continue;               /* (a sum of N) */
+                    if (v == h)
+                        _acc_add(acc, 0, UWORD_MAX);    /* (with the c_j) */
+                    else if (v == lo && !paired)
+                    {
+                        _acc_add(acc, UWORD_MAX - 1, 1);    /* (B - 1)^2 */
+                        paired = 1;
+                    }
+                    else
+                        _acc_add(acc, 0, _word_bound(p, v));
+                }
+            }
+            if (!paired)
+                _acc_add(acc, _word_bound(p, w), 0);
+            if (acc[2] != 0)
+                continue;
+        }
+
+        /* after the loop: h + 0 + c_j, and then on, for every merged c_j */
+        {
+            slp_val cur = E->out0 + (slp_val) k;
+            slong last = -1, nm = 0, a2, s2;
+            slong marks[64], nmark = 0;
+
+            for (j = 0; j < nr; j++)
+                nm += mc[j];
+            nn = 0;
+            while (nn < nm)
+            {
+                slp_ins_srcptr A;
+                slp_val cy;
+
+                if (_uses_of(p, cur, end + 1, p->nr_ins - 1, &a2, &s2) != 1)
+                    break;
+                A = p->ins + a2;
+                if (A->op != SLP_OP_ADC || s2 == 2 || !_is_zero(p, A->in[1 - s2]))
+                    break;
+                j = (slong) A->in[2] - (slong) E->out0;
+                if (j < 0 || j >= nr || !mc[j]
+                        || _uses_of(p, A->in[2], end + 1, p->nr_ins - 1, &at2, &y) != 1)
+                    break;
+                cy = A->out0 + 1;
+                for (x = a2 + 1; x < p->nr_ins; x++)
+                {
+                    const uint32_t * s = _slots(p, p->ins + x);
+
+                    for (y = 0; y < p->ins[x].nr_in; y++)
+                        if (s[y] == cy && (p->ins[x].op != SLP_OP_NOT || !_fact(p, x, p->nr_ins)))
+                            break;
+                    if (y < p->ins[x].nr_in)
+                        break;
+                }
+                if (x < p->nr_ins || nmark + 8 > 64)
+                    break;
+                marks[nmark++] = a2;
+                for (x = a2 + 1; x < p->nr_ins; x++)
+                    if (p->ins[x].op == SLP_OP_NOT && p->ins[x].in[0] == cy)
+                    {
+                        marks[nmark++] = x;
+                        for (y = x + 1; y < p->nr_ins && nmark < 64; y++)
+                            if (p->ins[y].op == SLP_OP_ASSUME && p->ins[y].in[0] == p->ins[x].out0)
+                                marks[nmark++] = y;
+                    }
+                cur = A->out0;
+                last = a2;
+                nn++;
+            }
+            /* (or nothing used after the loop) */
+            if (nn == 0)
+            {
+                for (j = 0; j < nr; j++)
+                    if ((j == k || mc[j])
+                            && _uses_of(p, E->out0 + (slp_val) j, end + 1, p->nr_ins - 1, &a2, &s2) != 0)
+                        break;
+                if (j < nr)
+                    continue;
+            }
+            else if (nn < nm)
+                continue;
+
+            for (x = 0; x < nmark; x++)
+                skip[marks[x]] = 1;
+            *fin = last;
+            *kh = k;
+            ok = 1;
+        }
+    }
+
+    flint_free(in);
+    return ok;
+}
+
 /* Copies of the body of the loop at instruction ix of p (to end) into q,
- * from carried values c of q, with its index at i; the next values of the
- * last are written to next. */
+ * from carried values c of q (the deferred carries after the others), with
+ * its index at i; the next values of the last are written to next. */
 static void
 _copies(slp_unroll_struct * o, slong ix, slong end, const slp_val * c, slp_val i,
         slong u, slp_val * next)
@@ -213,19 +617,56 @@ _copies(slp_unroll_struct * o, slong ix, slong end, const slp_val * c, slp_val i
     slp_srcptr p = o->p;
     slp_ins_srcptr B = p->ins + ix;
     const uint32_t * e = _slots(p, p->ins + end);
-    slong nr = B->nr_in - 1, j, k, x;
+    slong nr = o->nr, nc = 0, j, k, x;
 
     for (k = 0; k < nr; k++)
+        nc += (o->slot[k] >= 0);
+    for (k = 0; k < nc + o->nd; k++)
         next[k] = c[k];
     for (j = 0; j < u; j++)
     {
         for (k = 0; k < nr; k++)
-            o->map[B->out0 + 1 + k] = next[k];
+            o->map[B->out0 + 1 + k] = (o->slot[k] >= 0) ? next[o->slot[k]] : o->zc;
         for (x = ix + 1; x < end; x++)
+        {
+            if (o->skip[x])
+                continue;
             _copy_ins(o, x, B->out0, i, (int32_t) j);
+            /* (h + y + 0 adds x + y + c) */
+            for (k = 0; k < nr; k++)
+                if (o->eix[k] == x)
+                    o->q->ins[o->q->nr_ins - 1].in[2] = next[o->pos[k]];
+        }
         /* (all read before the carried values change) */
         for (k = 0; k < nr; k++)
-            next[k] = _map(o, e[k]);
+        {
+            if (o->slot[k] < 0)
+                continue;
+            if (k == o->mh)
+            {
+                slong y;
+                slp_val v = _map(o, e[k]), cy;
+
+                /* (w + 0 + c_j, carrying nothing) */
+                for (y = 0; y < nr; y++)
+                    if (o->slot[y] < 0)
+                    {
+                        slp_fit_length(o->q, 3, 3, 0);
+                        slp_adc(o->q, &v, &cy, v, o->zw, _map(o, e[y]));
+                        slp_assume(o->q, slp_not(o->q, cy));
+                    }
+                next[o->slot[k]] = v;
+            }
+            else if (o->dix[k] < 0)
+                next[o->slot[k]] = _map(o, e[k]);
+            else
+            {
+                const uint32_t * s = p->ins[o->dix[k]].in;
+
+                next[o->slot[k]] = _map(o, _is_zero(p, s[1]) ? s[0] : s[1]);
+                next[o->pos[k]] = _map(o, s[2]);
+            }
+        }
     }
 }
 
@@ -238,7 +679,7 @@ _unrolled(slp_unroll_struct * o, slong ix, slong end, slong u)
     slp_ptr q = o->q;
     slp_ins_srcptr B = p->ins + ix, E = p->ins + end;
     const uint32_t * s = _slots(p, B);
-    slong nr = B->nr_in - 1, k, sh = (u == 2) ? 1 : (u == 4) ? 2 : 3;
+    slong nr = B->nr_in - 1, nc, nk, fin = -1, k, x, sh = (u == 2) ? 1 : (u == 4) ? 2 : 3;
     int32_t min = (int32_t) s[nr + 1], mult = (int32_t) s[nr + 2];
     slp_val n = _map(o, s[0]), rem = SLP_NONE, m, i, * c, * next;
     slp_val_info_srcptr nv = p->vals + s[0];
@@ -246,10 +687,63 @@ _unrolled(slp_unroll_struct * o, slong ix, slong end, slong u)
     int rest = (mult % u != 0), cn = (nv->kind == SLP_VAL_CONST);
     int64_t w = cn ? (int64_t) p->cst64[nv->aux] : 0;
 
-    c = flint_malloc(2 * FLINT_MAX(nr, 1) * sizeof(slp_val));
-    next = c + FLINT_MAX(nr, 1);
+    /* the carries merged into a word, if any, and the carried values of q
+       for the others */
+    o->nr = nr;
+    o->nd = 0;
+    o->mh = -1;
+    o->dix = flint_malloc(5 * FLINT_MAX(nr, 1) * sizeof(slong));
+    o->eix = o->dix + FLINT_MAX(nr, 1);
+    o->pos = o->eix + FLINT_MAX(nr, 1);
+    o->slot = o->pos + FLINT_MAX(nr, 1);
+    {
+        unsigned char * mc = (unsigned char *) (o->slot + FLINT_MAX(nr, 1));
+
+        if (!_merge(p, ix, end, mc, &o->mh, &fin, o->skip))
+            memset(mc, 0, nr);
+        for (k = nk = 0; k < nr; k++)
+            o->slot[k] = mc[k] ? -1 : nk++;
+    }
+    if (o->mh >= 0)
+    {
+        o->zc = slp_const_carry(q, 0);
+        o->zw = slp_const_main(q, (ulong []) { 0 });
+    }
+
+    /* the carried values deferred (if none are merged), and what is then
+       not copied: their ADCs x + 0 + c and the facts on their carries */
     for (k = 0; k < nr; k++)
-        c[k] = _map(o, s[1 + k]);
+    {
+        if (o->mh < 0 && _defer(p, ix, end, k, o->dix + k, o->eix + k))
+        {
+            slp_val cy = p->ins[o->dix[k]].out0 + 1;
+
+            o->pos[k] = nk + o->nd++;
+            o->skip[o->dix[k]] = 1;
+            for (x = ix + 1; x < end; x++)
+                if (p->ins[x].op == SLP_OP_NOT && p->ins[x].in[0] == cy)
+                {
+                    slong y;
+
+                    o->skip[x] = 1;
+                    for (y = x + 1; y < end; y++)
+                        if (p->ins[y].op == SLP_OP_ASSUME && p->ins[y].in[0] == p->ins[x].out0)
+                            o->skip[y] = 1;
+                }
+        }
+        else
+            o->dix[k] = o->eix[k] = -1;
+    }
+    nc = nk + o->nd;
+
+    c = flint_malloc(2 * FLINT_MAX(nc, 1) * sizeof(slp_val));
+    next = c + FLINT_MAX(nc, 1);
+    for (k = 0; k < nr; k++)
+        if (o->slot[k] >= 0)
+            c[o->slot[k]] = _map(o, s[1 + k]);
+    for (k = 0; k < nr; k++)
+        if (o->dix[k] >= 0)
+            c[o->pos[k]] = slp_const_carry(q, 0);
 
     /* (a constant trip count is split here, as nothing simplifies the
        program after) */
@@ -262,13 +756,13 @@ _unrolled(slp_unroll_struct * o, slong ix, slong end, slong u)
     {
         slp_val mask = slp_const_z64(q, cn ? (w & (u - 1)) : (u - 1));
 
-        slp_fit_length(q, 3, 2 + nr, 3 + nr);
+        slp_fit_length(q, 3, 2 + nc, 3 + nc);
         rem = cn ? mask : slp_and(q, n, mask);
-        l = slp_loop_begin(q, rem, cn ? (int32_t) (w & (u - 1)) : 0, 1, nr, c);
-        for (k = 0; k < nr; k++)
+        l = slp_loop_begin(q, rem, cn ? (int32_t) (w & (u - 1)) : 0, 1, nc, c);
+        for (k = 0; k < nc; k++)
             c[k] = slp_loop_carried(l, k);
         _copies(o, ix, end, c, slp_loop_index(l), 1, next);
-        slp_fit_length(q, 1, nr, 1 + nr);
+        slp_fit_length(q, 1, nc, 1 + nc);
         slp_loop_end(q, l, next, c);
     }
 
@@ -278,22 +772,40 @@ _unrolled(slp_unroll_struct * o, slong ix, slong end, slong u)
         slp_val shift = slp_const_z64(q, sh), kw;
 
         m = cn ? slp_const_z64(q, w >> sh) : SLP_NONE;
-        slp_fit_length(q, 4, 4 + nr, 3 + nr);
+        slp_fit_length(q, 4, 4 + nc, 3 + nc);
         if (!cn)
             m = slp_div_2exp(q, n, shift);
         l = slp_loop_begin(q, m, cn ? (int32_t) (w >> sh) : (min >> sh),
-                (mult % u == 0) ? mult / (int32_t) u : 1, nr, c);
-        for (k = 0; k < nr; k++)
+                (mult % u == 0) ? mult / (int32_t) u : 1, nc, c);
+        for (k = 0; k < nc; k++)
             c[k] = slp_loop_carried(l, k);
         kw = slp_mul_2exp(q, slp_loop_index(l), shift);
         i = rest ? slp_add(q, rem, kw) : kw;
         _copies(o, ix, end, c, i, u, next);
-        slp_fit_length(q, 1, nr, 1 + nr);
+        slp_fit_length(q, 1, nc, 1 + nc);
         slp_loop_end(q, l, next, c);
     }
 
+    /* a deferred carry is added to its word after the loop */
     for (k = 0; k < nr; k++)
-        o->map[E->out0 + k] = c[k];
+    {
+        if (o->slot[k] < 0)
+            continue;
+        if (o->dix[k] < 0)
+            o->map[E->out0 + k] = c[o->slot[k]];
+        else
+        {
+            slp_val zero = slp_const_main(q, (ulong []) { 0 }), sum, cy;
+
+            slp_fit_length(q, 1, 2, 0);
+            slp_adc(q, &sum, &cy, c[o->slot[k]], zero, c[o->pos[k]]);
+            o->map[E->out0 + k] = sum;
+        }
+    }
+    /* (the merged carries added up after the loop are the merged word) */
+    if (o->mh >= 0 && fin >= 0)
+        o->map[p->ins[fin].out0] = c[o->slot[o->mh]];
+    flint_free(o->dix);
     flint_free(c);
 }
 
@@ -348,6 +860,8 @@ _slp_unroll(slp_t q, const slp_t p, slp_arena_ptr a)
     for (ix = 0; ix < p->nr_ins; ix++)
         width = FLINT_MAX(width, p->ins[ix].nr_in);
     o.tmp = _slp_arena_alloc(a, width * sizeof(uint32_t));
+    o.skip = _slp_arena_alloc(a, FLINT_MAX(p->nr_ins, 1));
+    memset(o.skip, 0, FLINT_MAX(p->nr_ins, 1));
 
     _signature(&o);
 
@@ -359,7 +873,7 @@ _slp_unroll(slp_t q, const slp_t p, slp_arena_ptr a)
             ix = end;
             nr++;
         }
-        else
+        else if (!o.skip[ix])
             _copy_ins(&o, ix, SLP_NONE, SLP_NONE, 0);
     }
 

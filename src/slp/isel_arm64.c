@@ -244,16 +244,11 @@ _get(a64_isel_struct * o, slp_val v)
     return o->map[v];
 }
 
-/* The register of v of p, or xzr if v is 0: for an operand where register
- * 31 is xzr (not sp), and not of a copy. */
+/* xzr: for an operand where register 31 is xzr (not sp), and not of a
+ * copy. */
 static uint32_t
-_getz(a64_isel_struct * o, slp_val v)
+_zr(a64_isel_struct * o)
 {
-    uint64_t w;
-
-    if (!_const(o, v, &w) || w != 0)
-        return _get(o, v);
-
     if (o->zero == SLP_NONE)
     {
         o->zero = _gpr(o);
@@ -261,6 +256,17 @@ _getz(a64_isel_struct * o, slp_val v)
         o->m->vreg[o->zero].flags = SLP_VREG_ZERO;
     }
     return o->zero;
+}
+
+/* The register of v of p, or xzr if v is 0 (as for _zr). */
+static uint32_t
+_getz(a64_isel_struct * o, slp_val v)
+{
+    uint64_t w;
+
+    if (!_const(o, v, &w) || w != 0)
+        return _get(o, v);
+    return _zr(o);
 }
 
 /* New flags whose condition cc (A64_HS, A64_LO, A64_NE or A64_EQ) is the
@@ -276,12 +282,24 @@ _test(a64_isel_struct * o, uint32_t g, int cc)
     return f;
 }
 
-/* Flags whose condition cc (as for _test) is the CARRY value v of p. */
+/* Flags whose condition cc (as for _test) is the CARRY value v of p.  A
+ * constant is one compare of xzr with itself: cmp xzr, xzr sets Z and C,
+ * cmn xzr, xzr sets Z and clears C. */
 static uint32_t
 _flags_as(a64_isel_struct * o, slp_val v, int cc)
 {
+    uint64_t w;
+
     if (_in_flags(o, v) && (int) _cc(o, v) == cc)
         return o->map[v];
+    if (_const(o, v, &w) && (w == (cc == A64_HS || cc == A64_EQ) || cc == A64_HS || cc == A64_LO))
+    {
+        uint32_t f = _flags(o, cc), z = _zr(o);
+        int set = (w == (cc == A64_HS || cc == A64_EQ));
+
+        _op(o, set ? A64M_CMPZ : A64M_CMNZ, 1, 1, OPS(f, z));
+        return f;
+    }
     return _test(o, _get(o, v), cc);
 }
 

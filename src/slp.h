@@ -687,6 +687,12 @@ void _slp_simplify(slp_t q, const slp_t p, slp_arena_ptr a);
  * and not p. */
 slong _slp_unroll(slp_t q, const slp_t p, slp_arena_ptr a);
 
+/* Sets q to p with its carry networks summed again in chains (see
+ * columns.c), which slp_compile does after _slp_unroll, and returns how
+ * many were; if none, q is left empty.  Scratch memory comes from a.  q
+ * must be empty and not p. */
+slong _slp_columns(slp_t q, const slp_t p, slp_arena_ptr a);
+
 /* Compiled code *************************************************************/
 
 /* Machine code in memory of its own, which is executable but never writable

@@ -1,0 +1,1350 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include <string.h>
+#include "gr.h"
+#include "slp.h"
+
+/* Carry networks summed again, in chains that suit the target.
+ *
+ * In a straight run of instructions (no control op between), the ADCs
+ * linked by their sums and carries form networks.  Each ADC of a network
+ * has a column, its operands and sum being in it and its carry in the next
+ * one, so that sum + B carry = a + b + cin (B = 2^64) at its column; summed
+ * over the network, what it computes is
+ *
+ *     W = sum of its atoms B^(column of the use),
+ *
+ * the atoms being the operands that no ADC of the network makes, in the
+ * form of its outputs: the values used outside it.  If these are a word in
+ * each column 0, 1, ..., m (the digits), each value that the network uses
+ * is only used there, once, and each carry it drops is 0, then the digits
+ * are those of W, and the network may be replaced by any other that finds
+ * them.  A dropped carry is 0 if an ASSUME (of its NOT) says so, or if the
+ * atoms of the ADCs it depends on sum to less than B^(its column) at most
+ * (a full product is at most (B - 1)^2).
+ *
+ * The new network adds in rounds of carry chains: a chain starts at the
+ * lowest column with two terms, and in each column adds the two of its
+ * words that are ready first (the carry into it, or a carry term, coming
+ * in), leaving the sum in the column, until it reaches a column with
+ * nothing to add; in column m, its carry is dropped.  A value carried
+ * around a loop is ready last, so it comes in through the last chain: for
+ * r + a b + h over u words, that is one chain through r + lo + hi that h
+ * does not wait for, and one adding h of u + 1 steps.
+ *
+ * Only networks with a value carried around a loop among their atoms are
+ * summed again, as it is the path of that value that the chains shorten;
+ * elsewhere (as in a product of fixed size written out) the order of the
+ * program is kept.  Networks whose outputs include a carry (as an add of
+ * words carrying its carry around a loop) are left as they are. */
+
+/* What a term of the new network is: a value of p, an output of a new ADC
+ * (2 k for the sum of ADC k, 2 k + 1 for its carry, plus REF_NEW), or zero */
+#define REF_NEW     (INT64_C(1) << 40)
+#define REF_ZW      (INT64_C(1) << 42)
+#define REF_ZC      (REF_ZW + 1)
+
+/* The latency of a value carried around a loop, for ordering terms. */
+#define LATE        1000
+
+typedef struct
+{
+    int64_t a, b, cin;
+    int64_t rt;                 /* when its sum is ready, roughly */
+}
+slp_col_adc;
+
+typedef struct
+{
+    slong first, nr;            /* its ADCs (in o->adcs) */
+    slong nr_new, new0;         /* its new ADCs (in o->nw) */
+    slong m;                    /* its top column */
+    int ok;
+}
+slp_col_net;
+
+typedef struct
+{
+    slp_srcptr p;
+    slp_ptr q;
+    slp_arena_ptr a;
+
+    /* the operand slots of each instruction, and the uses of each value */
+    const uint32_t ** sl;
+    slong * ustart;
+    uint32_t * ulist;           /* instructions, once per use */
+    uint32_t * def;             /* value -> its instruction, or SLP_NONE */
+    int64_t * rt;               /* value -> when it is ready, roughly */
+
+    /* networks */
+    uint32_t * net;             /* instruction -> its network, or SLP_NONE */
+    uint32_t * lidx;            /* instruction (an ADC) -> its place in it */
+    slong * col;                /* instruction (an ADC) -> its column */
+    uint32_t * adcs;            /* the ADCs of the networks, by network */
+    slp_col_net * nets;
+    slong nr_nets;
+    char * drop;                /* instruction -> left out (a rewritten ADC,
+                                   or a fact about one) */
+    uint32_t * digit;           /* value -> its column, if a digit */
+    int64_t * dref;             /* value -> the term it is now, if a digit */
+
+    /* the new ADCs */
+    slp_col_adc * nw;
+    slong nr_nw, alloc_nw;
+    slp_val * nsum;             /* new ADC -> its sum in q, or SLP_NONE */
+    slong * loc;                /* new ADC -> its number in the walk, or -1 */
+
+    /* copying */
+    slp_val * map;
+    uint32_t * imap;
+    uint32_t * tmp;
+    slp_val zw, zc;             /* zeros of q */
+    char * have;                /* for the trial runs: value is ready */
+}
+slp_col_struct;
+
+static const uint32_t *
+_slots(slp_srcptr p, slp_ins_srcptr ins)
+{
+    return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
+}
+
+static int
+_is_const(slp_srcptr p, slp_val v, uint64_t c)
+{
+    return p->vals[v].kind == SLP_VAL_CONST && p->vals[v].type != SLP_MAIN
+        ? p->cst64[p->vals[v].aux] == c
+        : p->vals[v].kind == SLP_VAL_CONST && p->vals[v].type == SLP_MAIN
+          && *(const ulong *) GR_ENTRY(p->cst, p->vals[v].aux, p->ctx->sizeof_elem) == c;
+}
+
+/* An ADC of p over words of the limb ring. */
+static int
+_adc(slp_srcptr p, slong ix)
+{
+    return p->ins[ix].op == SLP_OP_ADC && p->vals[p->ins[ix].out0].type == SLP_MAIN
+        && p->ctx->which_ring == GR_CTX_LIMB;
+}
+
+/* Analysis *******************************************************************/
+
+static void
+_defs(slp_col_struct * o)
+{
+    slp_srcptr p = o->p;
+    slong nv = FLINT_MAX(p->nr_vals, 1), ix, k;
+
+    o->sl = _slp_arena_alloc(o->a, FLINT_MAX(p->nr_ins, 1) * sizeof(const uint32_t *));
+    for (ix = 0; ix < p->nr_ins; ix++)
+        o->sl[ix] = _slots(p, p->ins + ix);
+    o->def = _slp_arena_alloc(o->a, nv * sizeof(uint32_t));
+    for (k = 0; k < p->nr_vals; k++)
+        o->def[k] = (p->vals[k].kind == SLP_VAL_INS) ? p->vals[k].aux : SLP_NONE;
+}
+
+static void
+_uses(slp_col_struct * o)
+{
+    slp_srcptr p = o->p;
+    slong nv = FLINT_MAX(p->nr_vals, 1), ix, k;
+
+    o->ustart = _slp_arena_alloc(o->a, (nv + 1) * sizeof(slong));
+    memset(o->ustart, 0, (nv + 1) * sizeof(slong));
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        const uint32_t * s = o->sl[ix];
+
+        for (k = 0; k < p->ins[ix].nr_in; k++)
+            if (s[k] != SLP_NONE)
+                o->ustart[s[k] + 1]++;
+    }
+    for (k = 0; k < nv; k++)
+        o->ustart[k + 1] += o->ustart[k];
+    o->ulist = _slp_arena_alloc(o->a, FLINT_MAX(o->ustart[nv], 1) * sizeof(uint32_t));
+    {
+        slong * fill = _slp_arena_alloc(o->a, nv * sizeof(slong));
+
+        memcpy(fill, o->ustart, nv * sizeof(slong));
+        for (ix = 0; ix < p->nr_ins; ix++)
+        {
+            const uint32_t * s = o->sl[ix];
+
+            for (k = 0; k < p->ins[ix].nr_in; k++)
+                if (s[k] != SLP_NONE)
+                    o->ulist[fill[s[k]]++] = (uint32_t) ix;
+        }
+    }
+}
+
+/* When each value is ready, roughly: in cycles from the start of its
+ * straight run, a value carried around a loop being ready last. */
+static void
+_ready(slp_col_struct * o)
+{
+    slp_srcptr p = o->p;
+    slong nv = FLINT_MAX(p->nr_vals, 1), ix, k;
+
+    o->rt = _slp_arena_alloc(o->a, nv * sizeof(int64_t));
+    memset(o->rt, 0, nv * sizeof(int64_t));
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = o->sl[ix];
+        unsigned op = ins->op;
+        int64_t t = 0;
+
+        if (op == SLP_OP_LOOP_BEGIN || op == SLP_OP_DO_BEGIN)
+        {
+            for (k = (op == SLP_OP_LOOP_BEGIN); k < ins->nr_out; k++)
+                o->rt[ins->out0 + k] = LATE;
+            continue;
+        }
+        if (op <= SLP_OP_FI)
+            continue;
+        for (k = 0; k < ins->nr_in; k++)
+            if (s[k] != SLP_NONE)
+                t = FLINT_MAX(t, o->rt[s[k]]);
+        for (k = 0; k < ins->nr_out; k++)
+            o->rt[ins->out0 + k] = t + ((op == SLP_OP_LOAD) ? 4
+                : (op == SLP_OP_MULFULL) ? 3 + k
+                : (op == SLP_OP_MUL || op == SLP_OP_MULLO) ? 3
+                : (op == SLP_OP_MULHI) ? 4 : 1);
+    }
+}
+
+static uint32_t
+_find(uint32_t * up, uint32_t x)
+{
+    while (up[x] != x)
+        x = up[x] = up[up[x]];
+    return x;
+}
+
+/* The networks: the ADCs linked by values, in straight runs. */
+static void
+_networks(slp_col_struct * o)
+{
+    slp_srcptr p = o->p;
+    slong ni = FLINT_MAX(p->nr_ins, 1), ix, k, nr = 0;
+    uint32_t * up = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
+    slong * count;
+
+    uint32_t * run = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
+
+    o->net = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        up[ix] = (uint32_t) ix;
+        o->net[ix] = SLP_NONE;
+        /* (the straight run it is in: control ops end them) */
+        run[ix] = (ix == 0) ? 0 : run[ix - 1] + (p->ins[ix].op <= SLP_OP_FI || p->ins[ix - 1].op <= SLP_OP_FI);
+    }
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (_adc(p, ix))
+            for (k = 0; k < 3; k++)
+            {
+                uint32_t d = o->def[p->ins[ix].in[k]];
+
+                if (d != SLP_NONE && _adc(p, d) && run[d] == run[ix])
+                    up[_find(up, d)] = _find(up, (uint32_t) ix);
+            }
+
+    /* numbered by their first ADC */
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (_adc(p, ix))
+        {
+            uint32_t r = _find(up, (uint32_t) ix);
+
+            if (o->net[r] == SLP_NONE)
+                o->net[r] = (uint32_t) nr++;
+            o->net[ix] = o->net[r];
+        }
+
+    o->nr_nets = nr;
+    o->nets = _slp_arena_alloc(o->a, FLINT_MAX(nr, 1) * sizeof(slp_col_net));
+    count = _slp_arena_alloc(o->a, (nr + 1) * sizeof(slong));
+    memset(count, 0, (nr + 1) * sizeof(slong));
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (o->net[ix] != SLP_NONE)
+            count[o->net[ix] + 1]++;
+    for (k = 0; k < nr; k++)
+    {
+        count[k + 1] += count[k];
+        o->nets[k].first = count[k];
+        o->nets[k].nr = count[k + 1] - count[k];
+        o->nets[k].ok = 0;
+    }
+    o->adcs = _slp_arena_alloc(o->a, FLINT_MAX(count[nr], 1) * sizeof(uint32_t));
+    o->lidx = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (o->net[ix] != SLP_NONE)
+        {
+            o->lidx[ix] = (uint32_t) (count[o->net[ix]] - o->nets[o->net[ix]].first);
+            o->adcs[count[o->net[ix]]++] = (uint32_t) ix;
+        }
+}
+
+/* Whether v (a carry) is only used by NOTs that only ASSUMEs use: a carry
+ * said to be 0. */
+static int
+_assumed_zero(const slp_col_struct * o, slp_val v)
+{
+    slp_srcptr p = o->p;
+    slong u, w;
+
+    if (o->ustart[v + 1] == o->ustart[v])
+        return 0;
+    for (u = o->ustart[v]; u < o->ustart[v + 1]; u++)
+    {
+        slp_ins_srcptr n = p->ins + o->ulist[u];
+
+        if (n->op != SLP_OP_NOT)
+            return 0;
+        for (w = o->ustart[n->out0]; w < o->ustart[n->out0 + 1]; w++)
+            if (p->ins[o->ulist[w]].op != SLP_OP_ASSUME)
+                return 0;
+    }
+    return 1;
+}
+
+/* The uses of v by the network nt: their number, and *other set to the
+ * number of other uses. */
+static slong
+_net_uses(const slp_col_struct * o, slp_val v, uint32_t nt, slong * other)
+{
+    slong u, n = 0;
+
+    *other = 0;
+    for (u = o->ustart[v]; u < o->ustart[v + 1]; u++)
+    {
+        if (o->net[o->ulist[u]] == nt)
+            n++;
+        else
+            (*other)++;
+    }
+    return n;
+}
+
+/* w (of len limbs, for columns base, base + 1, ...) += t B^c. */
+static void
+_add_at(ulong * w, slong len, slong c, ulong t)
+{
+    for ( ; t != 0 && c < len; c++)
+    {
+        w[c] += t;
+        t = (w[c] < t);
+    }
+}
+
+/* An upper bound on operand k (0, 1: a word, 2: a carry) of ADC x, as an
+ * input of a set of ADCs that does not make it. */
+static ulong
+_operand_bound(const slp_col_struct * o, slong x, slong k)
+{
+    slp_srcptr p = o->p;
+    slp_val v = p->ins[x].in[k];
+    uint32_t d = o->def[v];
+    slp_val_info_srcptr info = p->vals + v;
+
+    if (info->kind == SLP_VAL_CONST)
+        return (k == 2) ? p->cst64[info->aux]
+            : *(const ulong *) GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem);
+    if (k == 2)
+        return 1;
+    if (d != SLP_NONE && o->net[d] != o->net[x]
+            && ((p->ins[d].op == SLP_OP_MULFULL && v == p->ins[d].out0 + 1) || p->ins[d].op == SLP_OP_MULHI))
+        return UWORD_MAX - 1;
+    return UWORD_MAX;
+}
+
+/* The most ADCs (besides the one of the carry) that sets are formed of,
+ * and the most of them in a set when trying subsets. */
+#define NEAR        10
+#define SUBSET      4
+
+/* Whether the inputs of the set S (set[0], ..., set[nr - 1], marked in
+ * in) of ADCs of N are below B^(top + 1) at most, S being within d - 1
+ * columns of top. */
+static int
+_fits(slp_col_struct * o, const slp_col_net * N, const slong * set, slong nr,
+        const char * in, slong top, slong d)
+{
+    slp_srcptr p = o->p;
+    slp_val iv[3 * (NEAR + 1)];
+    slong ic[3 * (NEAR + 1)], i, i2, k, ni = 0, base = top - d - 1, len = d + 3;
+    ulong ib[3 * (NEAR + 1)], w[NEAR + 4];
+
+    for (i = 0; i < nr; i++)
+    {
+        slong x = o->adcs[N->first + set[i]];
+
+        for (k = 0; k < 3; k++)
+        {
+            uint32_t y = o->def[p->ins[x].in[k]];
+
+            if (y != SLP_NONE && o->net[y] == o->net[x] && in[o->lidx[y]])
+                continue;
+            iv[ni] = p->ins[x].in[k];
+            ic[ni] = o->col[x] - base;
+            ib[ni++] = _operand_bound(o, x, k);
+        }
+    }
+
+    /* pairs of halves of a full product: (B - 1)^2 = 1 + (B - 2) B */
+    for (i = 0; i < ni; i++)
+    {
+        uint32_t y = (iv[i] == SLP_NONE) ? SLP_NONE : o->def[iv[i]];
+
+        if (y == SLP_NONE || p->ins[y].op != SLP_OP_MULFULL || iv[i] != p->ins[y].out0)
+            continue;
+        for (i2 = 0; i2 < ni; i2++)
+            if (iv[i2] == iv[i] + 1 && ic[i2] == ic[i] + 1 && ib[i2] == UWORD_MAX - 1)
+                break;
+        if (i2 < ni)
+        {
+            ib[i] = 1;
+            iv[i2] = SLP_NONE;      /* (paired) */
+            iv[i] = SLP_NONE;
+        }
+    }
+
+    memset(w, 0, len * sizeof(ulong));
+    for (i = 0; i < ni; i++)
+        _add_at(w, len, ic[i], ib[i]);
+    for (i = top + 1 - base; i < len && w[i] == 0; i++)
+        ;
+    return i == len;
+}
+
+/* Whether the carry of ADC j of N (dropped) is 0.  For any set S of the
+ * ADCs of a network, what its outputs add up to (each a column higher for
+ * a carry) is what its inputs do; so the carry is 0 if the inputs of S,
+ * with that ADC in it, are below B^(its column + 1) at most.  A full
+ * product whose halves are both inputs (the high one a column up) is at
+ * most (B - 1)^2.  S is tried as the ADCs the carry depends on through up
+ * to 0, 1, 2 and 3 others, then as the ADC with up to SUBSET of these
+ * (the nearest NEAR), fewest first. */
+static int
+_carry_zero(slp_col_struct * o, const slp_col_net * N, slong j)
+{
+    slp_srcptr p = o->p;
+    slong near[NEAR + 1], set[NEAR + 1], pick[SUBSET + 1];
+    char * in = _slp_arena_alloc(o->a, N->nr);
+    slong top = o->col[o->adcs[N->first + j]], nr = 0, done = 0, d, i, k, size;
+
+    memset(in, 0, N->nr);
+    in[j] = 1;
+    near[nr++] = j;
+
+    for (d = 0; d <= 3; d++)
+    {
+        slong end = nr;
+
+        if (_fits(o, N, near, nr, in, top, d))
+            return 1;
+
+        /* the ADCs making inputs of S, a level further */
+        for (i = done; i < end; i++)
+        {
+            slong x = o->adcs[N->first + near[i]];
+
+            for (k = 0; k < 3; k++)
+            {
+                uint32_t y = o->def[p->ins[x].in[k]];
+
+                if (y != SLP_NONE && o->net[y] == o->net[x] && !in[o->lidx[y]] && nr <= NEAR)
+                {
+                    in[o->lidx[y]] = 1;
+                    near[nr++] = o->lidx[y];
+                }
+            }
+        }
+        done = end;
+        if (nr == end)
+            break;
+    }
+    d = FLINT_MIN(d, 3) + 1;
+
+    /* subsets of near[1], ..., near[nr - 1], with near[0] */
+    for (size = 1; size <= SUBSET && size < nr; size++)
+    {
+        for (i = 0; i < size; i++)
+            pick[i] = 1 + i;
+        for (;;)
+        {
+            for (i = 0; i < nr; i++)
+                in[near[i]] = 0;
+            set[0] = near[0];
+            in[near[0]] = 1;
+            for (i = 0; i < size; i++)
+            {
+                set[1 + i] = near[pick[i]];
+                in[near[pick[i]]] = 1;
+            }
+            if (_fits(o, N, set, size + 1, in, top, d))
+                return 1;
+
+            /* the next choice of size from 1, ..., nr - 1 */
+            for (i = size - 1; i >= 0 && pick[i] == nr - size + i; i--)
+                ;
+            if (i < 0)
+                break;
+            pick[i]++;
+            for (k = i + 1; k < size; k++)
+                pick[k] = pick[k - 1] + 1;
+        }
+    }
+    return 0;
+}
+
+/* Columns of the ADCs of N, from 0: returns 0 if they disagree. */
+static int
+_columns(slp_col_struct * o, const slp_col_net * N)
+{
+    slp_srcptr p = o->p;
+    char * set = _slp_arena_alloc(o->a, N->nr);
+    slong * queue = _slp_arena_alloc(o->a, N->nr * sizeof(slong));
+    slong nq = 0, head = 0, i, k, u, lo;
+
+    memset(set, 0, N->nr);
+    set[0] = 1;
+    o->col[o->adcs[N->first]] = 0;
+    queue[nq++] = 0;
+
+    while (head < nq)
+    {
+        slong x = o->adcs[N->first + queue[head++]];
+
+        /* the ADCs making its operands */
+        for (k = 0; k < 3; k++)
+        {
+            uint32_t d = o->def[p->ins[x].in[k]];
+            slong c = o->col[x] - (k == 2);     /* (a carry comes from below) */
+
+            if (d == SLP_NONE || o->net[d] != o->net[x])
+                continue;
+            i = o->lidx[d];
+            if (set[i] && o->col[d] != c)
+                return 0;
+            if (!set[i])
+            {
+                set[i] = 1;
+                o->col[d] = c;
+                queue[nq++] = i;
+            }
+        }
+        /* the ADCs using its outputs */
+        for (k = 0; k < 2; k++)
+        {
+            slp_val v = p->ins[x].out0 + (slp_val) k;
+
+            for (u = o->ustart[v]; u < o->ustart[v + 1]; u++)
+            {
+                uint32_t y = o->ulist[u];
+                slong c = o->col[x] + k;
+
+                if (o->net[y] != o->net[x])
+                    continue;
+                i = o->lidx[y];
+                if (set[i] && o->col[y] != c)
+                    return 0;
+                if (!set[i])
+                {
+                    set[i] = 1;
+                    o->col[y] = c;
+                    queue[nq++] = i;
+                }
+            }
+        }
+    }
+
+    lo = WORD_MAX;
+    for (i = 0; i < N->nr; i++)
+        lo = FLINT_MIN(lo, o->col[o->adcs[N->first + i]]);
+    for (i = 0; i < N->nr; i++)
+        o->col[o->adcs[N->first + i]] -= lo;
+    return 1;
+}
+
+/* Whether a value carried around a loop is an atom of N. */
+static int
+_carries_late(const slp_col_struct * o, const slp_col_net * N)
+{
+    slp_srcptr p = o->p;
+    slong i, k;
+
+    for (i = 0; i < N->nr; i++)
+    {
+        slong x = o->adcs[N->first + i];
+
+        for (k = 0; k < 3; k++)
+        {
+            slp_val v = p->ins[x].in[k];
+            uint32_t d = o->def[v];
+
+            /* (a carried value of a loop: not its index) */
+            if (d != SLP_NONE && ((p->ins[d].op == SLP_OP_LOOP_BEGIN && v != p->ins[d].out0)
+                                  || p->ins[d].op == SLP_OP_DO_BEGIN))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* Whether N may be summed again; its digits are then recorded. */
+static int
+_check(slp_col_struct * o, slp_col_net * N, uint32_t nt)
+{
+    slp_srcptr p = o->p;
+    slong i, k, m = -1, other;
+    char * seen;
+
+    if (N->nr < 2 || !_columns(o, N))
+        return 0;
+
+    for (i = 0; i < N->nr; i++)
+    {
+        slong x = o->adcs[N->first + i];
+
+        for (k = 0; k < 2; k++)
+        {
+            slp_val v = p->ins[x].out0 + (slp_val) k;
+            slong n = _net_uses(o, v, nt, &other);
+
+            if (n > 1 || (n == 1 && other > 0))
+                return 0;
+            if (n == 1)
+                continue;
+            if (k == 0 && other > 0)
+                m = FLINT_MAX(m, o->col[x]);
+            else if (k == 0)
+                return 0;               /* a sum dropped */
+            else if (other > 0 && !_assumed_zero(o, v))
+                return 0;               /* a carry used outside */
+        }
+    }
+
+    /* one digit in each column 0, ..., m, and no ADC above m */
+    seen = _slp_arena_alloc(o->a, m + 2);
+    memset(seen, 0, m + 2);
+    for (i = 0; i < N->nr; i++)
+    {
+        slong x = o->adcs[N->first + i];
+        slong n = _net_uses(o, p->ins[x].out0, nt, &other);
+
+        if (o->col[x] > m)
+            return 0;
+        if (n == 0)
+        {
+            if (seen[o->col[x]])
+                return 0;
+            seen[o->col[x]] = 1;
+        }
+    }
+    for (k = 0; k <= m; k++)
+        if (!seen[k])
+            return 0;
+
+    /* the carries dropped are 0 */
+    for (i = 0; i < N->nr; i++)
+    {
+        slong x = o->adcs[N->first + i];
+        slp_val v = p->ins[x].out0 + 1;
+
+        if (o->ustart[v + 1] == o->ustart[v] && !_carry_zero(o, N, i))
+            return 0;
+    }
+
+    N->m = m;
+    return 1;
+}
+
+/* The new network ****************************************************/
+
+typedef struct
+{
+    int64_t * w;                /* words of each column */
+    slong * nw;
+    int64_t * c;                /* carries of each column */
+    slong * nc;
+    slong cap;
+}
+slp_col_terms;
+
+static int64_t
+_rt(const slp_col_struct * o, int64_t r)
+{
+    if (r >= REF_ZW)
+        return 0;
+    if (r >= REF_NEW)
+        return o->nw[(r - REF_NEW) / 2].rt;
+    return o->rt[r];
+}
+
+/* Takes the term of list t (of n) that is ready first. */
+static int64_t
+_take(const slp_col_struct * o, int64_t * t, slong * n)
+{
+    slong i, best = 0;
+    int64_t r;
+
+    for (i = 1; i < *n; i++)
+        if (_rt(o, t[i]) < _rt(o, t[best]))
+            best = i;
+    r = t[best];
+    t[best] = t[--*n];
+    return r;
+}
+
+static int64_t
+_new_adc(slp_col_struct * o, int64_t a, int64_t b, int64_t cin)
+{
+    slp_col_adc * x;
+
+    if (o->nr_nw == o->alloc_nw)
+    {
+        o->alloc_nw = FLINT_MAX(16, 2 * o->alloc_nw);
+        o->nw = flint_realloc(o->nw, o->alloc_nw * sizeof(slp_col_adc));
+        o->loc = flint_realloc(o->loc, o->alloc_nw * sizeof(slong));
+    }
+    x = o->nw + o->nr_nw;
+    x->a = a;
+    x->b = b;
+    x->cin = cin;
+    x->rt = FLINT_MAX(FLINT_MAX(_rt(o, a), _rt(o, b)), _rt(o, cin)) + 1;
+    return REF_NEW + 2 * (o->nr_nw++);
+}
+
+/* The new ADCs of N, and its digits as terms; returns 0 if it does not
+ * come down to a word a column (which should not happen). */
+static int
+_plan(slp_col_struct * o, slp_col_net * N, uint32_t nt)
+{
+    slp_srcptr p = o->p;
+    slong m = N->m, i, k, steps = 0, cap = 0;
+    slp_col_terms T;
+
+    for (i = 0; i < N->nr; i++)
+        cap += 3;
+    cap += m + 2;
+    T.w = _slp_arena_alloc(o->a, (m + 1) * cap * sizeof(int64_t));
+    T.c = _slp_arena_alloc(o->a, (m + 1) * cap * sizeof(int64_t));
+    T.nw = _slp_arena_alloc(o->a, (m + 1) * sizeof(slong));
+    T.nc = _slp_arena_alloc(o->a, (m + 1) * sizeof(slong));
+    memset(T.nw, 0, (m + 1) * sizeof(slong));
+    memset(T.nc, 0, (m + 1) * sizeof(slong));
+
+    /* the atoms, by column (zeros left out) */
+    for (i = 0; i < N->nr; i++)
+    {
+        slong x = o->adcs[N->first + i], c = o->col[x];
+
+        for (k = 0; k < 3; k++)
+        {
+            slp_val v = p->ins[x].in[k];
+            uint32_t d = o->def[v];
+
+            if (d != SLP_NONE && o->net[d] == nt)
+                continue;
+            if (_is_const(p, v, 0))
+                continue;
+            if (k < 2)
+                T.w[c * cap + T.nw[c]++] = v;
+            else
+                T.c[c * cap + T.nc[c]++] = v;
+        }
+    }
+
+    N->new0 = o->nr_nw;
+    for (;;)
+    {
+        int64_t cy = -1;
+
+        for (k = 0; k <= m && T.nw[k] + T.nc[k] < 2; k++)
+            ;
+        if (k > m)
+            break;
+
+        for ( ; k <= m; k++)
+        {
+            int64_t * w = T.w + k * cap, * c = T.c + k * cap, a, b, cin, r;
+
+            if (++steps > 64 * cap)
+                return 0;
+            if (T.nw[k] >= 2)
+            {
+                a = _take(o, w, T.nw + k);
+                b = _take(o, w, T.nw + k);
+                cin = (cy >= 0) ? cy : (T.nc[k] > 0) ? _take(o, c, T.nc + k) : REF_ZC;
+            }
+            else if (T.nw[k] == 1 && (cy >= 0 || T.nc[k] > 0))
+            {
+                a = _take(o, w, T.nw + k);
+                b = REF_ZW;
+                cin = (cy >= 0) ? cy : _take(o, c, T.nc + k);
+            }
+            else if (T.nw[k] == 0 && T.nc[k] > 0 && (cy >= 0 || T.nc[k] > 1))
+            {
+                /* a carry made a word, to add the other to (its own carry
+                   being 0), in this column again */
+                w[T.nw[k]++] = _new_adc(o, REF_ZW, REF_ZW, _take(o, c, T.nc + k));
+                k--;
+                continue;
+            }
+            else
+            {
+                if (cy >= 0)
+                    c[T.nc[k]++] = cy;
+                break;
+            }
+            r = _new_adc(o, a, b, cin);
+            w[T.nw[k]++] = r;
+            cy = (k < m) ? r + 1 : -1;
+        }
+    }
+
+    /* a carry alone becomes a word */
+    for (k = 0; k <= m; k++)
+    {
+        if (T.nw[k] == 0 && T.nc[k] == 1)
+            T.w[k * cap + T.nw[k]++] = _new_adc(o, REF_ZW, REF_ZW, T.c[k * cap + --T.nc[k]]);
+        else if (T.nw[k] == 0 && T.nc[k] == 0)
+            T.w[k * cap + T.nw[k]++] = REF_ZW;
+        if (T.nw[k] != 1 || T.nc[k] != 0)
+            return 0;
+    }
+    N->nr_new = o->nr_nw - N->new0;
+
+    /* the outputs are the digits */
+    for (i = 0; i < N->nr; i++)
+    {
+        slong x = o->adcs[N->first + i], other;
+        slp_val v = p->ins[x].out0;
+
+        if (_net_uses(o, v, nt, &other) == 0)
+            o->dref[v] = T.w[o->col[x] * cap];
+    }
+    return 1;
+}
+
+/* Copying ********************************************************************/
+
+static slp_val
+_map(slp_col_struct * o, uint32_t v)
+{
+    slp_srcptr p = o->p;
+    slp_val_info_srcptr info;
+
+    if (v == SLP_NONE)
+        return SLP_NONE;
+    if (o->map[v] != SLP_NONE)
+        return o->map[v];
+
+    info = p->vals + v;
+    if (info->kind != SLP_VAL_CONST)
+        flint_throw(FLINT_ERROR, "slp_columns: value %u used before its definition\n", (unsigned) v);
+
+    if (info->type == SLP_Z64)
+        o->map[v] = slp_const_z64(o->q, (int64_t) p->cst64[info->aux]);
+    else if (info->type == SLP_CARRY)
+        o->map[v] = slp_const_carry(o->q, (int) p->cst64[info->aux]);
+    else
+        o->map[v] = slp_const_main(o->q, GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem));
+    return o->map[v];
+}
+
+/* The value of q of term r. */
+static slp_val
+_term(slp_col_struct * o, int64_t r)
+{
+    if (r == REF_ZW)
+    {
+        if (o->zw == SLP_NONE)
+            o->zw = slp_const_main(o->q, (ulong []) { 0 });
+        return o->zw;
+    }
+    if (r == REF_ZC)
+    {
+        if (o->zc == SLP_NONE)
+            o->zc = slp_const_carry(o->q, 0);
+        return o->zc;
+    }
+    if (r >= REF_NEW)
+        return o->nsum[(r - REF_NEW) / 2] + (slp_val) ((r - REF_NEW) & 1);
+    return _map(o, (uint32_t) r);
+}
+
+/* Appends instruction ix of p to q, its operands mapped. */
+static void
+_copy_ins(slp_col_struct * o, slong ix)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    slp_ins_srcptr ins = p->ins + ix;
+    const uint32_t * s = o->sl[ix];
+    slong nr_slots = slp_ins_nr_slots(ins), nr_in = ins->nr_in, k;
+    slp_ins_ptr out;
+    uint32_t * u;
+
+    for (k = 0; k < nr_in; k++)
+        o->tmp[k] = _map(o, s[k]);
+
+    slp_fit_length(q, 1, ins->nr_out, (nr_slots > 4) ? nr_slots : 0);
+    out = q->ins + q->nr_ins;
+    out->op = ins->op;
+    out->nr_in = ins->nr_in;
+    out->nr_out = ins->nr_out;
+
+    u = _slp_ins_alloc_slots(q, out, nr_slots);
+    for (k = 0; k < nr_in; k++)
+        u[k] = o->tmp[k];
+    for (k = nr_in; k < nr_slots; k++)
+        u[k] = s[k];
+
+    switch (ins->op)
+    {
+        case SLP_OP_LOOP_END:
+            u[nr_in] = o->map[s[nr_in]];
+            break;
+        case SLP_OP_DO_END:
+        case SLP_OP_ELSE:
+        case SLP_OP_FI:
+            u[nr_in] = o->imap[s[nr_in]];
+            break;
+        default:
+            break;
+    }
+
+    if (ins->nr_out == 0)
+        out->out0 = SLP_NONE;
+    else
+    {
+        out->out0 = (slp_val) q->nr_vals;
+        for (k = 0; k < ins->nr_out; k++)
+        {
+            slp_val r = (slp_val) q->nr_vals++;
+
+            q->vals[r].type = p->vals[ins->out0 + k].type;
+            q->vals[r].kind = SLP_VAL_INS;
+            q->vals[r].aux = (uint32_t) q->nr_ins;
+            o->map[ins->out0 + k] = r;
+        }
+    }
+
+    o->imap[ix] = (uint32_t) q->nr_ins;
+    q->nr_ins++;
+}
+
+/* What term r waits for in a walk of the run [r0, r1): an instruction of
+ * it (its place), a new ADC of nets (len + its local number), or nothing
+ * (-1). */
+static slong
+_key(const slp_col_struct * o, int64_t r, slong r0, slong r1, slong len)
+{
+    uint32_t d;
+
+    if (r >= REF_ZW)
+        return -1;
+    if (r >= REF_NEW)
+        return len + o->loc[(r - REF_NEW) / 2];
+    d = o->def[r];
+    return (d != SLP_NONE && (slong) d >= r0 && (slong) d < r1) ? (slong) (d - r0) : -1;
+}
+
+/* Digit v is ready. */
+static void
+_digit(slp_col_struct * o, slp_val v, int trial)
+{
+    if (trial)
+        o->have[v] = 1;
+    else
+        o->map[v] = _term(o, o->dref[v]);
+}
+
+/* What waits for key is told; new ADCs then ready are queued. */
+static slong
+_fire(slp_col_struct * o, const slong * wstart, const int64_t * wlist, slong key,
+        slong * pend, slong * queue, slong tail, int trial)
+{
+    slong u;
+
+    for (u = wstart[key]; u < wstart[key + 1]; u++)
+    {
+        int64_t w = wlist[u];
+
+        if (w < 0)
+            _digit(o, (slp_val) (-1 - w), trial);
+        else if (--pend[w] == 0)
+            queue[tail++] = w;
+    }
+    return tail;
+}
+
+/* Walks the run [r0, r1) with the networks nets rewritten: in a trial,
+ * returns whether every digit is made before it is used; else copies,
+ * making each new ADC as soon as its operands are.  What waits for what
+ * is counted: a new ADC on its operands made in the run (by an instruction
+ * of it, keyed by its place, or by a new ADC, keyed after them), a digit
+ * on its term. */
+static int
+_walk(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr, int trial)
+{
+    slp_srcptr p = o->p;
+    slong len = r1 - r0, nn = 0, nk, i, j, k, ix, head = 0, tail = 0, nwait = 0;
+    slong * gl, * pend, * wstart, * fill, * queue;
+    int64_t * wlist = NULL;
+    int pass;
+
+    for (j = 0; j < nr; j++)
+        nn += o->nets[nets[j]].nr_new;
+    nk = len + nn;
+    gl = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
+    pend = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
+    queue = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
+    wstart = _slp_arena_alloc(o->a, (nk + 1) * sizeof(slong));
+    fill = _slp_arena_alloc(o->a, (nk + 1) * sizeof(slong));
+    memset(wstart, 0, (nk + 1) * sizeof(slong));
+
+    /* local numbers of the new ADCs: those of nets[j] follow each other */
+    for (j = 0, i = 0; j < nr; j++)
+    {
+        const slp_col_net * N = o->nets + nets[j];
+
+        for (k = 0; k < N->nr_new; k++)
+        {
+            o->loc[N->new0 + k] = i;
+            gl[i++] = N->new0 + k;
+        }
+    }
+
+#define KEY(r) _key(o, r, r0, r1, len)
+    /* counted, then filled */
+    for (pass = 0; pass < 2; pass++)
+    {
+        for (i = 0; i < nn; i++)
+        {
+            const slp_col_adc * x = o->nw + gl[i];
+            int64_t t[3] = { x->a, x->b, x->cin };
+
+            if (pass == 0)
+                pend[i] = 0;
+            for (k = 0; k < 3; k++)
+            {
+                slong key = KEY(t[k]);
+
+                if (key < 0)
+                    continue;
+                if (pass == 0)
+                {
+                    wstart[key + 1]++;
+                    pend[i]++;
+                }
+                else
+                    wlist[fill[key]++] = i;
+            }
+        }
+        for (j = 0; j < nr; j++)
+        {
+            const slp_col_net * N = o->nets + nets[j];
+
+            for (k = 0; k < N->nr; k++)
+            {
+                slp_val v = p->ins[o->adcs[N->first + k]].out0;
+                slong key;
+
+                if (o->dref[v] < 0 || (key = KEY(o->dref[v])) < 0)
+                    continue;
+                if (pass == 0)
+                    wstart[key + 1]++;
+                else
+                    wlist[fill[key]++] = -1 - (int64_t) v;
+            }
+        }
+        if (pass == 0)
+        {
+            for (k = 0; k < nk; k++)
+                wstart[k + 1] += wstart[k];
+            memcpy(fill, wstart, (nk + 1) * sizeof(slong));
+            nwait = wstart[nk];
+            wlist = _slp_arena_alloc(o->a, FLINT_MAX(nwait, 1) * sizeof(int64_t));
+        }
+    }
+#undef KEY
+
+    /* what is ready at the start */
+    for (j = 0; j < nr; j++)
+    {
+        const slp_col_net * N = o->nets + nets[j];
+
+        for (k = 0; k < N->nr; k++)
+        {
+            slp_val v = p->ins[o->adcs[N->first + k]].out0;
+
+            if (o->dref[v] >= 0 && _key(o, o->dref[v], r0, r1, len) < 0)
+                _digit(o, v, trial);
+        }
+    }
+    for (i = 0; i < nn; i++)
+        if (pend[i] == 0)
+            queue[tail++] = i;
+
+    for (ix = r0 - 1; ix < r1; ix++)
+    {
+        if (ix >= r0 && !o->drop[ix])
+        {
+            slp_ins_srcptr ins = p->ins + ix;
+            const uint32_t * s = o->sl[ix];
+
+            if (trial)
+            {
+                for (k = 0; k < ins->nr_in; k++)
+                    if (s[k] != SLP_NONE && !o->have[s[k]] && p->vals[s[k]].kind == SLP_VAL_INS)
+                        return 0;
+                for (k = 0; k < ins->nr_out; k++)
+                    o->have[ins->out0 + k] = 1;
+            }
+            else
+                _copy_ins(o, ix);
+            tail = _fire(o, wstart, wlist, ix - r0, pend, queue, tail, trial);
+        }
+
+        /* the new ADCs now ready */
+        while (head < tail)
+        {
+            i = queue[head++];
+            if (!trial)
+            {
+                const slp_col_adc * x = o->nw + gl[i];
+                slp_val a = _term(o, x->a), b = _term(o, x->b), c = _term(o, x->cin), sum, cy;
+
+                slp_fit_length(o->q, 1, 2, 0);
+                slp_adc(o->q, &sum, &cy, a, b, c);
+                o->nsum[gl[i]] = sum;
+            }
+            tail = _fire(o, wstart, wlist, len + i, pend, queue, tail, trial);
+        }
+    }
+    return 1;
+}
+
+/* Marks what the rewrite of N leaves out (or clears the marks). */
+static void
+_mark(slp_col_struct * o, const slp_col_net * N, char mark)
+{
+    slp_srcptr p = o->p;
+    slong i, u, w;
+
+    for (i = 0; i < N->nr; i++)
+    {
+        slong x = o->adcs[N->first + i];
+        slp_val c = p->ins[x].out0 + 1;
+
+        o->drop[x] = mark;
+        if (!_assumed_zero(o, c))
+            continue;
+        for (u = o->ustart[c]; u < o->ustart[c + 1]; u++)
+        {
+            slp_val n = p->ins[o->ulist[u]].out0;
+
+            o->drop[o->ulist[u]] = mark;
+            for (w = o->ustart[n]; w < o->ustart[n + 1]; w++)
+                o->drop[o->ulist[w]] = mark;
+        }
+    }
+}
+
+/* A trial run of [r0, r1) with nets: returns whether it works. */
+static int
+_trial(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr)
+{
+    slp_srcptr p = o->p;
+    slong ix, k;
+
+    /* what is ready at r0: all but the values made in the run */
+    for (ix = r0; ix < r1; ix++)
+        for (k = 0; k < p->ins[ix].nr_out; k++)
+            o->have[p->ins[ix].out0 + k] = 0;
+    return _walk(o, r0, r1, nets, nr, 1);
+}
+
+/* The pass *******************************************************************/
+
+static void
+_signature(slp_col_struct * o)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    slong k;
+
+    for (k = 0; k < p->nr_args; k++)
+    {
+        slp_arg_srcptr g = p->args + k;
+
+        if (g->is_array)
+        {
+            slp_arr_info_srcptr arr = p->arrs + g->idx;
+
+            if (arr->kind == SLP_ARR_INPUT) slp_input(q, (slp_type_t) arr->type);
+            else if (arr->kind == SLP_ARR_OUTPUT) slp_output(q, (slp_type_t) arr->type);
+            else slp_inplace(q, (slp_type_t) arr->type);
+        }
+        else
+            o->map[g->idx] = slp_scalar(q, (slp_type_t) p->vals[g->idx].type);
+    }
+    for (k = 0; k < p->nr_arrs; k++)
+        slp_arr_len(q, (slp_arr) k, _map(o, p->arrs[k].len));
+}
+
+slong
+_slp_columns(slp_t q, const slp_t p, slp_arena_ptr a)
+{
+    slp_col_struct o;
+    slong nv = FLINT_MAX(p->nr_vals, 1), ni = FLINT_MAX(p->nr_ins, 1);
+    slong ix, k, j, r0, nr_ok = 0, width = 1;
+    uint32_t * nets;
+
+    /* (only an ADC with a carried value of a loop as an operand leads to a
+       network rewritten) */
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (_adc(p, ix))
+        {
+            for (k = 0; k < 3; k++)
+            {
+                slp_val v = p->ins[ix].in[k];
+                slp_ins_srcptr d;
+
+                if (p->vals[v].kind != SLP_VAL_INS)
+                    continue;
+                d = p->ins + p->vals[v].aux;
+                if ((d->op == SLP_OP_LOOP_BEGIN && v != d->out0) || d->op == SLP_OP_DO_BEGIN)
+                    break;
+            }
+            if (k < 3)
+                break;
+        }
+    if (ix == p->nr_ins)
+        return 0;
+
+    memset(&o, 0, sizeof(o));
+    o.p = p;
+    o.q = q;
+    o.a = a;
+    _defs(&o);
+    _networks(&o);
+    for (k = 0; k < o.nr_nets; k++)
+        if (o.nets[k].nr >= 2 && _carries_late(&o, o.nets + k))
+            break;
+    if (k == o.nr_nets)
+        return 0;
+    _uses(&o);
+    _ready(&o);
+
+    o.col = _slp_arena_alloc(a, ni * sizeof(slong));
+    o.drop = _slp_arena_alloc(a, ni);
+    memset(o.drop, 0, ni);
+    o.dref = _slp_arena_alloc(a, nv * sizeof(int64_t));
+    for (k = 0; k < nv; k++)
+        o.dref[k] = -1;
+    o.have = _slp_arena_alloc(a, nv);
+    memset(o.have, 1, nv);
+    nets = _slp_arena_alloc(a, FLINT_MAX(o.nr_nets, 1) * sizeof(uint32_t));
+
+    /* the networks to rewrite, run by run */
+    for (r0 = 0; r0 < p->nr_ins; )
+    {
+        slong r1, nr = 0;
+
+        if (p->ins[r0].op <= SLP_OP_FI)
+        {
+            r0++;
+            continue;
+        }
+        for (r1 = r0; r1 < p->nr_ins && p->ins[r1].op > SLP_OP_FI; r1++)
+            ;
+
+        for (ix = r0; ix < r1; ix++)
+        {
+            uint32_t nt = o.net[ix];
+            slp_col_net * N;
+
+            if (nt == SLP_NONE || o.adcs[o.nets[nt].first] != (uint32_t) ix)
+                continue;
+            N = o.nets + nt;
+            if (!_carries_late(&o, N) || !_check(&o, N, nt) || !_plan(&o, N, nt))
+                continue;
+
+            nets[nr] = nt;
+            _mark(&o, N, 1);
+            if (_trial(&o, r0, r1, nets, nr + 1))
+            {
+                N->ok = 1;
+                nr++;
+            }
+            else
+            {
+                _mark(&o, N, 0);
+                for (j = 0; j < N->nr; j++)
+                    o.dref[p->ins[o.adcs[N->first + j]].out0] = -1;
+            }
+        }
+        nr_ok += nr;
+        for (ix = r0; ix < r1; ix++)
+            for (k = 0; k < p->ins[ix].nr_out; k++)
+                o.have[p->ins[ix].out0 + k] = 1;
+        r0 = r1;
+    }
+
+    if (nr_ok == 0)
+    {
+        flint_free(o.nw);
+        flint_free(o.loc);
+        return 0;
+    }
+
+    /* the copy */
+    o.map = _slp_arena_alloc(a, nv * sizeof(slp_val));
+    memset(o.map, 0xff, nv * sizeof(slp_val));
+    o.imap = _slp_arena_alloc(a, ni * sizeof(uint32_t));
+    for (ix = 0; ix < p->nr_ins; ix++)
+        width = FLINT_MAX(width, p->ins[ix].nr_in);
+    o.tmp = _slp_arena_alloc(a, width * sizeof(uint32_t));
+    o.nsum = _slp_arena_alloc(a, FLINT_MAX(o.nr_nw, 1) * sizeof(slp_val));
+    for (k = 0; k < o.nr_nw; k++)
+        o.nsum[k] = SLP_NONE;
+    o.zw = o.zc = SLP_NONE;
+
+    _signature(&o);
+    for (r0 = 0; r0 < p->nr_ins; )
+    {
+        slong r1, nr = 0;
+
+        if (p->ins[r0].op <= SLP_OP_FI)
+        {
+            _copy_ins(&o, r0++);
+            continue;
+        }
+        for (r1 = r0; r1 < p->nr_ins && p->ins[r1].op > SLP_OP_FI; r1++)
+            ;
+        for (ix = r0; ix < r1; ix++)
+            if (o.net[ix] != SLP_NONE && o.nets[o.net[ix]].ok
+                    && o.adcs[o.nets[o.net[ix]].first] == (uint32_t) ix)
+                nets[nr++] = o.net[ix];
+        _walk(&o, r0, r1, nets, nr, 0);
+        r0 = r1;
+    }
+
+    flint_free(o.nw);
+    flint_free(o.loc);
+    return nr_ok;
+}
