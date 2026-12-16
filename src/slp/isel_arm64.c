@@ -114,6 +114,7 @@ typedef struct
     slp_val * ax;               /* ... the value x added to it, or SLP_NONE */
     int64_t * astep;            /* ... its step in bytes */
     char * skip;                /* instruction of p -> made by the pointers */
+    slong run;                  /* where the straight run being made began */
 }
 a64_isel_struct;
 
@@ -1754,16 +1755,27 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, slp_arena_ptr a)
             o.map[p->args[k].idx] = v;
     }
 
+    /* the loads and stores of each straight run between control flow are
+       paired (those of the body of a pointer loop by the loop) */
+    o.run = m->nr_ins;
     for (o.ix = 0; o.ix < p->nr_ins && status == SLP_SUCCESS; o.ix++)
     {
         slp_ins_srcptr ins = p->ins + o.ix;
+        int cf = (ins->op <= SLP_OP_FI);
 
+        if (cf && !(ins->op == SLP_OP_LOOP_END && o.block[o.depth - 1].ptrs))
+            _pair(&o, o.run);
         status = _instruction(&o, ins, _slots(p, ins));
+        if (cf)
+            o.run = m->nr_ins;
     }
 
     /* a program returning nothing may end without RETURN */
     if (status == SLP_SUCCESS && (m->nr_ins == 0 || m->ins[m->nr_ins - 1].op != SLP_MIR_RET))
+    {
+        _pair(&o, o.run);
         _op(&o, SLP_MIR_RET, 0, 0, NULL);
+    }
 
     return status;
 }

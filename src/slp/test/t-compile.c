@@ -938,7 +938,8 @@ TEST_FUNCTION_START(slp_compile, state)
     }
 
     /* an n-limb add is three arguments (the length is unused), n times two
-       loads, adds or adcs and a store, then a cset for the carry and ret */
+       loads, adds or adcs and a store, then a cset for the carry and ret,
+       with the loads and stores of neighbouring limbs paired (ldp, stp) */
     {
         slong n, k, nr_cset, nr_add;
 
@@ -980,7 +981,7 @@ TEST_FUNCTION_START(slp_compile, state)
                 nr_cset += (op == A64M_CSET);
                 nr_add += (op == A64M_ADDS || op == A64M_ADCS);
             }
-            if (nr_cset != 1 || nr_add != n || c->mir.nr_ins != 4 * n + 5)
+            if (nr_cset != 1 || nr_add != n || c->mir.nr_ins != 4 * n + 5 - 3 * (n / 2))
             {
                 _slp_mir_print(&c->mir);
                 TEST_FUNCTION_FAIL("add_n %wd: %wd csets, %wd adds\n", n, nr_cset, nr_add);
