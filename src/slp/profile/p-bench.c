@@ -30,6 +30,7 @@
  * by default "clang=clang;gcc=gcc"; they get -O3 and the host's CPU.
  *
  *     p-bench            the kernels
+ *     p-bench NAME...    the kernels named
  *     p-bench check N    checks the C emitter: N random programs of each
  *                        preset, compiled by the first compiler, against
  *                        slp_run */
@@ -413,6 +414,212 @@ _build_mul_fixed(slp_t p, gr_ctx_t ctx, slong n)
         slp_store(p, rp, i0, (int32_t) i, r[i]);
 }
 
+/* r[i + j] += a[i] b for i0 <= i < i1 (with j the column of b), as in
+ * mul: the carry a word, the sum of each column set if it has none (r[c]
+ * is SLP_NONE); the high half of product i0 alone if hi_first (it is
+ * a word in the column of product i0 + 1), the low half of product
+ * i1 - 1 alone if lo_last (it is in the top column).  Writes the carry
+ * out to r[i1 + j] unless lo_last. */
+static void
+_mul_row(slp_t p, slp_val * r, const slp_val * a, slp_val b, slong j,
+        slong i0, slong i1, int hi_first, int lo_last)
+{
+    slp_val zl = slp_const_main(p, (ulong []) { 0 }), zc = slp_const_carry(p, 0), cy = zl;
+    slong i;
+
+    if (hi_first)
+        cy = slp_mulhi(p, a[i0++], b);
+    for (i = i0; i < i1; i++)
+    {
+        slp_val lo, hi, c, c2, u, s;
+        slong k = i + j;
+
+        if (lo_last && i == i1 - 1)
+        {
+            slp_adc(p, &s, &u, slp_mul(p, a[i], b), cy, zc);
+            if (r[k] == SLP_NONE)
+                r[k] = s;
+            else
+                slp_adc(p, &r[k], &u, r[k], s, zc);
+            return;
+        }
+        slp_mulfull(p, &lo, &hi, a[i], b);
+        slp_adc(p, &s, &c, lo, cy, zc);
+        slp_adc(p, &cy, &u, hi, zl, c);
+        if (r[k] == SLP_NONE)
+            r[k] = s;
+        else
+        {
+            slp_adc(p, &r[k], &c2, r[k], s, zc);
+            slp_adc(p, &cy, &u, cy, zl, c2);
+        }
+    }
+    r[i1 + j] = cy;
+}
+
+/* a^2 in columns c0, ..., c1 (part 0: 0, ..., 2n - 1; 1, the low half:
+ * 0, ..., n - 1; 2, the high half: n - 1, ..., 2n - 1, with the products
+ * in columns n - 1 and up, and the high halves of those in column n - 2):
+ * the products a[i] a[j] (i > j) row by row as mul, doubled, and the
+ * squares a[i]^2 added.  Of a product, the halves in those columns. */
+static void
+_build_sqr_part(slp_t p, gr_ctx_t ctx, slong n, int part)
+{
+    slp_arr rp, ap;
+    slp_val i0, zl, zc, a[16], t[32], d[32], r[32], c, u;
+    slong c0 = (part == 2) ? n - 1 : 0, c1 = (part == 1) ? n - 1 : 2 * n - 1, i, j;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16 * n * n + 64, 32 * n * n + 64, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, rp, slp_const_z64(p, (part == 0) ? 2 * n : n));
+    slp_arr_len(p, ap, slp_const_z64(p, n));
+    i0 = slp_const_z64(p, 0);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+
+    for (i = 0; i < n; i++)
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+    for (i = 0; i < 2 * n; i++)
+        t[i] = d[i] = SLP_NONE;
+
+    /* t = sum of a[i] a[j] 2^(64 (i + j)), i > j */
+    for (j = 0; j + 1 < n; j++)
+    {
+        if (part == 0)
+            _mul_row(p, t, a, a[j], j, j + 1, n, 0, 0);
+        else if (part == 1 && j + 1 <= n - 1 - j)
+            _mul_row(p, t, a, a[j], j, j + 1, n - j, 0, 1);
+        else if (part == 2)
+        {
+            int h = (n - 2 - j >= j + 1);
+
+            _mul_row(p, t, a, a[j], j, h ? n - 2 - j : FLINT_MAX(j + 1, n - 1 - j), n, h, 0);
+        }
+    }
+
+    /* t = 2 t */
+    c = zc;
+    for (i = c0; i <= c1; i++)
+        if (t[i] != SLP_NONE)
+            slp_adc(p, &t[i], &c, t[i], t[i], c);
+    if (n > 1 && t[c1] == SLP_NONE)
+        slp_adc(p, &t[c1], &u, zl, zl, c);
+
+    /* the squares: a word in each column */
+    for (i = 0; i < n; i++)
+    {
+        int lo = (2 * i >= c0 && 2 * i <= c1), hi = (2 * i + 1 >= c0 && 2 * i + 1 <= c1);
+
+        if (lo && hi)
+            slp_mulfull(p, &d[2 * i], &d[2 * i + 1], a[i], a[i]);
+        else if (lo)
+            d[2 * i] = slp_mul(p, a[i], a[i]);
+        else if (hi)
+            d[2 * i + 1] = slp_mulhi(p, a[i], a[i]);
+    }
+
+    /* r = t + the squares */
+    c = SLP_NONE;
+    for (i = c0; i <= c1; i++)
+    {
+        if (t[i] == SLP_NONE && c == SLP_NONE)
+            r[i] = d[i];
+        else
+            slp_adc(p, &r[i], &c, d[i], (t[i] == SLP_NONE) ? zl : t[i], (c == SLP_NONE) ? zc : c);
+    }
+
+    if (part == 2)
+    {
+        for (i = 0; i < n; i++)
+            slp_store(p, rp, i0, (int32_t) i, r[n + i]);
+        slp_return(p, r[n - 1]);
+    }
+    else
+        for (i = c0; i <= c1; i++)
+            slp_store(p, rp, i0, (int32_t) i, r[i]);
+}
+
+static void _build_sqr_fixed(slp_t p, gr_ctx_t ctx, slong n) { _build_sqr_part(p, ctx, n, 0); }
+static void _build_sqrlo_fixed(slp_t p, gr_ctx_t ctx, slong n) { _build_sqr_part(p, ctx, n, 1); }
+static void _build_sqrhi_fixed(slp_t p, gr_ctx_t ctx, slong n) { _build_sqr_part(p, ctx, n, 2); }
+
+/* rp, ap, bp -> rp[0, n) = a b mod B^n, row by row as mul, a row less a
+ * product each time, the last a low half alone */
+static void
+_build_mullo_fixed(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap, bp;
+    slp_val len, i0, a[16], b[16], r[32];
+    slong i, j;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16 * n * n + 64, 32 * n * n + 64, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    len = slp_const_z64(p, n);
+    slp_arr_len(p, rp, len);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, bp, len);
+    i0 = slp_const_z64(p, 0);
+
+    for (i = 0; i < n; i++)
+    {
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+        b[i] = slp_load(p, bp, i0, (int32_t) i);
+    }
+    for (i = 0; i < 2 * n; i++)
+        r[i] = SLP_NONE;
+    for (j = 0; j < n; j++)
+        _mul_row(p, r, a, b[j], j, 0, n - j, 0, 1);
+
+    for (i = 0; i < n; i++)
+        slp_store(p, rp, i0, (int32_t) i, r[i]);
+}
+
+/* rp, ap, bp -> rp[0, n) = the high half of a b, returning the word
+ * below: the products in columns n - 1 and up, and the high halves of
+ * those in column n - 2 (row by row as mul; as flint_mpn_mulhigh_n but
+ * for n <= 2, which it makes exact) */
+static void
+_build_mulhi_fixed(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap, bp;
+    slp_val len, i0, a[16], b[16], r[32];
+    slong i, j;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16 * n * n + 64, 32 * n * n + 64, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    len = slp_const_z64(p, n);
+    slp_arr_len(p, rp, len);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, bp, len);
+    i0 = slp_const_z64(p, 0);
+
+    for (i = 0; i < n; i++)
+    {
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+        b[i] = slp_load(p, bp, i0, (int32_t) i);
+    }
+    for (i = 0; i < 2 * n; i++)
+        r[i] = SLP_NONE;
+    for (j = 0; j < n; j++)
+    {
+        slong lo = n - 2 - j;
+
+        _mul_row(p, r, a, b[j], j, FLINT_MAX(lo, 0), n, lo >= 0, 0);
+    }
+
+    for (i = 0; i < n; i++)
+        slp_store(p, rp, i0, (int32_t) i, r[n + i]);
+    slp_return(p, r[n - 1]);
+}
+
 /* cp, n, x -> sum of cp[i] x^(n - 1 - i), by Horner */
 static void
 _build_horner(slp_t p, gr_ctx_t ctx, slong n)
@@ -534,6 +741,34 @@ static void * _ref_mul_n(slong n)
 #endif
 }
 
+static void * _ref_sqr_n(slong n)
+{
+    return FLINT_HAVE_SQR_FUNC(n) ? (void *) flint_mpn_sqr_func_tab[n] : NULL;
+}
+
+/* (FLINT's are exact for n <= 2) */
+static void * _ref_mulhi_n(slong n)
+{
+    return (n > 2 && FLINT_HAVE_MULHIGH_FUNC(n)) ? (void *) flint_mpn_mulhigh_func_tab[n] : NULL;
+}
+
+static void * _ref_sqrhi_n(slong n)
+{
+    return (n > 2 && FLINT_HAVE_SQRHIGH_FUNC(n)) ? (void *) flint_mpn_sqrhigh_func_tab[n] : NULL;
+}
+
+/* (flint_mpn_mullow_n, of the size last asked for) */
+static slong _mullo_n;
+static mp_limb_t _mullo(mp_ptr r, mp_srcptr a, mp_srcptr b)
+{
+    return flint_mpn_mullow_n(r, a, b, _mullo_n);
+}
+static void * _ref_mullo_n(slong n)
+{
+    _mullo_n = n;
+    return (void *) _mullo;
+}
+
 static const slong horner_sizes[] = { 16, 0 };
 
 static const kernel kernels[] = {
@@ -553,6 +788,16 @@ static const kernel kernels[] = {
         1, "mpn_addmul_1", _ref_addmul_1, 1 },
     { "mul", _build_mul_fixed, 1, 3, { { ARG_OUT, 2 }, { ARG_IN, 1 }, { ARG_IN, 1 } },
         0, "flint_mpn_mul", _ref_mul_n, 0 },
+    { "sqr", _build_sqr_fixed, 1, 2, { { ARG_OUT, 2 }, { ARG_IN, 1 } },
+        0, "flint_mpn_sqr", _ref_sqr_n, 0 },
+    { "mullo", _build_mullo_fixed, 1, 3, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_IN, 1 } },
+        0, "flint_mpn_mullow_n", _ref_mullo_n, 0 },
+    { "mulhi", _build_mulhi_fixed, 1, 3, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_IN, 1 } },
+        1, "flint_mpn_mulhigh_n", _ref_mulhi_n, 1 },
+    { "sqrlo", _build_sqrlo_fixed, 1, 2, { { ARG_OUT, 1 }, { ARG_IN, 1 } },
+        0, NULL, NULL, 0 },
+    { "sqrhi", _build_sqrhi_fixed, 1, 2, { { ARG_OUT, 1 }, { ARG_IN, 1 } },
+        1, "flint_mpn_sqrhigh_n", _ref_sqrhi_n, 1 },
     { "horner", _build_horner, 0, 3, { { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
         1, NULL, NULL, 0 },
     { "horner_s", _build_horner_fixed, 1, 2, { { ARG_IN, 1 }, { ARG_LIMB, 0 } },
@@ -802,7 +1047,7 @@ _time_all(double * t, fn8_t * f, int nf, bench_args * A)
 #define MAX_CC 4
 
 static void
-_bench(const char * dir, flint_rand_t state)
+_bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
 {
     static const slong loop_sizes[] = { 16, 256 };
     static const slong fixed_sizes[] = { 2, 4, 8 };
@@ -835,6 +1080,11 @@ _bench(const char * dir, flint_rand_t state)
         const kernel * K = kernels + ki;
         const slong * sizes = !K->fixed ? loop_sizes : (K->sizes != NULL) ? K->sizes : fixed_sizes;
         slong nr_sizes = !K->fixed ? 2 : (K->sizes != NULL) ? 0 : 3;
+
+        for (j = 0; j < nr_only && strcmp(only[j], K->name) != 0; j++)
+            ;
+        if (nr_only > 0 && j == nr_only)
+            continue;
 
         if (K->sizes != NULL)
             while (K->sizes[nr_sizes] != 0)
@@ -1113,7 +1363,7 @@ main(int argc, char ** argv)
     if (argc > 1 && strcmp(argv[1], "check") == 0)
         _check(dir, (argc > 2) ? strtol(argv[2], NULL, 10) : 100, state);
     else
-        _bench(dir, state);
+        _bench(dir, state, argc - 1, argv + 1);
 
     flint_printf("\n(the C files and libraries are in %s)\n", dir);
     flint_rand_clear(state);

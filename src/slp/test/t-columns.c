@@ -269,16 +269,21 @@ _col_addmul(slp_t p, gr_ctx_t limb, int assume)
 
 /* A straight sum of products a_i b_j (of a, of na words, and b, of nb, a
  * random set of them, or all; at times with the high half not a column
- * above the low one) and of words of c at random columns, by ADCs
- * in a random order, column by column, until a word each: its nd digits
- * (the least that always hold it) are stored to r, carries out of the top
- * dropped (after an ASSUME that they are 0, at times).  Returns nd. */
+ * above the low one, or only one half, by MUL or MULHI) and of words of c
+ * at random columns, by ADCs in a random order, column by column, until a
+ * word each: its nd digits (the least that always hold it, or at times
+ * one less) are stored to r, carries out of the top dropped (after an
+ * ASSUME that they are 0, at times, if they are).  At times two words of
+ * a column are summed first and their sum is added twice (as x + x, its
+ * carry once), so that it ends one network and is an atom of the next.
+ * Returns nd. */
 static slong
 _col_products(slp_t p, gr_ctx_t limb, flint_rand_t state, slong na, slong nb, int all)
 {
     slp_arr A, Bv, C, Rr;
     slp_val i0, zw, zc, a[8], b[8], words[24][48], carries[24][48];
     slong nw[24], nc[24], nd, i, j, k, steps = 0;
+    int short_ = (n_randint(state, 4) == 0);
     fmpz_t total, t;
 
     fmpz_init(total);
@@ -316,6 +321,23 @@ _col_products(slp_t p, gr_ctx_t limb, flint_rand_t state, slong na, slong nb, in
 
             if (!all && n_randint(state, 6) == 0)
                 continue;
+            fmpz_set_ui(t, UWORD_MAX);
+            fmpz_mul_2exp(t, t, 64 * (i + j));
+            if (!all && n_randint(state, 8) == 0)
+            {
+                /* (a low half alone) */
+                words[i + j][nw[i + j]++] = slp_mul(p, a[i], b[j]);
+                fmpz_add(total, total, t);
+                continue;
+            }
+            if (!all && n_randint(state, 8) == 0)
+            {
+                /* (a high half alone) */
+                words[i + j + 1][nw[i + j + 1]++] = slp_mulhi(p, a[i], b[j]);
+                fmpz_mul_2exp(t, t, 64);
+                fmpz_add(total, total, t);
+                continue;
+            }
             /* (either way round) */
             if (n_randint(state, 2))
                 slp_mulfull(p, &lo, &hi, a[i], b[j]);
@@ -353,7 +375,26 @@ _col_products(slp_t p, gr_ctx_t limb, flint_rand_t state, slong na, slong nb, in
         fmpz_mul_2exp(t, t, 64 * col);
         fmpz_add(total, total, t);
     }
+    /* a sum of two words, added twice */
+    for (k = 0; k < 24 && n_randint(state, 3) == 0; k++)
+    {
+        slong col = n_randint(state, na + nb);
+        slp_val x, cy;
+
+        if (nw[col] < 2)
+            continue;
+        slp_adc(p, &x, &cy, words[col][nw[col] - 1], words[col][nw[col] - 2], zc);
+        words[col][nw[col] - 2] = x;
+        words[col][nw[col] - 1] = x;
+        carries[col + 1][nc[col + 1]++] = cy;
+        fmpz_set_ui(t, UWORD_MAX);
+        fmpz_mul_2exp(t, t, 64 * col);
+        fmpz_add(total, total, t);
+        break;
+    }
     nd = FLINT_MAX(1, (fmpz_bits(total) + 63) / 64);
+    if (short_ && nd > 1)
+        nd--;
 
     /* summed in a random order, the lowest column at times */
     for (;;)
@@ -395,7 +436,7 @@ _col_products(slp_t p, gr_ctx_t limb, flint_rand_t state, slong na, slong nb, in
         words[col][nw[col]++] = s;
         if (col + 1 < nd)
             carries[col + 1][nc[col + 1]++] = cy;
-        else if (n_randint(state, 2))
+        else if (!short_ && n_randint(state, 2))
             slp_assume(p, slp_not(p, cy));
     }
 
@@ -455,6 +496,179 @@ _col_schoolbook(slp_t p, gr_ctx_t limb, slong na, slong nb)
     }
     for (i = 0; i < na + nb; i++)
         slp_store(p, Rr, i0, (int32_t) i, r[i]);
+}
+
+/* r[i + j] += a[i] b for i0 <= i < i1, as p-bench's mul (see _mul_row
+ * there): r[c] is SLP_NONE if column c has no sum yet; the high half of
+ * product i0 alone if hi_first, the low half of product i1 - 1 alone (in
+ * the top column) if lo_last; the carry out goes to r[i1 + j] unless
+ * lo_last. */
+static void
+_col_row(slp_t p, slp_val * r, const slp_val * a, slp_val b, slong j,
+        slong i0, slong i1, int hi_first, int lo_last)
+{
+    slp_val zl = slp_const_main(p, (ulong []) { 0 }), zc = slp_const_carry(p, 0), cy = zl;
+    slong i;
+
+    if (hi_first)
+        cy = slp_mulhi(p, a[i0++], b);
+    for (i = i0; i < i1; i++)
+    {
+        slp_val lo, hi, c, c2, u, s;
+        slong k = i + j;
+
+        if (lo_last && i == i1 - 1)
+        {
+            slp_adc(p, &s, &u, slp_mul(p, a[i], b), cy, zc);
+            if (r[k] == SLP_NONE)
+                r[k] = s;
+            else
+                slp_adc(p, &r[k], &u, r[k], s, zc);
+            return;
+        }
+        slp_mulfull(p, &lo, &hi, a[i], b);
+        slp_adc(p, &s, &c, lo, cy, zc);
+        slp_adc(p, &cy, &u, hi, zl, c);
+        if (r[k] == SLP_NONE)
+            r[k] = s;
+        else
+        {
+            slp_adc(p, &r[k], &c2, r[k], s, zc);
+            slp_adc(p, &cy, &u, cy, zl, c2);
+        }
+    }
+    r[i1 + j] = cy;
+}
+
+/* The products of p-bench, of n words: kind 0 is a b (2n words), 2 is
+ * a b mod B^n (n words), 3 is the high half of a b (n words, then the word
+ * below: the products in columns n - 1 and up, and the high halves of
+ * those in column n - 2); kinds 1, 4 and 5 are those of a^2 (the products
+ * a_i a_j, i > j, doubled, and the squares added). */
+static void
+_col_product_kind(slp_t p, gr_ctx_t limb, slong n, int kind)
+{
+    slp_arr A, Bv, Rr;
+    slp_val i0, zl, zc, a[8], b[8], r[16], t[16], d[16], c, u;
+    int sq = (kind == 1 || kind == 4 || kind == 5);
+    int part = (kind == 0 || kind == 1) ? 0 : (kind == 2 || kind == 4) ? 1 : 2;
+    slong i, j, nr = (part == 0) ? 2 * n : (part == 1) ? n : n + 1;
+    slong c0 = (part == 2) ? n - 1 : 0, c1 = (part == 1) ? n - 1 : 2 * n - 1;
+
+    slp_init(p, limb);
+    slp_fit_length(p, 16 * n * n + 64, 32 * n * n + 64, 8);
+    A = slp_input(p, SLP_MAIN);
+    Bv = slp_input(p, SLP_MAIN);
+    Rr = slp_output(p, SLP_MAIN);
+    i0 = slp_const_z64(p, 0);
+    slp_arr_len(p, A, slp_const_z64(p, n));
+    slp_arr_len(p, Bv, slp_const_z64(p, n));
+    slp_arr_len(p, Rr, slp_const_z64(p, nr));
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+    for (i = 0; i < n; i++)
+    {
+        a[i] = slp_load(p, A, i0, (int32_t) i);
+        b[i] = sq ? a[i] : slp_load(p, Bv, i0, (int32_t) i);
+    }
+    for (i = 0; i < 2 * n; i++)
+        r[i] = t[i] = d[i] = SLP_NONE;
+
+    if (kind == 0)
+        for (j = 0; j < n; j++)
+            _col_row(p, r, a, b[j], j, 0, n, 0, 0);
+    else if (kind == 2)
+        for (j = 0; j < n; j++)
+            _col_row(p, r, a, b[j], j, 0, n - j, 0, 1);
+    else if (kind == 3)
+        for (j = 0; j < n; j++)
+            _col_row(p, r, a, b[j], j, FLINT_MAX(n - 2 - j, 0), n, n - 2 - j >= 0, 0);
+    else
+    {
+        /* (as p-bench's _build_sqr_part) */
+        for (j = 0; j + 1 < n; j++)
+        {
+            if (part == 0)
+                _col_row(p, t, a, a[j], j, j + 1, n, 0, 0);
+            else if (part == 1 && j + 1 <= n - 1 - j)
+                _col_row(p, t, a, a[j], j, j + 1, n - j, 0, 1);
+            else if (part == 2)
+            {
+                int h = (n - 2 - j >= j + 1);
+
+                _col_row(p, t, a, a[j], j, h ? n - 2 - j : FLINT_MAX(j + 1, n - 1 - j), n, h, 0);
+            }
+        }
+        c = zc;
+        for (i = c0; i <= c1; i++)
+            if (t[i] != SLP_NONE)
+                slp_adc(p, &t[i], &c, t[i], t[i], c);
+        if (n > 1 && t[c1] == SLP_NONE)
+            slp_adc(p, &t[c1], &u, zl, zl, c);
+        for (i = 0; i < n; i++)
+        {
+            int lo = (2 * i >= c0 && 2 * i <= c1), hi = (2 * i + 1 >= c0 && 2 * i + 1 <= c1);
+
+            if (lo && hi)
+                slp_mulfull(p, &d[2 * i], &d[2 * i + 1], a[i], a[i]);
+            else if (lo)
+                d[2 * i] = slp_mul(p, a[i], a[i]);
+            else if (hi)
+                d[2 * i + 1] = slp_mulhi(p, a[i], a[i]);
+        }
+        c = SLP_NONE;
+        for (i = c0; i <= c1; i++)
+        {
+            if (t[i] == SLP_NONE && c == SLP_NONE)
+                r[i] = d[i];
+            else
+                slp_adc(p, &r[i], &c, d[i], (t[i] == SLP_NONE) ? zl : t[i], (c == SLP_NONE) ? zc : c);
+        }
+    }
+
+    for (i = 0; i < nr; i++)
+        slp_store(p, Rr, i0, (int32_t) i,
+            (part < 2) ? r[i] : (i < n) ? r[n + i] : r[n - 1]);
+}
+
+/* What kind (as above) gives: r of nr words. */
+static void
+_col_product_ref(ulong * r, const ulong * x, const ulong * y, slong n, int kind)
+{
+    ulong tp[17];
+    slong i, j;
+
+    if (kind == 0)
+        mpn_mul_n(r, x, y, n);
+    else if (kind == 1)
+        mpn_sqr(r, x, n);
+    else if (kind == 2 || kind == 4)
+    {
+        mpn_mul_n(tp, x, y, n);
+        memcpy(r, tp, n * sizeof(ulong));
+    }
+    else
+    {
+        /* the products in columns n - 1 and up, and the high halves of
+           those in column n - 2 (for kind 5, y = x) */
+        memset(tp, 0, sizeof(tp));
+        for (i = 0; i < n; i++)
+            for (j = 0; j < n; j++)
+            {
+                ulong hi, lo;
+
+                umul_ppmm(hi, lo, x[i], y[j]);
+                if (i + j >= n - 1)
+                {
+                    mpn_add_1(tp + i + j, tp + i + j, 2 * n + 1 - i - j, lo);
+                    mpn_add_1(tp + i + j + 1, tp + i + j + 1, 2 * n - i - j, hi);
+                }
+                else if (i + j == n - 2)
+                    mpn_add_1(tp + n - 1, tp + n - 1, n + 2, hi);
+            }
+        memcpy(r, tp + n, n * sizeof(ulong));
+        r[n] = tp[n - 1];
+    }
 }
 
 TEST_FUNCTION_START(slp_columns, state)
@@ -860,6 +1074,77 @@ TEST_FUNCTION_START(slp_columns, state)
                         ((_col_boxed_fn) f->boxed)(NULL, args);
                         if (memcmp(r[1], s, (na + nb) * sizeof(ulong)) != 0)
                             TEST_FUNCTION_FAIL("schoolbook %wd x %wd: code wrong\n", na, nb);
+                        slp_code_clear(f);
+                    }
+                }
+                slp_clear(q);
+                slp_clear(p);
+            }
+    }
+
+    /* the products of p-bench: rewritten, and as the references */
+    {
+        slong n;
+        int kind;
+
+        for (kind = 0; kind < 6; kind++)
+            for (n = 1; n <= 8; n++)
+            {
+                slp_t p, q;
+                slong k, j, nr = (kind < 2) ? 2 * n : (kind == 2 || kind == 4) ? n : n + 1;
+
+                _col_product_kind(p, limb, n, kind);
+                slp_init(q, limb);
+                k = _col_passes(q, c, &a, p);
+                /* (a square in two networks: the products, and their
+                   double with the squares, of the first's digits) */
+                if ((k == 0 && n > 1) || (kind == 1 && n > 2 && k < 2))
+                {
+                    slp_print(&c->work);
+                    TEST_FUNCTION_FAIL("product %d of %wd: %wd rewritten\n", kind, n, k);
+                }
+                /* (sqrlo and sqrhi rewrite at least their products) */
+                if ((kind == 4 || kind == 5) && n > 3 && k == 0)
+                {
+                    slp_print(&c->work);
+                    TEST_FUNCTION_FAIL("product %d of %wd: %wd rewritten\n", kind, n, k);
+                }
+
+                for (j = 0; j < 6; j++)
+                {
+                    ulong x[8], y[8], r[2][17], s[17];
+                    slp_code_t f;
+                    slong i;
+
+                    for (i = 0; i < 8; i++)
+                    {
+                        x[i] = (j == 0) ? UWORD_MAX : (j == 1) ? UWORD_MAX - (UWORD(1) << 32) - 1 : n_randtest(state);
+                        y[i] = (j == 0) ? UWORD_MAX : (j == 1) ? UWORD_MAX - (UWORD(1) << 32) + 1 : n_randtest(state);
+                    }
+                    if (kind == 1 || kind == 4 || kind == 5)
+                        memcpy(y, x, sizeof(x));
+                    memset(r, 0, sizeof(r));
+                    _col_product_ref(s, x, y, n, kind);
+                    {
+                        void * args[3] = { x, y, r[0] };
+
+                        if (slp_run(NULL, (k != 0) ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                                || memcmp(r[0], s, nr * sizeof(ulong)) != 0)
+                        {
+                            slp_print(q);
+                            TEST_FUNCTION_FAIL("product %d of %wd: wrong\n", kind, n);
+                        }
+                    }
+                    if (_COL_RUNS)
+                    {
+                        void * args[3] = { x, y, r[1] };
+
+                        slp_code_init(f);
+                        if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+                            TEST_FUNCTION_FAIL("product: not compiled\n");
+                        ((_col_boxed_fn) f->boxed)(NULL, args);
+                        if (memcmp(r[1], s, nr * sizeof(ulong)) != 0)
+                            TEST_FUNCTION_FAIL("product %d of %wd: code wrong\n", kind, n);
                         slp_code_clear(f);
                     }
                 }
