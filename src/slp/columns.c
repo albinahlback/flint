@@ -41,11 +41,20 @@
  * r + a b + h over u words, that is one chain through r + lo + hi that h
  * does not wait for, and one adding h of u + 1 steps.
  *
- * Only networks with a value carried around a loop among their atoms are
- * summed again, as it is the path of that value that the chains shorten;
- * elsewhere (as in a product of fixed size written out) the order of the
- * program is kept.  Networks whose outputs include a carry (as an add of
- * words carrying its carry around a loop) are left as they are. */
+ * That is for networks with a value carried around a loop among their
+ * atoms, as it is the path of that value that the chains shorten.  A
+ * straight network of products (as a product of fixed size written out)
+ * is summed by rows instead: the products, each a low word at a column
+ * and its high word at the next, are grouped by an operand they share,
+ * and each row adds its low words (MUL) in one chain, then its high words
+ * (MULHI) in a second, each made just before it is added, so that only
+ * the sum and the operands are held, as summing by columns would hold
+ * every product of a column.  A carry out of a chain goes into the words
+ * above it, or starts a new word, unless what has been added is below
+ * B^(that column) at most, when it is 0.  The new instructions of such a
+ * network are made in that order.  Networks whose outputs include a carry
+ * (as an add of words carrying its carry around a loop) are left as they
+ * are. */
 
 /* What a term of the new network is: a value of p, an output of a new ADC
  * (2 k for the sum of ADC k, 2 k + 1 for its carry, plus REF_NEW), or zero */
@@ -58,6 +67,7 @@
 
 typedef struct
 {
+    int op;                     /* SLP_OP_ADC, or SLP_OP_MUL or MULHI (of a, b) */
     int64_t a, b, cin;
     int64_t rt;                 /* when its sum is ready, roughly */
 }
@@ -69,6 +79,8 @@ typedef struct
     slong nr_new, new0;         /* its new ADCs (in o->nw) */
     slong m;                    /* its top column */
     int ok;
+    int ordered;                /* its new instructions are made in order */
+    slong prod0, nr_prod;       /* the products it splits (in o->prods) */
 }
 slp_col_net;
 
@@ -102,6 +114,8 @@ typedef struct
     slong nr_nw, alloc_nw;
     slp_val * nsum;             /* new ADC -> its sum in q, or SLP_NONE */
     slong * loc;                /* new ADC -> its number in the walk, or -1 */
+    uint32_t * prods;           /* the products split, by network */
+    slong nr_prods, alloc_prods;
 
     /* copying */
     slp_val * map;
@@ -284,6 +298,8 @@ _networks(slp_col_struct * o)
         o->nets[k].first = count[k];
         o->nets[k].nr = count[k + 1] - count[k];
         o->nets[k].ok = 0;
+        o->nets[k].ordered = 0;
+        o->nets[k].prod0 = o->nets[k].nr_prod = 0;
     }
     o->adcs = _slp_arena_alloc(o->a, FLINT_MAX(count[nr], 1) * sizeof(uint32_t));
     o->lidx = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
@@ -434,12 +450,17 @@ _fits(slp_col_struct * o, const slp_col_net * N, const slong * set, slong nr,
  * product whose halves are both inputs (the high one a column up) is at
  * most (B - 1)^2.  S is tried as the ADCs the carry depends on through up
  * to 0, 1, 2 and 3 others, then as the ADC with up to SUBSET of these
- * (the nearest NEAR), fewest first. */
+ * (the nearest NEAR), fewest first, after the first level with every ADC
+ * whose sum and carry are both used, by S only, again and again (as an ADC
+ * adding a product's low half under the one adding the high half; a level
+ * may take in more, as an ADC making a larger sum of an input of S, or one
+ * whose carry is dropped, which S would count no longer as 0). */
 static int
 _carry_zero(slp_col_struct * o, const slp_col_net * N, slong j)
 {
     slp_srcptr p = o->p;
     slong near[NEAR + 1], set[NEAR + 1], pick[SUBSET + 1];
+    slong n1 = 1;
     char * in = _slp_arena_alloc(o->a, N->nr);
     slong top = o->col[o->adcs[N->first + j]], nr = 0, done = 0, d, i, k, size;
 
@@ -471,10 +492,57 @@ _carry_zero(slp_col_struct * o, const slp_col_net * N, slong j)
             }
         }
         done = end;
+        if (d == 0)
+            n1 = nr;
         if (nr == end)
             break;
     }
     d = FLINT_MIN(d, 3) + 1;
+
+    /* the first level, closed (marked in a set of its own) */
+    if (n1 > 1)
+    {
+        char * in2 = _slp_arena_alloc(o->a, N->nr);
+        slong ns = n1, added = 1, m, u;
+
+        memset(in2, 0, N->nr);
+        for (i = 0; i < n1; i++)
+        {
+            set[i] = near[i];
+            in2[near[i]] = 1;
+        }
+        while (added && ns <= NEAR)
+        {
+            added = 0;
+            for (m = 0; m < ns && ns <= NEAR; m++)
+                for (k = 0; k < 3 && ns <= NEAR; k++)
+                {
+                    slong x = o->adcs[N->first + set[m]];
+                    uint32_t y = o->def[p->ins[x].in[k]];
+                    slp_val v;
+                    int all = 1;
+
+                    if (y == SLP_NONE || o->net[y] != o->net[x] || in2[o->lidx[y]]
+                            || o->col[y] + d < top)
+                        continue;
+                    for (v = p->ins[y].out0; v <= p->ins[y].out0 + 1; v++)
+                    {
+                        if (o->ustart[v] == o->ustart[v + 1])
+                            all = 0;
+                        for (u = o->ustart[v]; u < o->ustart[v + 1]; u++)
+                            if (o->net[o->ulist[u]] != o->net[x] || !in2[o->lidx[o->ulist[u]]])
+                                all = 0;
+                    }
+                    if (!all)
+                        continue;
+                    in2[o->lidx[y]] = 1;
+                    set[ns++] = o->lidx[y];
+                    added = 1;
+                }
+        }
+        if (_fits(o, N, set, ns, in2, top, d))
+            return 1;
+    }
 
     /* subsets of near[1], ..., near[nr - 1], with near[0] */
     for (size = 1; size <= SUBSET && size < nr; size++)
@@ -719,6 +787,7 @@ _new_adc(slp_col_struct * o, int64_t a, int64_t b, int64_t cin)
         o->loc = flint_realloc(o->loc, o->alloc_nw * sizeof(slong));
     }
     x = o->nw + o->nr_nw;
+    x->op = SLP_OP_ADC;
     x->a = a;
     x->b = b;
     x->cin = cin;
@@ -834,6 +903,304 @@ _plan(slp_col_struct * o, slp_col_net * N, uint32_t nt)
 
         if (_net_uses(o, v, nt, &other) == 0)
             o->dref[v] = T.w[o->col[x] * cap];
+    }
+    return 1;
+}
+
+/* A new MUL or MULHI of values a and b of p. */
+static int64_t
+_new_mul(slp_col_struct * o, int op, slp_val a, slp_val b)
+{
+    int64_t r = _new_adc(o, a, b, REF_ZW);
+
+    o->nw[o->nr_nw - 1].op = op;
+    o->nw[o->nr_nw - 1].rt = FLINT_MAX(o->rt[a], o->rt[b]) + 3;
+    return r;
+}
+
+/* The sum of a row plan being made: the word of each column (or -1), a
+ * bound on what has been added (over len words), and the carry of the
+ * chain (or -1). */
+typedef struct
+{
+    int64_t * acc;
+    ulong * bound;
+    slong m, len;
+    int64_t cy;
+}
+slp_col_rows;
+
+/* Adds term t at column c, with the carry of the chain. */
+static void
+_row_step(slp_col_struct * o, slp_col_rows * R, slong c, int64_t t)
+{
+    int64_t r;
+
+    if (R->acc[c] < 0 && R->cy < 0)
+    {
+        R->acc[c] = t;
+        return;
+    }
+    r = _new_adc(o, (R->acc[c] < 0) ? REF_ZW : R->acc[c], t, (R->cy < 0) ? REF_ZC : R->cy);
+    R->acc[c] = r;
+    R->cy = (c < R->m) ? r + 1 : -1;
+}
+
+/* Adds the carry of the chain from column c up. */
+static void
+_row_finish(slp_col_struct * o, slp_col_rows * R, slong c)
+{
+    slong k;
+
+    for ( ; R->cy >= 0 && c <= R->m; c++)
+    {
+        if (R->acc[c] < 0)
+        {
+            /* (0 if what was added is below B^c) */
+            for (k = c; k < R->len && R->bound[k] == 0; k++)
+                ;
+            if (k < R->len)
+                R->acc[c] = _new_adc(o, REF_ZW, REF_ZW, R->cy);
+            break;
+        }
+        _row_step(o, R, c, REF_ZW);
+    }
+    R->cy = -1;
+}
+
+/* The new instructions of a straight network N of products, summed by
+ * rows (see above), and its digits as terms; returns 0 if N is not of
+ * that kind. */
+static int
+_plan_rows(slp_col_struct * o, slp_col_net * N, uint32_t nt)
+{
+    slp_srcptr p = o->p;
+    slong m = N->m, cap = 3 * N->nr, na = 0, np = 0, i, j, k, other;
+    slp_val * av = _slp_arena_alloc(o->a, cap * sizeof(slp_val));
+    slong * ac = _slp_arena_alloc(o->a, cap * sizeof(slong));
+    ulong * ab = _slp_arena_alloc(o->a, cap * sizeof(ulong));
+    char * carry = _slp_arena_alloc(o->a, cap);
+    char * used = _slp_arena_alloc(o->a, cap);
+    /* products: their MULFULL, column (of the low word), and atoms (the
+       low one, or -1) */
+    uint32_t * pd = _slp_arena_alloc(o->a, cap * sizeof(uint32_t));
+    slong * pc = _slp_arena_alloc(o->a, cap * sizeof(slong));
+    slong * plo = _slp_arena_alloc(o->a, cap * sizeof(slong));
+    slong * phi = _slp_arena_alloc(o->a, cap * sizeof(slong));
+    slong * row = _slp_arena_alloc(o->a, cap * sizeof(slong));
+    /* value -> its atom (low words only), and the products it is an
+       operand of (left to be put in rows) */
+    slong * at = _slp_arena_alloc(o->a, p->nr_vals * sizeof(slong));
+    slong * cnt = _slp_arena_alloc(o->a, p->nr_vals * sizeof(slong));
+    slp_col_rows R;
+
+    /* the atoms (zeros left out) */
+    for (i = 0; i < N->nr; i++)
+    {
+        slong x = o->adcs[N->first + i];
+
+        for (k = 0; k < 3; k++)
+        {
+            slp_val v = p->ins[x].in[k];
+            uint32_t d = o->def[v];
+
+            if ((d != SLP_NONE && o->net[d] == nt) || _is_const(p, v, 0))
+                continue;
+            av[na] = v;
+            ac[na] = o->col[x];
+            ab[na] = _operand_bound(o, x, k);
+            carry[na] = (k == 2);
+            used[na++] = 0;
+        }
+    }
+
+    for (i = 0; i < na; i++)
+        at[av[i]] = -1;
+    for (i = 0; i < na; i++)
+        if (!carry[i])
+            at[av[i]] = i;
+
+    /* the products: a high word at c + 1, of a MULFULL, that only N uses,
+       once; with its low word at c if only N uses that, once, or else
+       (as a low word that is a digit already) without */
+    for (i = 0; i < na; i++)
+    {
+        uint32_t d = o->def[av[i]];
+
+        if (carry[i] || used[i] || d == SLP_NONE || p->ins[d].op != SLP_OP_MULFULL
+                || av[i] != p->ins[d].out0 + 1
+                || _net_uses(o, av[i], nt, &other) != 1 || other != 0)
+            continue;
+        used[i] = 1;
+        phi[np] = i;
+        plo[np] = -1;
+        pc[np] = ac[i] - 1;
+        if (_net_uses(o, av[i] - 1, nt, &other) == 1 && other == 0
+                && av[i] >= 1 && (j = at[av[i] - 1]) >= 0 && !used[j] && ac[j] == ac[i] - 1)
+        {
+            used[j] = 1;
+            plo[np] = j;
+        }
+        pd[np++] = d;
+    }
+    if (np == 0)
+        return 0;
+
+    /* rows: the products sharing the operand that most share, again and
+       again, each over columns one after the other */
+    {
+        char * done = _slp_arena_alloc(o->a, np);
+        slong * rstart = _slp_arena_alloc(o->a, (np + 1) * sizeof(slong));
+        slong * ord, nleft = np, nrow = 0;
+
+        memset(done, 0, np);
+        rstart[0] = 0;
+        for (i = 0; i < np; i++)
+            cnt[p->ins[pd[i]].in[0]] = cnt[p->ins[pd[i]].in[1]] = 0;
+        for (i = 0; i < np; i++)
+        {
+            cnt[p->ins[pd[i]].in[0]]++;
+            if (p->ins[pd[i]].in[1] != p->ins[pd[i]].in[0])
+                cnt[p->ins[pd[i]].in[1]]++;
+        }
+        while (nleft > 0)
+        {
+            slp_val best = SLP_NONE;
+            slong bn = 0, n0 = rstart[nrow], len = 0;
+
+            for (i = 0; i < np; i++)
+                for (k = 0; k < 2 && !done[i]; k++)
+                    if (cnt[p->ins[pd[i]].in[k]] > bn)
+                    {
+                        bn = cnt[p->ins[pd[i]].in[k]];
+                        best = p->ins[pd[i]].in[k];
+                    }
+            for (i = 0; i < np; i++)
+                if (!done[i] && (p->ins[pd[i]].in[0] == best || p->ins[pd[i]].in[1] == best))
+                {
+                    done[i] = 1;
+                    row[n0 + len++] = i;
+                    cnt[p->ins[pd[i]].in[0]]--;
+                    if (p->ins[pd[i]].in[1] != p->ins[pd[i]].in[0])
+                        cnt[p->ins[pd[i]].in[1]]--;
+                }
+            /* (by column, one after the other) */
+            for (i = 1; i < len; i++)
+                for (j = i; j > 0 && pc[row[n0 + j]] < pc[row[n0 + j - 1]]; j--)
+                    FLINT_SWAP(slong, row[n0 + j], row[n0 + j - 1]);
+            for (i = 1; i < len; i++)
+                if (pc[row[n0 + i]] != pc[row[n0]] + i)
+                    return 0;
+            rstart[++nrow] = n0 + len;
+            nleft -= len;
+        }
+
+        /* the rows by their first column, then their last */
+        ord = _slp_arena_alloc(o->a, nrow * sizeof(slong));
+        for (i = 0; i < nrow; i++)
+            ord[i] = i;
+#define FIRST(r) pc[row[rstart[r]]]
+#define LAST(r) pc[row[rstart[(r) + 1] - 1]]
+        for (i = 1; i < nrow; i++)
+            for (j = i; j > 0 && (FIRST(ord[j]) < FIRST(ord[j - 1])
+                    || (FIRST(ord[j]) == FIRST(ord[j - 1]) && LAST(ord[j]) < LAST(ord[j - 1]))); j--)
+                FLINT_SWAP(slong, ord[j], ord[j - 1]);
+#undef FIRST
+#undef LAST
+
+        /* the sum: other atoms first, then the rows */
+        R.m = m;
+        R.len = m + 3;
+        R.acc = _slp_arena_alloc(o->a, (m + 1) * sizeof(int64_t));
+        R.bound = _slp_arena_alloc(o->a, R.len * sizeof(ulong));
+        for (k = 0; k <= m; k++)
+            R.acc[k] = -1;
+        memset(R.bound, 0, R.len * sizeof(ulong));
+        R.cy = -1;
+        N->new0 = o->nr_nw;
+
+        for (i = 0; i < na; i++)
+        {
+            if (used[i])
+                continue;
+            _add_at(R.bound, R.len, ac[i], ab[i]);
+            if (carry[i])
+            {
+                R.cy = av[i];
+                _row_finish(o, &R, ac[i]);
+            }
+            else
+            {
+                _row_step(o, &R, ac[i], av[i]);
+                _row_finish(o, &R, ac[i] + 1);
+            }
+        }
+
+        for (j = 0; j < nrow; j++)
+        {
+            slong r = ord[j], n0 = rstart[r], len = rstart[r + 1] - rstart[r], c = 0;
+
+            /* the low words: (B - 1) each (a carry still passing a product
+               without one) */
+            for (i = 0; i < len; i++)
+            {
+                slong t = row[n0 + i];
+
+                c = pc[t];
+                if (plo[t] < 0)
+                {
+                    if (R.cy >= 0)
+                        _row_step(o, &R, c, REF_ZW);
+                    continue;
+                }
+                _add_at(R.bound, R.len, c, UWORD_MAX);
+                _row_step(o, &R, c, _new_mul(o, SLP_OP_MUL, p->ins[pd[t]].in[0], p->ins[pd[t]].in[1]));
+            }
+            _row_finish(o, &R, c + 1);
+
+            /* the high words: with the low, the product is (B - 1)^2, so
+               (B - 1)(B - 2) = 2 + (B - 3) B more each; alone, B - 2 */
+            for (i = 0; i < len; i++)
+            {
+                slong t = row[n0 + i];
+
+                c = pc[t];
+                if (plo[t] < 0)
+                {
+                    _add_at(R.bound, R.len, c + 1, UWORD_MAX - 1);
+                    _row_step(o, &R, c + 1, av[phi[t]]);
+                    continue;
+                }
+                _add_at(R.bound, R.len, c, 2);
+                _add_at(R.bound, R.len, c + 1, UWORD_MAX - 2);
+                _row_step(o, &R, c + 1, _new_mul(o, SLP_OP_MULHI, p->ins[pd[t]].in[0], p->ins[pd[t]].in[1]));
+            }
+            _row_finish(o, &R, c + 2);
+        }
+    }
+    N->nr_new = o->nr_nw - N->new0;
+    N->ordered = 1;
+
+    /* the products split, left out with N */
+    if (o->nr_prods + np > o->alloc_prods)
+    {
+        o->alloc_prods = FLINT_MAX(2 * o->alloc_prods, o->nr_prods + np);
+        o->prods = flint_realloc(o->prods, o->alloc_prods * sizeof(uint32_t));
+    }
+    N->prod0 = o->nr_prods;
+    for (i = 0; i < np; i++)
+        if (plo[i] >= 0)
+            o->prods[o->nr_prods++] = pd[i];
+    N->nr_prod = o->nr_prods - N->prod0;
+
+    /* the outputs are the digits */
+    for (i = 0; i < N->nr; i++)
+    {
+        slong x = o->adcs[N->first + i];
+        slp_val v = p->ins[x].out0;
+
+        if (_net_uses(o, v, nt, &other) == 0)
+            o->dref[v] = (R.acc[o->col[x]] < 0) ? REF_ZW : R.acc[o->col[x]];
     }
     return 1;
 }
@@ -1002,7 +1369,7 @@ _walk(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr, i
 {
     slp_srcptr p = o->p;
     slong len = r1 - r0, nn = 0, nk, i, j, k, ix, head = 0, tail = 0, nwait = 0;
-    slong * gl, * pend, * wstart, * fill, * queue;
+    slong * gl, * pend, * wstart, * fill, * queue, * prev;
     int64_t * wlist = NULL;
     int pass;
 
@@ -1010,6 +1377,7 @@ _walk(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr, i
         nn += o->nets[nets[j]].nr_new;
     nk = len + nn;
     gl = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
+    prev = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
     pend = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
     queue = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
     wstart = _slp_arena_alloc(o->a, (nk + 1) * sizeof(slong));
@@ -1024,6 +1392,7 @@ _walk(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr, i
         for (k = 0; k < N->nr_new; k++)
         {
             o->loc[N->new0 + k] = i;
+            prev[i] = (N->ordered && k > 0) ? i - 1 : -1;
             gl[i++] = N->new0 + k;
         }
     }
@@ -1039,9 +1408,10 @@ _walk(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr, i
 
             if (pass == 0)
                 pend[i] = 0;
-            for (k = 0; k < 3; k++)
+            for (k = 0; k < 4; k++)
             {
-                slong key = KEY(t[k]);
+                /* (and in order, after the one before) */
+                slong key = (k < 3) ? KEY(t[k]) : (prev[i] >= 0) ? len + prev[i] : -1;
 
                 if (key < 0)
                     continue;
@@ -1126,10 +1496,19 @@ _walk(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr, i
             if (!trial)
             {
                 const slp_col_adc * x = o->nw + gl[i];
-                slp_val a = _term(o, x->a), b = _term(o, x->b), c = _term(o, x->cin), sum, cy;
+                slp_val a = _term(o, x->a), b = _term(o, x->b), c, sum, cy;
 
-                slp_fit_length(o->q, 1, 2, 0);
-                slp_adc(o->q, &sum, &cy, a, b, c);
+                if (x->op == SLP_OP_ADC)
+                {
+                    c = _term(o, x->cin);
+                    slp_fit_length(o->q, 1, 2, 0);
+                    slp_adc(o->q, &sum, &cy, a, b, c);
+                }
+                else
+                {
+                    slp_fit_length(o->q, 1, 1, 0);
+                    sum = (x->op == SLP_OP_MUL) ? slp_mul(o->q, a, b) : slp_mulhi(o->q, a, b);
+                }
                 o->nsum[gl[i]] = sum;
             }
             tail = _fire(o, wstart, wlist, len + i, pend, queue, tail, trial);
@@ -1145,6 +1524,8 @@ _mark(slp_col_struct * o, const slp_col_net * N, char mark)
     slp_srcptr p = o->p;
     slong i, u, w;
 
+    for (i = 0; i < N->nr_prod; i++)
+        o->drop[o->prods[N->prod0 + i]] = mark;
     for (i = 0; i < N->nr; i++)
     {
         slong x = o->adcs[N->first + i];
@@ -1214,8 +1595,8 @@ _slp_columns(slp_t q, const slp_t p, slp_arena_ptr a)
     slong ix, k, j, r0, nr_ok = 0, width = 1;
     uint32_t * nets;
 
-    /* (only an ADC with a carried value of a loop as an operand leads to a
-       network rewritten) */
+    /* (only an ADC with a carried value of a loop, or a half of a full
+       product, as an operand leads to a network rewritten) */
     for (ix = 0; ix < p->nr_ins; ix++)
         if (_adc(p, ix))
         {
@@ -1227,7 +1608,8 @@ _slp_columns(slp_t q, const slp_t p, slp_arena_ptr a)
                 if (p->vals[v].kind != SLP_VAL_INS)
                     continue;
                 d = p->ins + p->vals[v].aux;
-                if ((d->op == SLP_OP_LOOP_BEGIN && v != d->out0) || d->op == SLP_OP_DO_BEGIN)
+                if ((d->op == SLP_OP_LOOP_BEGIN && v != d->out0) || d->op == SLP_OP_DO_BEGIN
+                        || d->op == SLP_OP_MULFULL)
                     break;
             }
             if (k < 3)
@@ -1243,7 +1625,7 @@ _slp_columns(slp_t q, const slp_t p, slp_arena_ptr a)
     _defs(&o);
     _networks(&o);
     for (k = 0; k < o.nr_nets; k++)
-        if (o.nets[k].nr >= 2 && _carries_late(&o, o.nets + k))
+        if (o.nets[k].nr >= 2)
             break;
     if (k == o.nr_nets)
         return 0;
@@ -1281,7 +1663,9 @@ _slp_columns(slp_t q, const slp_t p, slp_arena_ptr a)
             if (nt == SLP_NONE || o.adcs[o.nets[nt].first] != (uint32_t) ix)
                 continue;
             N = o.nets + nt;
-            if (!_carries_late(&o, N) || !_check(&o, N, nt) || !_plan(&o, N, nt))
+            if (!_check(&o, N, nt))
+                continue;
+            if (_carries_late(&o, N) ? !_plan(&o, N, nt) : !_plan_rows(&o, N, nt))
                 continue;
 
             nets[nr] = nt;
@@ -1309,6 +1693,7 @@ _slp_columns(slp_t q, const slp_t p, slp_arena_ptr a)
     {
         flint_free(o.nw);
         flint_free(o.loc);
+        flint_free(o.prods);
         return 0;
     }
 
@@ -1346,5 +1731,6 @@ _slp_columns(slp_t q, const slp_t p, slp_arena_ptr a)
 
     flint_free(o.nw);
     flint_free(o.loc);
+    flint_free(o.prods);
     return nr_ok;
 }
