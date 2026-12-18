@@ -304,6 +304,8 @@ _slp_isel_schedule(slp_mir_ptr m, slong top, uint32_t cin, const uint32_t * out,
     slong * def, * head, * next, * from, * to, * first, * succ, * npred, * arr, * mem, * order, * left;
     slp_mins_struct * ins;
     uint32_t cur = cin;
+    slong pin[64];              /* register -> the last instruction with an
+                                   operand pinned to it, or -1 */
 
     if (n < 3)
         return;
@@ -357,13 +359,16 @@ _slp_isel_schedule(slp_mir_ptr m, slong top, uint32_t cin, const uint32_t * out,
     for (k = 0; k < m->nr_vreg; k++)
         def[k] = head[k] = -1;
 
-    /* edges: at most a def and the uses before it, per operand, and the
-     * memory accesses before, per access */
+    /* edges: at most a def and the uses before it, per operand, the last
+     * instruction with an operand pinned to the same register, per such
+     * operand, and the memory accesses before, per access */
     for (i = k = 0; i < n; i++)
         k += m->ins[top + i].nr_def + m->ins[top + i].nr_use;
     next = _slp_arena_alloc(a, 2 * (k + 1) * sizeof(slong));
-    from = _slp_arena_alloc(a, (2 * k + n * n / 2 + 1) * sizeof(slong));
-    to = _slp_arena_alloc(a, (2 * k + n * n / 2 + 1) * sizeof(slong));
+    from = _slp_arena_alloc(a, (3 * k + n * n / 2 + 1) * sizeof(slong));
+    to = _slp_arena_alloc(a, (3 * k + n * n / 2 + 1) * sizeof(slong));
+    for (j = 0; j < 64; j++)
+        pin[j] = -1;
     arr = _slp_arena_alloc(a, 5 * n * sizeof(slong) + sizeof(slong));
     mem = arr + n;
     npred = mem + n;
@@ -416,6 +421,23 @@ _slp_isel_schedule(slp_mir_ptr m, slong top, uint32_t cin, const uint32_t * out,
                 }
             head[v] = -1;
             def[v] = i;
+        }
+
+        /* (operands pinned to a register keep their order, so that their
+           ranges do not meet) */
+        for (j = 0; j < x->nr_def + x->nr_use; j++)
+        {
+            unsigned r = m->vreg[op[j]].reg;
+
+            if (m->vreg[op[j]].cls != SLP_RC_GPR || r == SLP_NOREG)
+                continue;
+            FLINT_ASSERT(r < 64);
+            if (pin[r] >= 0 && pin[r] != i)
+            {
+                from[ne] = pin[r];
+                to[ne++] = i;
+            }
+            pin[r] = i;
         }
 
         arr[i] = -1;

@@ -549,8 +549,6 @@ _gprs(x86_isel_struct * o, slong n)
 static void
 _label(x86_isel_struct * o, uint32_t l)
 {
-    /* (other paths come here, with other values in rdx) */
-    o->rdx_val = SLP_NONE;
     _op(o, SLP_MIR_LABEL, 0, 0, NULL)->aux = l;
 }
 
@@ -687,6 +685,11 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     /* (the pointers left by a loop are for the loop right after it) */
     if (op <= SLP_OP_FI && op != SLP_OP_LOOP_BEGIN && op != SLP_OP_LOOP_END)
         o->nr_ends = 0;
+
+    /* (a value kept in rdx in a block is not kept out of it, where its
+       range would go around the loop, over other uses of rdx) */
+    if (op <= SLP_OP_FI)
+        o->rdx_val = SLP_NONE;
 
     switch (op)
     {
