@@ -232,6 +232,8 @@ _slp_mir_print(const slp_mir_struct * m)
             flint_printf(" %s", B->cond_name[x->cc]);
         if (info->flags & SLP_MOP_BRANCH)
             flint_printf(" L%u", (unsigned) x->aux);
+        else if (x->op >= SLP_MIR_TARGET && x->aux != 0)
+            flint_printf(" <<%u", (unsigned) x->aux);
 
         flint_printf("\n");
     }

@@ -202,7 +202,7 @@ _negate(slp_mir_ptr m, uint32_t g, uint32_t h)
 
 const slp_backend_struct _slp_arm64_backend = {
     _slp_arm64_mop_info, A64M_END, _gpr, sizeof(_gpr), _reg_name, _cond_name,
-    A64M_CSET, A64_NE, _slp_arm64_no_flags, _test, _negate,
+    A64M_CSET, A64_NE, A64_HS, _slp_arm64_no_flags, _test, _negate,
     _slp_arm64_isel, _slp_arm64_emit, _slp_arm64_boxed
 };
 

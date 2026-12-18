@@ -1662,7 +1662,7 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_clear(p);
     }
 
-    /* not supported (yet): INV, MAIN values over Z, loops on x86-64 */
+    /* not supported (yet): INV (also on x86-64), MAIN values over Z */
     {
         slp_t p;
         slp_code_t f;
@@ -1690,22 +1690,16 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_clear(p);
 
         slp_init(p, limb);
-        slp_fit_length(p, 8, 8, 0);
-        r = slp_scalar(p, SLP_Z64);
-        {
-            slp_loop l = slp_loop_begin(p, r, 1, 1, 1, &r);
-            slp_val s = slp_add(p, slp_loop_carried(l, 0), slp_loop_index(l)), res;
-
-            slp_loop_end(p, l, &s, &res);
-            slp_return2(p, res, SLP_NONE);
-        }
+        slp_fit_length(p, 8, 8, 8);
+        r = slp_scalar(p, SLP_MAIN);
+        slp_return(p, slp_inv(p, r));
         t.arch = SLP_ARCH_X86_64;
         t.features = 0;
         t.model = SLP_MODEL_GENERIC;
         t.vector_bits = 0;
         opts.target = &t;
         if (slp_compile(f, c, p, &opts) != SLP_ERR_UNSUPPORTED || f->entry != NULL)
-            TEST_FUNCTION_FAIL("x86-64 loop compiled\n");
+            TEST_FUNCTION_FAIL("inv compiled for x86-64\n");
         slp_clear(p);
 
         slp_code_clear(f);

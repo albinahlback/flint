@@ -25,9 +25,8 @@
  * Each pass gets a column of its own, timed on p as generated, without the
  * cost of allocation.
  *
- * Then each back end (arm64, then x86-64, for which only straight
- * programs compile so far), on programs that it compiles, in nanoseconds
- * per instruction of the optimised program:
+ * Then each back end (arm64, then x86-64), on programs that it compiles,
+ * in nanoseconds per instruction of the optimised program:
  *
  *     unroll    _slp_unroll alone, on the program from slp_compiler_optimize,
  *               reusing its output and arena
@@ -135,10 +134,6 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
 
     for (i = 0; i < 3; i++)
     {
-        /* (no loops compile for x86-64 yet) */
-        if (i == 1 && arch == SLP_ARCH_X86_64)
-            continue;
-
         for (j = 0; j < 3; j++)
         {
             slp_t p[NR_PROGS], u[NR_PROGS], w[NR_PROGS];    /* u: before unroll, w: before columns */

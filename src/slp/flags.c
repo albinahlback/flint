@@ -14,7 +14,9 @@
 
 /* The flags are one register: an instruction that defines flags writes
  * them, and so ends any other value they held that is still live, as does
- * one that clobbers them (SLP_MOP_CLOBBER).  Such a
+ * one that clobbers them (SLP_MOP_CLOBBER), but for one that leaves the
+ * carry flag (SLP_MOP_KEEPCARRY), which ends only values whose condition
+ * is not one of a carry.  Such a
  * value is moved: set to a general register (its home) after each def,
  * and made again in the flags from it before each use, which writes the
  * flags too, and so ends any other value live there.  A parallel copy
@@ -39,6 +41,7 @@
 #define _HOME   32              /* reads moved flags from the home: a cset */
 #define _BACK   64              /* a branch back */
 #define _CLOBBER 128            /* writes the flags, defining none */
+#define _KEEP   256             /* leaves the carry flag */
 
 typedef struct
 {
@@ -65,6 +68,7 @@ typedef struct
     int again;                  /* what is live at a label branched back to changed */
     int back;                   /* a branch back was seen */
     int fail;                   /* moved one with no condition */
+    int cc_carry;               /* the condition of a carry */
 }
 _flags_struct;
 
@@ -99,9 +103,10 @@ _clear(_flags_struct * F)
         F->pos[F->live[--F->nr_live]] = -1;
 }
 
-/* Moves all live flags but keep. */
+/* Moves all live flags but keep, and if carry, those whose condition
+ * is one of a carry. */
 static void
-_end_live(_flags_struct * F, uint32_t keep)
+_end_live(_flags_struct * F, uint32_t keep, int carry)
 {
     slong i;
 
@@ -109,7 +114,8 @@ _end_live(_flags_struct * F, uint32_t keep)
     {
         uint32_t v = F->live[i];
 
-        if (v == keep)
+        if (v == keep || (carry && F->vreg[v].cc != SLP_NOCC
+                          && (F->vreg[v].cc | 1) == (F->cc_carry | 1)))
         {
             i++;
             continue;
@@ -171,12 +177,12 @@ _walk(_flags_struct * F, const _flags_ins * e)
     if (e->def != SLP_NONE)
     {
         if (!(e->kind & _COPY))
-            _end_live(F, e->def);
+            _end_live(F, e->def, (e->kind & _KEEP) != 0);
         _remove(F, e->def);
     }
 
     if (e->kind & _CLOBBER)
-        _end_live(F, SLP_NONE);
+        _end_live(F, SLP_NONE, 0);
 
     if (e->use != SLP_NONE)
     {
@@ -185,7 +191,7 @@ _walk(_flags_struct * F, const _flags_ins * e)
         else if (!(e->kind & _HOME) && !((e->kind & _COPY) && F->spilled[e->def]))
         {
             /* made again before it */
-            _end_live(F, SLP_NONE);
+            _end_live(F, SLP_NONE, 0);
         }
     }
 }
@@ -212,6 +218,7 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
     F.vreg = m->vreg;
     F.nr_live = 0;
     F.more = F.again = F.back = F.fail = 0;
+    F.cc_carry = B->cc_carry;
     E = _slp_arena_alloc(a, FLINT_MAX(nr_ins, 1) * sizeof(_flags_ins));
     seen = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1));
     at = _slp_arena_alloc(a, FLINT_MAX(m->nr_label, 1));
@@ -302,6 +309,8 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
 
         if (x->op >= SLP_MIR_TARGET && (info[x->op - SLP_MIR_TARGET].flags & SLP_MOP_CLOBBER))
             e.kind |= _CLOBBER;
+        if (x->op >= SLP_MIR_TARGET && (info[x->op - SLP_MIR_TARGET].flags & SLP_MOP_KEEPCARRY))
+            e.kind |= _KEEP;
 
         has_flags |= (e.def != SLP_NONE || e.use != SLP_NONE);
         if (e.kind != 0 || e.def != SLP_NONE || e.use != SLP_NONE)

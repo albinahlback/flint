@@ -143,6 +143,7 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 10, { 0x49, 0xbf, 0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12 }, "movabs r15, 1311768467463790320" },
     { 2, { 0x48, 0x93 }, "xchg rax, rbx" },
     { 2, { 0x49, 0x91 }, "xchg rax, r9" },
+    { 2, { 0x49, 0x90 }, "xchg rax, r8" },
     { 3, { 0x48, 0x87, 0xd9 }, "xchg rbx, rcx" },
     { 3, { 0x4d, 0x87, 0xe7 }, "xchg r12, r15" },
     { 3, { 0x0f, 0x92, 0xc0 }, "setb al" },
@@ -425,6 +426,8 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_xchg(s, X86_RAX, X86_RBX);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_xchg(s, X86_R9, X86_RAX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_xchg(s, X86_R8, X86_RAX);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_xchg(s, X86_RBX, X86_RCX);
     s = out + X86_MAX_LEN * n;

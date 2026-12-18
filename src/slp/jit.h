@@ -138,6 +138,9 @@ slp_mir_pseudo_t;
                                    the instruction */
 #define SLP_MOP_CARRY       512 /* reads its flags as a carry (into an add
                                    or subtract with carry) */
+#define SLP_MOP_KEEPCARRY   1024    /* defines flags, but leaves the carry
+                                   flag: flags live there whose condition
+                                   is one of a carry stay live */
 
 typedef struct
 {
@@ -166,6 +169,8 @@ typedef struct
     int cc_ne;                          /* the condition that a register is
                                            not 0 after test (its negation is
                                            cc_ne ^ 1, as for every condition) */
+    int cc_carry;                       /* the condition of a carry out of an
+                                           add (or its negation) */
     /* If op defines the flags besides what else it does, the op doing the
        rest, which defines none (and takes the same operands but those);
        else 0. */
@@ -456,6 +461,7 @@ typedef enum
     X86M_SHLDI, X86M_SHRDI,                 /* rd; rd, rs, imm the count */
     X86M_NEG, X86M_NOT,                     /* rd; rd (not writes no flags) */
     X86M_NEGS,                              /* rd, f; rd (CF = rd != 0) */
+    X86M_DECS,                              /* rd, f; rd (leaves CF) */
     X86M_MUL,                               /* rax, rdx; rax, rs: the full product */
     X86M_DIV, X86M_IDIV,                    /* rax, rdx; rax, rdx, rs: q, r of rdx:rax / rs */
     X86M_CQO,                               /* rdx; rax: the sign of rax (no flags) */
@@ -466,7 +472,8 @@ typedef enum
     /* no flags written */
     X86M_MOVI,                              /* rd; imm (any 64 bits) */
     X86M_LEA,                               /* rd; rb, imm: rb + imm */
-    X86M_LEAX,                              /* rd; rb, ri, imm: rb + ri + imm */
+    X86M_LEAX,                              /* rd; rb, ri, imm: rb + 2^aux ri + imm */
+    X86M_LEAS,                              /* rd; ri, imm: 2^aux ri + imm */
     X86M_LOAD,                              /* rd; rb, imm: [rb + imm] */
     X86M_LOADX,                             /* rd; rb, ri, imm: [rb + 8 ri + imm] */
     X86M_STORE,                             /* ; rs, rb, imm */
@@ -492,8 +499,7 @@ unsigned _slp_x86_arg_reg(slong k);
 /* Appends to m, which must be empty, the machine code of p on virtual
  * registers, with arguments 0 to 5 in their registers, for the target t
  * of x86-64, whose features it may use (none if t is NULL).  For now p
- * must be straight (no loops or ifs), have no INV, and its MAIN values
- * must be limbs.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p has
+ * must have no INV, and its MAIN values must be limbs.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p has
  * what is not supported.  Scratch memory comes from a. */
 int _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_arena_ptr a);
 

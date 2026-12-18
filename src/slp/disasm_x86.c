@@ -334,6 +334,9 @@ _map0(_dis * d, char * s, size_t n, unsigned op)
 
         case 0xc3:
         case 0x90:
+            /* (xchg rax, r8 below) */
+            if (op == 0x90 && d->rex == 0x49)
+                break;
             if (d->rex != 0 || d->pp != 0)
                 return 0;
             _out(s, n, (op == 0xc3) ? "ret" : "nop");

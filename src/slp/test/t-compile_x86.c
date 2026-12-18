@@ -187,11 +187,11 @@ TEST_FUNCTION_START(slp_compile_x86, state)
     slp_target_host(host);
     gr_ctx_init_limb(limb);
 
-    /* random straight programs, large ones needing spills, and others,
-       which may not compile yet */
+    /* random programs of every preset, large ones needing spills (a few
+       may need more stack slots than there may be) */
     for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
     {
-        int preset = n_randint(state, 4) ? SLP_RAND_STRAIGHT : (int) n_randint(state, SLP_RAND_MIXED + 1);
+        int preset = (int) n_randint(state, SLP_RAND_MIXED + 1);
         slp_randtest_opts_struct o;
         slp_randtest_spec_t spec;
         slp_target_struct t;
@@ -212,7 +212,6 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_randtest_spec_init(spec);
         slp_randtest(p, spec, state, &o);
 
-        /* (straight ones compile) */
         _cx_target(&t, &opts, 0);
         slp_code_init(f);
         status = slp_compile(f, c, p, &opts);
@@ -224,7 +223,7 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             if (!_cx_check(c, p, spec, _cx_features(state, host), state, 4))
                 TEST_FUNCTION_FAIL("random program, preset %d\n", preset);
         }
-        else if (status != SLP_ERR_UNSUPPORTED || preset == SLP_RAND_STRAIGHT)
+        else if (status != SLP_ERR_UNSUPPORTED)
         {
             slp_print(p);
             TEST_FUNCTION_FAIL("status %d, preset %d\n", status, preset);
@@ -234,7 +233,7 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_randtest_spec_clear(spec);
     }
 
-    if (nr_compiled < 200 * flint_test_multiplier())
+    if (nr_compiled < 280 * flint_test_multiplier())
         TEST_FUNCTION_FAIL("only %wd programs compiled\n", nr_compiled);
 
     /* each op on few values (so constants, flags and pinned registers
@@ -346,6 +345,69 @@ TEST_FUNCTION_START(slp_compile_x86, state)
                 _slp_mir_print(&c->mir);
                 TEST_FUNCTION_FAIL("add_n %wd: %wd setcc, %wd bt\n", k, nr_set, nr_bt);
             }
+        }
+
+        slp_clear(p);
+        slp_randtest_spec_clear(spec);
+    }
+
+    /* an add of two arrays of n limbs (n an argument, from min on) by a
+       loop carrying the carry, which stays in the flags in the loops (that
+       of the unrolled body and that of the remainder); the carry is
+       returned */
+    for (k = 0; k < 2; k++)
+    {
+        slp_randtest_spec_t spec;
+        slp_arr A, B, R;
+        slp_val n, cy, i, r, res;
+        slp_loop l;
+        slp_t p;
+        slong j, ix, nr_moved = 0;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 64, 64, 64);
+        slp_randtest_spec_init(spec);
+        R = slp_output(p, SLP_MAIN);
+        A = slp_input(p, SLP_MAIN);
+        B = slp_input(p, SLP_MAIN);
+        n = slp_scalar(p, SLP_Z64);
+        for (j = 0; j < 3; j++)
+            slp_arr_len(p, j, n);
+        cy = slp_scalar(p, SLP_CARRY);
+        l = slp_loop_begin(p, n, (int32_t) (1 - k), 1, 1, &cy);
+        i = slp_loop_index(l);
+        {
+            slp_val c1 = slp_loop_carried(l, 0);
+
+            slp_adc(p, &r, &c1, slp_load(p, A, i, 0), slp_load(p, B, i, 0), c1);
+            slp_store(p, R, i, 0, r);
+            slp_loop_end(p, l, &c1, &res);
+        }
+        slp_return(p, res);
+        _cx_spec(spec, p);
+        spec->args[3].kind = SLP_RAND_ARG_RANGE;
+        spec->args[3].lo = 1 - k;
+        spec->args[3].hi = 13;
+
+        if (!_cx_check(c, p, spec, 0, state, 40))
+            TEST_FUNCTION_FAIL("add_n loop, min %wd\n", 1 - k);
+        for (ix = 0; ix < c->mir.nr_ins; ix++)
+        {
+            const slp_mins_struct * x = c->mir.ins + ix;
+            slong top;
+
+            if (x->op != X86M_JCC)
+                continue;
+            for (top = ix - 1; top >= 0 && !(c->mir.ins[top].op == SLP_MIR_LABEL
+                                            && c->mir.ins[top].aux == x->aux); top--)
+                ;
+            for (top++; top > 0 && top < ix; top++)
+                nr_moved += (c->mir.ins[top].op == X86M_SETCC || c->mir.ins[top].op == X86M_BTI);
+        }
+        if (nr_moved != 0)
+        {
+            _slp_mir_print(&c->mir);
+            TEST_FUNCTION_FAIL("add_n loop, min %wd: carry moved in a loop\n", 1 - k);
         }
 
         slp_clear(p);

@@ -37,7 +37,8 @@ enum
     F_ANDN,                     /* rd; ra, rb */
     F_MOVI,                     /* rd; imm */
     F_LEA,                      /* rd; rb, imm */
-    F_LEAX,                     /* rd; rb, ri, imm */
+    F_LEAX,                     /* rd; rb, ri, imm, aux the scale */
+    F_LEAS,                     /* rd; ri, imm, aux the scale */
     F_LOAD,                     /* rd; rb, imm */
     F_LOADX,                    /* rd; rb, ri, imm */
     F_STORE,                    /* ; rs, rb, imm */
@@ -95,6 +96,7 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "neg",   X86_NEG,   F_UNARY, 1, 1, TI | CL },
     { "not",   X86_NOT,   F_UNARY, 1, 1, TI },
     { "negs",  X86_NEG,   F_UNARY, 2, 1, TI | FL },
+    { "decs",  X86_DEC,   F_UNARY, 2, 1, TI | FL | SLP_MOP_KEEPCARRY },
     { "mul",   X86_MUL,   F_MUL,   2, 2, TI | CL },
     { "div",   X86_DIV,   F_DIV,   2, 3, TI | CL },
     { "idiv",  X86_IDIV,  F_DIV,   2, 3, TI | CL },
@@ -110,6 +112,7 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "movi",  0,         F_MOVI,  1, 0, 0 },
     { "lea",   X86_LEA,   F_LEA,   1, 1, 0 },
     { "leax",  X86_LEA,   F_LEAX,  1, 2, 0 },
+    { "leas",  X86_LEA,   F_LEAS,  1, 1, 0 },
     { "load",  X86_LOAD,  F_LOAD,  1, 1, LD },
     { "loadx", X86_LOAD,  F_LOADX, 1, 2, LD },
     { "store", X86_MOV,   F_STORE, 0, 2, ST },
@@ -215,7 +218,7 @@ _negate(slp_mir_ptr m, uint32_t g, uint32_t h)
 
 const slp_backend_struct _slp_x86_backend = {
     _slp_x86_mop_info, X86M_END, _gpr, sizeof(_gpr), _reg_name, _cond_name,
-    X86M_SETCC, X86_NE, _slp_x86_no_flags, _test, _negate,
+    X86M_SETCC, X86_NE, X86_B, _slp_x86_no_flags, _test, _negate,
     _slp_x86_isel, _slp_x86_emit, _slp_x86_boxed
 };
 
@@ -587,7 +590,10 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 b->len += x86_rm(s, info->base, D(0), x86_addr(U(0), X86_NOREG, 0, IMM32));
                 break;
             case F_LEAX:
-                b->len += x86_rm(s, info->base, D(0), x86_addr(U(0), U(1), 0, IMM32));
+                b->len += x86_rm(s, info->base, D(0), x86_addr(U(0), U(1), x->aux, IMM32));
+                break;
+            case F_LEAS:
+                b->len += x86_rm(s, info->base, D(0), x86_addr(X86_NOREG, U(0), x->aux, IMM32));
                 break;
             case F_LOAD:
                 b->len += x86_rm(s, info->base, D(0), x86_addr(U(0), X86_NOREG, 0, IMM32));

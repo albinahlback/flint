@@ -234,8 +234,8 @@ enum
     C_MUL, C_DIV, C_IDIV,
     C_LZCNT, C_TZCNT, C_BSR,
     C_MULX, C_SHLX, C_SHRX, C_SARX, C_ANDN,
-    C_MOVI, C_LEA, C_LEAX, C_CMOV,
-    C_LOOP, C_ARGS, C_SPILL,
+    C_MOVI, C_LEA, C_LEAX, C_LEAS, C_CMOV,
+    C_LOOP, C_DECS, C_ARGS, C_SPILL,
     C_END
 };
 
@@ -384,6 +384,12 @@ _xbuild(slp_mir_ptr m, const uint32_t * x, int c, int cc, int64_t imm, uint32_t 
         case C_LEAX:
             r[0] = _xg(m);
             _xop(m, X86M_LEAX, 1, 2, OPS(r[0], a, b))->imm = imm;
+            m->ins[m->nr_ins - 1].aux = cc & 3;
+            break;
+        case C_LEAS:
+            r[0] = _xg(m);
+            _xop(m, X86M_LEAS, 1, 1, OPS(r[0], a))->imm = imm;
+            m->ins[m->nr_ins - 1].aux = cc & 3;
             break;
         case C_CMOV:
             f = _xf(m);
@@ -415,6 +421,34 @@ _xbuild(slp_mir_ptr m, const uint32_t * x, int c, int cc, int64_t imm, uint32_t 
             m->ins[m->nr_ins - 1].aux = l0;
             r[0] = s;
             r[1] = i;
+            break;
+        }
+        case C_DECS:
+        {
+            /* s = a; CF = b < c; repeat (a & 7) + 1 times: s = s + b + CF
+               (setting CF), counted down by dec, which leaves CF */
+            uint32_t s, i, fc, l0 = _slp_mir_label(m);
+
+            i = _xcp(m, a, SLP_NOREG);
+            _xop(m, X86M_ANDI, 1, 1, OPS(i, i))->imm = 7;
+            _xop(m, X86M_ADDI, 1, 1, OPS(i, i))->imm = 1;
+            s = _xcp(m, a, SLP_NOREG);
+            fc = _xf(m);
+            m->vreg[fc].cc = X86_B;
+            _xop(m, X86M_CMP, 1, 2, OPS(fc, b, cv));
+            _xop(m, SLP_MIR_LABEL, 0, 0, NULL)->aux = l0;
+            g = _xf(m);
+            m->vreg[g].cc = X86_B;
+            _xop(m, X86M_ADCS, 2, 3, OPS(s, g, s, b, fc));
+            _xop(m, SLP_MIR_COPY, 1, 1, OPS(fc, g));
+            f = _xf(m);
+            m->vreg[f].cc = X86_NE;
+            _xop(m, X86M_DECS, 2, 1, OPS(i, f, i));
+            _xop(m, X86M_JCC, 0, 1, OPS(f))->cc = X86_NE;
+            m->ins[m->nr_ins - 1].aux = l0;
+            r[0] = s;
+            r[1] = _xg(m);
+            _xop(m, X86M_SETCC, 1, 1, OPS(r[1], fc))->cc = X86_B;
             break;
         }
         case C_ARGS:
@@ -590,7 +624,8 @@ _xref(uint64_t * r, const uint64_t * x, int c, int cc, int64_t imm)
         case C_ANDN: r[0] = ~a & b; break;
         case C_MOVI: r[0] = i; break;
         case C_LEA: r[0] = a + i; break;
-        case C_LEAX: r[0] = a + b + i; break;
+        case C_LEAX: r[0] = a + (b << (cc & 3)) + i; break;
+        case C_LEAS: r[0] = (a << (cc & 3)) + i; break;
         case C_CMOV: r[0] = _xcmp(cc, a, b) ? b : cv; break;
         case C_LOOP:
             s = cv;
@@ -599,6 +634,20 @@ _xref(uint64_t * r, const uint64_t * x, int c, int cc, int64_t imm)
             r[0] = s;
             r[1] = 0;
             break;
+        case C_DECS:
+        {
+            uint64_t s = a, cf = (b < cv), sum;
+
+            for (t = (a & 7) + 1; t != 0; t--)
+            {
+                sum = s + b + cf;
+                cf = (sum < s) || (sum == s && cf);
+                s = sum;
+            }
+            r[0] = s;
+            r[1] = cf;
+            break;
+        }
         case C_ARGS:
             t = x[0];
             for (k = 1; k < 8; k++)
