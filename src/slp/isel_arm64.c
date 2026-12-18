@@ -1799,19 +1799,37 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, slp_arena_ptr a)
             o.cin[ins->in[2]] = (ins->op == SLP_OP_ADC) ? 1 : 2;
     }
 
-    /* the arguments, 0 to 7 in x0 to x7 */
-    for (k = 0; k < p->nr_args; k++)
+    /* the arguments, 0 to 7 in x0 to x7, which are pinned only up to a
+       parallel copy out of them (which costs nothing where they can stay) */
     {
-        uint32_t v = _gpr(&o);
+        uint32_t ops[16];
+        slong nr_pin = 0, j;
 
-        if (k < 8)
-            m->vreg[v].reg = (uint8_t) k;
-        _op(&o, SLP_MIR_ARG, 1, 0, OPS(v))->imm = k;
+        for (k = 0; k < p->nr_args; k++)
+        {
+            uint32_t v = _gpr(&o), w = v;
 
-        if (p->args[k].is_array)
-            o.base[p->args[k].idx] = v;
-        else
-            o.map[p->args[k].idx] = v;
+            if (k < 8)
+            {
+                m->vreg[v].reg = (uint8_t) k;
+                w = _gpr(&o);
+                ops[nr_pin] = w;
+                ops[8 + nr_pin++] = v;
+            }
+            _op(&o, SLP_MIR_ARG, 1, 0, OPS(v))->imm = k;
+
+            if (p->args[k].is_array)
+                o.base[p->args[k].idx] = w;
+            else
+                o.map[p->args[k].idx] = w;
+        }
+
+        if (nr_pin != 0)
+        {
+            for (j = 0; j < nr_pin; j++)
+                ops[nr_pin + j] = ops[8 + j];
+            _op(&o, SLP_MIR_COPY, nr_pin, nr_pin, ops);
+        }
     }
 
     /* the loads and stores of each straight run between control flow are

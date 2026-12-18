@@ -1000,7 +1000,7 @@ TEST_FUNCTION_START(slp_compile, state)
                 nr_cset += (op == A64M_CSET);
                 nr_add += (op == A64M_ADDS || op == A64M_ADCS);
             }
-            if (nr_cset != 1 || nr_add != n || c->mir.nr_ins != 4 * n + 5 - 3 * (n / 2))
+            if (nr_cset != 1 || nr_add != n || c->mir.nr_ins != 4 * n + 6 - 3 * (n / 2))
             {
                 _slp_mir_print(&c->mir);
                 TEST_FUNCTION_FAIL("add_n %wd: %wd csets, %wd adds\n", n, nr_cset, nr_add);

@@ -238,12 +238,15 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
                 {
                     uint32_t t = _temp(m, start, end, v, m->nr_ins, -1);
 
+                    /* (keeping a pinned register, which the use needs) */
+                    m->vreg[t].reg = m->vreg[v].reg;
                     _slp_mir_add(m, SLP_MIR_RELOAD, 1, 0, &t)->imm = m->vreg[v].spill;
                     ops[nd + k] = t;
                 }
             }
 
-            /* defs into temporaries, keeping a pinned register */
+            /* defs into temporaries, keeping a pinned register (which the
+               def needs) */
             for (k = 0; k < nd; k++)
             {
                 v = o[k];
@@ -476,5 +479,27 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
 
     FLINT_ASSERT(_max_need(m, L, a) <= nr_reg);
 
+    return SLP_SUCCESS;
+}
+
+int
+_slp_spill_evicted(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
+{
+    slong v, nr = 0;
+
+    for (v = 0; v < m->nr_vreg; v++)
+        nr += (m->vreg[v].flags & SLP_VREG_EVICT) != 0;
+
+    if (m->nr_slot + nr > SLP_MAX_SLOTS)
+        return SLP_ERR_UNSUPPORTED;
+
+    for (v = 0; v < m->nr_vreg; v++)
+        if (m->vreg[v].flags & SLP_VREG_EVICT)
+        {
+            m->vreg[v].flags &= ~SLP_VREG_EVICT;
+            m->vreg[v].spill = (uint32_t) m->nr_slot++;
+        }
+
+    _rewrite(m, L, a);
     return SLP_SUCCESS;
 }

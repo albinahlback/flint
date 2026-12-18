@@ -12,6 +12,7 @@
 /* Include functions *********************************************************/
 
 #include "t-arm64.c"
+#include "t-assign.c"
 #include "t-columns.c"
 #include "t-compile.c"
 #include "t-compiler.c"
@@ -37,6 +38,7 @@
 test_struct tests[] =
 {
     TEST_FUNCTION(slp_arm64),
+    TEST_FUNCTION(slp_assign),
     TEST_FUNCTION(slp_columns),
     TEST_FUNCTION(slp_compile),
     TEST_FUNCTION(slp_compiler),

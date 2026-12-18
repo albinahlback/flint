@@ -194,14 +194,7 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
         status = _slp_flags(&c->mir, &c->arena);
     }
     if (status == SLP_SUCCESS)
-    {
-        slp_live_struct L;
-
-        _slp_live(&L, &c->mir, &c->arena);
-        status = _slp_spill(&c->mir, &L, &c->arena);
-        if (status == SLP_SUCCESS)
-            status = _slp_assign(&c->mir, &L, &c->arena);
-    }
+        status = _slp_regalloc(&c->mir, &c->arena);
     if (status != SLP_SUCCESS)
         return status;
 

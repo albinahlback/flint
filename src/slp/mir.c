@@ -224,6 +224,30 @@ _slp_mir_print(const slp_mir_struct * m)
 
 /* Dead code *****************************************************************/
 
+/* Removes the parts of the parallel copy x whose defs are unused. */
+static void
+_trim_copy(slp_mir_ptr m, slp_mins_ptr x, slong * nr_use)
+{
+    uint32_t * o = m->opnd + x->opnd, src[256];
+    slong n = x->nr_def, k, j = 0;
+
+    for (k = 0; k < n; k++)
+    {
+        if (nr_use[o[k]] != 0)
+        {
+            o[j] = o[k];
+            src[j++] = o[n + k];
+        }
+        else
+            nr_use[o[n + k]]--;
+    }
+
+    for (k = 0; k < j; k++)
+        o[j + k] = src[k];
+    x->nr_def = j;
+    x->nr_use = j;
+}
+
 void
 _slp_mir_dce(slp_mir_ptr m, slp_arena_ptr a)
 {
@@ -260,7 +284,11 @@ _slp_mir_dce(slp_mir_ptr m, slp_arena_ptr a)
         for (k = 0; k < x->nr_def && nr_use[o[k]] == 0; k++)
             ;
         if (k < x->nr_def)
+        {
+            if (x->op == SLP_MIR_COPY)
+                _trim_copy(m, m->ins + ix, nr_use);
             continue;
+        }
 
         dead[ix] = 1;
         for (k = 0; k < x->nr_use; k++)

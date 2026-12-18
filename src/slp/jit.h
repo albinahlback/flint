@@ -105,6 +105,8 @@ _slp_set32(slp_buf_ptr b, size_t off, uint32_t x)
 #define SLP_VREG_ZERO   2       /* the zero register of the target, read only:
                                    its reg is given by isel, and it has no
                                    live range */
+#define SLP_VREG_EVICT  4       /* left without a register by _slp_assign, to
+                                   be spilled */
 
 /* Pseudo ops, for every target; the ops of a target follow. */
 typedef enum
@@ -186,8 +188,9 @@ size_t _slp_x86_disasm(char * s, size_t n, const uint8_t * code, size_t len);
 void _slp_code_print(const void * code, size_t len, slp_arch_t arch);
 
 /* Removes the instructions of m whose defs are all unused, besides stores,
- * branches, labels and returns, and so on, as removing one may leave more
- * unused.  Scratch memory comes from a. */
+ * branches, labels and returns, and the parts of parallel copies whose
+ * defs are unused, and so on, as removing one may leave more unused.
+ * Scratch memory comes from a. */
 void _slp_mir_dce(slp_mir_ptr m, slp_arena_ptr a);
 
 /* Keeps values in the flags where nothing writes the flags between their
@@ -243,13 +246,31 @@ void _slp_live(slp_live_ptr L, const slp_mir_struct * m, slp_arena_ptr a);
  * itself. */
 int _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a);
 
+/* Puts the virtual registers of m marked SLP_VREG_EVICT in stack slots,
+ * clearing the mark, and rewrites m and L as _slp_spill does.  Returns
+ * SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if that needs too many slots. */
+int _slp_spill_evicted(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a);
+
+/* Returned by _slp_assign when it has marked values to spill. */
+#define SLP_ASSIGN_EVICT (-1)
+
 /* Gives every virtual register of m without one a register, in the order
  * of the instructions, keeping it for its live range in L.  Registers
- * already given are kept, a def tied to a use gets its register, and a
- * preferred register (or a copy's source's) is taken if free.  After
- * _slp_spill, there are enough registers; returns SLP_SUCCESS, or
- * SLP_ERR_UNSUPPORTED if not. */
+ * already given (pinned) are kept, and their ranges kept clear of other
+ * values; a def tied to a use gets its register, and a preferred register
+ * (or a copy's source's) is taken if free.  Pinned ranges of one register
+ * must not meet.  After _slp_spill, there are enough registers, but those
+ * free for a value may all be pinned within its range: then it is marked
+ * SLP_VREG_EVICT, and if any is, the registers not pinned are taken back
+ * and SLP_ASSIGN_EVICT returned.  Else returns SLP_SUCCESS, or
+ * SLP_ERR_UNSUPPORTED if a register is missing for a temporary of
+ * _slp_spill or a pinned range. */
 int _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a);
+
+/* Allocates the registers of m: _slp_live, _slp_spill, then _slp_assign,
+ * spilling what it evicts and assigning again, for a few rounds.  Returns
+ * SLP_SUCCESS or SLP_ERR_UNSUPPORTED. */
+int _slp_regalloc(slp_mir_ptr m, slp_arena_ptr a);
 
 /* arm64 *********************************************************************/
 
