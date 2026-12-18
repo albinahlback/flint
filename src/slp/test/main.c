@@ -30,6 +30,7 @@
 #include "t-verify.c"
 #include "t-unroll.c"
 #include "t-write.c"
+#include "t-x86.c"
 
 /* Array of test functions ***************************************************/
 
@@ -54,6 +55,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_unroll),
     TEST_FUNCTION(slp_verify),
     TEST_FUNCTION(slp_write),
+    TEST_FUNCTION(slp_x86),
 };
 
 /* main function *************************************************************/

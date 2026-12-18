@@ -1,0 +1,533 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#ifndef SLP_X86_H
+#define SLP_X86_H
+
+/* Encoding of x86-64 instructions, on 64-bit general registers unless said
+ * otherwise.  Each function writes one instruction at s, which must have
+ * room for X86_MAX_LEN bytes, and returns its length; operands must be in
+ * range (asserted).  Where there is a choice, the encoding is the one LLVM's
+ * assembler picks.
+ *
+ * Registers are numbered 0 to 15, rax to r15 (and xmm0 to xmm15 where an
+ * operand is an xmm register).  An op is given by a descriptor (X86_OP),
+ * with the extension of the ModRM byte for ops that have one (X86_EXT). */
+
+#include <stdint.h>
+#include "flint.h"
+
+#define X86_MAX_LEN 15
+
+enum
+{
+    X86_RAX, X86_RCX, X86_RDX, X86_RBX, X86_RSP, X86_RBP, X86_RSI, X86_RDI,
+    X86_R8, X86_R9, X86_R10, X86_R11, X86_R12, X86_R13, X86_R14, X86_R15
+};
+
+/* no register (as the index or base of an address) */
+#define X86_NOREG 0xff
+
+/* Condition codes, and how they read after cmp a, b (unsigned, signed). */
+typedef enum
+{
+    X86_O, X86_NO,
+    X86_B, X86_AE,              /* a < b, a >= b unsigned; carry set, clear */
+    X86_E, X86_NE,
+    X86_BE, X86_A,              /* a <= b, a > b unsigned */
+    X86_S, X86_NS, X86_P, X86_NP,
+    X86_L, X86_GE, X86_LE, X86_G
+}
+x86_cond_t;
+
+/* the negation of a condition */
+#define X86_INVERT(c) ((x86_cond_t) ((c) ^ 1))
+
+/* Descriptors ***************************************************************/
+
+/* The op with mandatory prefix pp (0: none, 1: 66, 2: F3, 3: F2), opcode
+ * map (0: one byte, 1: 0F, 2: 0F 38, 3: 0F 3A), last opcode byte opc, and
+ * REX.W (or VEX.W) w. */
+#define X86_OP(pp, map, opc, w) ((uint32_t) (opc) | (uint32_t) (map) << 8 \
+                                 | (uint32_t) (pp) << 10 | (uint32_t) (w) << 12)
+
+#define X86_BYTE        (UINT32_C(1) << 13)     /* rm is a byte register */
+#define X86_VEX         (UINT32_C(1) << 14)     /* VEX-encoded, with L = 0 */
+#define X86_EXT(n)      ((uint32_t) (n) << 16)  /* the reg field of ModRM */
+
+#define _X86_OPC(op)    ((op) & 0xff)
+#define _X86_MAP(op)    (((op) >> 8) & 3)
+#define _X86_PP(op)     (((op) >> 10) & 3)
+#define _X86_W(op)      (((op) >> 12) & 1)
+#define _X86_REG(op)    (((op) >> 16) & 7)
+
+/* op rm, reg, in x86_rr and x86_rm: rm is written */
+#define X86_ADD     X86_OP(0, 0, 0x01, 1)
+#define X86_OR      X86_OP(0, 0, 0x09, 1)
+#define X86_ADC     X86_OP(0, 0, 0x11, 1)
+#define X86_SBB     X86_OP(0, 0, 0x19, 1)
+#define X86_AND     X86_OP(0, 0, 0x21, 1)
+#define X86_SUB     X86_OP(0, 0, 0x29, 1)
+#define X86_XOR     X86_OP(0, 0, 0x31, 1)
+#define X86_CMP     X86_OP(0, 0, 0x39, 1)
+#define X86_TEST    X86_OP(0, 0, 0x85, 1)
+#define X86_MOV     X86_OP(0, 0, 0x89, 1)   /* also a store to memory */
+#define X86_XCHG    X86_OP(0, 0, 0x87, 1)
+#define X86_SHLD    X86_OP(0, 1, 0xa5, 1)   /* by cl; with an imm8, x86_rri8 */
+#define X86_SHRD    X86_OP(0, 1, 0xad, 1)
+
+/* op reg, rm: reg is written (for the ops above, only with rm in memory,
+   as LLVM takes the form above for two registers) */
+#define X86_ADD_RM  X86_OP(0, 0, 0x03, 1)
+#define X86_OR_RM   X86_OP(0, 0, 0x0b, 1)
+#define X86_ADC_RM  X86_OP(0, 0, 0x13, 1)
+#define X86_SBB_RM  X86_OP(0, 0, 0x1b, 1)
+#define X86_AND_RM  X86_OP(0, 0, 0x23, 1)
+#define X86_SUB_RM  X86_OP(0, 0, 0x2b, 1)
+#define X86_XOR_RM  X86_OP(0, 0, 0x33, 1)
+#define X86_CMP_RM  X86_OP(0, 0, 0x3b, 1)
+#define X86_LOAD    X86_OP(0, 0, 0x8b, 1)   /* mov reg, rm */
+#define X86_LEA     X86_OP(0, 0, 0x8d, 1)   /* memory rm only */
+#define X86_IMUL    X86_OP(0, 1, 0xaf, 1)   /* reg *= rm, low half */
+#define X86_CMOV    X86_OP(0, 1, 0x40, 1)   /* plus the condition, in x86_cmov */
+#define X86_BSR     X86_OP(0, 1, 0xbd, 1)
+#define X86_BSF     X86_OP(0, 1, 0xbc, 1)
+#define X86_LZCNT   X86_OP(2, 1, 0xbd, 1)   /* LZCNT */
+#define X86_TZCNT   X86_OP(2, 1, 0xbc, 1)   /* BMI1 */
+#define X86_POPCNT  X86_OP(2, 1, 0xb8, 1)   /* POPCNT */
+#define X86_ADCX    X86_OP(1, 2, 0xf6, 1)   /* ADX: reg += rm + CF, only CF */
+#define X86_ADOX    X86_OP(2, 2, 0xf6, 1)   /* ADX: reg += rm + OF, only OF */
+#define X86_MOVZX8  (X86_OP(0, 1, 0xb6, 0) | X86_BYTE)  /* reg (32 bits) = rm (8 bits) */
+#define X86_MOVQ_XR X86_OP(1, 1, 0x6e, 1)   /* movq xmm reg, rm */
+#define X86_MOVQ_RX X86_OP(1, 1, 0x7e, 1)   /* movq rm, xmm reg */
+
+/* op rm, in x86_r and x86_m */
+#define X86_NOT     (X86_OP(0, 0, 0xf7, 1) | X86_EXT(2))
+#define X86_NEG     (X86_OP(0, 0, 0xf7, 1) | X86_EXT(3))
+#define X86_MUL     (X86_OP(0, 0, 0xf7, 1) | X86_EXT(4))  /* rdx:rax = rax rm */
+#define X86_IMUL1   (X86_OP(0, 0, 0xf7, 1) | X86_EXT(5))  /* signed */
+#define X86_DIV     (X86_OP(0, 0, 0xf7, 1) | X86_EXT(6))  /* rdx:rax / rm -> rax, rdx */
+#define X86_IDIV    (X86_OP(0, 0, 0xf7, 1) | X86_EXT(7))
+#define X86_INC     (X86_OP(0, 0, 0xff, 1) | X86_EXT(0))  /* leaves CF */
+#define X86_DEC     (X86_OP(0, 0, 0xff, 1) | X86_EXT(1))  /* leaves CF */
+#define X86_CALL    (X86_OP(0, 0, 0xff, 0) | X86_EXT(2))
+#define X86_JMPR    (X86_OP(0, 0, 0xff, 0) | X86_EXT(4))
+#define X86_ROL_CL  (X86_OP(0, 0, 0xd3, 1) | X86_EXT(0))
+#define X86_ROR_CL  (X86_OP(0, 0, 0xd3, 1) | X86_EXT(1))
+#define X86_SHL_CL  (X86_OP(0, 0, 0xd3, 1) | X86_EXT(4))
+#define X86_SHR_CL  (X86_OP(0, 0, 0xd3, 1) | X86_EXT(5))
+#define X86_SAR_CL  (X86_OP(0, 0, 0xd3, 1) | X86_EXT(7))
+#define X86_SETCC   (X86_OP(0, 1, 0x90, 0) | X86_BYTE)    /* plus the condition, in x86_setcc */
+
+/* op rm, imm, in x86_ri: with an imm32 sign-extended, or an imm8 if it
+   fits (but for test) */
+#define X86_ADDI    (X86_OP(0, 0, 0x81, 1) | X86_EXT(0))
+#define X86_ORI     (X86_OP(0, 0, 0x81, 1) | X86_EXT(1))
+#define X86_ADCI    (X86_OP(0, 0, 0x81, 1) | X86_EXT(2))
+#define X86_SBBI    (X86_OP(0, 0, 0x81, 1) | X86_EXT(3))
+#define X86_ANDI    (X86_OP(0, 0, 0x81, 1) | X86_EXT(4))
+#define X86_SUBI    (X86_OP(0, 0, 0x81, 1) | X86_EXT(5))
+#define X86_XORI    (X86_OP(0, 0, 0x81, 1) | X86_EXT(6))
+#define X86_CMPI    (X86_OP(0, 0, 0x81, 1) | X86_EXT(7))
+#define X86_TESTI   (X86_OP(0, 0, 0xf7, 1) | X86_EXT(0))
+
+/* op rm, imm8, in x86_ri8: shifts (by 1 in their own form) and bit tests */
+#define X86_ROLI    (X86_OP(0, 0, 0xc1, 1) | X86_EXT(0))
+#define X86_RORI    (X86_OP(0, 0, 0xc1, 1) | X86_EXT(1))
+#define X86_SHLI    (X86_OP(0, 0, 0xc1, 1) | X86_EXT(4))
+#define X86_SHRI    (X86_OP(0, 0, 0xc1, 1) | X86_EXT(5))
+#define X86_SARI    (X86_OP(0, 0, 0xc1, 1) | X86_EXT(7))
+#define X86_BTI     (X86_OP(0, 1, 0xba, 1) | X86_EXT(4))  /* CF = bit imm of rm */
+
+/* VEX, in x86_vex: op reg, vvvv, rm */
+#define X86_MULX    (X86_OP(3, 2, 0xf6, 1) | X86_VEX)     /* BMI2: reg:vvvv = rdx rm, no flags */
+#define X86_SHLX    (X86_OP(1, 2, 0xf7, 1) | X86_VEX)     /* BMI2: reg = rm << vvvv, no flags */
+#define X86_SHRX    (X86_OP(3, 2, 0xf7, 1) | X86_VEX)
+#define X86_SARX    (X86_OP(2, 2, 0xf7, 1) | X86_VEX)
+#define X86_ANDN    (X86_OP(0, 2, 0xf2, 1) | X86_VEX)     /* BMI1: reg = ~vvvv & rm */
+#define X86_RORX    (X86_OP(3, 3, 0xf0, 1) | X86_VEX)     /* BMI2: with an imm8, x86_vex_i8 */
+
+/* A memory operand [base + 2^scale index + disp]; base and index may be
+ * X86_NOREG, index may not be rsp. */
+typedef struct
+{
+    uint8_t base;
+    uint8_t index;
+    uint8_t scale;
+    uint8_t _unused;
+    int32_t disp;
+}
+x86_mem;
+
+static inline x86_mem
+x86_addr(unsigned base, unsigned index, unsigned scale, int32_t disp)
+{
+    x86_mem m;
+
+    FLINT_ASSERT(base < 16 || base == X86_NOREG);
+    FLINT_ASSERT((index < 16 && index != X86_RSP) || index == X86_NOREG);
+    FLINT_ASSERT(scale < 4);
+    m.base = base;
+    m.index = index;
+    m.scale = scale;
+    m._unused = 0;
+    m.disp = disp;
+    return m;
+}
+
+/* Fields ********************************************************************/
+
+static inline int
+_x86_fits8(int64_t x)
+{
+    return x >= -128 && x <= 127;
+}
+
+static inline unsigned
+_x86_put32(uint8_t * s, uint32_t x)
+{
+    s[0] = x;
+    s[1] = x >> 8;
+    s[2] = x >> 16;
+    s[3] = x >> 24;
+    return 4;
+}
+
+/* The legacy prefix, REX (if needed, or forced) and opcode of op, with the
+ * high bits of the registers in the reg, index and base fields. */
+static inline unsigned
+_x86_head(uint8_t * s, uint32_t op, unsigned reg, unsigned index, unsigned base, int force)
+{
+    static const uint8_t pfx[4] = { 0, 0x66, 0xf3, 0xf2 };
+    unsigned n = 0, rex;
+
+    rex = _X86_W(op) << 3 | ((reg >> 3) & 1) << 2 | ((index >> 3) & 1) << 1 | ((base >> 3) & 1);
+
+    if (_X86_PP(op) != 0)
+        s[n++] = pfx[_X86_PP(op)];
+    if (rex != 0 || force)
+        s[n++] = 0x40 | rex;
+    if (_X86_MAP(op) != 0)
+        s[n++] = 0x0f;
+    if (_X86_MAP(op) == 2)
+        s[n++] = 0x38;
+    else if (_X86_MAP(op) == 3)
+        s[n++] = 0x3a;
+    s[n++] = _X86_OPC(op);
+    return n;
+}
+
+/* ModRM, SIB and displacement for reg and the memory operand m. */
+static inline unsigned
+_x86_modmem(uint8_t * s, unsigned reg, const x86_mem * m)
+{
+    unsigned n = 0, base = m->base & 7, mod;
+    int sib = (m->index != X86_NOREG || m->base == X86_NOREG || base == X86_RSP);
+
+    if (m->base == X86_NOREG)
+        mod = 0;
+    else if (m->disp == 0 && base != X86_RBP)
+        mod = 0;
+    else
+        mod = _x86_fits8(m->disp) ? 1 : 2;
+
+    s[n++] = mod << 6 | (reg & 7) << 3 | (sib ? 4 : base);
+    if (sib)
+        s[n++] = m->scale << 6 | ((m->index == X86_NOREG) ? 4 : (m->index & 7)) << 3
+                | ((m->base == X86_NOREG) ? 5 : base);
+
+    if (mod == 1)
+        s[n++] = (uint8_t) m->disp;
+    else if (mod == 2 || m->base == X86_NOREG)
+        n += _x86_put32(s + n, (uint32_t) m->disp);
+
+    return n;
+}
+
+/* Formats *******************************************************************/
+
+/* op with ModRM fields reg and rm, both registers. */
+static inline unsigned
+x86_rr(uint8_t * s, uint32_t op, unsigned reg, unsigned rm)
+{
+    unsigned n;
+
+    FLINT_ASSERT(reg < 16 && rm < 16 && !(op & X86_VEX));
+    n = _x86_head(s, op, reg, 0, rm, (op & X86_BYTE) && rm >= 4 && rm < 8);
+    s[n++] = 0xc0 | (reg & 7) << 3 | (rm & 7);
+    return n;
+}
+
+/* op with ModRM fields reg and the memory operand m. */
+static inline unsigned
+x86_rm(uint8_t * s, uint32_t op, unsigned reg, x86_mem m)
+{
+    unsigned n;
+
+    FLINT_ASSERT(reg < 16 && !(op & X86_VEX) && !(op & X86_BYTE));
+    n = _x86_head(s, op, reg, (m.index == X86_NOREG) ? 0 : m.index,
+                  (m.base == X86_NOREG) ? 0 : m.base, 0);
+    return n + _x86_modmem(s + n, reg, &m);
+}
+
+/* op rm, for an op with an extension. */
+static inline unsigned
+x86_r(uint8_t * s, uint32_t op, unsigned rm)
+{
+    return x86_rr(s, op, _X86_REG(op), rm);
+}
+
+static inline unsigned
+x86_m(uint8_t * s, uint32_t op, x86_mem m)
+{
+    return x86_rm(s, op, _X86_REG(op), m);
+}
+
+/* op rm, imm: imm8 if it fits and op has that form, else imm32, both
+ * sign-extended. */
+static inline unsigned
+x86_ri(uint8_t * s, uint32_t op, unsigned rm, int32_t imm)
+{
+    unsigned n;
+
+    if (_X86_OPC(op) == 0x81 && _x86_fits8(imm))
+    {
+        n = x86_r(s, (op & ~UINT32_C(0xff)) | 0x83, rm);
+        s[n++] = (uint8_t) imm;
+        return n;
+    }
+
+    n = x86_r(s, op, rm);
+    return n + _x86_put32(s + n, (uint32_t) imm);
+}
+
+/* op rm, imm8, for shifts (by 1 without the imm8) and bit tests. */
+static inline unsigned
+x86_ri8(uint8_t * s, uint32_t op, unsigned rm, unsigned imm)
+{
+    unsigned n;
+
+    FLINT_ASSERT(imm < 64);
+    if (_X86_OPC(op) == 0xc1 && imm == 1)
+        return x86_r(s, (op & ~UINT32_C(0xff)) | 0xd1, rm);
+
+    n = x86_r(s, op, rm);
+    s[n++] = (uint8_t) imm;
+    return n;
+}
+
+/* op rm, reg, imm8: shld and shrd by an immediate. */
+static inline unsigned
+x86_rri8(uint8_t * s, uint32_t op, unsigned rm, unsigned reg, unsigned imm)
+{
+    unsigned n;
+
+    FLINT_ASSERT(op == X86_SHLD || op == X86_SHRD);
+    FLINT_ASSERT(imm < 64);
+    n = x86_rr(s, op - 1, reg, rm);
+    s[n++] = (uint8_t) imm;
+    return n;
+}
+
+/* imul reg, rm, imm: the low half of rm imm, sign-extended imm. */
+static inline unsigned
+x86_imul_ri(uint8_t * s, unsigned reg, unsigned rm, int32_t imm)
+{
+    unsigned n;
+
+    if (_x86_fits8(imm))
+    {
+        n = x86_rr(s, X86_OP(0, 0, 0x6b, 1), reg, rm);
+        s[n++] = (uint8_t) imm;
+        return n;
+    }
+
+    n = x86_rr(s, X86_OP(0, 0, 0x69, 1), reg, rm);
+    return n + _x86_put32(s + n, (uint32_t) imm);
+}
+
+/* VEX op reg, vvvv, rm (all registers). */
+static inline unsigned
+x86_vex(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned rm)
+{
+    FLINT_ASSERT((op & X86_VEX) && reg < 16 && vvvv < 16 && rm < 16);
+    FLINT_ASSERT(_X86_MAP(op) != 0);
+
+    s[0] = 0xc4;
+    s[1] = (uint8_t) ((~reg & 8) << 4 | 1 << 6 | (~rm & 8) << 2 | _X86_MAP(op));
+    s[2] = (uint8_t) (_X86_W(op) << 7 | (~vvvv & 15) << 3 | _X86_PP(op));
+    s[3] = _X86_OPC(op);
+    s[4] = 0xc0 | (reg & 7) << 3 | (rm & 7);
+    return 5;
+}
+
+/* VEX op reg, rm, imm8 (rorx). */
+static inline unsigned
+x86_vex_i8(uint8_t * s, uint32_t op, unsigned reg, unsigned rm, unsigned imm)
+{
+    unsigned n = x86_vex(s, op, reg, 0, rm);
+
+    FLINT_ASSERT(imm < 64);
+    s[n++] = (uint8_t) imm;
+    return n;
+}
+
+/* Instructions **************************************************************/
+
+/* mov r, imm: mov r32, imm32 if it fits in 32 bits unsigned (which
+ * zero-extends), mov r, imm32 sign-extended if it fits that way, else
+ * movabs. */
+static inline unsigned
+x86_mov_ri(uint8_t * s, unsigned r, uint64_t imm)
+{
+    unsigned n = 0, k;
+
+    FLINT_ASSERT(r < 16);
+
+    if (imm <= UINT32_MAX)
+    {
+        if (r >= 8)
+            s[n++] = 0x41;
+        s[n++] = 0xb8 | (r & 7);
+        return n + _x86_put32(s + n, (uint32_t) imm);
+    }
+
+    if ((int64_t) imm >= INT32_MIN && (int64_t) imm <= INT32_MAX)
+    {
+        n = x86_rr(s, X86_OP(0, 0, 0xc7, 1), 0, r);
+        return n + _x86_put32(s + n, (uint32_t) imm);
+    }
+
+    s[n++] = 0x48 | ((r >> 3) & 1);
+    s[n++] = 0xb8 | (r & 7);
+    for (k = 0; k < 8; k++)
+        s[n++] = (uint8_t) (imm >> (8 * k));
+    return n;
+}
+
+/* xchg a, b (a != b), in the short form if one is rax. */
+static inline unsigned
+x86_xchg(uint8_t * s, unsigned a, unsigned b)
+{
+    FLINT_ASSERT(a != b);
+
+    if (b == X86_RAX)
+    {
+        b = a;
+        a = X86_RAX;
+    }
+
+    if (a == X86_RAX && b != X86_RAX)
+    {
+        s[0] = 0x48 | ((b >> 3) & 1);
+        s[1] = 0x90 | (b & 7);
+        return 2;
+    }
+
+    return x86_rr(s, X86_XCHG, a, b);
+}
+
+/* setcc r (its low byte; the rest is kept). */
+static inline unsigned
+x86_setcc(uint8_t * s, x86_cond_t cc, unsigned r)
+{
+    return x86_rr(s, X86_SETCC + cc, 0, r);
+}
+
+/* cmovcc reg, rm: reg = rm if cc. */
+static inline unsigned
+x86_cmov(uint8_t * s, x86_cond_t cc, unsigned reg, unsigned rm)
+{
+    return x86_rr(s, X86_CMOV + cc, reg, rm);
+}
+
+/* Branches to rel bytes after the end of the instruction. */
+static inline unsigned
+x86_jcc(uint8_t * s, x86_cond_t cc, int32_t rel)
+{
+    s[0] = 0x0f;
+    s[1] = 0x80 | cc;
+    return 2 + _x86_put32(s + 2, (uint32_t) rel);
+}
+
+static inline unsigned
+x86_jcc8(uint8_t * s, x86_cond_t cc, int32_t rel)
+{
+    FLINT_ASSERT(_x86_fits8(rel));
+    s[0] = 0x70 | cc;
+    s[1] = (uint8_t) rel;
+    return 2;
+}
+
+static inline unsigned
+x86_jmp(uint8_t * s, int32_t rel)
+{
+    s[0] = 0xe9;
+    return 1 + _x86_put32(s + 1, (uint32_t) rel);
+}
+
+static inline unsigned
+x86_jmp8(uint8_t * s, int32_t rel)
+{
+    FLINT_ASSERT(_x86_fits8(rel));
+    s[0] = 0xeb;
+    s[1] = (uint8_t) rel;
+    return 2;
+}
+
+static inline unsigned
+x86_push(uint8_t * s, unsigned r)
+{
+    unsigned n = 0;
+
+    FLINT_ASSERT(r < 16);
+    if (r >= 8)
+        s[n++] = 0x41;
+    s[n++] = 0x50 | (r & 7);
+    return n;
+}
+
+static inline unsigned
+x86_pop(uint8_t * s, unsigned r)
+{
+    unsigned n = 0;
+
+    FLINT_ASSERT(r < 16);
+    if (r >= 8)
+        s[n++] = 0x41;
+    s[n++] = 0x58 | (r & 7);
+    return n;
+}
+
+/* cqo: rdx = the sign of rax, for idiv */
+static inline unsigned
+x86_cqo(uint8_t * s)
+{
+    s[0] = 0x48;
+    s[1] = 0x99;
+    return 2;
+}
+
+static inline unsigned
+x86_ret(uint8_t * s)
+{
+    s[0] = 0xc3;
+    return 1;
+}
+
+static inline unsigned
+x86_nop(uint8_t * s)
+{
+    s[0] = 0x90;
+    return 1;
+}
+
+#endif

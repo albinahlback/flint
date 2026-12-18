@@ -1,0 +1,489 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include <string.h>
+#include "test_helpers.h"
+#include "slp.h"
+#include "../x86.h"
+
+/* The bytes of LLVM's assembler (llvm-mc -triple=x86_64, Intel syntax) for
+ * each; branches, with offsets from their end, as LLVM disassembles them. */
+static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_golden[] = {
+    { 3, { 0x48, 0x01, 0xd8 }, "add rax, rbx" },
+    { 3, { 0x49, 0x09, 0xc8 }, "or r8, rcx" },
+    { 3, { 0x4c, 0x11, 0xfa }, "adc rdx, r15" },
+    { 3, { 0x4d, 0x19, 0xec }, "sbb r12, r13" },
+    { 3, { 0x48, 0x21, 0xec }, "and rsp, rbp" },
+    { 3, { 0x48, 0x29, 0xfe }, "sub rsi, rdi" },
+    { 3, { 0x4d, 0x31, 0xce }, "xor r14, r9" },
+    { 3, { 0x4d, 0x39, 0xda }, "cmp r10, r11" },
+    { 3, { 0x48, 0x85, 0xc0 }, "test rax, rax" },
+    { 3, { 0x4c, 0x89, 0xe3 }, "mov rbx, r12" },
+    { 4, { 0x4d, 0x0f, 0xaf, 0xdc }, "imul r11, r12" },
+    { 4, { 0x48, 0x0f, 0xbd, 0xc7 }, "bsr rax, rdi" },
+    { 4, { 0x48, 0x0f, 0xbc, 0xf1 }, "bsf rsi, rcx" },
+    { 5, { 0xf3, 0x4d, 0x0f, 0xbd, 0xc1 }, "lzcnt r8, r9" },
+    { 5, { 0xf3, 0x49, 0x0f, 0xbc, 0xd6 }, "tzcnt rdx, r14" },
+    { 5, { 0xf3, 0x4c, 0x0f, 0xb8, 0xfb }, "popcnt r15, rbx" },
+    { 6, { 0x66, 0x48, 0x0f, 0x38, 0xf6, 0xc3 }, "adcx rax, rbx" },
+    { 6, { 0xf3, 0x4d, 0x0f, 0x38, 0xf6, 0xc1 }, "adox r8, r9" },
+    { 4, { 0x40, 0x0f, 0xb6, 0xc6 }, "movzx eax, sil" },
+    { 4, { 0x44, 0x0f, 0xb6, 0xcb }, "movzx r9d, bl" },
+    { 4, { 0x41, 0x0f, 0xb6, 0xd4 }, "movzx edx, r12b" },
+    { 5, { 0x66, 0x4c, 0x0f, 0x6e, 0xf8 }, "movq xmm15, rax" },
+    { 5, { 0x66, 0x49, 0x0f, 0x7e, 0xdb }, "movq r11, xmm3" },
+    { 3, { 0x48, 0x8b, 0x10 }, "mov rdx, qword ptr [rax]" },
+    { 3, { 0x4c, 0x89, 0x08 }, "mov qword ptr [rax], r9" },
+    { 4, { 0x48, 0x8b, 0x7d, 0x00 }, "mov rdi, qword ptr [rbp]" },
+    { 4, { 0x4c, 0x89, 0x75, 0x00 }, "mov qword ptr [rbp], r14" },
+    { 4, { 0x4d, 0x8b, 0x65, 0x00 }, "mov r12, qword ptr [r13]" },
+    { 4, { 0x49, 0x89, 0x5d, 0x00 }, "mov qword ptr [r13], rbx" },
+    { 4, { 0x48, 0x8b, 0x0c, 0x24 }, "mov rcx, qword ptr [rsp]" },
+    { 4, { 0x4c, 0x89, 0x04, 0x24 }, "mov qword ptr [rsp], r8" },
+    { 5, { 0x49, 0x8b, 0x74, 0x24, 0x08 }, "mov rsi, qword ptr [r12 + 8]" },
+    { 5, { 0x4d, 0x89, 0x6c, 0x24, 0x08 }, "mov qword ptr [r12 + 8], r13" },
+    { 8, { 0x4c, 0x8b, 0x9c, 0xcb, 0x00, 0x10, 0x00, 0x00 }, "mov r11, qword ptr [rbx + 8*rcx + 4096]" },
+    { 8, { 0x48, 0x89, 0x94, 0xcb, 0x00, 0x10, 0x00, 0x00 }, "mov qword ptr [rbx + 8*rcx + 4096], rdx" },
+    { 8, { 0x48, 0x8b, 0x04, 0xcd, 0x00, 0x00, 0x00, 0x00 }, "mov rax, qword ptr [8*rcx]" },
+    { 8, { 0x48, 0x89, 0x3c, 0xcd, 0x00, 0x00, 0x00, 0x00 }, "mov qword ptr [8*rcx], rdi" },
+    { 5, { 0x48, 0x8b, 0x6c, 0xac, 0x80 }, "mov rbp, qword ptr [rsp + 4*rbp - 128]" },
+    { 5, { 0x4c, 0x89, 0x64, 0xac, 0x80 }, "mov qword ptr [rsp + 4*rbp - 128], r12" },
+    { 5, { 0x4f, 0x8b, 0x54, 0x65, 0x7f }, "mov r10, qword ptr [r13 + 2*r12 + 127]" },
+    { 5, { 0x4b, 0x89, 0x4c, 0x65, 0x7f }, "mov qword ptr [r13 + 2*r12 + 127], rcx" },
+    { 7, { 0x4c, 0x8b, 0xbf, 0x7f, 0xff, 0xff, 0xff }, "mov r15, qword ptr [rdi - 129]" },
+    { 7, { 0x48, 0x89, 0xb7, 0x7f, 0xff, 0xff, 0xff }, "mov qword ptr [rdi - 129], rsi" },
+    { 8, { 0x48, 0x8b, 0x24, 0x25, 0x00, 0x10, 0x00, 0x00 }, "mov rsp, qword ptr [4096]" },
+    { 8, { 0x4c, 0x89, 0x1c, 0x25, 0x00, 0x10, 0x00, 0x00 }, "mov qword ptr [4096], r11" },
+    { 5, { 0x4f, 0x8b, 0x4c, 0x38, 0xf8 }, "mov r9, qword ptr [r8 + 1*r15 - 8]" },
+    { 5, { 0x4b, 0x89, 0x44, 0x38, 0xf8 }, "mov qword ptr [r8 + 1*r15 - 8], rax" },
+    { 5, { 0x4e, 0x8d, 0x54, 0xce, 0x10 }, "lea r10, [rsi + 8*r9 + 16]" },
+    { 5, { 0x4a, 0x03, 0x5c, 0xce, 0x10 }, "add rbx, qword ptr [rsi + 8*r9 + 16]" },
+    { 5, { 0x4e, 0x11, 0x74, 0xce, 0x10 }, "adc qword ptr [rsi + 8*r9 + 16], r14" },
+    { 5, { 0x4a, 0xf7, 0x64, 0xce, 0x10 }, "mul qword ptr [rsi + 8*r9 + 16]" },
+    { 5, { 0x4a, 0x0b, 0x4c, 0xce, 0x10 }, "or rcx, qword ptr [rsi + 8*r9 + 16]" },
+    { 5, { 0x4e, 0x13, 0x4c, 0xce, 0x10 }, "adc r9, qword ptr [rsi + 8*r9 + 16]" },
+    { 5, { 0x4a, 0x1b, 0x5c, 0xce, 0x10 }, "sbb rbx, qword ptr [rsi + 8*r9 + 16]" },
+    { 5, { 0x4e, 0x23, 0x7c, 0xce, 0x10 }, "and r15, qword ptr [rsi + 8*r9 + 16]" },
+    { 5, { 0x4e, 0x2b, 0x6c, 0xce, 0x10 }, "sub r13, qword ptr [rsi + 8*r9 + 16]" },
+    { 5, { 0x4a, 0x33, 0x64, 0xce, 0x10 }, "xor rsp, qword ptr [rsi + 8*r9 + 16]" },
+    { 5, { 0x4a, 0x3b, 0x44, 0xce, 0x10 }, "cmp rax, qword ptr [rsi + 8*r9 + 16]" },
+    { 6, { 0x4e, 0x0f, 0xaf, 0x5c, 0xce, 0x10 }, "imul r11, qword ptr [rsi + 8*r9 + 16]" },
+    { 8, { 0x66, 0x4a, 0x0f, 0x38, 0xf6, 0x54, 0xce, 0x10 }, "adcx rdx, qword ptr [rsi + 8*r9 + 16]" },
+    { 8, { 0xf3, 0x4e, 0x0f, 0x38, 0xf6, 0x44, 0xce, 0x10 }, "adox r8, qword ptr [rsi + 8*r9 + 16]" },
+    { 3, { 0x48, 0xf7, 0xd0 }, "not rax" },
+    { 3, { 0x49, 0xf7, 0xd9 }, "neg r9" },
+    { 3, { 0x48, 0xf7, 0xe3 }, "mul rbx" },
+    { 3, { 0x48, 0xf7, 0xec }, "imul rsp" },
+    { 3, { 0x49, 0xf7, 0xf6 }, "div r14" },
+    { 3, { 0x48, 0xf7, 0xff }, "idiv rdi" },
+    { 3, { 0x49, 0xff, 0xc0 }, "inc r8" },
+    { 3, { 0x48, 0xff, 0xc9 }, "dec rcx" },
+    { 3, { 0x41, 0xff, 0xd3 }, "call r11" },
+    { 2, { 0xff, 0xe2 }, "jmp rdx" },
+    { 3, { 0x48, 0xd3, 0xc5 }, "rol rbp, cl" },
+    { 3, { 0x48, 0xd3, 0xce }, "ror rsi, cl" },
+    { 3, { 0x49, 0xd3, 0xe4 }, "shl r12, cl" },
+    { 3, { 0x49, 0xd3, 0xed }, "shr r13, cl" },
+    { 3, { 0x49, 0xd3, 0xff }, "sar r15, cl" },
+    { 4, { 0x48, 0x83, 0xc0, 0x01 }, "add rax, 1" },
+    { 4, { 0x49, 0x83, 0xc9, 0x80 }, "or r9, -128" },
+    { 4, { 0x48, 0x83, 0xd3, 0x7f }, "adc rbx, 127" },
+    { 7, { 0x49, 0x81, 0xdc, 0x80, 0x00, 0x00, 0x00 }, "sbb r12, 128" },
+    { 7, { 0x48, 0x81, 0xe4, 0x7f, 0xff, 0xff, 0xff }, "and rsp, -129" },
+    { 7, { 0x48, 0x81, 0xed, 0xff, 0xff, 0xff, 0x7f }, "sub rbp, 2147483647" },
+    { 4, { 0x49, 0x83, 0xf5, 0xff }, "xor r13, -1" },
+    { 7, { 0x49, 0x81, 0xfa, 0x00, 0x00, 0x00, 0x80 }, "cmp r10, -2147483648" },
+    { 7, { 0x48, 0xf7, 0xc2, 0x01, 0x00, 0x00, 0x00 }, "test rdx, 1" },
+    { 7, { 0x49, 0xf7, 0xc7, 0xff, 0xff, 0xff, 0xff }, "test r15, -1" },
+    { 3, { 0x48, 0xd1, 0xe0 }, "shl rax, 1" },
+    { 4, { 0x49, 0xc1, 0xe0, 0x3f }, "shl r8, 63" },
+    { 3, { 0x48, 0xd1, 0xeb }, "shr rbx, 1" },
+    { 4, { 0x49, 0xc1, 0xec, 0x20 }, "shr r12, 32" },
+    { 4, { 0x48, 0xc1, 0xff, 0x05 }, "sar rdi, 5" },
+    { 3, { 0x49, 0xd1, 0xc5 }, "rol r13, 1" },
+    { 4, { 0x49, 0xc1, 0xce, 0x11 }, "ror r14, 17" },
+    { 5, { 0x48, 0x0f, 0xba, 0xe0, 0x00 }, "bt rax, 0" },
+    { 5, { 0x49, 0x0f, 0xba, 0xe3, 0x3f }, "bt r11, 63" },
+    { 5, { 0x4c, 0x0f, 0xa4, 0xc8, 0x0d }, "shld rax, r9, 13" },
+    { 5, { 0x49, 0x0f, 0xac, 0xdc, 0x3f }, "shrd r12, rbx, 63" },
+    { 4, { 0x49, 0x0f, 0xa5, 0xd0 }, "shld r8, rdx, cl" },
+    { 4, { 0x4c, 0x0f, 0xad, 0xfe }, "shrd rsi, r15, cl" },
+    { 4, { 0x48, 0x6b, 0xc3, 0x64 }, "imul rax, rbx, 100" },
+    { 7, { 0x4d, 0x69, 0xec, 0x18, 0xfc, 0xff, 0xff }, "imul r13, r12, -1000" },
+    { 5, { 0xc4, 0x42, 0xb3, 0xf6, 0xc2 }, "mulx r8, r9, r10" },
+    { 5, { 0xc4, 0xe2, 0xe3, 0xf6, 0xc1 }, "mulx rax, rbx, rcx" },
+    { 5, { 0xc4, 0xe2, 0xf1, 0xf7, 0xc3 }, "shlx rax, rbx, rcx" },
+    { 5, { 0xc4, 0x42, 0x8b, 0xf7, 0xfd }, "shrx r15, r13, r14" },
+    { 5, { 0xc4, 0xe2, 0xa2, 0xf7, 0xd4 }, "sarx rdx, rsp, r11" },
+    { 5, { 0xc4, 0x62, 0xc8, 0xf2, 0xcf }, "andn r9, rsi, rdi" },
+    { 6, { 0xc4, 0x63, 0xfb, 0xf0, 0xd5, 0x07 }, "rorx r10, rbp, 7" },
+    { 5, { 0xb8, 0x00, 0x00, 0x00, 0x00 }, "mov eax, 0" },
+    { 6, { 0x41, 0xb9, 0xff, 0xff, 0xff, 0xff }, "mov r9d, 4294967295" },
+    { 10, { 0x48, 0xbb, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 }, "movabs rbx, 4294967296" },
+    { 7, { 0x49, 0xc7, 0xc4, 0xff, 0xff, 0xff, 0xff }, "mov r12, -1" },
+    { 7, { 0x48, 0xc7, 0xc5, 0x00, 0x00, 0x00, 0x80 }, "mov rbp, -2147483648" },
+    { 10, { 0x49, 0xbf, 0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12 }, "movabs r15, 1311768467463790320" },
+    { 2, { 0x48, 0x93 }, "xchg rax, rbx" },
+    { 2, { 0x49, 0x91 }, "xchg r9, rax" },
+    { 3, { 0x48, 0x87, 0xd9 }, "xchg rbx, rcx" },
+    { 3, { 0x4d, 0x87, 0xe7 }, "xchg r12, r15" },
+    { 3, { 0x0f, 0x92, 0xc0 }, "setb al" },
+    { 4, { 0x40, 0x0f, 0x93, 0xc6 }, "setae sil" },
+    { 4, { 0x40, 0x0f, 0x94, 0xc7 }, "sete dil" },
+    { 4, { 0x40, 0x0f, 0x95, 0xc4 }, "setne spl" },
+    { 4, { 0x41, 0x0f, 0x9c, 0xc0 }, "setl r8b" },
+    { 4, { 0x41, 0x0f, 0x9f, 0xc7 }, "setg r15b" },
+    { 3, { 0x0f, 0x90, 0xc3 }, "seto bl" },
+    { 4, { 0x48, 0x0f, 0x42, 0xc1 }, "cmovb rax, rcx" },
+    { 4, { 0x4d, 0x0f, 0x47, 0xcc }, "cmova r9, r12" },
+    { 4, { 0x48, 0x0f, 0x4d, 0xec }, "cmovge rbp, rsp" },
+    { 1, { 0x50 }, "push rax" },
+    { 1, { 0x58 }, "pop rax" },
+    { 1, { 0x55 }, "push rbp" },
+    { 1, { 0x5d }, "pop rbp" },
+    { 2, { 0x41, 0x50 }, "push r8" },
+    { 2, { 0x41, 0x58 }, "pop r8" },
+    { 2, { 0x41, 0x57 }, "push r15" },
+    { 2, { 0x41, 0x5f }, "pop r15" },
+    { 2, { 0x48, 0x99 }, "cqo" },
+    { 1, { 0xc3 }, "ret" },
+    { 1, { 0x90 }, "nop" },
+    { 6, { 0x0f, 0x85, 0xfa, 0xff, 0xff, 0xff }, "jne -6" },
+    { 6, { 0x0f, 0x82, 0x78, 0x56, 0x34, 0x12 }, "jb 305419896" },
+    { 2, { 0x73, 0x80 }, "jae -128" },
+    { 5, { 0xe9, 0x00, 0x00, 0x00, 0x00 }, "jmp 0" },
+    { 2, { 0xeb, 0x7f }, "jmp 127" },
+};
+
+static void
+_x86_encode(uint8_t * out, unsigned * len)
+{
+    slong n = 0;
+    uint8_t * s;
+
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_ADD, X86_RBX, X86_RAX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_OR, X86_RCX, X86_R8);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_ADC, X86_R15, X86_RDX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_SBB, X86_R13, X86_R12);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_AND, X86_RBP, X86_RSP);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_SUB, X86_RDI, X86_RSI);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_XOR, X86_R9, X86_R14);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_CMP, X86_R11, X86_R10);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_TEST, X86_RAX, X86_RAX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_MOV, X86_R12, X86_RBX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_IMUL, X86_R11, X86_R12);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_BSR, X86_RAX, X86_RDI);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_BSF, X86_RSI, X86_RCX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_LZCNT, X86_R8, X86_R9);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_TZCNT, X86_RDX, X86_R14);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_POPCNT, X86_R15, X86_RBX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_ADCX, X86_RAX, X86_RBX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_ADOX, X86_R8, X86_R9);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_MOVZX8, X86_RAX, X86_RSI);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_MOVZX8, X86_R9, X86_RBX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_MOVZX8, X86_RDX, X86_R12);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_MOVQ_XR, 15, X86_RAX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_MOVQ_RX, 3, X86_R11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD, X86_RDX, x86_addr(X86_RAX, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOV, X86_R9, x86_addr(X86_RAX, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD, X86_RDI, x86_addr(X86_RBP, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOV, X86_R14, x86_addr(X86_RBP, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD, X86_R12, x86_addr(X86_R13, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOV, X86_RBX, x86_addr(X86_R13, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD, X86_RCX, x86_addr(X86_RSP, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOV, X86_R8, x86_addr(X86_RSP, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD, X86_RSI, x86_addr(X86_R12, X86_NOREG, 0, 8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOV, X86_R13, x86_addr(X86_R12, X86_NOREG, 0, 8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD, X86_R11, x86_addr(X86_RBX, X86_RCX, 3, 4096));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOV, X86_RDX, x86_addr(X86_RBX, X86_RCX, 3, 4096));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD, X86_RAX, x86_addr(X86_NOREG, X86_RCX, 3, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOV, X86_RDI, x86_addr(X86_NOREG, X86_RCX, 3, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD, X86_RBP, x86_addr(X86_RSP, X86_RBP, 2, -128));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOV, X86_R12, x86_addr(X86_RSP, X86_RBP, 2, -128));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD, X86_R10, x86_addr(X86_R13, X86_R12, 1, 127));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOV, X86_RCX, x86_addr(X86_R13, X86_R12, 1, 127));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD, X86_R15, x86_addr(X86_RDI, X86_NOREG, 0, -129));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOV, X86_RSI, x86_addr(X86_RDI, X86_NOREG, 0, -129));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD, X86_RSP, x86_addr(X86_NOREG, X86_NOREG, 0, 4096));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOV, X86_R11, x86_addr(X86_NOREG, X86_NOREG, 0, 4096));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD, X86_R9, x86_addr(X86_R8, X86_R15, 0, -8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOV, X86_RAX, x86_addr(X86_R8, X86_R15, 0, -8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LEA, X86_R10, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_ADD_RM, X86_RBX, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_ADC, X86_R14, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_m(s, X86_MUL, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_OR_RM, X86_RCX, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_ADC_RM, X86_R9, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_SBB_RM, X86_RBX, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_AND_RM, X86_R15, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_SUB_RM, X86_R13, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_XOR_RM, X86_RSP, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_CMP_RM, X86_RAX, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_IMUL, X86_R11, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_ADCX, X86_RDX, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_ADOX, X86_R8, x86_addr(X86_RSI, X86_R9, 3, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_NOT, X86_RAX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_NEG, X86_R9);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_MUL, X86_RBX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_IMUL1, X86_RSP);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_DIV, X86_R14);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_IDIV, X86_RDI);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_INC, X86_R8);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_DEC, X86_RCX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_CALL, X86_R11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_JMPR, X86_RDX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_ROL_CL, X86_RBP);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_ROR_CL, X86_RSI);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_SHL_CL, X86_R12);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_SHR_CL, X86_R13);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_SAR_CL, X86_R15);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri(s, X86_ADDI, X86_RAX, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri(s, X86_ORI, X86_R9, -128);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri(s, X86_ADCI, X86_RBX, 127);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri(s, X86_SBBI, X86_R12, 128);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri(s, X86_ANDI, X86_RSP, -129);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri(s, X86_SUBI, X86_RBP, 2147483647);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri(s, X86_XORI, X86_R13, -1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri(s, X86_CMPI, X86_R10, -2147483648);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri(s, X86_TESTI, X86_RDX, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri(s, X86_TESTI, X86_R15, -1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, X86_SHLI, X86_RAX, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, X86_SHLI, X86_R8, 63);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, X86_SHRI, X86_RBX, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, X86_SHRI, X86_R12, 32);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, X86_SARI, X86_RDI, 5);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, X86_ROLI, X86_R13, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, X86_RORI, X86_R14, 17);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, X86_BTI, X86_RAX, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, X86_BTI, X86_R11, 63);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rri8(s, X86_SHLD, X86_RAX, X86_R9, 13);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rri8(s, X86_SHRD, X86_R12, X86_RBX, 63);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_SHLD, X86_RDX, X86_R8);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_SHRD, X86_R15, X86_RSI);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_imul_ri(s, X86_RAX, X86_RBX, 100);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_imul_ri(s, X86_R13, X86_R12, -1000);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_MULX, X86_R8, X86_R9, X86_R10);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_MULX, X86_RAX, X86_RBX, X86_RCX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_SHLX, X86_RAX, X86_RCX, X86_RBX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_SHRX, X86_R15, X86_R14, X86_R13);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_SARX, X86_RDX, X86_R11, X86_RSP);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_ANDN, X86_R9, X86_RSI, X86_RDI);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_i8(s, X86_RORX, X86_R10, X86_RBP, 7);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_mov_ri(s, X86_RAX, UINT64_C(0x0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_mov_ri(s, X86_R9, UINT64_C(0xffffffff));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_mov_ri(s, X86_RBX, UINT64_C(0x100000000));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_mov_ri(s, X86_R12, UINT64_C(0xffffffffffffffff));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_mov_ri(s, X86_RBP, UINT64_C(0xffffffff80000000));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_mov_ri(s, X86_R15, UINT64_C(0x123456789abcdef0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_xchg(s, X86_RAX, X86_RBX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_xchg(s, X86_R9, X86_RAX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_xchg(s, X86_RBX, X86_RCX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_xchg(s, X86_R12, X86_R15);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_setcc(s, X86_B, X86_RAX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_setcc(s, X86_AE, X86_RSI);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_setcc(s, X86_E, X86_RDI);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_setcc(s, X86_NE, X86_RSP);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_setcc(s, X86_L, X86_R8);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_setcc(s, X86_G, X86_R15);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_setcc(s, X86_O, X86_RBX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_cmov(s, X86_B, X86_RAX, X86_RCX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_cmov(s, X86_A, X86_R9, X86_R12);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_cmov(s, X86_GE, X86_RBP, X86_RSP);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_push(s, X86_RAX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_pop(s, X86_RAX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_push(s, X86_RBP);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_pop(s, X86_RBP);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_push(s, X86_R8);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_pop(s, X86_R8);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_push(s, X86_R15);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_pop(s, X86_R15);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_cqo(s);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ret(s);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_nop(s);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_jcc(s, X86_NE, -6);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_jcc(s, X86_B, 0x12345678);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_jcc8(s, X86_AE, -128);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_jmp(s, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_jmp8(s, 127);
+}
+
+#define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))
+
+TEST_FUNCTION_START(slp_x86, state)
+{
+    uint8_t out[X86_MAX_LEN * NR_GOLDEN];
+    unsigned len[NR_GOLDEN];
+    slong i;
+
+    memset(out, 0, sizeof(out));
+    _x86_encode(out, len);
+
+    for (i = 0; i < (slong) NR_GOLDEN; i++)
+        if (len[i] != _x86_golden[i].len
+                || memcmp(out + X86_MAX_LEN * i, _x86_golden[i].ref, len[i]) != 0)
+        {
+            unsigned k;
+
+            flint_printf("%s: got", _x86_golden[i].as);
+            for (k = 0; k < len[i]; k++)
+                flint_printf(" %02x", (unsigned) out[X86_MAX_LEN * i + k]);
+            flint_printf(", expected");
+            for (k = 0; k < _x86_golden[i].len; k++)
+                flint_printf(" %02x", (unsigned) _x86_golden[i].ref[k]);
+            TEST_FUNCTION_FAIL("\n");
+        }
+
+    TEST_FUNCTION_END(state);
+}
