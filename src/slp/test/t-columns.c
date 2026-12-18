@@ -277,13 +277,26 @@ _col_addmul(slp_t p, gr_ctx_t limb, int assume)
  * a column are summed first and their sum is added twice (as x + x, its
  * carry once), so that it ends one network and is an atom of the next.
  * Returns nd. */
+/* Whether columns 0, ..., c are summed (a word at most each, no carry). */
+static int
+_col_final(const slong * nw, const slong * nc, slong c)
+{
+    slong k;
+
+    for (k = 0; k <= c; k++)
+        if (nw[k] > 1 || nc[k] > 0)
+            return 0;
+    return 1;
+}
+
 static slong
 _col_products(slp_t p, gr_ctx_t limb, flint_rand_t state, slong na, slong nb, int all)
 {
     slp_arr A, Bv, C, Rr;
     slp_val i0, zw, zc, a[8], b[8], words[24][48], carries[24][48];
-    slong nw[24], nc[24], nd, i, j, k, steps = 0;
-    int short_ = (n_randint(state, 4) == 0);
+    slong nw[24], nc[24], nd, i, j, k, steps = 0, nf, fsrc[2], fdst[2];
+    int fdone[2];
+    int short_ = (n_randint(state, 4) == 0), drop_some = (n_randint(state, 4) == 0);
     fmpz_t total, t;
 
     fmpz_init(total);
@@ -392,9 +405,26 @@ _col_products(slp_t p, gr_ctx_t limb, flint_rand_t state, slong na, slong nb, in
         fmpz_add(total, total, t);
         break;
     }
+    /* products of a digit and a word of C, added a column or more up as
+       soon as the digit is summed (a digit used by what makes a term of
+       its own sum) */
+    nf = (na + nb > 1) ? n_randint(state, 3) : 0;
+    for (k = 0; k < nf; k++)
+    {
+        fsrc[k] = n_randint(state, na + nb - 1);
+        fdst[k] = fsrc[k] + 1 + n_randint(state, na + nb - 1 - fsrc[k]);
+        fdone[k] = 0;
+        fmpz_set_ui(t, UWORD_MAX);
+        fmpz_mul_2exp(t, t, 64 * fdst[k]);
+        fmpz_add(total, total, t);
+    }
+
     nd = FLINT_MAX(1, (fmpz_bits(total) + 63) / 64);
     if (short_ && nd > 1)
         nd--;
+    for (k = 0; k < nf; k++)
+        if (fsrc[k] >= nd)
+            fdone[k] = 1;
 
     /* summed in a random order, the lowest column at times */
     for (;;)
@@ -402,10 +432,32 @@ _col_products(slp_t p, gr_ctx_t limb, flint_rand_t state, slong na, slong nb, in
         slong col, x, y, cc;
         slp_val s, cy;
 
+        for (k = 0; k < nf; k++)
+        {
+            slong k2;
+
+            for (k2 = 0; k2 < nf && (fdone[k2] || fdst[k2] > fsrc[k]); k2++)
+                ;
+            if (!fdone[k] && k2 == nf && _col_final(nw, nc, fsrc[k]))
+            {
+                slp_val dg = (nw[fsrc[k]] > 0) ? words[fsrc[k]][0] : zw;
+
+                words[fdst[k]][nw[fdst[k]]++] = slp_mul(p, dg,
+                    slp_load(p, C, i0, (int32_t) n_randint(state, 8)));
+                fdone[k] = 1;
+            }
+        }
+
         for (col = 0; col < nd && nw[col] + nc[col] < 2 && !(nw[col] == 0 && nc[col] == 1); col++)
             ;
         if (col == nd || ++steps > 2000)
+        {
+            for (k = 0; k < nf && fdone[k]; k++)
+                ;
+            if (k < nf && steps <= 2000)
+                continue;
             break;
+        }
         if (n_randint(state, 2))
         {
             k = n_randint(state, nd);
@@ -434,8 +486,13 @@ _col_products(slp_t p, gr_ctx_t limb, flint_rand_t state, slong na, slong nb, in
             nw[col] = 0;
         }
         words[col][nw[col]++] = s;
+        /* (a carry dropped below the top at times, 0 or not: the pass
+           must prove it 0, or leave the sum) */
         if (col + 1 < nd)
-            carries[col + 1][nc[col + 1]++] = cy;
+        {
+            if (!drop_some || n_randint(state, 6) != 0)
+                carries[col + 1][nc[col + 1]++] = cy;
+        }
         else if (!short_ && n_randint(state, 2))
             slp_assume(p, slp_not(p, cy));
     }
