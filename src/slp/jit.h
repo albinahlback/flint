@@ -175,6 +175,13 @@ void _slp_mir_print(const slp_mir_struct * m);
  * (or one of a few more). */
 int _slp_arm64_disasm(char * s, size_t n, uint32_t w);
 
+/* Writes the text of the x86-64 instruction at code, of at most len bytes,
+ * to s, of n bytes, as LLVM prints it in Intel syntax (branch targets are
+ * offsets from its end), and returns its length.  If it is not an
+ * instruction the encoder of x86.h makes, writes ".byte 0x..." for its
+ * first byte and returns 1 (0 if len is 0). */
+size_t _slp_x86_disasm(char * s, size_t n, const uint8_t * code, size_t len);
+
 /* Prints the len bytes of code for arch, an instruction a line. */
 void _slp_code_print(const void * code, size_t len, slp_arch_t arch);
 

@@ -1,0 +1,593 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include <stdio.h>
+#include <stdarg.h>
+#include "jit.h"
+#include "x86.h"
+
+/* A disassembler for the x86-64 instructions the encoder (x86.h) makes, in
+ * the forms it makes them: 64-bit operands (32 bits for mov of an
+ * immediate and movzx, 8 for setcc), at most one legacy prefix, and a
+ * three-byte VEX.  The text is LLVM's in Intel syntax (as llvm-mc
+ * --disassemble --output-asm-variant=1 prints it, with single spaces), so
+ * that the two can be compared.  Branch targets are offsets from the end of
+ * the instruction. */
+
+static const char * _r64[16] = {
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"
+};
+
+static const char * _r32[16] = {
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+    "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"
+};
+
+/* with a REX prefix */
+static const char * _r8[16] = {
+    "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil",
+    "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"
+};
+
+static const char * _cond[16] = {
+    "o", "no", "b", "ae", "e", "ne", "be", "a",
+    "s", "ns", "p", "np", "l", "ge", "le", "g"
+};
+
+static const char * _alu[8] = { "add", "or", "adc", "sbb", "and", "sub", "xor", "cmp" };
+
+/* The instruction being decoded. */
+typedef struct
+{
+    const uint8_t * c;
+    size_t len;
+    size_t k;               /* bytes read */
+    int ok;                 /* 0 once something is not in the subset */
+    unsigned pp;            /* 0, 1 (66), 2 (F3), 3 (F2) */
+    unsigned rex;           /* the REX byte, or 0 */
+    unsigned w;
+    /* ModRM */
+    unsigned mod, reg, rm;  /* reg and rm extended; rm the base if mod < 3 */
+    x86_mem m;
+    char mem[64];           /* the memory operand, without its size */
+}
+_dis;
+
+static unsigned
+_byte(_dis * d)
+{
+    if (d->k >= d->len)
+    {
+        d->ok = 0;
+        return 0;
+    }
+    return d->c[d->k++];
+}
+
+static int32_t
+_imm32(_dis * d)
+{
+    uint32_t x = 0;
+    int k;
+
+    for (k = 0; k < 4; k++)
+        x |= (uint32_t) _byte(d) << (8 * k);
+    return (int32_t) x;
+}
+
+static int32_t
+_imm8(_dis * d)
+{
+    return (int8_t) _byte(d);
+}
+
+/* Reads ModRM and what follows it, with rx and bx the high bits of reg
+ * and of rm or the base. */
+static void
+_modrm(_dis * d, unsigned rx, unsigned xx, unsigned bx)
+{
+    unsigned b = _byte(d), base, index;
+    int32_t disp = 0;
+    char * s = d->mem;
+    size_t n = sizeof(d->mem), k = 0;
+
+    d->mod = b >> 6;
+    d->reg = ((b >> 3) & 7) | rx << 3;
+    d->rm = (b & 7) | bx << 3;
+    if (d->mod == 3)
+        return;
+
+    base = d->rm;
+    index = X86_NOREG;
+    d->m.scale = 0;
+    if ((b & 7) == 4)
+    {
+        unsigned sib = _byte(d);
+
+        d->m.scale = sib >> 6;
+        index = ((sib >> 3) & 7) | xx << 3;
+        if (index == X86_RSP)
+            index = X86_NOREG;
+        base = (sib & 7) | bx << 3;
+        if ((sib & 7) == 5 && d->mod == 0)
+            base = X86_NOREG;
+        /* (the encoder makes no index only for a base of rsp or r12, or
+           none, and then no scale) */
+        if (index == X86_NOREG && (d->m.scale != 0 || (base != X86_NOREG && (base & 7) != 4)))
+            d->ok = 0;
+    }
+    else if ((b & 7) == 5 && d->mod == 0)
+    {
+        /* rip-relative: not in the subset */
+        d->ok = 0;
+        return;
+    }
+
+    if (d->mod == 1)
+        disp = _imm8(d);
+    else if (d->mod == 2 || base == X86_NOREG)
+        disp = _imm32(d);
+
+    d->m.base = base;
+    d->m.index = index;
+    d->m.disp = disp;
+
+    k += snprintf(s + k, n - k, "[");
+    if (base != X86_NOREG)
+        k += snprintf(s + k, n - k, "%s", _r64[base]);
+    if (index != X86_NOREG)
+    {
+        if (base != X86_NOREG)
+            k += snprintf(s + k, n - k, " + ");
+        if (d->m.scale != 0 || base == X86_NOREG)
+            k += snprintf(s + k, n - k, "%d*", 1 << d->m.scale);
+        k += snprintf(s + k, n - k, "%s", _r64[index]);
+    }
+    if (base == X86_NOREG && index == X86_NOREG)
+        k += snprintf(s + k, n - k, "%d", (int) disp);
+    else if (disp > 0)
+        k += snprintf(s + k, n - k, " + %d", (int) disp);
+    else if (disp < 0)
+        k += snprintf(s + k, n - k, " - %lld", -(long long) disp);
+    snprintf(s + k, n - k, "]");
+}
+
+/* The rm operand: a 64-bit register, or a qword in memory. */
+static const char *
+_rm(_dis * d, char * buf, size_t n)
+{
+    if (d->mod == 3)
+        return _r64[d->rm];
+    snprintf(buf, n, "qword ptr %s", d->mem);
+    return buf;
+}
+
+static void
+_out(char * s, size_t n, const char * fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(s, n, fmt, ap);
+    va_end(ap);
+}
+
+/* Decodes one-byte-map ops; returns 0 if op is not one. */
+static int
+_map0(_dis * d, char * s, size_t n, unsigned op)
+{
+    char b[80];
+    unsigned rx = (d->rex >> 2) & 1, xx = (d->rex >> 1) & 1, bx = d->rex & 1, r;
+
+    /* op rm, reg and op reg, rm */
+    if (op < 0x40 && ((op & 7) == 1 || (op & 7) == 3) && d->w && d->pp == 0)
+    {
+        _modrm(d, rx, xx, bx);
+        if (op & 2) _out(s, n, "%s %s, %s", _alu[op >> 3], _r64[d->reg], _rm(d, b, sizeof(b)));
+        else _out(s, n, "%s %s, %s", _alu[op >> 3], _rm(d, b, sizeof(b)), _r64[d->reg]);
+        return 1;
+    }
+
+    switch (op)
+    {
+        case 0x85: case 0x89: case 0x8b: case 0x87: case 0x8d:
+            if (!d->w || d->pp != 0)
+                return 0;
+            _modrm(d, rx, xx, bx);
+            if (op == 0x85) _out(s, n, "test %s, %s", _rm(d, b, sizeof(b)), _r64[d->reg]);
+            else if (op == 0x89) _out(s, n, "mov %s, %s", _rm(d, b, sizeof(b)), _r64[d->reg]);
+            else if (op == 0x8b) _out(s, n, "mov %s, %s", _r64[d->reg], _rm(d, b, sizeof(b)));
+            else if (op == 0x87)
+            {
+                if (d->mod != 3 || d->reg == d->rm || d->reg == X86_RAX || d->rm == X86_RAX)
+                    d->ok = 0;
+                _out(s, n, "xchg %s, %s", _r64[d->reg], _r64[d->rm]);
+            }
+            else
+            {
+                if (d->mod == 3)
+                    d->ok = 0;
+                _out(s, n, "lea %s, %s", _r64[d->reg], d->mem);
+            }
+            return 1;
+
+        case 0x81: case 0x83:
+            if (!d->w || d->pp != 0)
+                return 0;
+            _modrm(d, 0, xx, bx);
+        {
+            int32_t x = (op == 0x83) ? _imm8(d) : _imm32(d);
+
+            /* (the encoder takes imm8 when it fits) */
+            if (op == 0x81 && x >= -128 && x <= 127)
+                d->ok = 0;
+            _out(s, n, "%s %s, %d", _alu[d->reg], _rm(d, b, sizeof(b)), (int) x);
+            return 1;
+        }
+
+        case 0xc1: case 0xd1: case 0xd3:
+        {
+            static const char * sh[8] = { "rol", "ror", NULL, NULL, "shl", "shr", NULL, "sar" };
+            unsigned c;
+
+            if (!d->w || d->pp != 0)
+                return 0;
+            _modrm(d, 0, xx, bx);
+            if (sh[d->reg & 7] == NULL || d->mod != 3)
+                d->ok = 0;
+            if (op == 0xd1)
+                _out(s, n, "%s %s", sh[d->reg & 7] ? sh[d->reg & 7] : "?", _r64[d->rm]);
+            else if (op == 0xd3)
+                _out(s, n, "%s %s, cl", sh[d->reg & 7] ? sh[d->reg & 7] : "?", _r64[d->rm]);
+            else
+            {
+                c = _byte(d);
+                if (c == 1 || c >= 64)
+                    d->ok = 0;
+                _out(s, n, "%s %s, %u", sh[d->reg & 7] ? sh[d->reg & 7] : "?", _r64[d->rm], c);
+            }
+            return 1;
+        }
+
+        case 0xf7:
+        {
+            static const char * g3[8] = { "test", NULL, "not", "neg", "mul", "imul", "div", "idiv" };
+
+            if (!d->w || d->pp != 0)
+                return 0;
+            _modrm(d, 0, xx, bx);
+            if (g3[d->reg & 7] == NULL)
+                d->ok = 0;
+            else if ((d->reg & 7) == 0)
+                _out(s, n, "test %s, %d", _rm(d, b, sizeof(b)), (int) _imm32(d));
+            else
+                _out(s, n, "%s %s", g3[d->reg & 7], _rm(d, b, sizeof(b)));
+            return 1;
+        }
+
+        case 0xff:
+            if (d->pp != 0)
+                return 0;
+            _modrm(d, 0, xx, bx);
+            if ((d->reg & 7) <= 1 && d->w)
+                _out(s, n, "%s %s", (d->reg & 7) ? "dec" : "inc", _rm(d, b, sizeof(b)));
+            else if (((d->reg & 7) == 2 || (d->reg & 7) == 4) && !d->w && d->mod == 3)
+                _out(s, n, "%s %s", ((d->reg & 7) == 2) ? "call" : "jmp", _r64[d->rm]);
+            else
+                d->ok = 0;
+            return 1;
+
+        case 0x69: case 0x6b:
+            if (!d->w || d->pp != 0)
+                return 0;
+            _modrm(d, rx, xx, bx);
+            if (d->mod != 3)
+                d->ok = 0;
+        {
+            int32_t x = (op == 0x6b) ? _imm8(d) : _imm32(d);
+
+            if (op == 0x69 && x >= -128 && x <= 127)
+                d->ok = 0;
+            _out(s, n, "imul %s, %s, %d", _r64[d->reg], _r64[d->rm], (int) x);
+            return 1;
+        }
+
+        case 0xc7:
+            if (!d->w || d->pp != 0)
+                return 0;
+            _modrm(d, 0, xx, bx);
+        {
+            int32_t x;
+
+            if (d->reg != 0 || d->mod != 3)
+                d->ok = 0;
+            x = _imm32(d);
+            /* (the encoder takes mov r32 for x >= 0) */
+            if (x >= 0)
+                d->ok = 0;
+            _out(s, n, "mov %s, %d", _r64[d->rm], (int) x);
+            return 1;
+        }
+
+        case 0x99:
+            if (!d->w || d->pp != 0 || d->rex != 0x48)
+                return 0;
+            _out(s, n, "cqo");
+            return 1;
+
+        case 0xc3:
+        case 0x90:
+            if (d->rex != 0 || d->pp != 0)
+                return 0;
+            _out(s, n, (op == 0xc3) ? "ret" : "nop");
+            return 1;
+
+        default:
+            break;
+    }
+
+    if (d->pp != 0)
+        return 0;
+
+    if (op >= 0xb8 && op < 0xc0
+            && (d->w ? (d->rex & ~1u) == 0x48 : (d->rex == 0 || d->rex == 0x41)))
+    {
+        r = (op & 7) | bx << 3;
+        if (!d->w)
+            _out(s, n, "mov %s, %u", _r32[r], (unsigned) _imm32(d));
+        else
+        {
+            uint64_t x = 0;
+            int k;
+
+            for (k = 0; k < 8; k++)
+                x |= (uint64_t) _byte(d) << (8 * k);
+            /* (the encoder takes the shorter forms when they fit) */
+            if ((int64_t) x >= INT32_MIN && (int64_t) x <= UINT32_MAX)
+                d->ok = 0;
+            _out(s, n, "movabs %s, %lld", _r64[r], (long long) x);
+        }
+        return 1;
+    }
+
+    if (op > 0x90 && op < 0x98 && d->w && (d->rex & ~1u) == 0x48)
+    {
+        _out(s, n, "xchg rax, %s", _r64[(op & 7) | bx << 3]);
+        return 1;
+    }
+    if (op == 0x90 && d->rex == 0x49)
+    {
+        _out(s, n, "xchg rax, r8");
+        return 1;
+    }
+
+    if ((op & 0xf0) == 0x50 && (d->rex == 0 || d->rex == 0x41))
+    {
+        _out(s, n, "%s %s", (op & 8) ? "pop" : "push", _r64[(op & 7) | bx << 3]);
+        return 1;
+    }
+
+    if (d->rex != 0)
+        return 0;
+
+    if ((op & 0xf0) == 0x70 || op == 0xeb)
+    {
+        int32_t rel = _imm8(d);
+
+        if (op == 0xeb) _out(s, n, "jmp %d", (int) rel);
+        else _out(s, n, "j%s %d", _cond[op & 15], (int) rel);
+        return 1;
+    }
+    if (op == 0xe9)
+    {
+        _out(s, n, "jmp %d", (int) _imm32(d));
+        return 1;
+    }
+
+    return 0;
+}
+
+/* Decodes 0F-map ops (and 0F 38 for adcx and adox); returns 0 if op is not
+ * one. */
+static int
+_map1(_dis * d, char * s, size_t n, unsigned op)
+{
+    char b[80];
+    unsigned rx = (d->rex >> 2) & 1, xx = (d->rex >> 1) & 1, bx = d->rex & 1;
+
+    if (op == 0x38)
+    {
+        op = _byte(d);
+        if (op != 0xf6 || !d->w || (d->pp != 1 && d->pp != 2))
+            return 0;
+        _modrm(d, rx, xx, bx);
+        _out(s, n, "%s %s, %s", (d->pp == 1) ? "adcx" : "adox", _r64[d->reg], _rm(d, b, sizeof(b)));
+        return 1;
+    }
+
+    if ((op & 0xf0) == 0x80 && d->rex == 0 && d->pp == 0)
+    {
+        _out(s, n, "j%s %d", _cond[op & 15], (int) _imm32(d));
+        return 1;
+    }
+
+    if ((op & 0xf0) == 0x90 && !d->w && d->pp == 0)
+    {
+        _modrm(d, rx, xx, bx);
+        if (d->mod != 3 || d->reg != 0 || (d->rm >= 4 && d->rm < 8 && d->rex == 0)
+                || (d->rex != 0 && !(d->rm >= 4 && d->rm < 8) && d->rex != 0x41))
+            d->ok = 0;
+        _out(s, n, "set%s %s", _cond[op & 15], _r8[d->rm]);
+        return 1;
+    }
+
+    if ((op & 0xf0) == 0x40 && d->w && d->pp == 0)
+    {
+        _modrm(d, rx, xx, bx);
+        _out(s, n, "cmov%s %s, %s", _cond[op & 15], _r64[d->reg], _rm(d, b, sizeof(b)));
+        return 1;
+    }
+
+    switch (op)
+    {
+        case 0xaf: case 0xbd: case 0xbc: case 0xb8:
+        {
+            const char * name;
+
+            if (!d->w)
+                return 0;
+            if (op == 0xaf && d->pp == 0) name = "imul";
+            else if (op == 0xbd) name = (d->pp == 0) ? "bsr" : (d->pp == 2) ? "lzcnt" : NULL;
+            else if (op == 0xbc) name = (d->pp == 0) ? "bsf" : (d->pp == 2) ? "tzcnt" : NULL;
+            else name = (op == 0xb8 && d->pp == 2) ? "popcnt" : NULL;
+            if (name == NULL)
+                return 0;
+            _modrm(d, rx, xx, bx);
+            _out(s, n, "%s %s, %s", name, _r64[d->reg], _rm(d, b, sizeof(b)));
+            return 1;
+        }
+
+        case 0xb6:
+            if (d->w || d->pp != 0)
+                return 0;
+            _modrm(d, rx, xx, bx);
+            if (d->mod != 3 || (d->rm >= 4 && d->rm < 8 && d->rex == 0)
+                    || (d->rex == 0x40 && !(d->rm >= 4 && d->rm < 8)))
+                d->ok = 0;
+            _out(s, n, "movzx %s, %s", _r32[d->reg], _r8[d->rm]);
+            return 1;
+
+        case 0xa4: case 0xac: case 0xa5: case 0xad:
+            if (!d->w || d->pp != 0)
+                return 0;
+            _modrm(d, rx, xx, bx);
+            if (d->mod != 3)
+                d->ok = 0;
+            if (op & 1)
+                _out(s, n, "%s %s, %s, cl", (op < 0xa8) ? "shld" : "shrd", _r64[d->rm], _r64[d->reg]);
+            else
+            {
+                unsigned c = _byte(d);
+
+                if (c >= 64)
+                    d->ok = 0;
+                _out(s, n, "%s %s, %s, %u", (op < 0xa8) ? "shld" : "shrd", _r64[d->rm], _r64[d->reg], c);
+            }
+            return 1;
+
+        case 0xba:
+        {
+            unsigned c;
+
+            if (!d->w || d->pp != 0)
+                return 0;
+            _modrm(d, 0, xx, bx);
+            c = _byte(d);
+            if (d->reg != 4 || d->mod != 3 || c >= 64)
+                d->ok = 0;
+            _out(s, n, "bt %s, %u", _r64[d->rm], c);
+            return 1;
+        }
+
+        case 0x6e: case 0x7e:
+            if (!d->w || d->pp != 1)
+                return 0;
+            _modrm(d, rx, xx, bx);
+            if (d->mod != 3)
+                d->ok = 0;
+            if (op == 0x6e) _out(s, n, "movq xmm%u, %s", d->reg, _r64[d->rm]);
+            else _out(s, n, "movq %s, xmm%u", _r64[d->rm], d->reg);
+            return 1;
+
+        default:
+            return 0;
+    }
+}
+
+/* Decodes a three-byte VEX op, after C4; returns 0 if it is not one. */
+static int
+_vex(_dis * d, char * s, size_t n)
+{
+    unsigned b1 = _byte(d), b2 = _byte(d), op = _byte(d);
+    unsigned map = b1 & 31, vvvv = (~b2 >> 3) & 15, pp = b2 & 3, imm;
+    unsigned rx = (~b1 >> 7) & 1, xx = (~b1 >> 6) & 1, bx = (~b1 >> 5) & 1;
+
+    if (!d->ok || !(b2 >> 7) || (b2 & 4) || xx)
+        return 0;
+
+    _modrm(d, rx, 0, bx);
+    if (d->mod != 3)
+        return 0;
+
+    if (map == 2 && op == 0xf6 && pp == 3)
+        _out(s, n, "mulx %s, %s, %s", _r64[d->reg], _r64[vvvv], _r64[d->rm]);
+    else if (map == 2 && op == 0xf7 && pp != 0)
+        _out(s, n, "%s %s, %s, %s", (pp == 1) ? "shlx" : (pp == 3) ? "shrx" : "sarx",
+                _r64[d->reg], _r64[d->rm], _r64[vvvv]);
+    else if (map == 2 && op == 0xf2 && pp == 0)
+        _out(s, n, "andn %s, %s, %s", _r64[d->reg], _r64[vvvv], _r64[d->rm]);
+    else if (map == 3 && op == 0xf0 && pp == 3 && vvvv == 0)
+    {
+        imm = _byte(d);
+        if (imm >= 64)
+            d->ok = 0;
+        _out(s, n, "rorx %s, %s, %u", _r64[d->reg], _r64[d->rm], imm);
+    }
+    else
+        return 0;
+
+    return 1;
+}
+
+size_t
+_slp_x86_disasm(char * s, size_t n, const uint8_t * code, size_t len)
+{
+    _dis d;
+    unsigned op;
+    int found;
+
+    d.c = code;
+    d.len = len;
+    d.k = 0;
+    d.ok = 1;
+    d.pp = 0;
+    d.rex = 0;
+    d.mod = 3;
+
+    op = _byte(&d);
+    if (op == 0x66 || op == 0xf3 || op == 0xf2)
+    {
+        d.pp = (op == 0x66) ? 1 : (op == 0xf3) ? 2 : 3;
+        op = _byte(&d);
+    }
+    if ((op & 0xf0) == 0x40)
+    {
+        d.rex = op;
+        op = _byte(&d);
+    }
+    d.w = (d.rex >> 3) & 1;
+
+    if (op == 0xc4 && d.pp == 0 && d.rex == 0)
+        found = _vex(&d, s, n);
+    else if (op == 0x0f)
+        found = _map1(&d, s, n, _byte(&d));
+    else
+        found = _map0(&d, s, n, op);
+
+    if (!found || !d.ok)
+    {
+        _out(s, n, ".byte 0x%02x", (len > 0) ? code[0] : 0);
+        return (len > 0) ? 1 : 0;
+    }
+
+    return d.k;
+}

@@ -12,10 +12,13 @@
 #include <string.h>
 #include "test_helpers.h"
 #include "slp.h"
+#include "../jit.h"
 #include "../x86.h"
 
 /* The bytes of LLVM's assembler (llvm-mc -triple=x86_64, Intel syntax) for
- * each; branches, with offsets from their end, as LLVM disassembles them. */
+ * each, and their text as LLVM disassembles them (llvm-mc --disassemble
+ * --output-asm-variant=1, LLVM 22, with single spaces); branches have
+ * offsets from their end. */
 static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_golden[] = {
     { 3, { 0x48, 0x01, 0xd8 }, "add rax, rbx" },
     { 3, { 0x49, 0x09, 0xc8 }, "or r8, rcx" },
@@ -62,8 +65,8 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 7, { 0x48, 0x89, 0xb7, 0x7f, 0xff, 0xff, 0xff }, "mov qword ptr [rdi - 129], rsi" },
     { 8, { 0x48, 0x8b, 0x24, 0x25, 0x00, 0x10, 0x00, 0x00 }, "mov rsp, qword ptr [4096]" },
     { 8, { 0x4c, 0x89, 0x1c, 0x25, 0x00, 0x10, 0x00, 0x00 }, "mov qword ptr [4096], r11" },
-    { 5, { 0x4f, 0x8b, 0x4c, 0x38, 0xf8 }, "mov r9, qword ptr [r8 + 1*r15 - 8]" },
-    { 5, { 0x4b, 0x89, 0x44, 0x38, 0xf8 }, "mov qword ptr [r8 + 1*r15 - 8], rax" },
+    { 5, { 0x4f, 0x8b, 0x4c, 0x38, 0xf8 }, "mov r9, qword ptr [r8 + r15 - 8]" },
+    { 5, { 0x4b, 0x89, 0x44, 0x38, 0xf8 }, "mov qword ptr [r8 + r15 - 8], rax" },
     { 5, { 0x4e, 0x8d, 0x54, 0xce, 0x10 }, "lea r10, [rsi + 8*r9 + 16]" },
     { 5, { 0x4a, 0x03, 0x5c, 0xce, 0x10 }, "add rbx, qword ptr [rsi + 8*r9 + 16]" },
     { 5, { 0x4e, 0x11, 0x74, 0xce, 0x10 }, "adc qword ptr [rsi + 8*r9 + 16], r14" },
@@ -103,12 +106,12 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 7, { 0x49, 0x81, 0xfa, 0x00, 0x00, 0x00, 0x80 }, "cmp r10, -2147483648" },
     { 7, { 0x48, 0xf7, 0xc2, 0x01, 0x00, 0x00, 0x00 }, "test rdx, 1" },
     { 7, { 0x49, 0xf7, 0xc7, 0xff, 0xff, 0xff, 0xff }, "test r15, -1" },
-    { 3, { 0x48, 0xd1, 0xe0 }, "shl rax, 1" },
+    { 3, { 0x48, 0xd1, 0xe0 }, "shl rax" },
     { 4, { 0x49, 0xc1, 0xe0, 0x3f }, "shl r8, 63" },
-    { 3, { 0x48, 0xd1, 0xeb }, "shr rbx, 1" },
+    { 3, { 0x48, 0xd1, 0xeb }, "shr rbx" },
     { 4, { 0x49, 0xc1, 0xec, 0x20 }, "shr r12, 32" },
     { 4, { 0x48, 0xc1, 0xff, 0x05 }, "sar rdi, 5" },
-    { 3, { 0x49, 0xd1, 0xc5 }, "rol r13, 1" },
+    { 3, { 0x49, 0xd1, 0xc5 }, "rol r13" },
     { 4, { 0x49, 0xc1, 0xce, 0x11 }, "ror r14, 17" },
     { 5, { 0x48, 0x0f, 0xba, 0xe0, 0x00 }, "bt rax, 0" },
     { 5, { 0x49, 0x0f, 0xba, 0xe3, 0x3f }, "bt r11, 63" },
@@ -132,7 +135,7 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 7, { 0x48, 0xc7, 0xc5, 0x00, 0x00, 0x00, 0x80 }, "mov rbp, -2147483648" },
     { 10, { 0x49, 0xbf, 0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12 }, "movabs r15, 1311768467463790320" },
     { 2, { 0x48, 0x93 }, "xchg rax, rbx" },
-    { 2, { 0x49, 0x91 }, "xchg r9, rax" },
+    { 2, { 0x49, 0x91 }, "xchg rax, r9" },
     { 3, { 0x48, 0x87, 0xd9 }, "xchg rbx, rcx" },
     { 3, { 0x4d, 0x87, 0xe7 }, "xchg r12, r15" },
     { 3, { 0x0f, 0x92, 0xc0 }, "setb al" },
@@ -461,6 +464,50 @@ _x86_encode(uint8_t * out, unsigned * len)
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))
 
+/* Bytes the disassembler must not take, as the encoder does not make them:
+ * other operand sizes, other forms of what it makes (longer immediates,
+ * a shift by 1 with an imm8, xchg rax), ops outside the subset (rcl, bts,
+ * mulx from memory), rip-relative and riz addresses, ah, extra prefixes,
+ * and a few LLVM rejects (lea of a register, bad VEX fields). */
+static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
+    { 2, { 0x01, 0xd8 } },
+    { 7, { 0x48, 0x81, 0xc0, 0x05, 0x00, 0x00, 0x00 } },
+    { 7, { 0x48, 0x69, 0xc3, 0x05, 0x00, 0x00, 0x00 } },
+    { 7, { 0x48, 0xc7, 0xc0, 0x05, 0x00, 0x00, 0x00 } },
+    { 10, { 0x48, 0xb8, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
+    { 4, { 0x48, 0xc1, 0xe0, 0x01 } },
+    { 4, { 0x48, 0xc1, 0xd0, 0x03 } },
+    { 3, { 0x48, 0xd3, 0xd0 } },
+    { 7, { 0x48, 0xf7, 0xc8, 0x01, 0x00, 0x00, 0x00 } },
+    { 7, { 0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00 } },
+    { 4, { 0x48, 0x8b, 0x04, 0x60 } },
+    { 3, { 0x0f, 0x92, 0xc4 } },
+    { 3, { 0x0f, 0xb6, 0xc4 } },
+    { 2, { 0x48, 0x90 } },
+    { 3, { 0x48, 0x87, 0xc0 } },
+    { 3, { 0x48, 0x87, 0xd8 } },
+    { 3, { 0x66, 0x01, 0xd8 } },
+    { 5, { 0x66, 0x66, 0x48, 0x01, 0xd8 } },
+    { 2, { 0x48, 0x50 } },
+    { 7, { 0x48, 0x0f, 0x85, 0x00, 0x00, 0x00, 0x00 } },
+    { 5, { 0xc4, 0x42, 0xb7, 0xf6, 0xc2 } },
+    { 5, { 0xc4, 0x42, 0xb3, 0xf6, 0x02 } },
+    { 6, { 0xc4, 0x43, 0xf3, 0xf0, 0xc2, 0x07 } },
+    { 5, { 0xc4, 0x42, 0x33, 0xf6, 0xc2 } },
+    { 5, { 0x48, 0x0f, 0xba, 0xe8, 0x03 } },
+    { 3, { 0x48, 0xff, 0x20 } },
+    { 3, { 0x0f, 0x92, 0xc8 } },
+    { 4, { 0x48, 0x0f, 0x92, 0xc0 } },
+    { 4, { 0x41, 0x0f, 0xaf, 0xc0 } },
+    { 8, { 0x48, 0x0f, 0xaf, 0x05, 0x00, 0x00, 0x00, 0x00 } },
+    { 5, { 0xf2, 0x48, 0x0f, 0xbd, 0xc0 } },
+    { 4, { 0x48, 0x0f, 0xb6, 0xc0 } },
+    { 5, { 0x66, 0x48, 0x0f, 0x6e, 0x00 } },
+    { 3, { 0x48, 0x8d, 0xc0 } },
+    { 2, { 0x48, 0xc3 } },
+    { 2, { 0x41, 0x90 } },
+};
+
 TEST_FUNCTION_START(slp_x86, state)
 {
     uint8_t out[X86_MAX_LEN * NR_GOLDEN];
@@ -484,6 +531,30 @@ TEST_FUNCTION_START(slp_x86, state)
                 flint_printf(" %02x", (unsigned) _x86_golden[i].ref[k]);
             TEST_FUNCTION_FAIL("\n");
         }
+
+    /* the disassembler gives LLVM's text, and reads all of it */
+    for (i = 0; i < (slong) NR_GOLDEN; i++)
+    {
+        char t[96];
+        size_t m = _slp_x86_disasm(t, sizeof(t), _x86_golden[i].ref, _x86_golden[i].len);
+
+        if (m != _x86_golden[i].len || strcmp(t, _x86_golden[i].as) != 0)
+            TEST_FUNCTION_FAIL("disassembled %s as %s (%wd bytes)\n", _x86_golden[i].as, t, (slong) m);
+
+        /* nor more than there is */
+        if (_slp_x86_disasm(t, sizeof(t), _x86_golden[i].ref, _x86_golden[i].len - 1)
+                    != (_x86_golden[i].len > 1) || strncmp(t, ".byte", 5) != 0)
+            TEST_FUNCTION_FAIL("%s decoded from %d bytes\n", _x86_golden[i].as, _x86_golden[i].len - 1);
+    }
+
+    for (i = 0; i < (slong) (sizeof(_x86_reject) / sizeof(_x86_reject[0])); i++)
+    {
+        char t[96];
+        size_t m = _slp_x86_disasm(t, sizeof(t), _x86_reject[i].c, _x86_reject[i].len);
+
+        if (m != 1 || strncmp(t, ".byte", 5) != 0)
+            TEST_FUNCTION_FAIL("reject %wd taken as %s\n", i, t);
+    }
 
     TEST_FUNCTION_END(state);
 }

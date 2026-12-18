@@ -486,6 +486,21 @@ _slp_code_print(const void * code, size_t len, slp_arch_t arch)
     char s[64];
     size_t k;
 
+    if (arch == SLP_ARCH_X86_64)
+    {
+        for (k = 0; k < len; )
+        {
+            size_t j, m = _slp_x86_disasm(s, sizeof(s), c + k, len - k);
+
+            flint_printf("%6wx:  ", (ulong) k);
+            for (j = 0; j < 8; j++)
+                flint_printf((j < m) ? "%02x" : "  ", (unsigned) c[k + FLINT_MIN(j, m - 1)]);
+            flint_printf("%s  %s\n", (m > 8) ? "+" : " ", s);
+            k += m;
+        }
+        return;
+    }
+
     if (arch != SLP_ARCH_ARM64)
     {
         flint_printf("(no disassembler for this target)\n");

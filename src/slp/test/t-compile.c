@@ -24,6 +24,25 @@ typedef void (* _compile_boxed_fn)(uint64_t *, void * const *);
 # define _COMPILE_RUNS 0
 #endif
 
+/* The options to compile with: NULL (for the host) where the code runs,
+ * else for arm64, where it is only made. */
+static slp_opts_srcptr
+_compile_opts(void)
+{
+    static slp_target_struct t;
+    static slp_opts_struct opts = { NULL, 0, NULL };
+
+    if (_COMPILE_RUNS)
+        return NULL;
+
+    t.arch = SLP_ARCH_ARM64;
+    t.features = 0;
+    t.model = SLP_MODEL_GENERIC;
+    t.vector_bits = 0;
+    opts.target = &t;
+    return &opts;
+}
+
 /* Whether the code of f does what slp_run does with p on nr sets of
  * arguments for spec. */
 static int
@@ -75,7 +94,7 @@ _compile_check_args(slp_compiler_t c, const slp_t p, void * const * args, const 
     uint64_t ra[2] = { 0, 0 }, rb[2] = { 0, 0 };
 
     slp_code_init(f);
-    if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+    if (slp_compile(f, c, p, _compile_opts()) != SLP_SUCCESS)
     {
         slp_print(p);
         flint_throw(FLINT_ERROR, "%s: not compiled\n", what);
@@ -431,7 +450,7 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_code_init(f);
         slp_randtest(p, spec, state, &o);
 
-        status = slp_compile(f, c, p, NULL);
+        status = slp_compile(f, c, p, _compile_opts());
         if (status == SLP_SUCCESS)
         {
             nr_compiled++;
@@ -782,7 +801,7 @@ TEST_FUNCTION_START(slp_compile, state)
             slp_code_t f;
 
             slp_code_init(f);
-            status = slp_compile(f, c, p, NULL);
+            status = slp_compile(f, c, p, _compile_opts());
             if (status != SLP_ERR_UNSUPPORTED)
                 TEST_FUNCTION_FAIL("%wd live values: status %d\n", K, status);
             slp_code_clear(f);
@@ -835,7 +854,7 @@ TEST_FUNCTION_START(slp_compile, state)
             int status;
 
             slp_code_init(f);
-            status = slp_compile(f, c, p, NULL);
+            status = slp_compile(f, c, p, _compile_opts());
             if (status != SLP_ERR_UNSUPPORTED)
                 TEST_FUNCTION_FAIL("%wd arguments: status %d\n", N, status);
             slp_code_clear(f);
@@ -873,7 +892,7 @@ TEST_FUNCTION_START(slp_compile, state)
             slp_code_init(f);
             slp_randtest(p, spec, state, &o);
 
-            if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+            if (slp_compile(f, c, p, _compile_opts()) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("large program not compiled\n");
             nr_spilled += (c->mir.nr_slot != 0);
             if (_COMPILE_RUNS && !_compile_agrees(f, p, spec, state, 2))
@@ -970,7 +989,7 @@ TEST_FUNCTION_START(slp_compile, state)
             slp_return(p, cy);
 
             slp_code_init(f);
-            if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+            if (slp_compile(f, c, p, _compile_opts()) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("add_n: not compiled\n");
 
             nr_cset = nr_add = 0;
@@ -1140,7 +1159,7 @@ TEST_FUNCTION_START(slp_compile, state)
                     arr[0][k][j] = arr[1][k][j] = n_randtest(state);
 
             slp_code_init(f);
-            if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+            if (slp_compile(f, c, p, _compile_opts()) != SLP_SUCCESS)
             {
                 slp_print(p);
                 TEST_FUNCTION_FAIL("unrolled loop: not compiled\n");
@@ -1223,7 +1242,7 @@ TEST_FUNCTION_START(slp_compile, state)
                 for (k = 0; k < ln; k++)
                     arr[0][k] = arr[1][k] = n_randtest(state);
                 slp_code_init(f);
-                if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+                if (slp_compile(f, c, p, _compile_opts()) != SLP_SUCCESS)
                     TEST_FUNCTION_FAIL("pairs: not compiled\n");
                 if (_COMPILE_RUNS)
                 {
@@ -1369,7 +1388,7 @@ TEST_FUNCTION_START(slp_compile, state)
             slp_return(p, res);
 
             slp_code_init(f);
-            if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+            if (slp_compile(f, c, p, _compile_opts()) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("add_n loop: not compiled\n");
 
             /* the main loop: from the label the last cbnz goes to */
@@ -1468,7 +1487,7 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_return(p, w);
 
         slp_code_init(f);
-        if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+        if (slp_compile(f, c, p, _compile_opts()) != SLP_SUCCESS)
             TEST_FUNCTION_FAIL("addmul_1c loop: not compiled\n");
 
         for (k = 0; k < c->mir.nr_ins; k++)
@@ -1563,7 +1582,7 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_return(p, res);
 
         slp_code_init(f);
-        if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+        if (slp_compile(f, c, p, _compile_opts()) != SLP_SUCCESS)
             TEST_FUNCTION_FAIL("addmul_1 with assumes: not compiled\n");
 
         for (n = 1; n <= 20 && _COMPILE_RUNS; n++)
@@ -1621,7 +1640,7 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_return(p, res);
 
         slp_code_init(f);
-        if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+        if (slp_compile(f, c, p, _compile_opts()) != SLP_SUCCESS)
             TEST_FUNCTION_FAIL("mul_1 loop: not compiled\n");
         for (k = 0; k < c->mir.nr_ins; k++)
         {
@@ -1657,7 +1676,7 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_fit_length(p, 8, 8, 8);
         r = slp_scalar(p, SLP_MAIN);
         slp_return(p, slp_inv(p, r));
-        if (slp_compile(f, c, p, NULL) != SLP_ERR_UNSUPPORTED || f->entry != NULL)
+        if (slp_compile(f, c, p, _compile_opts()) != SLP_ERR_UNSUPPORTED || f->entry != NULL)
             TEST_FUNCTION_FAIL("inv compiled\n");
         slp_clear(p);
 
@@ -1666,7 +1685,7 @@ TEST_FUNCTION_START(slp_compile, state)
         r = slp_scalar(p, SLP_MAIN);
         slp_store(p, slp_output(p, SLP_MAIN), slp_const_z64(p, 0), 0, slp_add(p, r, r));
         slp_arr_len(p, 0, slp_const_z64(p, 1));
-        if (slp_compile(f, c, p, NULL) != SLP_ERR_UNSUPPORTED || f->entry != NULL)
+        if (slp_compile(f, c, p, _compile_opts()) != SLP_ERR_UNSUPPORTED || f->entry != NULL)
             TEST_FUNCTION_FAIL("fmpz compiled\n");
         slp_clear(p);
 
