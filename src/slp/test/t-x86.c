@@ -130,6 +130,9 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 7, { 0x4d, 0x69, 0xec, 0x18, 0xfc, 0xff, 0xff }, "imul r13, r12, -1000" },
     { 5, { 0xc4, 0x42, 0xb3, 0xf6, 0xc2 }, "mulx r8, r9, r10" },
     { 5, { 0xc4, 0xe2, 0xe3, 0xf6, 0xc1 }, "mulx rax, rbx, rcx" },
+    { 6, { 0xc4, 0x62, 0xbb, 0xf6, 0x4e, 0x08 }, "mulx r9, r8, qword ptr [rsi + 8]" },
+    { 7, { 0xc4, 0x82, 0xe3, 0xf6, 0x44, 0xcc, 0xf8 }, "mulx rax, rbx, qword ptr [r12 + 8*r9 - 8]" },
+    { 6, { 0xc4, 0x62, 0xeb, 0xf6, 0x7d, 0x00 }, "mulx r15, rdx, qword ptr [rbp]" },
     { 5, { 0xc4, 0xe2, 0xf1, 0xf7, 0xc3 }, "shlx rax, rbx, rcx" },
     { 5, { 0xc4, 0x42, 0x8b, 0xf7, 0xfd }, "shrx r15, r13, r14" },
     { 5, { 0xc4, 0xe2, 0xa2, 0xf7, 0xd4 }, "sarx rdx, rsp, r11" },
@@ -404,6 +407,12 @@ _x86_encode(uint8_t * out, unsigned * len)
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vex(s, X86_MULX, X86_RAX, X86_RBX, X86_RCX);
     s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_MULX, X86_R9, X86_R8, x86_addr(X86_RSI, X86_NOREG, 0, 8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_MULX, X86_RAX, X86_RBX, x86_addr(X86_R12, X86_R9, 3, -8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_MULX, X86_R15, X86_RDX, x86_addr(X86_RBP, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
     len[n++] = x86_vex(s, X86_SHLX, X86_RAX, X86_RCX, X86_RBX);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vex(s, X86_SHRX, X86_R15, X86_R14, X86_R13);
@@ -500,7 +509,7 @@ _x86_encode(uint8_t * out, unsigned * len)
 /* Bytes the disassembler must not take, as the encoder does not make them:
  * other operand sizes, other forms of what it makes (longer immediates,
  * a shift by 1 with an imm8, xchg rax), ops outside the subset (rcl, bts,
- * mulx from memory), rip-relative and riz addresses, ah, extra prefixes,
+ * shlx from memory), rip-relative and riz addresses, ah, extra prefixes,
  * and a few LLVM rejects (lea of a register, bad VEX fields). */
 static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 2, { 0x01, 0xd8 } },
@@ -529,7 +538,7 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 2, { 0x48, 0x50 } },
     { 7, { 0x48, 0x0f, 0x85, 0x00, 0x00, 0x00, 0x00 } },
     { 5, { 0xc4, 0x42, 0xb7, 0xf6, 0xc2 } },
-    { 5, { 0xc4, 0x42, 0xb3, 0xf6, 0x02 } },
+    { 5, { 0xc4, 0x42, 0xb1, 0xf7, 0x02 } },      /* shlx r8, [r10], r9 */
     { 6, { 0xc4, 0x43, 0xf3, 0xf0, 0xc2, 0x07 } },
     { 5, { 0xc4, 0x42, 0x33, 0xf6, 0xc2 } },
     { 5, { 0x48, 0x0f, 0xba, 0xe8, 0x03 } },

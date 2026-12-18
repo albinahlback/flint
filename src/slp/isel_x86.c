@@ -120,6 +120,7 @@ typedef struct
                                    since it was copied there, or SLP_NONE */
     uint32_t rdx_reg;
     uint32_t * nr_mul;          /* value of p -> its uses by mulx still to come */
+    uint32_t * nr_use;          /* value of p -> its uses */
 }
 x86_isel_struct;
 
@@ -251,6 +252,24 @@ _copy(x86_isel_struct * o, uint32_t g, unsigned r)
 
     _op(o, SLP_MIR_COPY, 1, 1, OPS(t, g));
     return t;
+}
+
+/* Whether, for a commutative op on v and w of p, w should be the operand
+ * that is copied and written: if v is a load used only there, which
+ * _slp_x86_fold may then take into the op, and w is not. */
+static int
+_load_once(const x86_isel_struct * o, slp_val v)
+{
+    slp_val_info_srcptr info = o->p->vals + v;
+
+    return info->kind == SLP_VAL_INS && o->p->ins[info->aux].op == SLP_OP_LOAD
+        && o->nr_use[v] == 1;
+}
+
+static int
+_swap(const x86_isel_struct * o, slp_val v, slp_val w)
+{
+    return _load_once(o, v) && !_load_once(o, w);
 }
 
 /* d = op a (tied), with a copied */
@@ -1306,10 +1325,17 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 d = _gpr(o);
                 _op(o, X86M_IMULI, 1, 1, OPS(d, _get(o, s[0])))->imm = c;
             }
-            else
+            else if (op == SLP_OP_SQR)
             {
                 a = _get(o, s[0]);
-                d = _binary(o, X86M_IMUL, a, (op == SLP_OP_SQR) ? a : _get(o, s[1]));
+                d = _binary(o, X86M_IMUL, a, a);
+            }
+            else
+            {
+                int k = _swap(o, s[0], s[1]);
+
+                a = _get(o, s[k]);
+                d = _binary(o, X86M_IMUL, a, _get(o, s[!k]));
             }
             o->map[r] = d;
             return SLP_SUCCESS;
@@ -1342,13 +1368,17 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_AND:
         case SLP_OP_OR:
         case SLP_OP_XOR:
-            a = _get(o, s[0]);
             if (_imm(o, s[1], &c))
                 d = _unary_imm(o, (op == SLP_OP_AND) ? X86M_ANDI : (op == SLP_OP_OR) ? X86M_ORI : X86M_XORI,
-                        a, c);
+                        _get(o, s[0]), c);
             else
+            {
+                int k = _swap(o, s[0], s[1]);
+
+                a = _get(o, s[k]);
                 d = _binary(o, (op == SLP_OP_AND) ? X86M_AND : (op == SLP_OP_OR) ? X86M_OR : X86M_XOR,
-                        a, _get(o, s[1]));
+                        a, _get(o, s[!k]));
+            }
             o->map[r] = d;
             return SLP_SUCCESS;
 
@@ -1381,13 +1411,14 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_ADC:
         case SLP_OP_SBB:
         {
-            int sbb = (op == SLP_OP_SBB);
+            int sbb = (op == SLP_OP_SBB), k;
             int ov = (!sbb && _in_flags(o, s[2]) && _cc(o, s[2]) == X86_O);
             uint32_t f2 = _flags(o, ov ? X86_O : X86_B), t;
 
             /* (the operands first, as making them may read other flags) */
-            a = _get(o, s[0]);
-            b = _get(o, s[1]);
+            k = !sbb && _swap(o, s[0], s[1]);
+            a = _get(o, s[k]);
+            b = _get(o, s[!k]);
             t = _copy(o, a, SLP_NOREG);
             d = _gpr(o);
 
@@ -1470,11 +1501,17 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
     o.depth = 0;
     o.rdx_val = SLP_NONE;
     o.nr_mul = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
+    o.nr_use = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
     for (k = 0; k < p->nr_vals; k++)
-        o.nr_mul[k] = 0;
+        o.nr_mul[k] = o.nr_use[k] = 0;
     for (ix = 0; ix < p->nr_ins; ix++)
     {
         slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = _slots(p, ins);
+
+        for (k = 0; k < ins->nr_in; k++)
+            if (s[k] != SLP_NONE && s[k] < (uint32_t) p->nr_vals)
+                o.nr_use[s[k]]++;
 
         if (ins->op == SLP_OP_MULFULL || ins->op == SLP_OP_MULHI)
         {

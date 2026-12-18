@@ -21,6 +21,7 @@
 #include "t-disasm.c"
 #include "t-declare.c"
 #include "t-fit_length.c"
+#include "t-fold_x86.c"
 #include "t-if.c"
 #include "t-loop.c"
 #include "t-mir.c"
@@ -49,6 +50,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_disasm),
     TEST_FUNCTION(slp_declare),
     TEST_FUNCTION(slp_fit_length),
+    TEST_FUNCTION(slp_fold_x86),
     TEST_FUNCTION(slp_if),
     TEST_FUNCTION(slp_loop),
     TEST_FUNCTION(slp_mir),

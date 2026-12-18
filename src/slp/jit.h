@@ -207,6 +207,9 @@ typedef struct
        boxed entry, as _slp_arm64_isel, _slp_arm64_emit and
        _slp_arm64_boxed. */
     int (* isel)(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_arena_ptr a);
+    /* Loads folded into the instructions that use them, after _slp_flags
+       (NULL if there is no such pass), as _slp_x86_fold. */
+    void (* fold)(slp_mir_ptr m, slp_arena_ptr a);
     void (* emit)(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a);
     size_t (* boxed)(slp_buf_ptr b, const slp_t p, size_t entry);
 }
@@ -590,6 +593,15 @@ typedef enum
     X86M_JCC,                               /* ; f, cc, aux */
     X86M_JRCXNZ,                            /* ; rcx, aux: to aux if rcx is not 0
                                                (jrcxz over a jmp), reading no flags */
+    /* the ops above with their last register use [rb + imm] instead, from
+       _slp_x86_fold */
+    X86M_ADDM, X86M_SUBM, X86M_ANDM, X86M_ORM, X86M_XORM, X86M_IMULM,
+    X86M_ADDSM, X86M_SUBSM,                 /* rd, f; rd, rb */
+    X86M_ADCM, X86M_SBBM,                   /* rd; rd, rb, f */
+    X86M_ADCSM, X86M_SBBSM,                 /* rd, f; rd, rb, f */
+    X86M_ADCXM, X86M_ADOXM,                 /* rd, f; rd, rb, f */
+    X86M_CMPM,                              /* f; ra, rb */
+    X86M_MULXM,                             /* rd, rd2; rdx, rb */
     X86M_END
 }
 x86_mop_t;
@@ -622,6 +634,11 @@ int _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp
  * nor xmm14 and xmm15, which copies through stack slots use.  Labels and
  * branches are resolved.  Scratch memory comes from a. */
 void _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a);
+
+/* Folds a load into the one instruction that uses it, as its operand in
+ * memory, where the instruction has that form and the word cannot change
+ * in between; for after _slp_flags. */
+void _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a);
 
 /* Appends to b the boxed entry for p, which calls the native entry at
  * offset entry of b, and returns its offset. */

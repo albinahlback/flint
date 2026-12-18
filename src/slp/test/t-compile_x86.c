@@ -437,7 +437,7 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_loop l;
         slp_t p;
         uint64_t f = SLP_X86_ADX | SLP_X86_BMI2;
-        slong j, ix, nr_moved = 0, nr_ox = 0, nr_rcx = 0, nr_copies = 0, nr_mulx, loop_copies;
+        slong j, ix, nr_moved = 0, nr_ox = 0, nr_rcx = 0, nr_copies = 0, nr_loads = 0, nr_mulx, loop_copies, loop_loads;
 
         if (_CX_RUNS && (host->features & f) != f)
             break;
@@ -492,29 +492,34 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             for (top = ix - 1; top >= 0 && !(c->mir.ins[top].op == SLP_MIR_LABEL
                                             && c->mir.ins[top].aux == x->aux); top--)
                 ;
-            for (top++, nr_mulx = loop_copies = 0; top > 0 && top < ix; top++)
+            for (top++, nr_mulx = loop_copies = loop_loads = 0; top > 0 && top < ix; top++)
             {
                 const slp_mins_struct * y = c->mir.ins + top;
                 const uint32_t * op = c->mir.opnd + y->opnd;
 
                 nr_moved += (y->op == X86M_SETCC || y->op == X86M_BTI || y->op == X86M_ADDS);
-                nr_ox += (y->op == X86M_ADOX);
-                nr_mulx += (y->op == X86M_MULX);
+                nr_ox += (y->op == X86M_ADOX || y->op == X86M_ADOXM);
+                nr_mulx += (y->op == X86M_MULX || y->op == X86M_MULXM);
+                loop_loads += (y->op == X86M_LOAD);
                 for (j = 0; y->op == SLP_MIR_COPY && j < y->nr_def; j++)
                     loop_copies += (c->mir.vreg[op[j]].reg != c->mir.vreg[op[y->nr_def + j]].reg);
             }
             if (nr_mulx > 1)
+            {
                 nr_copies += loop_copies;
+                nr_loads += loop_loads;
+            }
         }
         /* (with the multiplier kept in rdx, the counter in rcx and the
            adds tied to the carried word made in it, the unrolled loop
-           copies nothing; the loop of one limb copies the high word made
-           before the last is added) */
-        if (nr_rcx != 2 || nr_ox == 0 || nr_moved != 0 || nr_copies != 0)
+           copies nothing, and its loads are all in the mulx and adox that
+           read them; the loop of one limb copies the high word made before
+           the last is added) */
+        if (nr_rcx != 2 || nr_ox == 0 || nr_moved != 0 || nr_copies != 0 || nr_loads != 0)
         {
             _slp_mir_print(&c->mir);
-            TEST_FUNCTION_FAIL("addmul_1 with ADX, case %wd: %wd loops by jrcxz, %wd adox, %wd carries moved, %wd copies\n",
-                    k, nr_rcx, nr_ox, nr_moved, nr_copies);
+            TEST_FUNCTION_FAIL("addmul_1 with ADX, case %wd: %wd loops by jrcxz, %wd adox, %wd carries moved, %wd copies, %wd loads\n",
+                    k, nr_rcx, nr_ox, nr_moved, nr_copies, nr_loads);
         }
 
         slp_clear(p);

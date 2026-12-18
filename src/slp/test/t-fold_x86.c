@@ -1,0 +1,164 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include "test_helpers.h"
+#include "slp.h"
+#include "../jit.h"
+
+/* Cases of _slp_x86_fold, on any host: t = load b, 8, then what comes
+ * between, then d, f = adcs d, t, f (or what the case says), and whether
+ * the load is folded. */
+enum
+{
+    FX_PLAIN,           /* nothing between: folded */
+    FX_ALU,             /* an add on other registers between: folded */
+    FX_STORE_OTHER,     /* a store through b to another word: folded */
+    FX_STORE_SAME,      /* a store through b to the word: not */
+    FX_STORE_NEAR,      /* a store through b over part of the word: not */
+    FX_STORE_BASE,      /* a store through another register: not */
+    FX_STOREX,          /* an indexed store: not */
+    FX_BASE,            /* b written between: not */
+    FX_LABEL,           /* a label between: not */
+    FX_TWO,             /* t also copied between: not */
+    FX_TIED,            /* t the tied use: not */
+    FX_PINNED,          /* t pinned to a register: not */
+    FX_NOFORM,          /* t used by an op without a memory form: not */
+    FX_MULX,            /* t into mulx: folded */
+    FX_CMP,             /* t compared with: folded */
+    FX_COPY,            /* a copy of other registers between: folded */
+    FX_END
+};
+
+TEST_FUNCTION_START(slp_fold_x86, state)
+{
+    slp_mir_struct m;
+    slp_arena_struct a;
+    int c;
+
+    _slp_mir_init(&m);
+    _slp_arena_init(&a);
+
+    for (c = 0; c < FX_END; c++)
+    {
+        uint32_t b, t, d, f, g, e, x, y, h;
+        slp_mins_ptr z;
+        slong ix, nr_load = 0, nr_ins, use = -1;
+        int fold = (c == FX_PLAIN || c == FX_ALU || c == FX_STORE_OTHER || c == FX_MULX
+                    || c == FX_CMP || c == FX_COPY);
+
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        b = _slp_mir_vreg(&m, SLP_RC_GPR);
+        d = _slp_mir_vreg(&m, SLP_RC_GPR);
+        x = _slp_mir_vreg(&m, SLP_RC_GPR);
+        f = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { b })->imm = 0;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { d })->imm = 1;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { x })->imm = 2;
+        _slp_mir_add(&m, X86M_CLC, 1, 0, (const uint32_t []) { f });
+
+        t = _slp_mir_vreg(&m, SLP_RC_GPR);
+        if (c == FX_PINNED)
+            m.vreg[t].reg = 3;
+        _slp_mir_add(&m, X86M_LOAD, 1, 1, (const uint32_t []) { t, b })->imm = 8;
+
+        switch (c)
+        {
+            case FX_ALU:
+                y = _slp_mir_vreg(&m, SLP_RC_GPR);
+                _slp_mir_add(&m, X86M_LEAX, 1, 2, (const uint32_t []) { y, x, d });
+                break;
+            case FX_STORE_OTHER:
+                _slp_mir_add(&m, X86M_STORE, 0, 2, (const uint32_t []) { x, b })->imm = 16;
+                break;
+            case FX_STORE_SAME:
+                _slp_mir_add(&m, X86M_STORE, 0, 2, (const uint32_t []) { x, b })->imm = 8;
+                break;
+            case FX_STORE_NEAR:
+                _slp_mir_add(&m, X86M_STORE, 0, 2, (const uint32_t []) { x, b })->imm = 12;
+                break;
+            case FX_STORE_BASE:
+                _slp_mir_add(&m, X86M_STORE, 0, 2, (const uint32_t []) { x, d })->imm = 64;
+                break;
+            case FX_STOREX:
+                _slp_mir_add(&m, X86M_STOREX, 0, 3, (const uint32_t []) { x, b, d })->imm = 64;
+                break;
+            case FX_BASE:
+                _slp_mir_add(&m, X86M_LEA, 1, 1, (const uint32_t []) { b, b })->imm = 8;
+                break;
+            case FX_LABEL:
+                _slp_mir_add(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = _slp_mir_label(&m);
+                break;
+            case FX_COPY:
+            case FX_TWO:
+                y = _slp_mir_vreg(&m, SLP_RC_GPR);
+                _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { y, (c == FX_TWO) ? t : x });
+                break;
+            default:
+                break;
+        }
+
+        e = _slp_mir_vreg(&m, SLP_RC_GPR);
+        g = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        h = _slp_mir_vreg(&m, SLP_RC_GPR);
+        use = m.nr_ins;
+        if (c == FX_TIED)
+            z = _slp_mir_add(&m, X86M_ADCS, 2, 3, (const uint32_t []) { e, g, t, d, f });
+        else if (c == FX_NOFORM)
+            z = _slp_mir_add(&m, X86M_CMOV, 1, 3, (const uint32_t []) { e, d, t, f });
+        else if (c == FX_MULX)
+        {
+            uint32_t r = _slp_mir_vreg(&m, SLP_RC_GPR);
+
+            m.vreg[r].reg = 2;
+            _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { r, d });
+            use = m.nr_ins;
+            z = _slp_mir_add(&m, X86M_MULX, 2, 2, (const uint32_t []) { e, h, r, t });
+        }
+        else if (c == FX_CMP)
+            z = _slp_mir_add(&m, X86M_CMP, 1, 2, (const uint32_t []) { g, d, t });
+        else
+            z = _slp_mir_add(&m, X86M_ADCS, 2, 3, (const uint32_t []) { e, g, d, t, f });
+        (void) z;
+        if (c != FX_CMP)
+            _slp_mir_add(&m, SLP_MIR_RET, 0, 1, (const uint32_t []) { e });
+        else
+            _slp_mir_add(&m, SLP_MIR_RET, 0, 0, NULL);
+
+        nr_ins = m.nr_ins;
+        _slp_arena_reset(&a);
+        _slp_x86_fold(&m, &a);
+
+        for (ix = 0; ix < m.nr_ins; ix++)
+            nr_load += (m.ins[ix].op == X86M_LOAD);
+        if (fold)
+        {
+            const slp_mins_struct * u = m.ins + use - 1;
+
+            if (nr_load != 0 || m.nr_ins != nr_ins - 1 || u->imm != 8
+                    || m.opnd[u->opnd + u->nr_def + 1] != b
+                    || u->op != (c == FX_MULX ? X86M_MULXM : c == FX_CMP ? X86M_CMPM : X86M_ADCSM))
+            {
+                _slp_mir_print(&m);
+                TEST_FUNCTION_FAIL("case %d: not folded\n", c);
+            }
+        }
+        else if (nr_load != 1 || m.nr_ins != nr_ins)
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("case %d: folded\n", c);
+        }
+    }
+
+    _slp_arena_clear(&a);
+    _slp_mir_clear(&m);
+
+    TEST_FUNCTION_END(state);
+}

@@ -374,6 +374,23 @@ x86_vex(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned rm)
     return 5;
 }
 
+/* VEX op reg, vvvv, m (m in memory). */
+static inline unsigned
+x86_vex_m(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, x86_mem m)
+{
+    unsigned index = (m.index == X86_NOREG) ? 0 : m.index;
+    unsigned base = (m.base == X86_NOREG) ? 0 : m.base;
+
+    FLINT_ASSERT((op & X86_VEX) && reg < 16 && vvvv < 16);
+    FLINT_ASSERT(_X86_MAP(op) != 0);
+
+    s[0] = 0xc4;
+    s[1] = (uint8_t) ((~reg & 8) << 4 | (~index & 8) << 3 | (~base & 8) << 2 | _X86_MAP(op));
+    s[2] = (uint8_t) (_X86_W(op) << 7 | (~vvvv & 15) << 3 | _X86_PP(op));
+    s[3] = _X86_OPC(op);
+    return 4 + _x86_modmem(s + 4, reg, &m);
+}
+
 /* VEX op reg, rm, imm8 (rorx). */
 static inline unsigned
 x86_vex_i8(uint8_t * s, uint32_t op, unsigned reg, unsigned rm, unsigned imm)

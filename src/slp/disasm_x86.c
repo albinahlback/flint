@@ -559,15 +559,20 @@ _vex(_dis * d, char * s, size_t n)
     unsigned map = b1 & 31, vvvv = (~b2 >> 3) & 15, pp = b2 & 3, imm;
     unsigned rx = (~b1 >> 7) & 1, xx = (~b1 >> 6) & 1, bx = (~b1 >> 5) & 1;
 
-    if (!d->ok || !(b2 >> 7) || (b2 & 4) || xx)
+    if (!d->ok || !(b2 >> 7) || (b2 & 4))
         return 0;
 
-    _modrm(d, rx, 0, bx);
-    if (d->mod != 3)
+    /* (only mulx from memory) */
+    _modrm(d, rx, xx, bx);
+    if ((d->mod != 3 || xx) && !(map == 2 && op == 0xf6 && pp == 3))
         return 0;
 
     if (map == 2 && op == 0xf6 && pp == 3)
-        _out(s, n, "mulx %s, %s, %s", _r64[d->reg], _r64[vvvv], _r64[d->rm]);
+    {
+        char b[80];
+
+        _out(s, n, "mulx %s, %s, %s", _r64[d->reg], _r64[vvvv], _rm(d, b, sizeof(b)));
+    }
     else if (map == 2 && op == 0xf7 && pp != 0)
         _out(s, n, "%s %s, %s, %s", (pp == 1) ? "shlx" : (pp == 3) ? "shrx" : "sarx",
                 _r64[d->reg], _r64[d->rm], _r64[vvvv]);

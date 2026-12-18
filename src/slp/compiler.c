@@ -195,6 +195,8 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
         _slp_mir_dce(&c->mir, &c->arena);
         status = _slp_flags(&c->mir, &c->arena);
     }
+    if (status == SLP_SUCCESS && B->fold != NULL)
+        B->fold(&c->mir, &c->arena);
     if (status == SLP_SUCCESS)
         status = _slp_regalloc(&c->mir, &c->arena);
     if (status != SLP_SUCCESS)

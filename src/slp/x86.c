@@ -48,7 +48,10 @@ enum
     F_CMOV,                     /* rd; rd, rs, f, cc */
     F_JMP,                      /* aux */
     F_JCC,                      /* ; f, cc, aux */
-    F_JRCX                      /* ; rcx, aux */
+    F_JRCX,                     /* ; rcx, aux */
+    F_RMEM,                     /* rd; rd, rb, imm: op rd, [rb + imm] */
+    F_CMPM,                     /* f; ra, rb, imm: op ra, [rb + imm] */
+    F_MULXM                     /* rd, rd2; rdx, rb, imm */
 };
 
 #define LD SLP_MOP_LOAD
@@ -127,6 +130,22 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "jmp",   0,         F_JMP,   0, 0, BR | SLP_MOP_JUMP },
     { "jcc",   0,         F_JCC,   0, 1, BR | FL | CC },
     { "jrcxnz", 0,        F_JRCX,  0, 1, BR },
+    { "addm",  X86_ADD_RM, F_RMEM, 1, 2, TI | CL | LD },
+    { "subm",  X86_SUB_RM, F_RMEM, 1, 2, TI | CL | LD },
+    { "andm",  X86_AND_RM, F_RMEM, 1, 2, TI | CL | LD },
+    { "orm",   X86_OR_RM,  F_RMEM, 1, 2, TI | CL | LD },
+    { "xorm",  X86_XOR_RM, F_RMEM, 1, 2, TI | CL | LD },
+    { "imulm", X86_IMUL,  F_RMEM,  1, 2, TI | CL | LD },
+    { "addsm", X86_ADD_RM, F_RMEM, 2, 2, TI | FL | LD },
+    { "subsm", X86_SUB_RM, F_RMEM, 2, 2, TI | FL | LD },
+    { "adcm",  X86_ADC_RM, F_RMEM, 1, 3, TI | FL | CL | CA | LD },
+    { "sbbm",  X86_SBB_RM, F_RMEM, 1, 3, TI | FL | CL | CA | LD },
+    { "adcsm", X86_ADC_RM, F_RMEM, 2, 3, TI | FL | CA | LD },
+    { "sbbsm", X86_SBB_RM, F_RMEM, 2, 3, TI | FL | CA | LD },
+    { "adcxm", X86_ADCX,  F_RMEM,  2, 3, TI | FL | CA | SLP_MOP_ONLYCARRY | LD },
+    { "adoxm", X86_ADOX,  F_RMEM,  2, 3, TI | FL | CA | SLP_MOP_ONLYOVER | LD },
+    { "cmpm",  X86_CMP_RM, F_CMPM, 1, 2, FL | LD },
+    { "mulxm", X86_MULX,  F_MULXM, 2, 2, LD },
 };
 
 #undef LD
@@ -252,7 +271,7 @@ _carries(const slp_target_struct * t)
 const slp_backend_struct _slp_x86_backend = {
     _slp_x86_mop_info, X86M_END, _gpr, sizeof(_gpr), _reg_name, _cond_name,
     X86M_SETCC, X86_NE, X86_B, X86_O, _slp_x86_no_flags, _slp_x86_narrow, _test, _negate,
-    _carries, _slp_x86_isel, _slp_x86_emit, _slp_x86_boxed
+    _carries, _slp_x86_isel, _slp_x86_fold, _slp_x86_emit, _slp_x86_boxed
 };
 
 /* Emission ******************************************************************/
@@ -646,6 +665,16 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 b->len += x86_rr(AT(b), X86_MOVZX8, D(0), D(0));
                 break;
             case F_CMOV:  b->len += x86_cmov(s, (x86_cond_t) x->cc, D(0), U(1)); break;
+            case F_RMEM:
+                b->len += x86_rm(s, info->base, D(0), x86_addr(U(1), X86_NOREG, 0, IMM32));
+                break;
+            case F_CMPM:
+                b->len += x86_rm(s, info->base, U(0), x86_addr(U(1), X86_NOREG, 0, IMM32));
+                break;
+            case F_MULXM:
+                FLINT_ASSERT(U(0) == X86_RDX && D(0) != D(1));
+                b->len += x86_vex_m(s, info->base, D(0), D(1), x86_addr(U(1), X86_NOREG, 0, IMM32));
+                break;
             case F_JMP:
             case F_JCC:
             case F_JRCX:
