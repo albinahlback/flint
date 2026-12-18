@@ -35,6 +35,11 @@
  *                        preset, compiled by the first compiler, against
  *                        slp_run */
 
+/* mkdtemp (on macOS, such a macro would hide the QoS of threads) */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+# define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1079,7 +1084,8 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
     {
         const kernel * K = kernels + ki;
         const slong * sizes = !K->fixed ? loop_sizes : (K->sizes != NULL) ? K->sizes : fixed_sizes;
-        slong nr_sizes = !K->fixed ? 2 : (K->sizes != NULL) ? 0 : 3;
+        slong nr_sizes = !K->fixed ? (slong) (sizeof(loop_sizes) / sizeof(loop_sizes[0]))
+                       : (K->sizes != NULL) ? 0 : (slong) (sizeof(fixed_sizes) / sizeof(fixed_sizes[0]));
 
         for (j = 0; j < nr_only && strcmp(only[j], K->name) != 0; j++)
             ;
