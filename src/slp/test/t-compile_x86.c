@@ -141,6 +141,13 @@ _cx_check(slp_compiler_t c, const slp_t p, const slp_randtest_spec_t spec, uint6
     slp_code_t code;
     int status, ok = 1;
 
+    if ((status = slp_verify(NULL, p)) != SLP_SUCCESS)
+    {
+        slp_print(p);
+        flint_printf("\ninvalid program: %d\n", status);
+        return 0;
+    }
+
     _cx_target(&t, &opts, f);
     slp_code_init(code);
     status = slp_compile(code, c, p, &opts);
@@ -353,8 +360,8 @@ TEST_FUNCTION_START(slp_compile_x86, state)
 
     /* an add of two arrays of n limbs (n an argument, from min on) by a
        loop carrying the carry, which stays in the flags in the loops (that
-       of the unrolled body and that of the remainder); the carry is
-       returned */
+       of the unrolled body and that of the remainder), which reach the
+       arrays through pointers; the carry is returned */
     for (k = 0; k < 2; k++)
     {
         slp_randtest_spec_t spec;
@@ -396,6 +403,8 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             const slp_mins_struct * x = c->mir.ins + ix;
             slong top;
 
+            if (x->op == X86M_LOADX || x->op == X86M_STOREX || x->op == X86M_LEAS)
+                nr_moved += 1000;
             if (x->op != X86M_JCC)
                 continue;
             for (top = ix - 1; top >= 0 && !(c->mir.ins[top].op == SLP_MIR_LABEL
@@ -407,8 +416,63 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         if (nr_moved != 0)
         {
             _slp_mir_print(&c->mir);
-            TEST_FUNCTION_FAIL("add_n loop, min %wd: carry moved in a loop\n", 1 - k);
+            TEST_FUNCTION_FAIL("add_n loop, min %wd: carry moved in a loop (%wd), or no pointers (%wd)\n",
+                    1 - k, nr_moved % 1000, nr_moved / 1000);
         }
+
+        slp_clear(p);
+        slp_randtest_spec_clear(spec);
+    }
+
+    /* loops through pointers that start at a variable element: R[x + i] =
+       A[x + i] + 1 for i < n, then R[n + j] = A[n + j] ^ 5 for j < m (where
+       the first loop's pointers, which end at x + n, must not be taken for
+       the second's) */
+    for (k = 0; k < 4; k++)
+    {
+        slp_randtest_spec_t spec;
+        slp_arr A, R;
+        slp_val x, n, m1, res;
+        slp_loop l;
+        slp_t p;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 64, 64, 64);
+        slp_randtest_spec_init(spec);
+        R = slp_output(p, SLP_MAIN);
+        A = slp_input(p, SLP_MAIN);
+        slp_arr_len(p, R, slp_const_z64(p, 16));
+        slp_arr_len(p, A, slp_const_z64(p, 16));
+        x = slp_scalar(p, SLP_Z64);
+        n = slp_scalar(p, SLP_Z64);
+        m1 = slp_scalar(p, SLP_Z64);
+
+        l = slp_loop_begin(p, n, 0, 1, 0, NULL);
+        {
+            slp_val i = slp_add(p, x, slp_loop_index(l));
+
+            slp_store(p, R, i, 0, slp_add(p, slp_load(p, A, i, 0), slp_const_main(p, (ulong []) { 1 })));
+            slp_loop_end(p, l, NULL, NULL);
+        }
+        l = slp_loop_begin(p, m1, 0, 1, 0, NULL);
+        {
+            slp_val j = slp_add(p, n, slp_loop_index(l));
+
+            slp_store(p, R, j, 0, slp_xor(p, slp_load(p, A, j, 0), slp_const_main(p, (ulong []) { 5 })));
+            slp_loop_end(p, l, NULL, NULL);
+        }
+        res = slp_load(p, A, slp_const_z64(p, 3), 0);
+        slp_return(p, res);
+        _cx_spec(spec, p);
+        for (res = 2; res < 5; res++)
+        {
+            spec->args[res].kind = SLP_RAND_ARG_RANGE;
+            spec->args[res].lo = 0;
+            spec->args[res].hi = 6;
+        }
+
+        if (!_cx_check(c, p, spec, 0, state, 40))
+            TEST_FUNCTION_FAIL("loops from variable elements\n");
 
         slp_clear(p);
         slp_randtest_spec_clear(spec);
