@@ -1321,14 +1321,54 @@ _schedule(a64_isel_struct * o, slong top, uint32_t cin, const uint32_t * out, sl
     if (n < 3)
         return;
 
+    left = _slp_arena_alloc(o->a, m->nr_vreg * sizeof(slong));
+    for (k = 0; k < m->nr_vreg; k++)
+        left[k] = 0;
+
+    /* (in order already if, in order, none writes the flags while those
+       are still needed: each then goes as the first that may) */
+    for (i = 0; i < n; i++)
+    {
+        const slp_mins_struct * x = m->ins + top + i;
+        const uint32_t * op = m->opnd + x->opnd;
+
+        for (j = x->nr_def; j < x->nr_def + x->nr_use; j++)
+            if (!(m->vreg[op[j]].flags & SLP_VREG_ZERO))
+                left[op[j]]++;
+    }
+    for (k = 0; k < nr; k++)
+        if (out[k] != SLP_NONE && m->vreg[out[k]].cls == SLP_RC_FLAGS)
+            left[out[k]]++;
+    for (i = 0; i < n; i++)
+    {
+        const slp_mins_struct * x = m->ins + top + i;
+        const uint32_t * op = m->opnd + x->opnd;
+        slong mine = 0;
+
+        for (k = x->nr_def; k < x->nr_def + x->nr_use; k++)
+            mine += (op[k] == cur);
+        for (j = 0; j < x->nr_def; j++)
+            if (m->vreg[op[j]].cls == SLP_RC_FLAGS)
+                break;
+        if (j < x->nr_def && cur != SLP_NONE && left[cur] > mine)
+            break;
+        for (k = x->nr_def; k < x->nr_def + x->nr_use; k++)
+            left[op[k]]--;
+        for (k = 0; k < x->nr_def; k++)
+            if (m->vreg[op[k]].cls == SLP_RC_FLAGS)
+                cur = op[k];
+    }
+    if (i == n)
+        return;
+    cur = cin;
+    for (k = 0; k < m->nr_vreg; k++)
+        left[k] = 0;
+
     /* the last def of a register, and the uses since (a list through next) */
     def = _slp_arena_alloc(o->a, 2 * m->nr_vreg * sizeof(slong));
     head = def + m->nr_vreg;
     for (k = 0; k < m->nr_vreg; k++)
         def[k] = head[k] = -1;
-    left = _slp_arena_alloc(o->a, m->nr_vreg * sizeof(slong));
-    for (k = 0; k < m->nr_vreg; k++)
-        left[k] = 0;
 
     /* edges: at most a def and the uses before it, per operand, and the
      * memory accesses before, per access */
@@ -1627,52 +1667,71 @@ static void
 _step(a64_isel_struct * o, slong top)
 {
     slp_mir_ptr m = o->m;
-    slong k, ix, j, first;
+    slong k, ix, j, end = m->nr_ins, * first;
+    slong * at;
+    char * ok;
+
+    if (o->nr_pt == 0)
+        return;
+
+    /* (the pointer of each register, and in one walk, whether the pointer
+       is only a base, its first access at 0, the later ones reached) */
+    at = _slp_arena_alloc(o->a, m->nr_vreg * sizeof(slong));
+    first = _slp_arena_alloc(o->a, o->nr_pt * sizeof(slong));
+    ok = _slp_arena_alloc(o->a, o->nr_pt);
+    for (k = 0; k < m->nr_vreg; k++)
+        at[k] = -1;
+    for (k = 0; k < o->nr_pt; k++)
+    {
+        int64_t c = o->pt[k].step;
+
+        at[o->pt[k].reg] = k;
+        first[k] = -1;
+        ok[k] = (c >= -256 && c < 256);
+    }
+    for (ix = top; ix < end; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        const uint32_t * op = m->opnd + x->opnd;
+        int b = _base_at(x->op);
+
+        for (j = 0; j < x->nr_def + x->nr_use; j++)
+            if (at[op[j]] >= 0 && j != b)
+                ok[at[op[j]]] = 0;
+        if (b < 0 || (k = at[op[b]]) < 0 || !ok[k])
+            continue;
+        if (first[k] < 0)
+        {
+            first[k] = ix;
+            ok[k] = (x->imm == 0);
+        }
+        else
+            ok[k] = _reaches(x->op, x->imm - o->pt[k].step);
+    }
+
+    /* the accesses after the first at c less */
+    for (ix = top; ix < end; ix++)
+    {
+        slp_mins_struct * x = m->ins + ix;
+        int b = _base_at(x->op);
+
+        if (b >= 0 && (k = at[m->opnd[x->opnd + b]]) >= 0 && ok[k] && first[k] >= 0
+                && ix > first[k])
+            x->imm -= o->pt[k].step;
+    }
 
     for (k = 0; k < o->nr_pt; k++)
     {
         uint32_t p = o->pt[k].reg;
         int64_t c = o->pt[k].step;
-        int ok = (c >= -256 && c < 256);
 
-        /* p only a base, the first access at 0, the later ones reached */
-        first = -1;
-        for (ix = top; ix < m->nr_ins && ok; ix++)
-        {
-            const slp_mins_struct * x = m->ins + ix;
-            const uint32_t * op = m->opnd + x->opnd;
-            int b = _base_at(x->op);
-
-            for (j = 0; j < x->nr_def + x->nr_use; j++)
-                if (op[j] == p && j != b)
-                    ok = 0;
-            if (b < 0 || op[b] != p || !ok)
-                continue;
-            if (first < 0)
-            {
-                first = ix;
-                ok = (x->imm == 0);
-            }
-            else
-                ok = _reaches(x->op, x->imm - c);
-        }
-
-        if (!ok || first < 0)
+        if (!ok[k] || first[k] < 0)
         {
             _op(o, A64M_ADDI, 1, 1, OPS(p, p))->imm = c;
             continue;
         }
-
-        for (ix = first + 1; ix < m->nr_ins; ix++)
         {
-            slp_mins_struct * x = m->ins + ix;
-            int b = _base_at(x->op);
-
-            if (b >= 0 && m->opnd[x->opnd + b] == p)
-                x->imm -= c;
-        }
-        {
-            slp_mins_struct * x = m->ins + first;
+            slp_mins_struct * x = m->ins + first[k];
             const uint32_t * op = m->opnd + x->opnd;
             slp_mins_struct t;
 
@@ -1686,7 +1745,7 @@ _step(a64_isel_struct * o, slong top)
             }
             t = m->ins[--m->nr_ins];
             t.imm = c;
-            m->ins[first] = t;
+            m->ins[first[k]] = t;
         }
     }
 }
