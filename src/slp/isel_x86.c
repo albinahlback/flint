@@ -113,6 +113,10 @@ typedef struct
     slp_ptr_struct * ends;      /* pointers left by the pointer loop just
                                    made, at element addr (its trip count) */
     slong nr_ends;
+    slp_val rdx_val;            /* the value of p in rdx_reg, pinned to rdx
+                                   since it was copied there, or SLP_NONE */
+    uint32_t rdx_reg;
+    uint32_t * nr_mul;          /* value of p -> its uses by mulx still to come */
 }
 x86_isel_struct;
 
@@ -129,6 +133,10 @@ static uint32_t
 _pin(x86_isel_struct * o, unsigned r)
 {
     uint32_t v = _gpr(o);
+
+    /* (another value in rdx ends the one there) */
+    if (r == X86_RDX)
+        o->rdx_val = SLP_NONE;
 
     o->m->vreg[v].reg = (uint8_t) r;
     return v;
@@ -401,20 +409,39 @@ _shift(x86_isel_struct * o, slp_val a, slp_val n, int down, int limb)
 static void
 _mulfull(x86_isel_struct * o, uint32_t * lo, uint32_t * hi, slp_val a, slp_val b)
 {
-    uint32_t ra = _get(o, a), rb = (b == a) ? ra : _get(o, b);
+    uint32_t ra, rb;
 
     if (o->features & SLP_X86_BMI2)
     {
-        uint32_t t = _copy(o, ra, X86_RDX);
+        /* one in rdx: that already there, or else that used by more mulx
+           to come (which keep it there, as nothing else is put there) */
+        if (o->rdx_val != a && (o->rdx_val == b || o->nr_mul[b] > o->nr_mul[a]))
+            FLINT_SWAP(slp_val, a, b);
+        o->nr_mul[a]--;
+        o->nr_mul[b] -= (b != a);
+        if (o->rdx_val != a)
+        {
+            ra = _copy(o, _get(o, a), X86_RDX);
+            o->rdx_val = a;
+            o->rdx_reg = ra;
+        }
+        else
+            ra = o->rdx_reg;
+        rb = (b == a) ? ra : _get(o, b);
 
         *hi = _gpr(o);
         *lo = _gpr(o);
-        _op(o, X86M_MULX, 2, 2, OPS(*hi, *lo, t, rb));
+        _op(o, X86M_MULX, 2, 2, OPS(*hi, *lo, ra, rb));
     }
     else
     {
-        uint32_t t = _copy(o, ra, X86_RAX), l = _pin(o, X86_RAX), h = _pin(o, X86_RDX);
+        uint32_t t, l, h;
 
+        ra = _get(o, a);
+        rb = (b == a) ? ra : _get(o, b);
+        t = _copy(o, ra, X86_RAX);
+        l = _pin(o, X86_RAX);
+        h = _pin(o, X86_RDX);
         _op(o, X86M_MUL, 2, 2, OPS(l, h, t, rb));
         *lo = _copy(o, l, SLP_NOREG);
         *hi = _copy(o, h, SLP_NOREG);
@@ -522,6 +549,8 @@ _gprs(x86_isel_struct * o, slong n)
 static void
 _label(x86_isel_struct * o, uint32_t l)
 {
+    /* (other paths come here, with other values in rdx) */
+    o->rdx_val = SLP_NONE;
     _op(o, SLP_MIR_LABEL, 0, 0, NULL)->aux = l;
 }
 
@@ -1223,6 +1252,20 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
     o.cin = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1));
     o.block = _slp_arena_alloc(a, FLINT_MAX(p->nr_ins, 1) * sizeof(x86_block_struct));
     o.depth = 0;
+    o.rdx_val = SLP_NONE;
+    o.nr_mul = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
+    for (k = 0; k < p->nr_vals; k++)
+        o.nr_mul[k] = 0;
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+
+        if (ins->op == SLP_OP_MULFULL || ins->op == SLP_OP_MULHI)
+        {
+            o.nr_mul[ins->in[0]]++;
+            o.nr_mul[ins->in[1]]++;
+        }
+    }
     o.pt = NULL;
     o.nr_pt = 0;
     o.nr_ends = 0;
