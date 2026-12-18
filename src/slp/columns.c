@@ -131,6 +131,8 @@ typedef struct
                                    checked -> its bound, */
     int32_t * osrc;             /* the ADC of the network making it, or -1, */
     char * olo;                 /* whether a low half of a full product */
+    char * dig;                 /* ADC i of the network checked -> whether
+                                   its sum is a digit (used outside only) */
     int64_t * dref;             /* value -> the term it is now, if a digit */
 
     /* the new ADCs */
@@ -749,6 +751,7 @@ _check(slp_col_struct * o, slp_col_net * N, uint32_t nt)
     if (N->nr < 2 || !_columns(o, N))
         return 0;
 
+    o->dig = _slp_arena_alloc(o->a, N->nr);
     for (i = 0; i < N->nr; i++)
     {
         slong x = o->adcs[N->first + i];
@@ -758,6 +761,8 @@ _check(slp_col_struct * o, slp_col_net * N, uint32_t nt)
             slp_val v = p->ins[x].out0 + (slp_val) k;
             slong n = _net_uses(o, v, nt, &other);
 
+            if (k == 0)
+                o->dig[i] = (n == 0);
             if (n > 1 || (n == 1 && other > 0))
                 return 0;
             if (n == 1)
@@ -777,11 +782,10 @@ _check(slp_col_struct * o, slp_col_net * N, uint32_t nt)
     for (i = 0; i < N->nr; i++)
     {
         slong x = o->adcs[N->first + i];
-        slong n = _net_uses(o, p->ins[x].out0, nt, &other);
 
         if (o->col[x] > m)
             return 0;
-        if (n == 0)
+        if (o->dig[i])
         {
             if (seen[o->col[x]])
                 return 0;
@@ -987,11 +991,10 @@ _plan(slp_col_struct * o, slp_col_net * N, uint32_t nt)
     /* the outputs are the digits */
     for (i = 0; i < N->nr; i++)
     {
-        slong x = o->adcs[N->first + i], other;
-        slp_val v = p->ins[x].out0;
+        slong x = o->adcs[N->first + i];
 
-        if (_net_uses(o, v, nt, &other) == 0)
-            o->dref[v] = T.w[o->col[x] * cap];
+        if (o->dig[i])
+            o->dref[p->ins[x].out0] = T.w[o->col[x] * cap];
     }
     return 1;
 }
@@ -1502,7 +1505,7 @@ _plan_rows(slp_col_struct * o, slp_col_net * N, uint32_t nt)
                 continue;
             av[na] = v;
             ac[na] = o->col[x];
-            ab[na] = _operand_bound(o, x, k);
+            ab[na] = o->ob[3 * i + k];
             carry[na] = (k == 2);
             used[na++] = 0;
         }
@@ -1726,10 +1729,9 @@ _plan_rows(slp_col_struct * o, slp_col_net * N, uint32_t nt)
     for (i = 0; i < N->nr; i++)
     {
         slong x = o->adcs[N->first + i];
-        slp_val v = p->ins[x].out0;
 
-        if (_net_uses(o, v, nt, &other) == 0)
-            o->dref[v] = (R.acc[o->col[x]] < 0) ? REF_ZW : R.acc[o->col[x]];
+        if (o->dig[i])
+            o->dref[p->ins[x].out0] = (R.acc[o->col[x]] < 0) ? REF_ZW : R.acc[o->col[x]];
     }
     return 1;
 }
@@ -1899,18 +1901,24 @@ static void
 _walk(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr)
 {
     slp_srcptr p = o->p;
-    slong len = r1 - r0, nn = 0, nk, i, j, k, ix, head = 0, tail = 0, nwait = 0;
-    slong * gl, * pend, * wstart, * fill, * queue, * prev, last;
-    int64_t * wlist = NULL;
-    int pass;
+    slong len = r1 - r0, nn = 0, nd = 0, nk, i, j, k, ix, head = 0, tail = 0, nwait;
+    slong * gl, * pend, * wstart, * fill, * queue, * prev, * key, * dkey, last;
+    slp_val * dv;
+    int64_t * wlist;
 
     for (j = 0; j < nr; j++)
+    {
         nn += o->nets[nets[j]].nr_new;
+        nd += o->nets[nets[j]].nr;
+    }
     nk = len + nn;
     gl = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
     prev = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
     pend = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
     queue = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
+    key = _slp_arena_alloc(o->a, FLINT_MAX(4 * nn, 1) * sizeof(slong));
+    dkey = _slp_arena_alloc(o->a, FLINT_MAX(nd, 1) * sizeof(slong));
+    dv = _slp_arena_alloc(o->a, FLINT_MAX(nd, 1) * sizeof(slp_val));
     wstart = _slp_arena_alloc(o->a, (nk + 1) * sizeof(slong));
     fill = _slp_arena_alloc(o->a, (nk + 1) * sizeof(slong));
     memset(wstart, 0, (nk + 1) * sizeof(slong));
@@ -1933,63 +1941,26 @@ _walk(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr)
             last = i - 1;
     }
 
-#define KEY(r) _key(o, r, r0, r1, len)
-    /* counted, then filled */
-    for (pass = 0; pass < 2; pass++)
+    /* the keys, each found once: of the operands of the new ADCs (and of
+       the one before, if in order), and of the terms of the digits; then
+       counted, and filled */
+    for (i = 0; i < nn; i++)
     {
-        for (i = 0; i < nn; i++)
-        {
-            const slp_col_adc * x = o->nw + gl[i];
-            int64_t t[3] = { x->a, x->b, x->cin };
+        const slp_col_adc * x = o->nw + gl[i];
 
-            if (pass == 0)
-                pend[i] = 0;
-            for (k = 0; k < 4; k++)
+        key[4 * i] = _key(o, x->a, r0, r1, len);
+        key[4 * i + 1] = _key(o, x->b, r0, r1, len);
+        key[4 * i + 2] = _key(o, x->cin, r0, r1, len);
+        key[4 * i + 3] = (prev[i] >= 0) ? len + prev[i] : -1;
+        pend[i] = 0;
+        for (k = 0; k < 4; k++)
+            if (key[4 * i + k] >= 0)
             {
-                /* (and in order, after the one before) */
-                slong key = (k < 3) ? KEY(t[k]) : (prev[i] >= 0) ? len + prev[i] : -1;
-
-                if (key < 0)
-                    continue;
-                if (pass == 0)
-                {
-                    wstart[key + 1]++;
-                    pend[i]++;
-                }
-                else
-                    wlist[fill[key]++] = i;
+                wstart[key[4 * i + k] + 1]++;
+                pend[i]++;
             }
-        }
-        for (j = 0; j < nr; j++)
-        {
-            const slp_col_net * N = o->nets + nets[j];
-
-            for (k = 0; k < N->nr; k++)
-            {
-                slp_val v = p->ins[o->adcs[N->first + k]].out0;
-                slong key;
-
-                if (o->dref[v] < 0 || (key = KEY(o->dref[v])) < 0)
-                    continue;
-                if (pass == 0)
-                    wstart[key + 1]++;
-                else
-                    wlist[fill[key]++] = -1 - (int64_t) v;
-            }
-        }
-        if (pass == 0)
-        {
-            for (k = 0; k < nk; k++)
-                wstart[k + 1] += wstart[k];
-            memcpy(fill, wstart, (nk + 1) * sizeof(slong));
-            nwait = wstart[nk];
-            wlist = _slp_arena_alloc(o->a, FLINT_MAX(nwait, 1) * sizeof(int64_t));
-        }
     }
-#undef KEY
-
-    /* what is ready at the start */
-    for (j = 0; j < nr; j++)
+    for (j = 0, nd = 0; j < nr; j++)
     {
         const slp_col_net * N = o->nets + nets[j];
 
@@ -1997,10 +1968,32 @@ _walk(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr)
         {
             slp_val v = p->ins[o->adcs[N->first + k]].out0;
 
-            if (o->dref[v] >= 0 && _key(o, o->dref[v], r0, r1, len) < 0)
-                _digit(o, v);
+            if (o->dref[v] < 0)
+                continue;
+            dv[nd] = v;
+            dkey[nd] = _key(o, o->dref[v], r0, r1, len);
+            if (dkey[nd] >= 0)
+                wstart[dkey[nd] + 1]++;
+            nd++;
         }
     }
+    for (k = 0; k < nk; k++)
+        wstart[k + 1] += wstart[k];
+    memcpy(fill, wstart, (nk + 1) * sizeof(slong));
+    nwait = wstart[nk];
+    wlist = _slp_arena_alloc(o->a, FLINT_MAX(nwait, 1) * sizeof(int64_t));
+    for (i = 0; i < nn; i++)
+        for (k = 0; k < 4; k++)
+            if (key[4 * i + k] >= 0)
+                wlist[fill[key[4 * i + k]]++] = i;
+    for (j = 0; j < nd; j++)
+        if (dkey[j] >= 0)
+            wlist[fill[dkey[j]]++] = -1 - (int64_t) dv[j];
+
+    /* what is ready at the start */
+    for (j = 0; j < nd; j++)
+        if (dkey[j] < 0)
+            _digit(o, dv[j]);
     for (i = 0; i < nn; i++)
         if (pend[i] == 0)
             queue[tail++] = i;
