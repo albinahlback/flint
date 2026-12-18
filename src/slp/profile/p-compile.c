@@ -25,14 +25,15 @@
  * Each pass gets a column of its own, timed on p as generated, without the
  * cost of allocation.
  *
- * Then the arm64 back end, on programs that it compiles, in nanoseconds per
- * instruction of the optimised program:
+ * Then each back end (arm64, then x86-64, for which only straight
+ * programs compile so far), on programs that it compiles, in nanoseconds
+ * per instruction of the optimised program:
  *
  *     unroll    _slp_unroll alone, on the program from slp_compiler_optimize,
  *               reusing its output and arena
  *     columns   _slp_columns alone, on the program from _slp_unroll (or
  *               slp_compiler_optimize), reusing its output and arena
- *     isel      _slp_arm64_isel alone, reusing the MIR and arena
+ *     isel      instruction selection alone, reusing the MIR and arena
  *     mdce      _slp_mir_dce alone, on a copy of the instructions from isel
  *               (the copying included)
  *     flags     _slp_flags alone, on a copy of the machine IR from mdce
@@ -42,9 +43,9 @@
  *               its live ranges (the copying included)
  *     assign    _slp_assign alone, on a copy of the virtual registers from
  *               spill (the copying included)
- *     emit      _slp_arm64_emit and _slp_arm64_boxed, reusing the buffer
- *     code      _slp_code_set, reusing the mapping (arm64 hosts only)
- *     compile   slp_compile for arm64, end to end, with a reused compiler
+ *     emit      emission and the boxed entry, reusing the buffer
+ *     code      _slp_code_set, reusing the mapping (on hosts of the target)
+ *     compile   slp_compile, end to end, with a reused compiler
  *
  * fail is the share of generated programs not compiled (for needing more
  * stack slots than there may be), mins the machine instructions (after
@@ -101,10 +102,11 @@ _walk(const slp_t p)
     return h;
 }
 
-/* The back-end table. */
+/* The table of the back end for arch. */
 static void
-_back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
+_back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
 {
+    const slp_backend_struct * B = _slp_backend(arch);
     static const char * names[] = { "straight", "mixed", "horner" };
     static const int presets[] = { SLP_RAND_STRAIGHT, SLP_RAND_MIXED };
     static const slong sizes[] = { 30, 300, 3000 };
@@ -117,21 +119,26 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
     int host;
 
     slp_target_host(&t);
-    host = (t.arch == SLP_ARCH_ARM64);
-    t.arch = SLP_ARCH_ARM64;
+    host = (t.arch == arch);
+    t.arch = arch;
     t.features = 0;
     opts.target = &t;
 
     _slp_arena_init(&a);
     slp_code_init(f);
 
-    flint_printf("\narm64 back end, ns per instruction (of the optimised program)\n\n");
+    flint_printf("\n%s back end, ns per instruction (of the optimised program)\n\n",
+            (arch == SLP_ARCH_ARM64) ? "arm64" : "x86-64");
     flint_printf("%-9s %6s %8s %6s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %6s %6s\n", "preset", "size",
             "ins", "fail", "unroll", "columns", "isel", "mdce", "flags", "live", "spill", "assign", "emit", "code", "compile",
             "mins", "bytes");
 
     for (i = 0; i < 3; i++)
     {
+        /* (no loops compile for x86-64 yet) */
+        if (i == 1 && arch == SLP_ARCH_X86_64)
+            continue;
+
         for (j = 0; j < 3; j++)
         {
             slp_t p[NR_PROGS], u[NR_PROGS], w[NR_PROGS];    /* u: before unroll, w: before columns */
@@ -194,9 +201,9 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
                         _slp_dce(w[nr], u[nr], &a);
 
                     _slp_mir_init(&m[nr]);
-                    _slp_mir_reset(&m[nr], SLP_ARCH_ARM64);
+                    _slp_mir_reset(&m[nr], arch);
                     _slp_arena_reset(&a);
-                    _slp_arm64_isel(&m[nr], p[nr], NULL, &a);
+                    B->isel(&m[nr], p[nr], &t, &a);
                     nr_isel[nr] = m[nr].nr_ins;
                     ins[nr] = flint_malloc(FLINT_MAX(m[nr].nr_ins, 1) * sizeof(slp_mins_struct));
                     memcpy(ins[nr], m[nr].ins, m[nr].nr_ins * sizeof(slp_mins_struct));
@@ -267,8 +274,8 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
             for (k = 0; k < NR_PROGS; k++)
             {
                 _slp_arena_reset(&a);
-                _slp_mir_reset(&c->mir, SLP_ARCH_ARM64);
-                h += _slp_arm64_isel(&c->mir, p[k], NULL, &a);
+                _slp_mir_reset(&c->mir, arch);
+                h += B->isel(&c->mir, p[k], &t, &a);
             }
             TIMEIT_STOP_VALUES(tcpu, tisel);
 
@@ -352,8 +359,8 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
             {
                 _slp_arena_reset(&a);
                 b.len = 0;
-                _slp_arm64_emit(&b, &m[k], &a);
-                h += _slp_arm64_boxed(&b, p[k], 0);
+                B->emit(&b, &m[k], &a);
+                h += B->boxed(&b, p[k], 0);
             }
             TIMEIT_STOP_VALUES(tcpu, temit);
 
@@ -538,7 +545,8 @@ main(int argc, char ** argv)
         }
     }
 
-    _back_end(state, ctx, c);
+    _back_end(state, ctx, c, SLP_ARCH_ARM64);
+    _back_end(state, ctx, c, SLP_ARCH_X86_64);
 
     slp_clear(q);
     _slp_arena_clear(&a);

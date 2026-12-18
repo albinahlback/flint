@@ -489,6 +489,14 @@ unsigned _slp_x86_arg_reg(slong k);
 /* At most this many arguments are compiled for x86-64. */
 #define SLP_X86_MAX_ARGS 4000
 
+/* Appends to m, which must be empty, the machine code of p on virtual
+ * registers, with arguments 0 to 5 in their registers, for the target t
+ * of x86-64, whose features it may use (none if t is NULL).  For now p
+ * must be straight (no loops or ifs), have no INV, and its MAIN values
+ * must be limbs.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p has
+ * what is not supported.  Scratch memory comes from a. */
+int _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_arena_ptr a);
+
 /* Appends the machine code of m, whose registers are assigned, to b, as a
  * function of the SysV ABI: arguments 0 to 5 must be in their registers
  * (_slp_x86_arg_reg); returned words are moved to rax and rdx.

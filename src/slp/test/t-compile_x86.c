@@ -1,0 +1,359 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include "test_helpers.h"
+#include "ulong_extras.h"
+#include "gr.h"
+#include "slp.h"
+#include "../jit.h"
+
+#if defined(__x86_64__) || defined(_M_X64)
+# define _CX_RUNS 1
+#else
+# define _CX_RUNS 0
+#endif
+
+typedef void (* _cx_boxed_fn)(uint64_t *, void * const *);
+
+#define _CX_ALL (SLP_X86_POPCNT | SLP_X86_LZCNT | SLP_X86_BMI1 | SLP_X86_BMI2 | SLP_X86_ADX)
+
+/* The target to compile for: x86-64 with the features f. */
+static void
+_cx_target(slp_target_struct * t, slp_opts_struct * opts, uint64_t f)
+{
+    t->arch = SLP_ARCH_X86_64;
+    t->features = f;
+    t->model = SLP_MODEL_GENERIC;
+    t->vector_bits = 0;
+    opts->target = t;
+    opts->nr_bind = 0;
+    opts->bind = NULL;
+}
+
+/* Sets spec to any values for the arguments of p, made by hand. */
+static void
+_cx_spec(slp_randtest_spec_t spec, const slp_t p)
+{
+    slong k;
+
+    if (spec->alloc_args < p->nr_args)
+    {
+        spec->args = flint_realloc(spec->args, p->nr_args * sizeof(slp_randtest_arg_struct));
+        spec->alloc_args = p->nr_args;
+    }
+    for (k = 0; k < p->nr_args; k++)
+        memset(spec->args + k, 0, sizeof(slp_randtest_arg_struct));
+    spec->nr_args = p->nr_args;
+    spec->edge = 300;
+}
+
+/* Features to compile with: where the code runs, none or those of the
+ * host (half the time each); else any. */
+static uint64_t
+_cx_features(flint_rand_t state, const slp_target_struct * host)
+{
+    if (_CX_RUNS)
+        return n_randint(state, 2) ? host->features : 0;
+    return n_randint(state, 2) ? _CX_ALL : n_randlimb(state) & _CX_ALL;
+}
+
+/* Whether every instruction of the code of c is one the disassembler
+ * reads. */
+static int
+_cx_readable(const slp_compiler_t c)
+{
+    size_t at = 0;
+    char s[128];
+
+    while (at < c->code.len)
+    {
+        size_t len = _slp_x86_disasm(s, sizeof(s), c->code.data + at, c->code.len - at);
+
+        if (s[0] == '.')
+        {
+            flint_printf("not an instruction of the encoder at %wu\n", (ulong) at);
+            return 0;
+        }
+        at += len;
+    }
+    return 1;
+}
+
+/* Whether the code of f does what slp_run does with p on nr sets of
+ * arguments for spec. */
+static int
+_cx_agrees(const slp_code_t f, const slp_t p, const slp_randtest_spec_t spec,
+        flint_rand_t state, slong nr)
+{
+    slp_randtest_args_t a, b;
+    slong i;
+    int ok = 1;
+
+    slp_randtest_args_init(a, p);
+    slp_randtest_args_init(b, p);
+
+    for (i = 0; i < nr && ok; i++)
+    {
+        uint64_t ra[2] = { 0, 0 }, rb[2] = { 0, 0 };
+
+        slp_randtest_args_rand(a, p, spec, state);
+        slp_randtest_args_set(b, a);
+
+        if (slp_run(ra, p, a->ptr, SLP_RUN_DEBUG) != GR_SUCCESS)
+            flint_throw(FLINT_ERROR, "slp_run failed\n");
+        ((_cx_boxed_fn) f->boxed)(rb, b->ptr);
+
+        ok = slp_randtest_args_equal(a, b) && ra[0] == rb[0] && ra[1] == rb[1];
+        if (!ok)
+        {
+            flint_printf("arguments:\n");
+            slp_randtest_args_print(a);
+            flint_printf("\nafter slp_run, returning %wx, %wx:\n", (ulong) ra[0], (ulong) ra[1]);
+            slp_randtest_args_print(a);
+            flint_printf("\nafter the code, returning %wx, %wx:\n", (ulong) rb[0], (ulong) rb[1]);
+            slp_randtest_args_print(b);
+            flint_printf("\n");
+        }
+    }
+
+    slp_randtest_args_clear(a);
+    slp_randtest_args_clear(b);
+    return ok;
+}
+
+/* Compiles p for x86-64 with features f (it must be supported), and checks
+ * the code: that it is readable, and where it runs, against slp_run on nr
+ * sets of arguments for spec.  Returns 1, or 0 after printing why not. */
+static int
+_cx_check(slp_compiler_t c, const slp_t p, const slp_randtest_spec_t spec, uint64_t f,
+        flint_rand_t state, slong nr)
+{
+    slp_target_struct t;
+    slp_opts_struct opts;
+    slp_code_t code;
+    int status, ok = 1;
+
+    _cx_target(&t, &opts, f);
+    slp_code_init(code);
+    status = slp_compile(code, c, p, &opts);
+
+    if (status != SLP_SUCCESS)
+    {
+        flint_printf("status %d\n", status);
+        ok = 0;
+    }
+    else if (!_cx_readable(c))
+        ok = 0;
+    else if (_CX_RUNS && !_cx_agrees(code, p, spec, state, nr))
+        ok = 0;
+    else if (!_CX_RUNS && (code->entry != NULL || c->code.len == 0))
+    {
+        flint_printf("code for another host\n");
+        ok = 0;
+    }
+
+    if (!ok)
+    {
+        slp_print(p);
+        flint_printf("\nfeatures %wx, optimised:\n", (ulong) f);
+        slp_print(&c->work);
+        flint_printf("\n");
+        _slp_mir_print(&c->mir);
+        flint_printf("\n");
+        if (status == SLP_SUCCESS)
+            _slp_code_print(c->code.data, c->code.len, SLP_ARCH_X86_64);
+    }
+
+    slp_code_clear(code);
+    return ok;
+}
+
+TEST_FUNCTION_START(slp_compile_x86, state)
+{
+    slp_compiler_t c;
+    slp_target_t host;
+    gr_ctx_t limb;
+    slong iter, k, nr_compiled = 0;
+
+    slp_compiler_init(c);
+    slp_target_host(host);
+    gr_ctx_init_limb(limb);
+
+    /* random straight programs, large ones needing spills, and others,
+       which may not compile yet */
+    for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
+    {
+        int preset = n_randint(state, 4) ? SLP_RAND_STRAIGHT : (int) n_randint(state, SLP_RAND_MIXED + 1);
+        slp_randtest_opts_struct o;
+        slp_randtest_spec_t spec;
+        slp_target_struct t;
+        slp_opts_struct opts;
+        slp_code_t f;
+        slp_t p;
+        int status;
+
+        slp_randtest_opts_init(&o, limb, preset);
+        o.nr_ins = 1 + n_randint(state, n_randint(state, 8) ? 80 : 600);
+        o.nr_ret = (int) n_randint(state, 4) - 1;
+        o.nr_scalars = n_randint(state, 12);
+        o.edge = n_randint(state, 1001);
+        o.locality = n_randint(state, 1001);
+        o.w_op[SLP_OP_INV] = 0;
+
+        slp_init(p, limb);
+        slp_randtest_spec_init(spec);
+        slp_randtest(p, spec, state, &o);
+
+        /* (straight ones compile) */
+        _cx_target(&t, &opts, 0);
+        slp_code_init(f);
+        status = slp_compile(f, c, p, &opts);
+        slp_code_clear(f);
+
+        if (status == SLP_SUCCESS)
+        {
+            nr_compiled++;
+            if (!_cx_check(c, p, spec, _cx_features(state, host), state, 4))
+                TEST_FUNCTION_FAIL("random program, preset %d\n", preset);
+        }
+        else if (status != SLP_ERR_UNSUPPORTED || preset == SLP_RAND_STRAIGHT)
+        {
+            slp_print(p);
+            TEST_FUNCTION_FAIL("status %d, preset %d\n", status, preset);
+        }
+
+        slp_clear(p);
+        slp_randtest_spec_clear(spec);
+    }
+
+    if (nr_compiled < 200 * flint_test_multiplier())
+        TEST_FUNCTION_FAIL("only %wd programs compiled\n", nr_compiled);
+
+    /* each op on few values (so constants, flags and pinned registers
+       meet), with many arguments (from 6 on on the stack) */
+    for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
+    {
+        slp_randtest_opts_struct o;
+        slp_randtest_spec_t spec;
+        slp_t p;
+
+        slp_randtest_opts_init(&o, limb, SLP_RAND_STRAIGHT);
+        o.nr_ins = 1 + n_randint(state, 12);
+        o.nr_ret = (int) n_randint(state, 4) - 1;
+        o.nr_scalars = n_randint(state, 12);
+        o.nr_arrays = n_randint(state, 4);
+        o.edge = n_randint(state, 1001);
+        o.locality = 1000;
+        o.w_op[SLP_OP_INV] = 0;
+        if (n_randint(state, 2))
+        {
+            /* mostly one op */
+            int op = SLP_OP_LOAD + n_randint(state, SLP_OP_INV - SLP_OP_LOAD);
+
+            o.w_op[op] = 10000;
+        }
+
+        slp_init(p, limb);
+        slp_randtest_spec_init(spec);
+        slp_randtest(p, spec, state, &o);
+
+        if (!_cx_check(c, p, spec, _cx_features(state, host), state, 8))
+            TEST_FUNCTION_FAIL("small program\n");
+
+        slp_clear(p);
+        slp_randtest_spec_clear(spec);
+    }
+
+    /* returned words moved to rax and rdx in every way: (a, b), (b, a),
+       (a, a), each from an add of the arguments (which isel prefers in
+       rax and rdx), or an argument itself */
+    for (k = 0; k < 18; k++)
+    {
+        slp_randtest_spec_t spec;
+        slp_val x[3], v[2];
+        slp_t p;
+        slong j;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 16, 16, 0);
+        slp_randtest_spec_init(spec);
+        for (j = 0; j < 3; j++)
+            x[j] = slp_scalar(p, SLP_MAIN);
+        v[0] = x[k % 3];
+        v[1] = x[(k / 3) % 3];
+        if (k >= 9)
+            v[0] = slp_add(p, v[0], x[2]);
+        slp_return2(p, v[0], v[1]);
+        _cx_spec(spec, p);
+
+        if (!_cx_check(c, p, spec, 0, state, 8))
+            TEST_FUNCTION_FAIL("returned words %wd\n", k);
+
+        slp_clear(p);
+        slp_randtest_spec_clear(spec);
+    }
+
+    /* an n-limb add of two arguments, with its carry chain kept in the
+       flags, and the carry returned */
+    for (k = 1; k <= 8; k++)
+    {
+        slp_randtest_spec_t spec;
+        slp_arr A, B, R;
+        slp_val cy;
+        slp_t p;
+        slong j;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 64, 64, 0);
+        slp_randtest_spec_init(spec);
+        R = slp_output(p, SLP_MAIN);
+        A = slp_input(p, SLP_MAIN);
+        B = slp_input(p, SLP_MAIN);
+        for (j = 0; j < 3; j++)
+            slp_arr_len(p, j, slp_const_z64(p, k));
+        cy = slp_scalar(p, SLP_CARRY);
+        for (j = 0; j < k; j++)
+        {
+            slp_val r, i = slp_const_z64(p, j);
+
+            slp_adc(p, &r, &cy, slp_load(p, A, i, 0), slp_load(p, B, i, 0), cy);
+            slp_store(p, R, i, 0, r);
+        }
+        slp_return(p, cy);
+        _cx_spec(spec, p);
+
+        if (!_cx_check(c, p, spec, 0, state, 8))
+            TEST_FUNCTION_FAIL("add_n %wd\n", k);
+        {
+            slong ix, nr_set = 0, nr_bt = 0;
+
+            /* the carry in made once, none moved out */
+            for (ix = 0; ix < c->mir.nr_ins; ix++)
+            {
+                nr_set += (c->mir.ins[ix].op == X86M_SETCC);
+                nr_bt += (c->mir.ins[ix].op == X86M_BTI);
+            }
+            if (nr_set != 1 || nr_bt != 1)
+            {
+                _slp_mir_print(&c->mir);
+                TEST_FUNCTION_FAIL("add_n %wd: %wd setcc, %wd bt\n", k, nr_set, nr_bt);
+            }
+        }
+
+        slp_clear(p);
+        slp_randtest_spec_clear(spec);
+    }
+
+    slp_compiler_clear(c);
+    gr_ctx_clear(limb);
+
+    TEST_FUNCTION_END(state);
+}

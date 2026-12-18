@@ -216,7 +216,7 @@ _negate(slp_mir_ptr m, uint32_t g, uint32_t h)
 const slp_backend_struct _slp_x86_backend = {
     _slp_x86_mop_info, X86M_END, _gpr, sizeof(_gpr), _reg_name, _cond_name,
     X86M_SETCC, X86_NE, _slp_x86_no_flags, _test, _negate,
-    NULL, _slp_x86_emit, _slp_x86_boxed
+    _slp_x86_isel, _slp_x86_emit, _slp_x86_boxed
 };
 
 /* Emission ******************************************************************/
