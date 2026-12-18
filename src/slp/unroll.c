@@ -61,7 +61,9 @@
  * next h is then made by ADCs w + 0 + c_j (with ASSUMEs that they carry
  * nothing), and the sum after the loop is the merged h.  This is
  * mpn_addmul_1 with its two carry chains carried apart, which
- * _slp_columns may then rechain as one. */
+ * _slp_columns may then rechain as one.  But carries that the target can
+ * all keep in its flags around the loop (as x86-64 with ADX keeps two, in
+ * CF and OF) are not merged: they are then carried as they are. */
 
 /* The most instructions of a body that is unrolled, and the most it may
  * have for 4 copies (else 2).  ASSUMEs, and NOTs only feeding ASSUMEs, are
@@ -91,6 +93,8 @@ typedef struct
     slong * slot;               /* carried value -> of q, or -1 if merged */
     slong mh;                   /* the word merged into, or -1 */
     slp_val zc, zw;             /* 0, as a carry and as a word of q */
+    int carries;                /* the most carries the target keeps in
+                                   its flags around a loop */
 }
 slp_unroll_struct;
 
@@ -698,8 +702,11 @@ _unrolled(slp_unroll_struct * o, slong ix, slong end, slong u)
     o->slot = o->pos + FLINT_MAX(nr, 1);
     {
         unsigned char * mc = (unsigned char *) (o->slot + FLINT_MAX(nr, 1));
+        slong ncy = 0;
 
-        if (!_merge(p, ix, end, mc, &o->mh, &fin, o->skip))
+        for (k = 0; k < nr; k++)
+            ncy += (p->vals[B->out0 + 1 + k].type == SLP_CARRY);
+        if (ncy <= o->carries || !_merge(p, ix, end, mc, &o->mh, &fin, o->skip))
             memset(mc, 0, nr);
         for (k = nk = 0; k < nr; k++)
             o->slot[k] = mc[k] ? -1 : nk++;
@@ -839,13 +846,14 @@ _signature(slp_unroll_struct * o)
 }
 
 slong
-_slp_unroll(slp_t q, const slp_t p, slp_arena_ptr a)
+_slp_unroll(slp_t q, const slp_t p, int carries, slp_arena_ptr a)
 {
     slp_unroll_struct o;
     slong ix, end, u, nr = 0, width = 1;
 
     o.p = p;
     o.q = q;
+    o.carries = carries;
 
     /* (q is left empty if nothing is unrolled) */
     for (ix = 0; ix < p->nr_ins; ix++)

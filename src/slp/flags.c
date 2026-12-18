@@ -12,12 +12,20 @@
 #include <string.h>
 #include "jit.h"
 
-/* The flags are one register: an instruction that defines flags writes
- * them, and so ends any other value they held that is still live, as does
- * one that clobbers them (SLP_MOP_CLOBBER), but for one that leaves the
- * carry flag (SLP_MOP_KEEPCARRY), which ends only values whose condition
- * is not one of a carry.  Such a
- * value is moved: set to a general register (its home) after each def,
+/* The flags are one register, of groups of flags that ops may write apart
+ * (SLP_FLAGS_*): an instruction that defines flags writes them, and so
+ * ends any other value they held that is still live, as does one that
+ * clobbers them (SLP_MOP_CLOBBER), but for one that writes only some
+ * groups, which ends only the values in those.  A value whose condition
+ * is one of a carry is in the carry flag, and one of an overflow in the
+ * overflow flag, so that one that leaves the carry flag
+ * (SLP_MOP_KEEPCARRY) ends only values whose condition is not one of a
+ * carry, adcx (SLP_MOP_ONLYCARRY) only those that are, and adox
+ * (SLP_MOP_ONLYOVER) those of an overflow.  An op that would end a value
+ * it need not, as adc ending one in the overflow flag, is made the op
+ * writing only what it defines (the hook narrow of the target, adcx).
+ * Values ended are
+ * moved: set to a general register (its home) after each def,
  * and made again in the flags from it before each use, which writes the
  * flags too, and so ends any other value live there.  A parallel copy
  * writes none: flags it defines are those of its source, live there (so
@@ -41,7 +49,6 @@
 #define _HOME   32              /* reads moved flags from the home: a cset */
 #define _BACK   64              /* a branch back */
 #define _CLOBBER 128            /* writes the flags, defining none */
-#define _KEEP   256             /* leaves the carry flag */
 
 typedef struct
 {
@@ -50,6 +57,9 @@ typedef struct
     uint32_t use;               /* flags used, or SLP_NONE */
     uint32_t label;
     uint32_t kind;
+    unsigned writes;            /* the groups of flags written */
+    unsigned narrow;            /* the op writing only def, or 0 */
+    int narrowed;               /* made that op */
 }
 _flags_ins;
 
@@ -68,9 +78,38 @@ typedef struct
     int again;                  /* what is live at a label branched back to changed */
     int back;                   /* a branch back was seen */
     int fail;                   /* moved one with no condition */
-    int cc_carry;               /* the condition of a carry */
+    const slp_mir_struct * m;
 }
 _flags_struct;
+
+unsigned
+_slp_flags_read(const slp_mir_struct * m, uint32_t f)
+{
+    const slp_backend_struct * B = _slp_backend(m->arch);
+    int cc = m->vreg[f].cc;
+
+    if (cc == SLP_NOCC)
+        return SLP_FLAGS_ALL;
+    if ((cc | 1) == (B->cc_carry | 1))
+        return SLP_FLAGS_CARRY;
+    if (B->cc_over >= 0 && (cc | 1) == (B->cc_over | 1))
+        return SLP_FLAGS_OVER;
+    return SLP_FLAGS_ALL;
+}
+
+unsigned
+_slp_flags_written(const slp_mir_struct * m, unsigned op)
+{
+    unsigned fl = _slp_mop_info(m, op)->flags;
+
+    if (fl & SLP_MOP_ONLYCARRY)
+        return SLP_FLAGS_CARRY;
+    if (fl & SLP_MOP_ONLYOVER)
+        return SLP_FLAGS_OVER;
+    if (fl & SLP_MOP_KEEPCARRY)
+        return SLP_FLAGS_ALL & ~SLP_FLAGS_CARRY;
+    return SLP_FLAGS_ALL;
+}
 
 static void
 _add(_flags_struct * F, uint32_t v)
@@ -103,10 +142,21 @@ _clear(_flags_struct * F)
         F->pos[F->live[--F->nr_live]] = -1;
 }
 
-/* Moves all live flags but keep, and if carry, those whose condition
- * is one of a carry. */
+/* Whether a live value but keep is in the groups of flags writes. */
+static int
+_ends(const _flags_struct * F, uint32_t keep, unsigned writes)
+{
+    slong i;
+
+    for (i = 0; i < F->nr_live; i++)
+        if (F->live[i] != keep && (_slp_flags_read(F->m, F->live[i]) & writes))
+            return 1;
+    return 0;
+}
+
+/* Moves all live flags but keep that are in the groups writes. */
 static void
-_end_live(_flags_struct * F, uint32_t keep, int carry)
+_end_live(_flags_struct * F, uint32_t keep, unsigned writes)
 {
     slong i;
 
@@ -114,8 +164,7 @@ _end_live(_flags_struct * F, uint32_t keep, int carry)
     {
         uint32_t v = F->live[i];
 
-        if (v == keep || (carry && F->vreg[v].cc != SLP_NOCC
-                          && (F->vreg[v].cc | 1) == (F->cc_carry | 1)))
+        if (v == keep || !(_slp_flags_read(F->m, v) & writes))
         {
             i++;
             continue;
@@ -133,7 +182,7 @@ static void _flags_move(slp_mir_ptr m, const slp_backend_struct * B, const uint8
 
 /* One instruction, backwards, from what is live after it to before it. */
 static void
-_walk(_flags_struct * F, const _flags_ins * e)
+_walk(_flags_struct * F, _flags_ins * e)
 {
     slong k;
 
@@ -177,12 +226,23 @@ _walk(_flags_struct * F, const _flags_ins * e)
     if (e->def != SLP_NONE)
     {
         if (!(e->kind & _COPY))
-            _end_live(F, e->def, (e->kind & _KEEP) != 0);
+        {
+            unsigned own = _slp_flags_read(F->m, e->def);
+
+            /* (written apart from what would be ended, if it can be) */
+            if (e->narrow != 0 && !e->narrowed && own == _slp_flags_written(F->m, e->narrow)
+                    && _ends(F, e->def, e->writes & ~own))
+            {
+                e->writes = own;
+                e->narrowed = 1;
+            }
+            _end_live(F, e->def, e->writes);
+        }
         _remove(F, e->def);
     }
 
     if (e->kind & _CLOBBER)
-        _end_live(F, SLP_NONE, 0);
+        _end_live(F, SLP_NONE, e->writes);
 
     if (e->use != SLP_NONE)
     {
@@ -191,7 +251,7 @@ _walk(_flags_struct * F, const _flags_ins * e)
         else if (!(e->kind & _HOME) && !((e->kind & _COPY) && F->spilled[e->def]))
         {
             /* made again before it */
-            _end_live(F, SLP_NONE, 0);
+            _end_live(F, SLP_NONE, SLP_FLAGS_ALL);
         }
     }
 }
@@ -218,7 +278,7 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
     F.vreg = m->vreg;
     F.nr_live = 0;
     F.more = F.again = F.back = F.fail = 0;
-    F.cc_carry = B->cc_carry;
+    F.m = m;
     E = _slp_arena_alloc(a, FLINT_MAX(nr_ins, 1) * sizeof(_flags_ins));
     seen = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1));
     at = _slp_arena_alloc(a, FLINT_MAX(m->nr_label, 1));
@@ -248,6 +308,9 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
         e.def = e.use = SLP_NONE;
         e.kind = 0;
         e.label = x->aux;
+        e.writes = 0;
+        e.narrow = 0;
+        e.narrowed = 0;
 
         if (x->op == SLP_MIR_LABEL)
         {
@@ -292,7 +355,10 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
                 seen[o[k]] = 1;
             }
 
-        if (e.def != SLP_NONE && !seen[e.def] && !(e.kind & _COPY) && x->nr_def >= 2)
+        /* (but for one with a narrow form, which then may not end what
+           the clobber would: defining flags never used costs nothing) */
+        if (e.def != SLP_NONE && !seen[e.def] && !(e.kind & _COPY) && x->nr_def >= 2
+                && !(B->narrow != NULL && B->narrow(m, x->op) != 0))
         {
             unsigned op = B->no_flags(x->op);
 
@@ -309,14 +375,18 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
 
         if (x->op >= SLP_MIR_TARGET && (info[x->op - SLP_MIR_TARGET].flags & SLP_MOP_CLOBBER))
             e.kind |= _CLOBBER;
-        if (x->op >= SLP_MIR_TARGET && (info[x->op - SLP_MIR_TARGET].flags & SLP_MOP_KEEPCARRY))
-            e.kind |= _KEEP;
+        if (x->op >= SLP_MIR_TARGET && (e.def != SLP_NONE || (e.kind & _CLOBBER)))
+        {
+            e.writes = _slp_flags_written(m, x->op);
+            if (e.def != SLP_NONE && B->narrow != NULL)
+                e.narrow = B->narrow(m, x->op);
+        }
 
         has_flags |= (e.def != SLP_NONE || e.use != SLP_NONE);
         if (e.kind != 0 || e.def != SLP_NONE || e.use != SLP_NONE)
         {
-            E[nr_e++] = e;
-            _walk(&F, &e);
+            E[nr_e] = e;
+            _walk(&F, E + nr_e++);
         }
     }
 
@@ -335,6 +405,11 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
 
     if (F.fail)
         return SLP_ERR_UNSUPPORTED;
+
+    /* the ops made to write only what they define */
+    for (k = 0; k < nr_e; k++)
+        if (E[k].narrowed)
+            m->ins[E[k].ix].op = (uint16_t) E[k].narrow;
 
     for (k = 0; k < nr_e; k++)
         if ((E[k].def != SLP_NONE && F.spilled[E[k].def]) || (E[k].use != SLP_NONE && F.spilled[E[k].use]))

@@ -488,6 +488,24 @@ x86_jmp8(uint8_t * s, int32_t rel)
     return 2;
 }
 
+/* jrcxz: branches if rcx is 0, reading no flags. */
+static inline unsigned
+x86_jrcxz(uint8_t * s, int32_t rel)
+{
+    FLINT_ASSERT(_x86_fits8(rel));
+    s[0] = 0xe3;
+    s[1] = (uint8_t) rel;
+    return 2;
+}
+
+/* clc: CF = 0, writing no other flag. */
+static inline unsigned
+x86_clc(uint8_t * s)
+{
+    s[0] = 0xf8;
+    return 1;
+}
+
 static inline unsigned
 x86_call(uint8_t * s, int32_t rel)
 {

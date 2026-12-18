@@ -86,6 +86,7 @@ typedef struct
     uint32_t * res;             /* the result registers of an if */
     int has_else;
     int flags;                  /* a loop carries a value in the flags */
+    int over;                   /* ... and one in OF (with ADX) */
     uint32_t cnt;               /* ... and counts down in cnt */
     int ptrs;                   /* a loop reaches its arrays through pointers */
     slong top;                  /* the first instruction of a loop body */
@@ -103,7 +104,8 @@ typedef struct
     uint32_t * map;             /* value of p -> virtual register */
     uint32_t * base;            /* array of p -> virtual register of its base */
     uint8_t * inv;              /* value of p in flags -> whether it is their negation */
-    uint8_t * cin;              /* value of p -> whether it is the carry into ADC or SBB */
+    uint8_t * cin;              /* value of p -> whether it is the carry into
+                                   ADC (1), SBB (2) or both (3) */
     x86_block_struct * block;   /* the open blocks */
     slong depth;
     slong ix;                   /* the instruction of p being selected */
@@ -284,8 +286,25 @@ _binary(x86_isel_struct * o, unsigned op, uint32_t a, uint32_t b)
 static uint32_t
 _flags_as(x86_isel_struct * o, slp_val v, int cc)
 {
+    uint64_t w;
+    uint32_t f;
+
     if (_in_flags(o, v) && _cc(o, v) == cc)
         return o->map[v];
+    if (_const(o, v, &w) && w == 0 && (cc == X86_B || cc == X86_O))
+    {
+        /* clc, which writes CF alone; test, which clears OF */
+        f = _flags(o, cc);
+        if (cc == X86_B)
+            _op(o, X86M_CLC, 1, 0, OPS(f));
+        else
+        {
+            uint32_t z = _make(o, 0);
+
+            _op(o, X86M_TEST, 1, 2, OPS(f, z, z));
+        }
+        return f;
+    }
     return o->B->test(o->m, _get(o, v), cc);
 }
 
@@ -475,14 +494,38 @@ _slots(slp_srcptr p, slp_ins_srcptr ins)
     return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
 }
 
+/* Flags in CF alone that are the CARRY value v of p, in the register g
+ * unless v is 0, made writing CF alone: clc, or -1 + g by adcx. */
+static uint32_t
+_carry_alone(x86_isel_struct * o, slp_val v, uint32_t g)
+{
+    uint32_t f0, f, t, d;
+    uint64_t w;
+
+    if (_const(o, v, &w) && w == 0)
+        return _flags_as(o, v, X86_B);
+    t = _make(o, UWORD_MAX);
+    f0 = _flags(o, X86_B);
+    _op(o, X86M_CLC, 1, 0, OPS(f0));
+    d = _gpr(o);
+    f = _flags(o, X86_B);
+    _op(o, X86M_ADCX, 2, 3, OPS(d, f, t, g, f0));
+    return f;
+}
+
 /* Copies the n values src of p to the registers dst, and the register
  * src1 to dst1 if dst1 is not SLP_NONE, in parallel.  Flags in dst get
- * their condition. */
+ * their condition.  With fresh, flags in dst, of which one may be in OF,
+ * are made anew from registers (as into a loop carrying a value in OF,
+ * where flags made before may have been moved by _slp_flags, which would
+ * make them again before the copy one at a time, each ending the other):
+ * the one in OF first, as what makes it writes all flags, and then the
+ * one in CF, writing CF alone. */
 static void
 _copy_in(x86_isel_struct * o, const uint32_t * dst, const slp_val * src, slong n,
-        uint32_t dst1, uint32_t src1)
+        uint32_t dst1, uint32_t src1, int fresh)
 {
-    slong k, j, m = n + (dst1 != SLP_NONE);
+    slong k, j, m = n + (dst1 != SLP_NONE), flags;
     uint32_t * opnd;
 
     if (m == 0)
@@ -510,19 +553,44 @@ _copy_in(x86_isel_struct * o, const uint32_t * dst, const slp_val * src, slong n
         }
     }
     /* (after the setccs, which read flags a test would write) */
-    for (k = 0; k < n; k++)
-        if (o->m->vreg[dst[k]].cls == SLP_RC_FLAGS)
-            opnd[m + k] = _flags_as(o, src[k], o->m->vreg[dst[k]].cc);
+    if (fresh)
+    {
+        uint64_t w;
+
+        for (k = 0; k < n; k++)
+            if (o->m->vreg[dst[k]].cls == SLP_RC_FLAGS)
+                opnd[m + k] = _const(o, src[k], &w) ? SLP_NONE : _get(o, src[k]);
+        for (k = 0; k < n; k++)
+            if (o->m->vreg[dst[k]].cls == SLP_RC_FLAGS && o->m->vreg[dst[k]].cc == X86_O)
+                opnd[m + k] = (opnd[m + k] == SLP_NONE) ? _flags_as(o, src[k], X86_O)
+                                                        : o->B->test(o->m, opnd[m + k], X86_O);
+        for (k = 0; k < n; k++)
+            if (o->m->vreg[dst[k]].cls == SLP_RC_FLAGS && o->m->vreg[dst[k]].cc != X86_O)
+            {
+                FLINT_ASSERT(o->m->vreg[dst[k]].cc == X86_B);
+                opnd[m + k] = _carry_alone(o, src[k], opnd[m + k]);
+            }
+    }
+    else
+        for (k = 0; k < n; k++)
+            if (o->m->vreg[dst[k]].cls == SLP_RC_FLAGS)
+                opnd[m + k] = _flags_as(o, src[k], o->m->vreg[dst[k]].cc);
     if (dst1 != SLP_NONE)
     {
         opnd[n] = dst1;
         opnd[m + n] = src1;
     }
 
-    /* (without copies to themselves) */
-    for (k = j = 0; k < m; k++)
+    /* (without copies to themselves, and with flags but one copied apart,
+       as an instruction defines flags once) */
+    for (k = j = 0, flags = 0; k < m; k++)
         if (opnd[k] != opnd[m + k])
         {
+            if (o->m->vreg[opnd[k]].cls == SLP_RC_FLAGS && flags++ != 0)
+            {
+                _op(o, SLP_MIR_COPY, 1, 1, OPS(opnd[k], opnd[m + k]));
+                continue;
+            }
             opnd[j] = opnd[k];
             opnd[m + j++] = opnd[m + k];
         }
@@ -573,23 +641,51 @@ _zero(x86_isel_struct * o, uint32_t g)
 
 /* The registers of the nr carried values of the loop whose index is r of
  * p: the first value carried into ADC or SBB is in flags (and B->flags is
- * set), the others in registers. */
+ * set), as CF, and with ADX the next carried only into ADC in OF too (and
+ * B->over is set); the others are in registers. */
 static uint32_t *
 _carried(x86_isel_struct * o, x86_block_struct * B, slp_val r, slong nr)
 {
     uint32_t * c = _slp_arena_alloc(o->a, FLINT_MAX(nr, 1) * sizeof(uint32_t));
     slong k;
 
-    B->flags = 0;
+    B->flags = B->over = 0;
     for (k = 0; k < nr; k++)
         if (!B->flags && o->cin[r + 1 + k])
         {
             c[k] = _flags(o, X86_B);
             B->flags = 1;
         }
+        else if (B->flags && !B->over && o->cin[r + 1 + k] == 1 && (o->features & SLP_X86_ADX))
+        {
+            c[k] = _flags(o, X86_O);
+            B->over = 1;
+        }
         else
             c[k] = _gpr(o);
     return c;
+}
+
+/* The end of a loop that counts down in cnt, to head: by dec, jnz, or with
+ * a value in OF, which dec writes, by lea rcx, [cnt - 1]; jrcxz; jmp. */
+static void
+_count_down(x86_isel_struct * o, x86_block_struct * B)
+{
+    uint32_t f, t;
+
+    if (B->over)
+    {
+        t = _pin(o, X86_RCX);
+        _op(o, X86M_LEA, 1, 1, OPS(t, B->cnt))->imm = -1;
+        _op(o, SLP_MIR_COPY, 1, 1, OPS(B->cnt, t));
+        _op(o, X86M_JRCXNZ, 0, 1, OPS(t))->aux = B->head;
+    }
+    else
+    {
+        f = _flags(o, X86_NE);
+        _op(o, X86M_DECS, 2, 1, OPS(B->cnt, f, B->cnt));
+        _jcc(o, f, X86_NE, B->head);
+    }
 }
 
 /* Makes the next values s of p of the nr carried registers c of a loop,
@@ -722,11 +818,11 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 if (skip)
                     _jcc(o, _zero(o, _get(o, s[0])), X86_E, B->exit);
                 B->cnt = _gpr(o);
-                _copy_in(o, c, s + 1, nr, B->cnt, _get(o, s[0]));
+                _copy_in(o, c, s + 1, nr, B->cnt, _get(o, s[0]), B->over);
             }
             else
             {
-                _copy_in(o, c, s + 1, nr, SLP_NONE, SLP_NONE);
+                _copy_in(o, c, s + 1, nr, SLP_NONE, SLP_NONE, B->over);
                 if (skip)
                     _jcc(o, _zero(o, _get(o, s[0])), X86_E, B->exit);
             }
@@ -751,7 +847,8 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             if (B->ptrs)
             {
                 uint32_t * out = _slp_arena_alloc(o->a, FLINT_MAX(nr, 1) * sizeof(uint32_t));
-                uint32_t cin = SLP_NONE;
+                uint32_t cin[2];
+                slong nr_cin = 0;
 
                 /* the body is straight: its carry chains are scheduled,
                    and its pointers stepped by lea, which leaves the flags */
@@ -759,17 +856,15 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 {
                     out[k] = _const(o, s[k], &w) ? SLP_NONE : o->map[s[k]];
                     if (o->m->vreg[c[k]].cls == SLP_RC_FLAGS)
-                        cin = c[k];
+                        cin[nr_cin++] = c[k];
                 }
-                _slp_isel_schedule(o->m, B->top, cin, out, nr, o->base, o->p->nr_arrs,
+                _slp_isel_schedule(o->m, B->top, cin, nr_cin, out, nr, o->base, o->p->nr_arrs,
                         o->pt, o->nr_pt, o->a);
                 for (k = 0; k < o->nr_pt; k++)
                     _op(o, X86M_LEA, 1, 1, OPS(o->pt[k].reg, o->pt[k].reg))->imm = o->pt[k].step;
                 _coalesce(o, B->top, c, s, nr);
-                _copy_in(o, c, s, nr, SLP_NONE, SLP_NONE);
-                f = _flags(o, X86_NE);
-                _op(o, X86M_DECS, 2, 1, OPS(B->cnt, f, B->cnt));
-                _jcc(o, f, X86_NE, B->head);
+                _copy_in(o, c, s, nr, SLP_NONE, SLP_NONE, 0);
+                _count_down(o, B);
 
                 /* a pointer from the element 0 by one element is left at
                    element n (also when the loop runs no times) */
@@ -804,13 +899,9 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                     _op(o, X86M_LEA, 1, 1, OPS(i, i0))->imm = 1;
                 }
 
-                _copy_in(o, c, s, nr, d1, i);
+                _copy_in(o, c, s, nr, d1, i, 0);
                 if (B->flags)
-                {
-                    f = _flags(o, X86_NE);
-                    _op(o, X86M_DECS, 2, 1, OPS(B->cnt, f, B->cnt));
-                    _jcc(o, f, X86_NE, B->head);
-                }
+                    _count_down(o, B);
                 else
                     _jcc(o, _cmp_reg(o, i, B->n, X86_L), X86_L, B->head);
             }
@@ -822,7 +913,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
                 _op(o, X86M_JMP, 0, 0, NULL)->aux = done;
                 _label(o, B->exit);
-                _copy_in(o, c, B->init, nr, SLP_NONE, SLP_NONE);
+                _copy_in(o, c, B->init, nr, SLP_NONE, SLP_NONE, B->over);
                 _label(o, done);
             }
             else if (B->exit != SLP_NONE)
@@ -849,7 +940,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             uint32_t * c = _gprs(o, nr);
             x86_block_struct * B = o->block + o->depth++;
 
-            _copy_in(o, c, s, nr, SLP_NONE, SLP_NONE);
+            _copy_in(o, c, s, nr, SLP_NONE, SLP_NONE, 0);
             B->head = _slp_mir_label(o->m);
             _label(o, B->head);
 
@@ -869,14 +960,14 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             {
                 /* the copy leaves the flags alone */
                 f = _cond(o, s[0], &cc);
-                _copy_in(o, c, s + 1, nr, SLP_NONE, SLP_NONE);
+                _copy_in(o, c, s + 1, nr, SLP_NONE, SLP_NONE, 0);
                 _jcc(o, f, cc, B->head);
             }
             else
             {
                 uint32_t t = _gpr(o);
 
-                _copy_in(o, c, s + 1, nr, t, _get(o, s[0]));
+                _copy_in(o, c, s + 1, nr, t, _get(o, s[0]), 0);
                 _jcc(o, _zero(o, t), X86_NE, B->head);
             }
 
@@ -905,7 +996,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
             B->res = _gprs(o, ins->nr_in);
             B->has_else = 1;
-            _copy_in(o, B->res, s, ins->nr_in, SLP_NONE, SLP_NONE);
+            _copy_in(o, B->res, s, ins->nr_in, SLP_NONE, SLP_NONE, 0);
             _op(o, X86M_JMP, 0, 0, NULL)->aux = B->fi;
             _label(o, B->head);
             return SLP_SUCCESS;
@@ -922,7 +1013,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 return SLP_SUCCESS;
             }
 
-            _copy_in(o, B->res, s, ins->nr_in, SLP_NONE, SLP_NONE);
+            _copy_in(o, B->res, s, ins->nr_in, SLP_NONE, SLP_NONE, 0);
             _label(o, B->fi);
             for (k = 0; k < ins->nr_in; k++)
                 _set(o, r + k, B->res[k]);
@@ -1175,7 +1266,8 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_SBB:
         {
             int sbb = (op == SLP_OP_SBB);
-            uint32_t f2 = _flags(o, X86_B), t;
+            int ov = (!sbb && _in_flags(o, s[2]) && _cc(o, s[2]) == X86_O);
+            uint32_t f2 = _flags(o, ov ? X86_O : X86_B), t;
 
             /* (the operands first, as making them may read other flags) */
             a = _get(o, s[0]);
@@ -1183,7 +1275,12 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             t = _copy(o, a, SLP_NOREG);
             d = _gpr(o);
 
-            if (_const(o, s[2], &w) && w == 0)
+            if (ov)
+            {
+                /* the carry in OF (and out, by adox) */
+                _op(o, X86M_ADOX, 2, 3, OPS(d, f2, t, b, o->map[s[2]]));
+            }
+            else if (_const(o, s[2], &w) && w == 0)
                 _op(o, sbb ? X86M_SUBS : X86M_ADDS, 2, 2, OPS(d, f2, t, b));
             else
             {
@@ -1285,7 +1382,7 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
         slp_ins_srcptr ins = p->ins + ix;
 
         if (ins->op == SLP_OP_ADC || ins->op == SLP_OP_SBB)
-            o.cin[ins->in[2]] = 1;
+            o.cin[ins->in[2]] |= (ins->op == SLP_OP_ADC) ? 1 : 2;
     }
 
     /* the arguments, 0 to 5 in their registers, which are pinned only up

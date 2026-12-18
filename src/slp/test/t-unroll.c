@@ -321,7 +321,7 @@ TEST_FUNCTION_START(slp_unroll, state)
         _slp_arena_reset(&a);
         _ut_p = &c->work;
         _ut_q = q;
-        nr = _slp_unroll(q, &c->work, &a);
+        nr = _slp_unroll(q, &c->work, 1, &a);
 
         if (nr == 0)
         {
@@ -386,7 +386,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, &a);
+            nr = _slp_unroll(q, p, 1, &a);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("add_n: %wd loops unrolled, or invalid\n", nr);
 
@@ -454,7 +454,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, &a);
+            nr = _slp_unroll(q, p, 1, &a);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
             {
                 _ut_print();
@@ -526,7 +526,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, &a);
+            nr = _slp_unroll(q, p, 1, &a);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
             {
                 _ut_print();

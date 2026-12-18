@@ -424,6 +424,93 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_randtest_spec_clear(spec);
     }
 
+    /* R += A b with two carries carried apart, as mpn_addmul_1 with ADX
+       has them (s = lo + h + c1, R[i] = R[i] + s + c2, carrying c1, c2
+       and h = hi, which are added up after): with ADX, c1 stays in CF and
+       c2 in OF in the loops, which end by lea, jrcxz; the loops run from
+       min 0 or 1, and the carries start at 0 or at arguments */
+    for (k = 0; k < 4; k++)
+    {
+        slp_randtest_spec_t spec;
+        slp_arr A, R;
+        slp_val n, b, zl, init[3], c1, c2, h, lo, hi, s, t, next[3], res[3], u, v, w;
+        slp_loop l;
+        slp_t p;
+        uint64_t f = SLP_X86_ADX | SLP_X86_BMI2;
+        slong ix, nr_moved = 0, nr_ox = 0, nr_rcx = 0;
+
+        if (_CX_RUNS && (host->features & f) != f)
+            break;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 64, 64, 64);
+        slp_randtest_spec_init(spec);
+        R = slp_inplace(p, SLP_MAIN);
+        A = slp_input(p, SLP_MAIN);
+        n = slp_scalar(p, SLP_Z64);
+        b = slp_scalar(p, SLP_MAIN);
+        slp_arr_len(p, R, n);
+        slp_arr_len(p, A, n);
+        zl = slp_const_main(p, (ulong []) { 0 });
+        if (k & 2)
+        {
+            init[0] = slp_scalar(p, SLP_CARRY);
+            init[1] = slp_scalar(p, SLP_CARRY);
+        }
+        else
+            init[0] = init[1] = slp_const_carry(p, 0);
+        init[2] = zl;
+
+        l = slp_loop_begin(p, n, (int32_t) (k & 1), 1, 3, init);
+        c1 = slp_loop_carried(l, 0);
+        c2 = slp_loop_carried(l, 1);
+        h = slp_loop_carried(l, 2);
+        slp_mulfull(p, &lo, &hi, slp_load(p, A, slp_loop_index(l), 0), b);
+        slp_adc(p, &s, &next[0], lo, h, c1);
+        slp_adc(p, &t, &next[1], slp_load(p, R, slp_loop_index(l), 0), s, c2);
+        slp_store(p, R, slp_loop_index(l), 0, t);
+        next[2] = hi;
+        slp_loop_end(p, l, next, res);
+        slp_adc(p, &u, &v, res[2], zl, res[0]);
+        slp_adc(p, &w, &v, u, zl, res[1]);
+        slp_return(p, w);
+        _cx_spec(spec, p);
+        spec->args[2].kind = SLP_RAND_ARG_RANGE;
+        spec->args[2].lo = k & 1;
+        spec->args[2].hi = 13;
+
+        if (!_cx_check(c, p, spec, f, state, 40))
+            TEST_FUNCTION_FAIL("addmul_1 with ADX, case %wd\n", k);
+        for (ix = 0; ix < c->mir.nr_ins; ix++)
+        {
+            const slp_mins_struct * x = c->mir.ins + ix;
+            slong top;
+
+            if (x->op != X86M_JRCXNZ)
+                continue;
+            nr_rcx++;
+            for (top = ix - 1; top >= 0 && !(c->mir.ins[top].op == SLP_MIR_LABEL
+                                            && c->mir.ins[top].aux == x->aux); top--)
+                ;
+            for (top++; top > 0 && top < ix; top++)
+            {
+                unsigned op = c->mir.ins[top].op;
+
+                nr_moved += (op == X86M_SETCC || op == X86M_BTI || op == X86M_ADDS);
+                nr_ox += (op == X86M_ADOX);
+            }
+        }
+        if (nr_rcx != 2 || nr_ox == 0 || nr_moved != 0)
+        {
+            _slp_mir_print(&c->mir);
+            TEST_FUNCTION_FAIL("addmul_1 with ADX, case %wd: %wd loops by jrcxz, %wd adox, %wd carries moved\n",
+                    k, nr_rcx, nr_ox, nr_moved);
+        }
+
+        slp_clear(p);
+        slp_randtest_spec_clear(spec);
+    }
+
     /* loops through pointers that start at a variable element: R[x + i] =
        A[x + i] + 1 for i < n, then R[n + j] = A[n + j] ^ 5 for j < m (where
        the first loop's pointers, which end at x + n, must not be taken for

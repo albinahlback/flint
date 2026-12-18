@@ -403,6 +403,16 @@ _map0(_dis * d, char * s, size_t n, unsigned op)
         _out(s, n, "%s %d", (op == 0xe9) ? "jmp" : "call", (int) _imm32(d));
         return 1;
     }
+    if (op == 0xe3)
+    {
+        _out(s, n, "jrcxz %d", (int) _imm8(d));
+        return 1;
+    }
+    if (op == 0xf8)
+    {
+        _out(s, n, "clc");
+        return 1;
+    }
 
     return 0;
 }

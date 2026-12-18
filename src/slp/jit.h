@@ -143,6 +143,15 @@ slp_mir_pseudo_t;
                                    is one of a carry stay live */
 #define SLP_MOP_INDEXED     2048    /* a load or store at base + index */
 #define SLP_MOP_PAIR        4096    /* a load or store of two words */
+#define SLP_MOP_ONLYCARRY   8192    /* writes only the carry flag */
+#define SLP_MOP_ONLYOVER    16384   /* writes only the overflow flag */
+
+/* The flags, as groups that ops write apart: the carry flag, the overflow
+ * flag (on targets with ops writing only one of the two), and the rest. */
+#define SLP_FLAGS_CARRY     1
+#define SLP_FLAGS_OVER      2
+#define SLP_FLAGS_REST      4
+#define SLP_FLAGS_ALL       7
 
 typedef struct
 {
@@ -173,10 +182,17 @@ typedef struct
                                            cc_ne ^ 1, as for every condition) */
     int cc_carry;                       /* the condition of a carry out of an
                                            add (or its negation) */
+    int cc_over;                        /* the condition of an overflow (or its
+                                           negation), if ops write the
+                                           overflow flag alone; else -1 */
     /* If op defines the flags besides what else it does, the op doing the
        rest, which defines none (and takes the same operands but those);
        else 0. */
     unsigned (* no_flags)(unsigned op);
+    /* If op, defining the flags, has a form that writes only those of them
+       that it defines (as adcx for adc), with the same operands, which the
+       features of m allow, that op; else 0. */
+    unsigned (* narrow)(const slp_mir_struct * m, unsigned op);
     /* Appends to m an instruction making new flags whose condition cc is
        g, a register 0 or 1, and returns them; cc is one of the conditions
        of a carry, or cc_ne or its negation. */
@@ -184,6 +200,9 @@ typedef struct
     /* Appends to m instructions setting g = 1 - h, for h 0 or 1, which
        write no flags. */
     void (* negate)(slp_mir_ptr m, uint32_t g, uint32_t h);
+    /* The most carries that code for t keeps in its flags around a loop
+       (at least 1). */
+    int (* carries)(const slp_target_struct * t);
     /* Instruction selection (NULL if there is none yet), emission and the
        boxed entry, as _slp_arm64_isel, _slp_arm64_emit and
        _slp_arm64_boxed. */
@@ -195,6 +214,15 @@ slp_backend_struct;
 
 /* The back end of the JIT for arch, or NULL if there is none. */
 const slp_backend_struct * _slp_backend(slp_arch_t arch);
+
+/* The groups of flags (SLP_FLAGS_*) whose value the flags f of m are: the
+ * carry flag for a condition of a carry, the overflow flag for one of an
+ * overflow, else all. */
+unsigned _slp_flags_read(const slp_mir_struct * m, uint32_t f);
+
+/* The groups of flags that the target op of m writes, if it writes any
+ * (as it defines flags, or clobbers them). */
+unsigned _slp_flags_written(const slp_mir_struct * m, unsigned op);
 
 /* Shared instruction selection (isel.c) *************************************/
 
@@ -260,19 +288,19 @@ int _slp_isel_may_alias(const slp_mir_struct * m, slong a1, uint32_t b1, int64_t
 void _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * c, uint32_t * v, slong nr);
 
 /* Reorders the instructions of m from top, a straight body without pairs,
- * so that one value in the flags is used up before the next is made where
- * possible.  The flags cin (or SLP_NONE) are live at top, and the nr flags
- * or registers out after the body; accesses of distinct arrays (whose
- * bases are the nr_arrs base, and the registers of the nr_pt pt) do not
- * overlap. */
-void _slp_isel_schedule(slp_mir_ptr m, slong top, uint32_t cin, const uint32_t * out, slong nr,
-        const uint32_t * base, slong nr_arrs, const slp_ptr_struct * pt, slong nr_pt,
-        slp_arena_ptr a);
+ * so that one value in a group of flags is used up before the next is made
+ * there where possible.  The nr_cin flags cin are live at top, and the nr
+ * flags or registers out after the body; accesses of distinct arrays
+ * (whose bases are the nr_arrs base, and the registers of the nr_pt pt) do
+ * not overlap. */
+void _slp_isel_schedule(slp_mir_ptr m, slong top, const uint32_t * cin, slong nr_cin,
+        const uint32_t * out, slong nr, const uint32_t * base, slong nr_arrs,
+        const slp_ptr_struct * pt, slong nr_pt, slp_arena_ptr a);
 
 void _slp_mir_init(slp_mir_ptr m);
 void _slp_mir_clear(slp_mir_ptr m);
 
-/* Empties m, keeping its memory, for code for arch. */
+/* Empties m, keeping its memory, for code for arch (with no features). */
 void _slp_mir_reset(slp_mir_ptr m, slp_arch_t arch);
 
 /* The descriptor of op for the target of m. */
@@ -524,12 +552,15 @@ typedef enum
     X86M_ADDS, X86M_SUBS, X86M_ANDS,        /* rd, f; rd, rs */
     X86M_ADC, X86M_SBB,                     /* rd; rd, rs, f */
     X86M_ADCS, X86M_SBBS,                   /* rd, f; rd, rs, f */
+    X86M_ADCX, X86M_ADOX,                   /* rd, f; rd, rs, f: adc in CF
+                                               alone, in OF alone (ADX) */
     X86M_CMP, X86M_TEST,                    /* f; ra, rb (ra - rb, ra & rb) */
     /* rd; rd, imm */
     X86M_ADDI, X86M_SUBI, X86M_ANDI, X86M_ORI, X86M_XORI,
     X86M_ADDSI, X86M_SUBSI,                 /* rd, f; rd, imm */
     X86M_CMPI, X86M_TESTI,                  /* f; ra, imm */
     X86M_BTI,                               /* f; ra, imm: CF = bit imm of ra */
+    X86M_CLC,                               /* f: CF = 0, alone */
     X86M_IMULI,                             /* rd; rs, imm (not tied) */
     X86M_SHLI, X86M_SHRI, X86M_SARI,        /* rd; rd, imm the count */
     X86M_SHL, X86M_SHR, X86M_SAR,           /* rd; rd, rcx */
@@ -557,6 +588,8 @@ typedef enum
     X86M_CMOV,                              /* rd; rd, rs, f, cc: rs if cc */
     X86M_JMP,                               /* aux the label */
     X86M_JCC,                               /* ; f, cc, aux */
+    X86M_JRCXNZ,                            /* ; rcx, aux: to aux if rcx is not 0
+                                               (jrcxz over a jmp), reading no flags */
     X86M_END
 }
 x86_mop_t;
@@ -564,6 +597,10 @@ x86_mop_t;
 /* If op, of x86-64, defines the flags, the op that only clobbers them
  * (taking the same operands but those); else 0. */
 unsigned _slp_x86_no_flags(unsigned op);
+
+/* If op, of x86-64, defines the flags, the op writing only those it
+ * defines (adcx for adcs, with ADX among the features of m); else 0. */
+unsigned _slp_x86_narrow(const slp_mir_struct * m, unsigned op);
 
 /* The register of argument k < 6 of the native entry (SysV). */
 unsigned _slp_x86_arg_reg(slong k);

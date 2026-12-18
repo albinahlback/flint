@@ -172,6 +172,9 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 2, { 0x73, 0x80 }, "jae -128" },
     { 5, { 0xe9, 0x00, 0x00, 0x00, 0x00 }, "jmp 0" },
     { 2, { 0xeb, 0x7f }, "jmp 127" },
+    { 2, { 0xe3, 0x05 }, "jrcxz 5" },
+    { 2, { 0xe3, 0xfb }, "jrcxz -5" },
+    { 1, { 0xf8 }, "clc" },
 };
 
 static void
@@ -484,6 +487,12 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_jmp(s, 0);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_jmp8(s, 127);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_jrcxz(s, 5);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_jrcxz(s, -5);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_clc(s);
 }
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))

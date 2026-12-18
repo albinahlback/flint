@@ -598,6 +598,7 @@ slp_vreg_struct;
 typedef struct
 {
     slp_arch_t arch;
+    uint64_t features;          /* of the target, that the code may use */
     slp_mins_struct * ins;
     slong nr_ins;
     slong alloc_ins;
@@ -703,9 +704,10 @@ slong _slp_licm(slp_licm_ptr h, const slp_t p, slp_arena_ptr a);
 
 /* Sets q to p with its short straight loops unrolled (see unroll.c), which
  * slp_compile does after slp_compiler_optimize, and returns how many were;
- * if none, q is left empty.  Scratch memory comes from a.  q must be empty
- * and not p. */
-slong _slp_unroll(slp_t q, const slp_t p, slp_arena_ptr a);
+ * if none, q is left empty.  The target keeps at most carries carries in
+ * its flags around a loop (at least 1).  Scratch memory comes from a.  q
+ * must be empty and not p. */
+slong _slp_unroll(slp_t q, const slp_t p, int carries, slp_arena_ptr a);
 
 /* Sets q to p with its carry networks summed again in chains (see
  * columns.c), which slp_compile does after _slp_unroll, and returns how

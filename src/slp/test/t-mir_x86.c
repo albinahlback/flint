@@ -235,7 +235,7 @@ enum
     C_LZCNT, C_TZCNT, C_BSR,
     C_MULX, C_SHLX, C_SHRX, C_SARX, C_ANDN,
     C_MOVI, C_LEA, C_LEAX, C_LEAS, C_CMOV,
-    C_LOOP, C_DECS, C_ARGS, C_SPILL,
+    C_LOOP, C_DECS, C_ARGS, C_SPILL, C_ADX, C_JRCX,
     C_END
 };
 
@@ -451,6 +451,85 @@ _xbuild(slp_mir_ptr m, const uint32_t * x, int c, int cc, int64_t imm, uint32_t 
             _xop(m, X86M_SETCC, 1, 1, OPS(r[1], fc))->cc = X86_B;
             break;
         }
+        case C_ADX:
+        {
+            /* a chain in CF and one in OF, interleaved: s1 = a + b, s2 = b
+               + c, s3 = s1 + c + CF, s4 = s2 + a + OF, by adcx, adox and an
+               adcs (made adcx, as OF is live); with imm odd, a cmp between
+               moves both carries */
+            uint32_t z, fo, fc, s1, c1, s2, o1, s3, c2, s4, o2, g1, g2;
+
+            z = _xg(m);
+            _xop(m, X86M_MOVI, 1, 0, OPS(z))->imm = 0;
+            fo = _xf(m);
+            m->vreg[fo].cc = X86_O;
+            _xop(m, X86M_TEST, 1, 2, OPS(fo, z, z));
+            fc = _xf(m);
+            m->vreg[fc].cc = X86_B;
+            _xop(m, X86M_CLC, 1, 0, OPS(fc));
+            t = _xcp(m, a, SLP_NOREG);
+            s1 = _xg(m);
+            c1 = _xf(m);
+            m->vreg[c1].cc = X86_B;
+            _xop(m, X86M_ADCX, 2, 3, OPS(s1, c1, t, b, fc));
+            t = _xcp(m, b, SLP_NOREG);
+            s2 = _xg(m);
+            o1 = _xf(m);
+            m->vreg[o1].cc = X86_O;
+            _xop(m, X86M_ADOX, 2, 3, OPS(s2, o1, t, cv, fo));
+            if (imm & 1)
+            {
+                f = _xf(m);
+                _xop(m, X86M_CMP, 1, 2, OPS(f, a, b));
+            }
+            t = _xcp(m, s1, SLP_NOREG);
+            s3 = _xg(m);
+            c2 = _xf(m);
+            m->vreg[c2].cc = X86_B;
+            _xop(m, X86M_ADCS, 2, 3, OPS(s3, c2, t, cv, c1));
+            t = _xcp(m, s2, SLP_NOREG);
+            s4 = _xg(m);
+            o2 = _xf(m);
+            m->vreg[o2].cc = X86_O;
+            _xop(m, X86M_ADOX, 2, 3, OPS(s4, o2, t, a, o1));
+            g1 = _xg(m);
+            _xop(m, X86M_SETCC, 1, 1, OPS(g1, c2))->cc = X86_B;
+            g2 = _xg(m);
+            _xop(m, X86M_SETCC, 1, 1, OPS(g2, o2))->cc = X86_O;
+            r[1] = _xg(m);
+            _xop(m, X86M_LEAX, 1, 2, OPS(r[1], g1, g2))->aux = 1;
+            r[0] = _xbin(m, X86M_XOR, s3, s4, NULL, SLP_NONE);
+            break;
+        }
+        case C_JRCX:
+        {
+            /* s = a; OF = 0; repeat (a & 7) + 1 times: s = s + b + OF
+               (setting OF), counted down by lea and jrcxz, which leave OF */
+            uint32_t s, i, z, fo, l0 = _slp_mir_label(m);
+
+            i = _xcp(m, a, SLP_NOREG);
+            _xop(m, X86M_ANDI, 1, 1, OPS(i, i))->imm = 7;
+            _xop(m, X86M_ADDI, 1, 1, OPS(i, i))->imm = 1;
+            s = _xcp(m, a, SLP_NOREG);
+            z = _xg(m);
+            _xop(m, X86M_MOVI, 1, 0, OPS(z))->imm = 0;
+            fo = _xf(m);
+            m->vreg[fo].cc = X86_O;
+            _xop(m, X86M_TEST, 1, 2, OPS(fo, z, z));
+            _xop(m, SLP_MIR_LABEL, 0, 0, NULL)->aux = l0;
+            g = _xf(m);
+            m->vreg[g].cc = X86_O;
+            _xop(m, X86M_ADOX, 2, 3, OPS(s, g, s, b, fo));
+            _xop(m, SLP_MIR_COPY, 1, 1, OPS(fo, g));
+            t = _xp(m, X86_RCX);
+            _xop(m, X86M_LEA, 1, 1, OPS(t, i))->imm = -1;
+            _xop(m, SLP_MIR_COPY, 1, 1, OPS(i, t));
+            _xop(m, X86M_JRCXNZ, 0, 1, OPS(t))->aux = l0;
+            r[0] = s;
+            r[1] = _xg(m);
+            _xop(m, X86M_SETCC, 1, 1, OPS(r[1], fo))->cc = X86_O;
+            break;
+        }
         case C_ARGS:
         {
             /* t = 3 t ^ x[k], over all eight */
@@ -496,8 +575,6 @@ _xbuild(slp_mir_ptr m, const uint32_t * x, int c, int cc, int64_t imm, uint32_t 
     }
 }
 
-#ifdef _X86_HOST
-
 /* the features a case needs */
 static uint64_t
 _xneeds(int c)
@@ -507,9 +584,12 @@ _xneeds(int c)
         case C_LZCNT: return SLP_X86_LZCNT;
         case C_TZCNT: case C_ANDN: return SLP_X86_BMI1;
         case C_MULX: case C_SHLX: case C_SHRX: case C_SARX: return SLP_X86_BMI2;
+        case C_ADX: case C_JRCX: return SLP_X86_ADX;
         default: return 0;
     }
 }
+
+#ifdef _X86_HOST
 
 /* Makes the arguments x of case c valid (shift counts, divisors). */
 static void
@@ -634,6 +714,30 @@ _xref(uint64_t * r, const uint64_t * x, int c, int cc, int64_t imm)
             r[0] = s;
             r[1] = 0;
             break;
+        case C_ADX:
+        {
+            uint64_t s1 = a + b, c1 = (s1 < a), s2 = b + cv, o1 = (s2 < b);
+            uint64_t s3 = s1 + cv + c1, c2 = (s3 < s1) || (s3 == s1 && c1);
+            uint64_t s4 = s2 + a + o1, o2 = (s4 < s2) || (s4 == s2 && o1);
+
+            r[0] = s3 ^ s4;
+            r[1] = c2 + 2 * o2;
+            break;
+        }
+        case C_JRCX:
+        {
+            uint64_t s = a, of = 0, sum;
+
+            for (t = (a & 7) + 1; t != 0; t--)
+            {
+                sum = s + b + of;
+                of = (sum < s) || (sum == s && of);
+                s = sum;
+            }
+            r[0] = s;
+            r[1] = of;
+            break;
+        }
         case C_DECS:
         {
             uint64_t s = a, cf = (b < cv), sum;
@@ -932,6 +1036,7 @@ TEST_FUNCTION_START(slp_mir_x86, state)
         slong j;
 
         _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        m.features = _xneeds(c);
         _xargs(&m, x);
         _xbuild(&m, x, c, cc, imm, r);
         _xop(&m, SLP_MIR_RET, 0, 2, OPS(r[0], r[1]));

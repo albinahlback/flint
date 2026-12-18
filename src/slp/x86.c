@@ -18,11 +18,12 @@
 enum
 {
     F_ALU,                      /* rd; rd, rs: op rd, rs (the MR form) */
-    F_IMUL,                     /* rd; rd, rs: imul rd, rs (the RM form) */
+    F_RM,                       /* rd; rd, rs: op rd, rs (the RM form) */
     F_CMP,                      /* f; ra, rb: op ra, rb */
     F_ALUI,                     /* rd; rd, imm */
     F_CMPI,                     /* f; ra, imm */
     F_BT,                       /* f; ra, imm */
+    F_CLC,                      /* f */
     F_IMULI,                    /* rd; rs, imm */
     F_SHI,                      /* rd; rd, imm */
     F_SHCL,                     /* rd; rd, rcx */
@@ -46,7 +47,8 @@ enum
     F_SETCC,                    /* rd; f, cc */
     F_CMOV,                     /* rd; rd, rs, f, cc */
     F_JMP,                      /* aux */
-    F_JCC                       /* ; f, cc, aux */
+    F_JCC,                      /* ; f, cc, aux */
+    F_JRCX                      /* ; rcx, aux */
 };
 
 #define LD SLP_MOP_LOAD
@@ -64,7 +66,7 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "and",   X86_AND,   F_ALU,   1, 2, TI | CL },
     { "or",    X86_OR,    F_ALU,   1, 2, TI | CL },
     { "xor",   X86_XOR,   F_ALU,   1, 2, TI | CL },
-    { "imul",  X86_IMUL,  F_IMUL,  1, 2, TI | CL },
+    { "imul",  X86_IMUL,  F_RM,    1, 2, TI | CL },
     { "adds",  X86_ADD,   F_ALU,   2, 2, TI | FL },
     { "subs",  X86_SUB,   F_ALU,   2, 2, TI | FL },
     { "ands",  X86_AND,   F_ALU,   2, 2, TI | FL },
@@ -72,6 +74,8 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "sbb",   X86_SBB,   F_ALU,   1, 3, TI | FL | CL | CA },
     { "adcs",  X86_ADC,   F_ALU,   2, 3, TI | FL | CA },
     { "sbbs",  X86_SBB,   F_ALU,   2, 3, TI | FL | CA },
+    { "adcx",  X86_ADCX,  F_RM,    2, 3, TI | FL | CA | SLP_MOP_ONLYCARRY },
+    { "adox",  X86_ADOX,  F_RM,    2, 3, TI | FL | CA | SLP_MOP_ONLYOVER },
     { "cmp",   X86_CMP,   F_CMP,   1, 2, FL },
     { "test",  X86_TEST,  F_CMP,   1, 2, FL },
     { "addi",  X86_ADDI,  F_ALUI,  1, 1, TI | CL },
@@ -84,6 +88,7 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "cmpi",  X86_CMPI,  F_CMPI,  1, 1, FL },
     { "testi", X86_TESTI, F_CMPI,  1, 1, FL },
     { "bti",   X86_BTI,   F_BT,    1, 1, FL },
+    { "clc",   0,         F_CLC,   1, 0, FL | SLP_MOP_ONLYCARRY },
     { "imuli", 0,         F_IMULI, 1, 1, CL },
     { "shli",  X86_SHLI,  F_SHI,   1, 1, TI | CL },
     { "shri",  X86_SHRI,  F_SHI,   1, 1, TI | CL },
@@ -121,6 +126,7 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "cmov",  0,         F_CMOV,  1, 3, TI | FL | CC },
     { "jmp",   0,         F_JMP,   0, 0, BR | SLP_MOP_JUMP },
     { "jcc",   0,         F_JCC,   0, 1, BR | FL | CC },
+    { "jrcxnz", 0,        F_JRCX,  0, 1, BR },
 };
 
 #undef LD
@@ -153,6 +159,12 @@ _slp_x86_no_flags(unsigned op)
     }
 }
 
+unsigned
+_slp_x86_narrow(const slp_mir_struct * m, unsigned op)
+{
+    return (op == X86M_ADCS && (m->features & SLP_X86_ADX)) ? X86M_ADCX : 0;
+}
+
 /* The registers of the arguments, of the SysV ABI. */
 static const uint8_t _args[6] = { X86_RDI, X86_RSI, X86_RDX, X86_RCX, X86_R8, X86_R9 };
 
@@ -179,11 +191,12 @@ static const char * const _cond_name[16] = {
     "s", "ns", "p", "np", "l", "ge", "le", "g"
 };
 
-/* bt g, 0 for b (CF = g); cmp g, 1 for ae and e; test g, g for ne */
+/* bt g, 0 for b (CF = g); cmp g, 1 for ae and e; test g, g for ne; for
+   o and no, g + 2^63 - 1 (OF = g) */
 static uint32_t
 _test(slp_mir_ptr m, uint32_t g, int cc)
 {
-    uint32_t f = _slp_mir_vreg(m, SLP_RC_FLAGS), o[3];
+    uint32_t f = _slp_mir_vreg(m, SLP_RC_FLAGS), o[4];
 
     m->vreg[f].cc = (uint8_t) cc;
     o[0] = f;
@@ -192,6 +205,19 @@ _test(slp_mir_ptr m, uint32_t g, int cc)
     {
         case X86_B: _slp_mir_add(m, X86M_BTI, 1, 1, o)->imm = 0; break;
         case X86_AE: case X86_E: _slp_mir_add(m, X86M_CMPI, 1, 1, o)->imm = 1; break;
+        case X86_O: case X86_NO:
+            o[0] = _slp_mir_vreg(m, SLP_RC_GPR);
+            _slp_mir_add(m, X86M_MOVI, 1, 0, o)->imm = INT64_MAX;
+            o[2] = o[0];
+            o[0] = _slp_mir_vreg(m, SLP_RC_GPR);
+            o[1] = g;
+            _slp_mir_add(m, SLP_MIR_COPY, 1, 1, o);
+            o[3] = o[2];
+            o[2] = o[0];
+            o[0] = _slp_mir_vreg(m, SLP_RC_GPR);
+            o[1] = f;
+            _slp_mir_add(m, X86M_ADDS, 2, 2, o);
+            break;
         default:
             FLINT_ASSERT(cc == X86_NE);
             _slp_mir_add(m, X86M_TEST, 1, 2, o);
@@ -216,10 +242,17 @@ _negate(slp_mir_ptr m, uint32_t g, uint32_t h)
     _slp_mir_add(m, X86M_LEA, 1, 1, o)->imm = 2;
 }
 
+/* two with ADX (in CF and OF), else one */
+static int
+_carries(const slp_target_struct * t)
+{
+    return (t != NULL && (t->features & SLP_X86_ADX)) ? 2 : 1;
+}
+
 const slp_backend_struct _slp_x86_backend = {
     _slp_x86_mop_info, X86M_END, _gpr, sizeof(_gpr), _reg_name, _cond_name,
-    X86M_SETCC, X86_NE, X86_B, _slp_x86_no_flags, _test, _negate,
-    _slp_x86_isel, _slp_x86_emit, _slp_x86_boxed
+    X86M_SETCC, X86_NE, X86_B, X86_O, _slp_x86_no_flags, _slp_x86_narrow, _test, _negate,
+    _carries, _slp_x86_isel, _slp_x86_emit, _slp_x86_boxed
 };
 
 /* Emission ******************************************************************/
@@ -553,11 +586,12 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         switch (info->fmt)
         {
             case F_ALU:   b->len += x86_rr(s, info->base, U(1), D(0)); break;
-            case F_IMUL:  b->len += x86_rr(s, info->base, D(0), U(1)); break;
+            case F_RM:    b->len += x86_rr(s, info->base, D(0), U(1)); break;
             case F_CMP:   b->len += x86_rr(s, info->base, U(1), U(0)); break;
             case F_ALUI:  b->len += x86_ri(s, info->base, D(0), IMM32); break;
             case F_CMPI:  b->len += x86_ri(s, info->base, U(0), IMM32); break;
             case F_BT:    b->len += x86_ri8(s, info->base, U(0), (unsigned) x->imm); break;
+            case F_CLC:   b->len += x86_clc(s); break;
             case F_IMULI: b->len += x86_imul_ri(s, D(0), U(0), IMM32); break;
             case F_SHI:   b->len += x86_ri8(s, info->base, D(0), (unsigned) x->imm); break;
             case F_SHCL:
@@ -614,8 +648,13 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_CMOV:  b->len += x86_cmov(s, (x86_cond_t) x->cc, D(0), U(1)); break;
             case F_JMP:
             case F_JCC:
-                /* a branch, its offset set below */
-                b->len += (info->fmt == F_JMP) ? x86_jmp(s, 0) : x86_jcc(s, (x86_cond_t) x->cc, 0);
+            case F_JRCX:
+                /* a branch, its offset set below (jrcxz over the jmp) */
+                FLINT_ASSERT(info->fmt != F_JRCX || U(0) == X86_RCX);
+                if (info->fmt == F_JRCX)
+                    b->len += x86_jrcxz(s, 5);
+                s = AT(b);
+                b->len += (info->fmt == F_JCC) ? x86_jcc(s, (x86_cond_t) x->cc, 0) : x86_jmp(s, 0);
                 fix_at[nr_fix] = b->len;
                 fix_ins[nr_fix++] = ix;
                 break;

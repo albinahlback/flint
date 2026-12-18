@@ -296,19 +296,94 @@ _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * c, uint32_t * v, s
  * top, and the nr flags or registers out are needed after the body.
  * Memory accesses of distinct arrays (of the registers base of the nr_arrs
  * arrays, or of the nr_pt pointers pt) do not overlap. */
+/* The flags x of m defines (or SLP_NONE), and the groups of flags it then
+ * writes: those it defines, if _slp_flags may make it write only those. */
+static uint32_t
+_flags_def(const slp_mir_struct * m, const slp_mins_struct * x, unsigned * writes)
+{
+    const uint32_t * op = m->opnd + x->opnd;
+    const slp_backend_struct * B = _slp_backend(m->arch);
+    slong k;
+
+    for (k = 0; k < x->nr_def; k++)
+        if (m->vreg[op[k]].cls == SLP_RC_FLAGS)
+        {
+            *writes = (B->narrow != NULL && B->narrow(m, x->op) != 0)
+                ? _slp_flags_read(m, op[k]) : _slp_flags_written(m, x->op);
+            return op[k];
+        }
+    *writes = 0;
+    return SLP_NONE;
+}
+
+/* The flags in each group (cur[g] for the group 2^g) when the nr flags f
+ * are live. */
+static void
+_start(const slp_mir_struct * m, uint32_t * cur, const uint32_t * f, slong nr)
+{
+    slong g, k;
+
+    for (g = 0; g < 3; g++)
+        cur[g] = SLP_NONE;
+    for (k = 0; k < nr; k++)
+        for (g = 0; g < 3; g++)
+            if (_slp_flags_read(m, f[k]) & (1u << g))
+                cur[g] = f[k];
+}
+
+/* Whether x writes flags in cur still needed after it (by left[v] uses,
+ * of which x has some). */
+static int
+_clobbers(const slp_mir_struct * m, const slp_mins_struct * x, const uint32_t * cur, const slong * left)
+{
+    const uint32_t * op = m->opnd + x->opnd;
+    unsigned w;
+    slong g, k;
+
+    if (_flags_def(m, x, &w) == SLP_NONE)
+        return 0;
+    for (g = 0; g < 3; g++)
+    {
+        slong mine = 0;
+
+        if (!(w & (1u << g)) || cur[g] == SLP_NONE)
+            continue;
+        for (k = x->nr_def; k < x->nr_def + x->nr_use; k++)
+            mine += (op[k] == cur[g]);
+        if (left[cur[g]] > mine)
+            return 1;
+    }
+    return 0;
+}
+
+/* cur after x */
+static void
+_written(const slp_mir_struct * m, const slp_mins_struct * x, uint32_t * cur)
+{
+    unsigned w;
+    uint32_t d = _flags_def(m, x, &w);
+    slong g;
+
+    for (g = 0; g < 3; g++)
+        if (w & (1u << g))
+            cur[g] = (_slp_flags_read(m, d) & (1u << g)) ? d : SLP_NONE;
+}
+
 void
-_slp_isel_schedule(slp_mir_ptr m, slong top, uint32_t cin, const uint32_t * out, slong nr,
-        const uint32_t * base, slong nr_arrs, const slp_ptr_struct * pt, slong nr_pt, slp_arena_ptr a)
+_slp_isel_schedule(slp_mir_ptr m, slong top, const uint32_t * cin, slong nr_cin,
+        const uint32_t * out, slong nr, const uint32_t * base, slong nr_arrs,
+        const slp_ptr_struct * pt, slong nr_pt, slp_arena_ptr a)
 {
     slong n = m->nr_ins - top, ne = 0, nm = 0, i, j, k, lo, done;
     slong * def, * head, * next, * from, * to, * first, * succ, * npred, * arr, * mem, * order, * left;
     slp_mins_struct * ins;
-    uint32_t cur = cin;
+    uint32_t cur[3];
     slong pin[64];              /* register -> the last instruction with an
                                    operand pinned to it, or -1 */
 
     if (n < 3)
         return;
+    _start(m, cur, cin, nr_cin);
 
     left = _slp_arena_alloc(a, m->nr_vreg * sizeof(slong));
     for (k = 0; k < m->nr_vreg; k++)
@@ -332,24 +407,16 @@ _slp_isel_schedule(slp_mir_ptr m, slong top, uint32_t cin, const uint32_t * out,
     {
         const slp_mins_struct * x = m->ins + top + i;
         const uint32_t * op = m->opnd + x->opnd;
-        slong mine = 0;
 
-        for (k = x->nr_def; k < x->nr_def + x->nr_use; k++)
-            mine += (op[k] == cur);
-        for (j = 0; j < x->nr_def; j++)
-            if (m->vreg[op[j]].cls == SLP_RC_FLAGS)
-                break;
-        if (j < x->nr_def && cur != SLP_NONE && left[cur] > mine)
+        if (_clobbers(m, x, cur, left))
             break;
         for (k = x->nr_def; k < x->nr_def + x->nr_use; k++)
             left[op[k]]--;
-        for (k = 0; k < x->nr_def; k++)
-            if (m->vreg[op[k]].cls == SLP_RC_FLAGS)
-                cur = op[k];
+        _written(m, x, cur);
     }
     if (i == n)
         return;
-    cur = cin;
+    _start(m, cur, cin, nr_cin);
     for (k = 0; k < m->nr_vreg; k++)
         left[k] = 0;
 
@@ -492,25 +559,11 @@ _slp_isel_schedule(slp_mir_ptr m, slong top, uint32_t cin, const uint32_t * out,
             lo++;
         for (i = lo; i < n && pick < 0; i++)
         {
-            const slp_mins_struct * x = m->ins + top + i;
-            const uint32_t * op = m->opnd + x->opnd;
-            int clobber = 0;
-
             if (npred[i] != 0)
                 continue;
             if (any < 0)
                 any = i;
-            if (cur != SLP_NONE && left[cur] != 0)
-                for (j = 0; j < x->nr_def && !clobber; j++)
-                    if (m->vreg[op[j]].cls == SLP_RC_FLAGS)
-                    {
-                        slong mine = 0;
-
-                        for (k = x->nr_def; k < x->nr_def + x->nr_use; k++)
-                            mine += (op[k] == cur);
-                        clobber = (left[cur] > mine);
-                    }
-            if (!clobber)
+            if (!_clobbers(m, m->ins + top + i, cur, left))
                 pick = i;
         }
         if (pick < 0)
@@ -523,9 +576,7 @@ _slp_isel_schedule(slp_mir_ptr m, slong top, uint32_t cin, const uint32_t * out,
 
             for (k = x->nr_def; k < x->nr_def + x->nr_use; k++)
                 left[op[k]]--;
-            for (k = 0; k < x->nr_def; k++)
-                if (m->vreg[op[k]].cls == SLP_RC_FLAGS)
-                    cur = op[k];
+            _written(m, x, cur);
         }
         order[done] = pick;
         npred[pick] = -1;
