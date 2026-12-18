@@ -52,7 +52,15 @@
  * its low words (MUL) in one chain, then its high words (MULHI) in a
  * second, each made just before it is added, so that only the sum and the
  * operands are held, as summing by columns would hold every product of a
- * column.  Its other words (and the halves of a product in a row of its
+ * column.  Or the same words, in the same order, are added in chains
+ * made greedily instead: from the lowest column left, a word of each
+ * column (two in a column with none yet, if the column keeps more words
+ * than the one below), until one is added to a column with none, with a
+ * carry it cannot overflow (as a high word, at most B - 2), which ends the
+ * chain: for a triangle of products (as those a_i a_j, i < j, of a
+ * square), whose rows are short, so that rows take a chain more each and
+ * a word made of a carry; of the two plans, that of fewer ADCs is taken.
+ * Its other words (and the halves of a product in a row of its
  * own, as a square) are summed in rows of a word in each column, one
  * after the other: for the double of a sum and the squares added to it,
  * one chain adding the sum to itself, and one adding the squares.  A
@@ -1051,6 +1059,327 @@ _row_products(slp_col_struct * o, slp_col_rows * R, const slp_col_prod * P,
     _row_finish(o, R, c + 2);
 }
 
+
+/* A plan of a network for _plan_rows: its rows, listed in row[] from
+ * rstart[r], of products (rkind 1), of words (0) or none (2), in the order
+ * ord. */
+typedef struct
+{
+    slong * row, * rstart, * ord;
+    char * rkind;
+    slong nrow;
+}
+slp_col_plan;
+
+/* Starts the sum R of a plan with the carries. */
+static void
+_plan_carries(slp_col_struct * o, slp_col_rows * R, const slp_val * av,
+        const slong * ac, const ulong * ab, const char * carry, slong na)
+{
+    slong i, k;
+
+    for (k = 0; k <= R->m; k++)
+        R->acc[k] = -1;
+    memset(R->bound, 0, R->len * sizeof(ulong));
+    R->cy = -1;
+
+    for (i = 0; i < na; i++)
+        if (carry[i])
+        {
+            _add_at(R->bound, R->len, ac[i], ab[i]);
+            R->cy = av[i];
+            _row_finish(o, R, ac[i]);
+        }
+}
+
+/* The number of ADCs made from n0 on. */
+static slong
+_nr_new_adc(const slp_col_struct * o, slong n0)
+{
+    slong i, r = 0;
+
+    for (i = n0; i < o->nr_nw; i++)
+        r += (o->nw[i].op == SLP_OP_ADC);
+    return r;
+}
+
+/* Makes the new instructions of plan L (after the carries) from
+ * o->nr_nw on; returns the number of ADCs. */
+static slong
+_plan_emit(slp_col_struct * o, slp_col_rows * R, const slp_col_plan * L,
+        const slp_col_prod * P, const slp_val * av, const slong * ac,
+        const ulong * ab, const char * carry, slong na)
+{
+    slong i, j, n0 = o->nr_nw;
+
+    _plan_carries(o, R, av, ac, ab, carry, na);
+    for (j = 0; j < L->nrow; j++)
+    {
+        slong t = L->ord[j], s = L->rstart[t], len = L->rstart[t + 1] - s;
+
+        if (L->rkind[t] == 1)
+            _row_products(o, R, P, L->row + s, len, av);
+        else if (L->rkind[t] == 0)
+        {
+            slong c = 0;
+
+            for (i = 0; i < len; i++)
+            {
+                c = ac[L->row[s + i]];
+                _add_at(R->bound, R->len, c, ab[L->row[s + i]]);
+                _row_step(o, R, c, av[L->row[s + i]]);
+            }
+            _row_finish(o, R, c + 1);
+        }
+    }
+    return _nr_new_adc(o, n0);
+}
+
+/* A word of a plan by chains: atom i (kind 0), or the low (1) or high (2)
+ * half of product i, at column c. */
+typedef struct
+{
+    slong c, i;
+    int kind;
+}
+slp_col_term;
+
+/* The sum of a plan by chains: its words left, by column (those of column
+ * c from T[cs[c]] to T[ce[c] - 1], in order), and whether the low half of
+ * each product has been added. */
+typedef struct
+{
+    slp_col_term * T;
+    slong * cs, * ce;
+    char * lo_in;
+    slong m;
+}
+slp_col_chains;
+
+static slong
+_left(const slp_col_chains * H, slong c)
+{
+    return (c < 0 || c > H->m) ? 0 : H->ce[c] - H->cs[c];
+}
+
+/* An upper bound on word T. */
+static ulong
+_term_bound(const slp_col_term * T, const ulong * ab)
+{
+    return (T->kind == 0) ? ab[T->i] : (T->kind == 1) ? UWORD_MAX : UWORD_MAX - 1;
+}
+
+/* Takes word T[j] of column c (made, if a product made again), and adds
+ * its bound to R. */
+static int64_t
+_take_word(slp_col_struct * o, slp_col_rows * R, slp_col_chains * H, slong c,
+        slong j, const slp_col_prod * P, const slp_val * av, const ulong * ab)
+{
+    slp_col_term t = H->T[j];
+    const slp_col_prod * x = P + t.i;
+    slp_ins_srcptr y;
+
+    /* (the rest of the column in order) */
+    for ( ; j > H->cs[c]; j--)
+        H->T[j] = H->T[j - 1];
+    H->cs[c]++;
+
+    if (t.kind == 0)
+    {
+        _add_at(R->bound, R->len, c, ab[t.i]);
+        return av[t.i];
+    }
+    y = o->p->ins + x->d;
+    if (t.kind == 1)
+    {
+        H->lo_in[t.i] = 1;
+        _add_at(R->bound, R->len, c, UWORD_MAX);
+        return x->split ? _new_mul(o, SLP_OP_MUL, y->in[0], y->in[1]) : av[x->lo];
+    }
+    /* (with the low half, the product is (B - 1)^2, as in _row_products;
+       added before it, a high half is B - 2 at most) */
+    if (H->lo_in[t.i])
+    {
+        _add_at(R->bound, R->len, c - 1, 2);
+        _add_at(R->bound, R->len, c, UWORD_MAX - 2);
+    }
+    else
+        _add_at(R->bound, R->len, c, UWORD_MAX - 1);
+    return x->split ? _new_mul(o, SLP_OP_MULHI, y->in[0], y->in[1]) : av[x->hi];
+}
+
+/* Makes the new instructions of the words of plan L (after the carries)
+ * in chains, from o->nr_nw on: each from the lowest column with a word
+ * left, adding a word of each column (to the word of the column, or two
+ * in a column with none, if the column keeps more words left than the
+ * one below, and the next has one), until a word, at most B - 2, is
+ * added with the carry to a column with none, or the carry is 0; returns
+ * the number of ADCs. */
+static slong
+_plan_chains(slp_col_struct * o, slp_col_rows * R, const slp_col_plan * L,
+        const slp_col_prod * P, slong np, const slp_val * av,
+        const slong * ac, const ulong * ab, const char * carry, slong na)
+{
+    slong m = R->m, nt = 0, n0 = o->nr_nw, i, j, k, c, lo;
+    slp_col_chains H;
+
+    _plan_carries(o, R, av, ac, ab, carry, na);
+
+    /* the words, in the order of L */
+    for (j = 0; j < L->nrow; j++)
+        nt += 2 * (L->rstart[j + 1] - L->rstart[j]);
+    H.T = _slp_arena_alloc(o->a, FLINT_MAX(nt, 1) * sizeof(slp_col_term));
+    H.cs = _slp_arena_alloc(o->a, (m + 2) * sizeof(slong));
+    H.ce = _slp_arena_alloc(o->a, (m + 2) * sizeof(slong));
+    H.lo_in = _slp_arena_alloc(o->a, FLINT_MAX(np, 1));
+    H.m = m;
+    memset(H.lo_in, 0, FLINT_MAX(np, 1));
+    memset(H.cs, 0, (m + 2) * sizeof(slong));
+    for (k = 0; k < 2; k++)
+    {
+        for (j = 0; j < L->nrow; j++)
+        {
+            slong t = L->ord[j], s = L->rstart[t], len = L->rstart[t + 1] - s, h;
+
+            for (h = 0; h < 2; h++)
+                for (i = 0; i < len; i++)
+                {
+                    slp_col_term w;
+
+                    w.i = L->row[s + i];
+                    if (L->rkind[t] == 0 && h == 0)
+                    {
+                        w.kind = 0;
+                        w.c = ac[w.i];
+                    }
+                    else if (L->rkind[t] == 1 && P[w.i].lo >= 0 && h == 0)
+                    {
+                        w.kind = 1;
+                        w.c = P[w.i].c;
+                    }
+                    else if (L->rkind[t] == 1 && P[w.i].hi >= 0 && h == 1)
+                    {
+                        w.kind = 2;
+                        w.c = P[w.i].c + 1;
+                    }
+                    else
+                        continue;
+                    /* (counted first, then put in place) */
+                    if (k == 0)
+                        H.cs[w.c + 1]++;
+                    else
+                        H.T[H.ce[w.c]++] = w;
+                }
+        }
+        if (k == 0)
+        {
+            for (c = 0; c < m + 1; c++)
+                H.cs[c + 1] += H.cs[c];
+            memcpy(H.ce, H.cs, (m + 2) * sizeof(slong));
+        }
+    }
+
+    for (lo = 0; ; )
+    {
+        while (lo <= m && _left(&H, lo) == 0)
+            lo++;
+        if (lo > m)
+            break;
+        R->cy = -1;
+        for (c = lo; ; c++)
+        {
+            if (R->cy < 0)
+            {
+                /* the start: two words */
+                if (R->acc[c] < 0)
+                {
+                    R->acc[c] = _take_word(o, R, &H, c, H.cs[c], P, av, ab);
+                    if (_left(&H, c) == 0)
+                        break;
+                }
+                _row_step(o, R, c, _take_word(o, R, &H, c, H.cs[c], P, av, ab));
+            }
+            else if (R->acc[c] >= 0)
+                _row_step(o, R, c, _left(&H, c) ? _take_word(o, R, &H, c, H.cs[c], P, av, ab) : REF_ZW);
+            else if (_left(&H, c) == 0)
+            {
+                _row_finish(o, R, c);
+                break;
+            }
+            else if (_left(&H, c) >= 2 && _left(&H, c) - 2 >= _left(&H, c - 1)
+                    && _left(&H, c + 1) > 0)
+            {
+                R->acc[c] = _take_word(o, R, &H, c, H.cs[c], P, av, ab);
+                _row_step(o, R, c, _take_word(o, R, &H, c, H.cs[c], P, av, ab));
+            }
+            else
+            {
+                /* the end: a word the carry cannot overflow, if any */
+                for (j = H.cs[c]; j < H.ce[c] && _term_bound(H.T + j, ab) == UWORD_MAX; j++)
+                    ;
+                if (j == H.ce[c])
+                    j = H.cs[c];
+                k = (_term_bound(H.T + j, ab) < UWORD_MAX);
+                _row_step(o, R, c, _take_word(o, R, &H, c, j, P, av, ab));
+                if (k)
+                    R->cy = -1;
+            }
+            if (R->cy < 0)
+                break;
+            /* (0 if what was added is below B^(c + 1)) */
+            for (k = c + 1; k < R->len && R->bound[k] == 0; k++)
+                ;
+            if (k == R->len)
+            {
+                R->cy = -1;
+                break;
+            }
+        }
+    }
+    return _nr_new_adc(o, n0);
+}
+
+/* The rows of words of a plan, appended to those of L: by column, a word
+ * of each column from the lowest left, as long as columns have one. */
+static void
+_plan_words(slp_col_struct * o, slp_col_plan * L, slong m, const slong * ac,
+        const char * used, const char * carry, slong na)
+{
+    slong * cs = _slp_arena_alloc(o->a, (m + 2) * sizeof(slong));
+    slong * fill = _slp_arena_alloc(o->a, (m + 2) * sizeof(slong));
+    slong * tmp = _slp_arena_alloc(o->a, FLINT_MAX(na, 1) * sizeof(slong));
+    slong nw = 0, lo = 0, i, k;
+
+    memset(cs, 0, (m + 2) * sizeof(slong));
+    for (i = 0; i < na; i++)
+        if (!used[i] && !carry[i])
+        {
+            cs[ac[i] + 1]++;
+            nw++;
+        }
+    for (k = 0; k <= m; k++)
+        cs[k + 1] += cs[k];
+    memcpy(fill, cs, (m + 1) * sizeof(slong));
+    for (i = 0; i < na; i++)
+        if (!used[i] && !carry[i])
+            tmp[fill[ac[i]]++] = i;
+    /* (fill[c] counts down to cs[c] as words are taken) */
+    while (nw > 0)
+    {
+        slong n0 = L->rstart[L->nrow], len = 0, c;
+
+        while (fill[lo] == cs[lo])
+            lo++;
+        for (c = lo; c <= m && fill[c] > cs[c]; c++)
+        {
+            L->row[n0 + len++] = tmp[--fill[c]];
+            nw--;
+        }
+        L->rkind[L->nrow] = 0;
+        L->rstart[++L->nrow] = n0 + len;
+    }
+}
+
 /* The new instructions of a straight network N of products and words,
  * summed by rows (see above), and its digits as terms; returns 0 if N
  * has no product.
@@ -1076,6 +1405,8 @@ _plan_rows(slp_col_struct * o, slp_col_net * N, uint32_t nt)
     slong * rstart = _slp_arena_alloc(o->a, (2 * cap + 1) * sizeof(slong));
     char * rkind = _slp_arena_alloc(o->a, 2 * cap);
     slong * ord, * tmp = _slp_arena_alloc(o->a, cap * sizeof(slong));
+    slong na_rows;
+    slp_col_plan A;
     /* value -> its atom (words), and the products left it is an operand of */
     slong * at = _slp_arena_alloc(o->a, p->nr_vals * sizeof(slong));
     slong * cnt = _slp_arena_alloc(o->a, p->nr_vals * sizeof(slong));
@@ -1246,93 +1577,39 @@ _plan_rows(slp_col_struct * o, slp_col_net * N, uint32_t nt)
             x->split = 0;
             rkind[j] = 2;           /* (none) */
         }
-
-    /* the rows of words: by column, a word of each column from the lowest
-       left, as long as columns have one */
-    {
-        slong * cs = _slp_arena_alloc(o->a, (m + 2) * sizeof(slong));
-        slong * fill = _slp_arena_alloc(o->a, (m + 2) * sizeof(slong));
-        slong nw = 0, lo = 0;
-
-        memset(cs, 0, (m + 2) * sizeof(slong));
-        for (i = 0; i < na; i++)
-            if (!used[i] && !carry[i])
-            {
-                cs[ac[i] + 1]++;
-                nw++;
-            }
-        for (k = 0; k <= m; k++)
-            cs[k + 1] += cs[k];
-        memcpy(fill, cs, (m + 1) * sizeof(slong));
-        for (i = 0; i < na; i++)
-            if (!used[i] && !carry[i])
-                tmp[fill[ac[i]]++] = i;
-        /* (fill[c] counts down to cs[c] as words are taken) */
-        while (nw > 0)
-        {
-            slong n0 = rstart[nrow], len = 0, c;
-
-            while (fill[lo] == cs[lo])
-                lo++;
-            for (c = lo; c <= m && fill[c] > cs[c]; c++)
-            {
-                row[n0 + len++] = tmp[--fill[c]];
-                nw--;
-            }
-            rkind[nrow] = 0;
-            rstart[++nrow] = n0 + len;
-        }
-    }
+    A.row = row;
+    A.rstart = rstart;
+    A.rkind = rkind;
+    A.nrow = nrow;
+    _plan_words(o, &A, m, ac, used, carry, na);
 
     /* the rows by their first column, then their last */
-    ord = _slp_arena_alloc(o->a, FLINT_MAX(nrow, 1) * sizeof(slong));
-    for (i = 0; i < nrow; i++)
+    A.ord = ord = _slp_arena_alloc(o->a, FLINT_MAX(A.nrow, 1) * sizeof(slong));
+    for (i = 0; i < A.nrow; i++)
         ord[i] = i;
 #define FIRST(r) (rkind[r] ? P[row[rstart[r]]].c : ac[row[rstart[r]]])
 #define LAST(r) (rkind[r] ? P[row[rstart[(r) + 1] - 1]].c : ac[row[rstart[(r) + 1] - 1]])
-    for (i = 1; i < nrow; i++)
+    for (i = 1; i < A.nrow; i++)
         for (j = i; j > 0 && (FIRST(ord[j]) < FIRST(ord[j - 1])
                 || (FIRST(ord[j]) == FIRST(ord[j - 1]) && LAST(ord[j]) < LAST(ord[j - 1]))); j--)
             FLINT_SWAP(slong, ord[j], ord[j - 1]);
 #undef FIRST
 #undef LAST
 
-    /* the sum: carries first, then the rows */
+
+    /* the sum: carries first, then the rows, or the same words in chains
+       if they take fewer ADCs */
     R.m = m;
     R.len = m + 3;
     R.acc = _slp_arena_alloc(o->a, (m + 1) * sizeof(int64_t));
     R.bound = _slp_arena_alloc(o->a, R.len * sizeof(ulong));
-    for (k = 0; k <= m; k++)
-        R.acc[k] = -1;
-    memset(R.bound, 0, R.len * sizeof(ulong));
-    R.cy = -1;
     N->new0 = o->nr_nw;
-
-    for (i = 0; i < na; i++)
-        if (carry[i])
-        {
-            _add_at(R.bound, R.len, ac[i], ab[i]);
-            R.cy = av[i];
-            _row_finish(o, &R, ac[i]);
-        }
-    for (j = 0; j < nrow; j++)
+    na_rows = _plan_emit(o, &R, &A, P, av, ac, ab, carry, na);
+    o->nr_nw = N->new0;
+    if (_plan_chains(o, &R, &A, P, np, av, ac, ab, carry, na) >= na_rows)
     {
-        slong r = ord[j], n0 = rstart[r], len = rstart[r + 1] - rstart[r];
-
-        if (rkind[r] == 1)
-            _row_products(o, &R, P, row + n0, len, av);
-        else if (rkind[r] == 0)
-        {
-            slong c = 0;
-
-            for (i = 0; i < len; i++)
-            {
-                c = ac[row[n0 + i]];
-                _add_at(R.bound, R.len, c, ab[row[n0 + i]]);
-                _row_step(o, &R, c, av[row[n0 + i]]);
-            }
-            _row_finish(o, &R, c + 1);
-        }
+        o->nr_nw = N->new0;
+        _plan_emit(o, &R, &A, P, av, ac, ab, carry, na);
     }
     N->nr_new = o->nr_nw - N->new0;
     N->ordered = 1;
