@@ -78,6 +78,43 @@ _simplify_dce(slp_t q, const slp_t p)
     slp_dce(q, q);
 }
 
+/* The number of instructions _slp_licm moves out of loops in p. */
+static slong
+_simplify_licm(const slp_t p)
+{
+    slp_arena_struct a;
+    slp_licm_struct h;
+    slong n;
+
+    _slp_arena_init(&a);
+    n = _slp_licm(&h, p, &a);
+    _slp_arena_clear(&a);
+
+    return n;
+}
+
+/* The depth (0 outside of any loop or if) of the instruction number nth
+ * with op in p, or -1 if there is none. */
+static slong
+_simplify_depth(const slp_t p, slp_op_t op, slong nth)
+{
+    slong ix, d = 0;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_op_t o = (slp_op_t) p->ins[ix].op;
+
+        if (o == SLP_OP_LOOP_END || o == SLP_OP_DO_END || o == SLP_OP_FI)
+            d--;
+        else if (o == op && nth-- == 0)
+            return d;
+        if (o == SLP_OP_LOOP_BEGIN || o == SLP_OP_DO_BEGIN || o == SLP_OP_IF)
+            d++;
+    }
+
+    return -1;
+}
+
 TEST_FUNCTION_START(slp_simplify, state)
 {
     slong iter;
@@ -92,7 +129,7 @@ TEST_FUNCTION_START(slp_simplify, state)
         slp_randtest_opts_struct o;
         slp_randtest_spec_t spec;
         char * s1, * s2;
-        slong where;
+        slong where, k;
         int err;
 
         _simplify_ctx(ctx, state);
@@ -130,9 +167,15 @@ TEST_FUNCTION_START(slp_simplify, state)
             TEST_FUNCTION_FAIL("not equivalent\n");
         }
 
-        /* with dce, a second round changes nothing; over a ring that is
-           not ordered, the order of two MAIN constants may change */
+        /* with dce, once nothing is left to move out of loops (what
+           becomes invariant only as it is simplified moves in the next
+           round), a second round changes nothing; over a ring that is not
+           ordered, the order of two MAIN constants may change */
         _simplify_dce(q, p);
+        for (k = 0; k < 8 && _simplify_licm(q) != 0; k++)
+            _simplify_dce(q, q);
+        if (k == 8)
+            TEST_FUNCTION_FAIL("still moving after 8 rounds\n");
         _simplify_dce(q2, q);
         slp_get_str(&s1, q);
         slp_get_str(&s2, q2);
@@ -612,6 +655,129 @@ TEST_FUNCTION_START(slp_simplify, state)
         _simplify_p = _simplify_q = NULL;
         slp_clear(p);
         slp_clear(q);
+        gr_ctx_clear(limb);
+    }
+
+    /* moving out of loops: an inner loop of min 0 or 1, alone or in an
+       outer loop of min 0 or 1, running
+
+           for i in 0..n (min m):
+               ak = a[k]; bk = b[k]; w = z - u; t = x * y
+               e, f = (x ^ y, x / y) if i < k else (x, y)
+               r[i] = t + ak + e + f
+               b[i] = w + bk
+
+       x * y and x ^ y always move out of all loops (they cannot fail),
+       x / y never (it may divide by 0 and is in an if), b[k] never (b is
+       stored to), and a[k] and z - u (which may overflow) out of the loops
+       that run at least once */
+    {
+        gr_ctx_t limb;
+        int outer, m;
+
+        gr_ctx_init_limb(limb);
+
+        for (outer = -1; outer <= 1; outer++)
+        for (m = 0; m <= 1; m++)
+        {
+            slp_t p, q;
+            slp_arr a, r, b;
+            slp_val n, n2, k, x, y, z, u, i, ak, bk, w, t, c, v[2], res[2];
+            slp_loop l, lo;
+            slp_cond h;
+            slong din = (outer >= 0) ? 2 : 1, dmov;
+            ulong av[8], rp[8], rq[8];
+            int64_t bp[8], bq[8];
+
+            slp_init(p, limb);
+            slp_init(q, limb);
+            slp_fit_length(p, 64, 64, 32);
+
+            a = slp_input(p, SLP_MAIN);
+            r = slp_output(p, SLP_MAIN);
+            b = slp_inplace(p, SLP_Z64);
+            n = slp_scalar(p, SLP_Z64);
+            n2 = slp_scalar(p, SLP_Z64);
+            k = slp_scalar(p, SLP_Z64);
+            x = slp_scalar(p, SLP_MAIN);
+            y = slp_scalar(p, SLP_MAIN);
+            z = slp_scalar(p, SLP_Z64);
+            u = slp_scalar(p, SLP_Z64);
+            slp_arr_len(p, a, slp_const_z64(p, 8));
+            slp_arr_len(p, r, slp_const_z64(p, 8));
+            slp_arr_len(p, b, slp_const_z64(p, 8));
+
+            if (outer >= 0)
+                lo = slp_loop_begin(p, n2, outer, 1, 0, NULL);
+            l = slp_loop_begin(p, n, m, 1, 0, NULL);
+            i = slp_loop_index(l);
+            ak = slp_load(p, a, k, 0);
+            bk = slp_load(p, b, k, 0);
+            w = slp_sub(p, z, u);
+            t = slp_mul(p, x, y);
+            c = slp_lt(p, i, k);
+            h = slp_if(p, c, 2);
+            v[0] = slp_xor(p, x, y);
+            v[1] = slp_div(p, x, y);
+            slp_else(p, h, v);
+            v[0] = x;
+            v[1] = y;
+            slp_fi(p, h, v, res);
+            slp_store(p, r, i, 0, slp_add(p, slp_add(p, t, ak), slp_add(p, res[0], res[1])));
+            slp_store(p, b, i, 0, slp_add(p, w, bk));
+            slp_loop_end(p, l, NULL, NULL);
+            if (outer >= 0)
+                slp_loop_end(p, lo, NULL, NULL);
+
+            _simplify_p = p;
+            _simplify_q = q;
+            slp_simplify(q, p);
+
+            /* a[k] and z - u: out of the inner loop if it runs, and then
+               the outer one if it runs too */
+            dmov = !m ? din : (outer == 0) ? 1 : 0;
+            if (_simplify_depth(q, SLP_OP_MUL, 0) != 0
+                    || _simplify_depth(q, SLP_OP_XOR, 0) != 0
+                    || _simplify_depth(q, SLP_OP_DIV, 0) != din + 1
+                    || _simplify_depth(q, SLP_OP_SUB, 0) != dmov
+                    || _simplify_depth(q, SLP_OP_LOAD, 0) != dmov
+                    || _simplify_depth(q, SLP_OP_LOAD, 1) != din)
+                TEST_FUNCTION_FAIL("licm (outer %d, min %d): depths %wd %wd %wd %wd %wd %wd\n",
+                        outer, m, _simplify_depth(q, SLP_OP_MUL, 0),
+                        _simplify_depth(q, SLP_OP_XOR, 0), _simplify_depth(q, SLP_OP_DIV, 0),
+                        _simplify_depth(q, SLP_OP_SUB, 0), _simplify_depth(q, SLP_OP_LOAD, 0),
+                        _simplify_depth(q, SLP_OP_LOAD, 1));
+
+            for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
+            {
+                int64_t nv = n_randint(state, 9), n2v = outer + n_randint(state, 3);
+                int64_t kv = n_randint(state, 8);
+                int64_t zv = n_randint(state, 1000) - 500, uv = n_randint(state, 1000) - 500;
+                ulong xv = n_randtest(state), yv = n_randtest_not_zero(state);
+                void * ap[10] = { av, rp, bp, &nv, &n2v, &kv, &xv, &yv, &zv, &uv };
+                void * aq[10] = { av, rq, bq, &nv, &n2v, &kv, &xv, &yv, &zv, &uv };
+                int j;
+
+                if (nv < m)
+                    nv = m;
+                for (j = 0; j < 8; j++)
+                {
+                    av[j] = n_randtest(state);
+                    rp[j] = rq[j] = 0;
+                    bp[j] = bq[j] = (int64_t) n_randint(state, 1000) - 500;
+                }
+
+                if (slp_run(NULL, p, ap, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || slp_run(NULL, q, aq, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || memcmp(rp, rq, sizeof(rp)) != 0 || memcmp(bp, bq, sizeof(bp)) != 0)
+                    TEST_FUNCTION_FAIL("licm (outer %d, min %d): not equivalent\n", outer, m);
+            }
+
+            _simplify_p = _simplify_q = NULL;
+            slp_clear(p);
+            slp_clear(q);
+        }
+
         gr_ctx_clear(limb);
     }
 

@@ -17,6 +17,8 @@
  *     verify    slp_verify
  *     dce       _slp_dce alone, reusing its output and arena
  *     simplify  _slp_simplify alone, reusing its output and arena
+ *     licm      _slp_licm alone (which _slp_simplify runs), reusing its
+ *               arena
  *     ctx       slp_compiler_optimize (all passes, in order) with a reused
  *               compiler
  *
@@ -434,8 +436,9 @@ main(int argc, char ** argv)
     slp_init(q, ctx);
 
     flint_printf("ns per instruction (of the program before passes)\n\n");
-    flint_printf("%-9s %6s %8s %9s %9s %9s %9s %9s %7s\n",
-            "preset", "size", "ins", "walk", "verify", "dce", "simplify", "ctx", "kept");
+    flint_printf("%-9s %6s %8s %9s %9s %9s %9s %9s %9s %7s %7s\n",
+            "preset", "size", "ins", "walk", "verify", "dce", "simplify", "licm", "ctx",
+            "kept", "moved");
 
     for (i = 0; i < NR_PRESETS; i++)
     {
@@ -444,8 +447,9 @@ main(int argc, char ** argv)
             slp_t p[NR_PROGS];
             slp_randtest_opts_struct o;
             slp_randtest_spec_t spec;
-            slong nr_ins = 0, nr_kept = 0, where;
-            double tcpu, twalk, tverify, tdce, tsimp, tctx;
+            slong nr_ins = 0, nr_kept = 0, nr_moved = 0, where;
+            double tcpu, twalk, tverify, tdce, tsimp, tlicm, tctx;
+            slp_licm_struct lh;
             volatile ulong h = 0;
 
             slp_randtest_spec_init(spec);
@@ -467,6 +471,9 @@ main(int argc, char ** argv)
 
                 slp_compiler_optimize(c, p[k]);
                 nr_kept += c->work.nr_ins;
+
+                _slp_arena_reset(&a);
+                nr_moved += _slp_licm(&lh, p[k], &a);
             }
 
             TIMEIT_START
@@ -502,6 +509,14 @@ main(int argc, char ** argv)
             TIMEIT_START
             for (k = 0; k < NR_PROGS; k++)
             {
+                _slp_arena_reset(&a);
+                h += _slp_licm(&lh, p[k], &a);
+            }
+            TIMEIT_STOP_VALUES(tcpu, tlicm);
+
+            TIMEIT_START
+            for (k = 0; k < NR_PROGS; k++)
+            {
                 slp_compiler_optimize(c, p[k]);
                 h += c->work.nr_ins;
             }
@@ -511,10 +526,10 @@ main(int argc, char ** argv)
             (void) h;
 
 #define NS(t) (1e9 * (t) / nr_ins)
-            flint_printf("%-9s %6wd %8.0f %9.2f %9.2f %9.2f %9.2f %9.2f %6.0f%%\n",
+            flint_printf("%-9s %6wd %8.0f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %6.0f%% %6.1f%%\n",
                     names[i], sizes[j], (double) nr_ins / NR_PROGS,
-                    NS(twalk), NS(tverify), NS(tdce), NS(tsimp), NS(tctx),
-                    100.0 * nr_kept / nr_ins);
+                    NS(twalk), NS(tverify), NS(tdce), NS(tsimp), NS(tlicm), NS(tctx),
+                    100.0 * nr_kept / nr_ins, 100.0 * nr_moved / nr_ins);
 #undef NS
 
             for (k = 0; k < NR_PROGS; k++)

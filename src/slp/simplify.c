@@ -34,6 +34,10 @@
  * the rest of its block (see _learn): the values it fixes are constants
  * there.
  *
+ * Instructions that _slp_licm finds invariant in a loop are rebuilt just
+ * before the loop (or the if around it they leave with it) instead of in
+ * place, and so are merged with what is visible there.
+ *
  * Constants are merged too, except MAIN constants of rings that are not the
  * limb ring.  Loops and ifs are copied as they are, with all their carried
  * values and results; what becomes unused is left to slp_dce. */
@@ -92,6 +96,7 @@ typedef struct
                                    be (from an ASSUME), or SLP_NONE */
     slp_val * learnt;           /* the values of q with known set, in order */
     slong nr_learnt;
+    slp_licm_struct licm;       /* instructions of p to move out of loops */
 }
 slp_simplify_struct;
 
@@ -705,6 +710,21 @@ _open(slp_simplify_struct * o)
     o->nr_blk++;
 }
 
+/* Rebuilds the instructions moved to just before the block that ix of p
+ * begins. */
+static void
+_moved(slp_simplify_struct * o, slong ix)
+{
+    slp_srcptr p = o->p;
+    uint32_t m;
+
+    if (o->licm.link == NULL)
+        return;
+
+    for (m = o->licm.link[ix]; m != SLP_NONE; m = o->licm.link[m])
+        _instruction(o, p->ins + m, _slots(p, p->ins + m));
+}
+
 /* Maps the outputs of ins of p to r, the outputs of q. */
 static void
 _map_outputs(slp_simplify_struct * o, slp_val first, slong nr, const slp_val * r)
@@ -742,6 +762,7 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
         switch (ins->op)
         {
             case SLP_OP_LOOP_BEGIN:
+                _moved(o, ix);
                 c = _val(o, s[0]);
                 for (k = 1; k < nr_in; k++)
                     a[k - 1] = _val(o, s[k]);
@@ -756,6 +777,7 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
                 break;
 
             case SLP_OP_DO_BEGIN:
+                _moved(o, ix);
                 for (k = 0; k < nr_in; k++)
                     a[k] = _val(o, s[k]);
 
@@ -769,6 +791,7 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
             /* the number of results is set at the ELSE or FI, as the
                record of the IF does not hold it */
             case SLP_OP_IF:
+                _moved(o, ix);
                 c = _val(o, s[0]);
                 top = o->blk + o->nr_blk;
                 top->h.cond = slp_if(q, c, 0);
@@ -818,7 +841,8 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
                 break;
 
             default:
-                _instruction(o, ins, s);
+                if (o->licm.moved == NULL || !o->licm.moved[ix])
+                    _instruction(o, ins, s);
         }
     }
 }
@@ -886,6 +910,7 @@ _slp_simplify(slp_t q, const slp_t p, slp_arena_ptr a)
     o.learnt = _slp_arena_alloc(a, (p->nr_vals + 2 * p->nr_ins) * sizeof(slp_val));
     o.nr_learnt = 0;
 
+    _slp_licm(&o.licm, p, a);
     _signature(&o);
     _rebuild(&o, a);
 }

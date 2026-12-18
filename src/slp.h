@@ -552,8 +552,10 @@ void slp_dce(slp_t q, const slp_t p);
  * quotients into shifts and remainders into masks), and merges an instruction with an earlier one with the same op
  * and operands that is visible from it, that is, not inside a loop or an if
  * arm that has ended.  The operands of commutative ops are put in a
- * canonical order, with constants second.  Loops and ifs are kept as they
- * are; what becomes unused is left to slp_dce. */
+ * canonical order, with constants second.  Instructions whose operands are
+ * defined outside a loop are moved out of it, where that cannot make them
+ * fail or be undefined (see licm.c).  Loops and ifs are kept as they are;
+ * what becomes unused is left to slp_dce. */
 void slp_simplify(slp_t q, const slp_t p);
 
 /* Machine IR ****************************************************************/
@@ -680,6 +682,24 @@ void _slp_dce(slp_t q, const slp_t p, slp_arena_ptr a);
 
 /* As slp_simplify, with scratch memory from a.  q must be empty and not p. */
 void _slp_simplify(slp_t q, const slp_t p, slp_arena_ptr a);
+
+/* The instructions of a program to move out of loops (see licm.c).  Those
+ * moved to just before the LOOP_BEGIN, DO_BEGIN or IF ix are, in order,
+ * link[ix], link[link[ix]], ... up to SLP_NONE; moved[i] is set for those
+ * moved.  Both are NULL if the program has no loops. */
+typedef struct
+{
+    uint32_t * link;
+    char * moved;
+}
+slp_licm_struct;
+
+typedef slp_licm_struct * slp_licm_ptr;
+typedef const slp_licm_struct * slp_licm_srcptr;
+
+/* Sets h to the moves for p, with memory from a, and returns their
+ * number. */
+slong _slp_licm(slp_licm_ptr h, const slp_t p, slp_arena_ptr a);
 
 /* Sets q to p with its short straight loops unrolled (see unroll.c), which
  * slp_compile does after slp_compiler_optimize, and returns how many were;
