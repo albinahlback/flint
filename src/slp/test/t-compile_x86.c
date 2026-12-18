@@ -437,7 +437,7 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_loop l;
         slp_t p;
         uint64_t f = SLP_X86_ADX | SLP_X86_BMI2;
-        slong ix, nr_moved = 0, nr_ox = 0, nr_rcx = 0;
+        slong j, ix, nr_moved = 0, nr_ox = 0, nr_rcx = 0, nr_copies = 0, nr_mulx, loop_copies;
 
         if (_CX_RUNS && (host->features & f) != f)
             break;
@@ -492,19 +492,29 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             for (top = ix - 1; top >= 0 && !(c->mir.ins[top].op == SLP_MIR_LABEL
                                             && c->mir.ins[top].aux == x->aux); top--)
                 ;
-            for (top++; top > 0 && top < ix; top++)
+            for (top++, nr_mulx = loop_copies = 0; top > 0 && top < ix; top++)
             {
-                unsigned op = c->mir.ins[top].op;
+                const slp_mins_struct * y = c->mir.ins + top;
+                const uint32_t * op = c->mir.opnd + y->opnd;
 
-                nr_moved += (op == X86M_SETCC || op == X86M_BTI || op == X86M_ADDS);
-                nr_ox += (op == X86M_ADOX);
+                nr_moved += (y->op == X86M_SETCC || y->op == X86M_BTI || y->op == X86M_ADDS);
+                nr_ox += (y->op == X86M_ADOX);
+                nr_mulx += (y->op == X86M_MULX);
+                for (j = 0; y->op == SLP_MIR_COPY && j < y->nr_def; j++)
+                    loop_copies += (c->mir.vreg[op[j]].reg != c->mir.vreg[op[y->nr_def + j]].reg);
             }
+            if (nr_mulx > 1)
+                nr_copies += loop_copies;
         }
-        if (nr_rcx != 2 || nr_ox == 0 || nr_moved != 0)
+        /* (with the multiplier kept in rdx, the counter in rcx and the
+           adds tied to the carried word made in it, the unrolled loop
+           copies nothing; the loop of one limb copies the high word made
+           before the last is added) */
+        if (nr_rcx != 2 || nr_ox == 0 || nr_moved != 0 || nr_copies != 0)
         {
             _slp_mir_print(&c->mir);
-            TEST_FUNCTION_FAIL("addmul_1 with ADX, case %wd: %wd loops by jrcxz, %wd adox, %wd carries moved\n",
-                    k, nr_rcx, nr_ox, nr_moved);
+            TEST_FUNCTION_FAIL("addmul_1 with ADX, case %wd: %wd loops by jrcxz, %wd adox, %wd carries moved, %wd copies\n",
+                    k, nr_rcx, nr_ox, nr_moved, nr_copies);
         }
 
         slp_clear(p);
@@ -560,6 +570,47 @@ TEST_FUNCTION_START(slp_compile_x86, state)
 
         if (!_cx_check(c, p, spec, 0, state, 40))
             TEST_FUNCTION_FAIL("loops from variable elements\n");
+
+        slp_clear(p);
+        slp_randtest_spec_clear(spec);
+    }
+
+    /* a value carried through a loop unchanged, by which a two-address op
+       multiplies (which must not be made in its register, as nothing makes
+       it again): R[i] = x A[i] for i < n, then return x */
+    for (k = 0; k < 2; k++)
+    {
+        slp_randtest_spec_t spec;
+        slp_arr A, R;
+        slp_val x, n, res;
+        slp_loop l;
+        slp_t p;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 64, 64, 64);
+        slp_randtest_spec_init(spec);
+        R = slp_output(p, SLP_MAIN);
+        A = slp_input(p, SLP_MAIN);
+        slp_arr_len(p, R, slp_const_z64(p, 16));
+        slp_arr_len(p, A, slp_const_z64(p, 16));
+        n = slp_scalar(p, SLP_Z64);
+        x = slp_scalar(p, SLP_MAIN);
+
+        l = slp_loop_begin(p, n, (int32_t) k, 1, 1, &x);
+        {
+            slp_val y = slp_loop_carried(l, 0);
+
+            slp_store(p, R, slp_loop_index(l), 0, slp_mul(p, y, slp_load(p, A, slp_loop_index(l), 0)));
+            slp_loop_end(p, l, &y, &res);
+        }
+        slp_return(p, res);
+        _cx_spec(spec, p);
+        spec->args[2].kind = SLP_RAND_ARG_RANGE;
+        spec->args[2].lo = k;
+        spec->args[2].hi = 16;
+
+        if (!_cx_check(c, p, spec, 0, state, 40))
+            TEST_FUNCTION_FAIL("loop carrying a value unchanged, case %wd\n", k);
 
         slp_clear(p);
         slp_randtest_spec_clear(spec);

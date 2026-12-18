@@ -88,6 +88,7 @@ typedef struct
     int flags;                  /* a loop carries a value in the flags */
     int over;                   /* ... and one in OF (with ADX) */
     uint32_t cnt;               /* ... and counts down in cnt */
+    slong from;                 /* the MIR instruction copying into cnt */
     int ptrs;                   /* a loop reaches its arrays through pointers */
     slong top;                  /* the first instruction of a loop body */
     uint32_t exit;              /* label after a loop that may run no times */
@@ -666,14 +667,112 @@ _carried(x86_isel_struct * o, x86_block_struct * B, slp_val r, slong nr)
     return c;
 }
 
+/* Whether no operand of the MIR instructions from ix on is pinned to r. */
+static int
+_free_from(const x86_isel_struct * o, slong ix, unsigned r)
+{
+    const slp_mir_struct * m = o->m;
+    slong j;
+
+    for ( ; ix < m->nr_ins; ix++)
+        for (j = 0; j < m->ins[ix].nr_def + m->ins[ix].nr_use; j++)
+            if (m->vreg[m->opnd[m->ins[ix].opnd + j]].cls == SLP_RC_GPR
+                    && m->vreg[m->opnd[m->ins[ix].opnd + j]].reg == r)
+                return 0;
+    return 1;
+}
+
+/* Whether register g is one of the nr in x. */
+static int
+_among(uint32_t g, const uint32_t * x, slong nr)
+{
+    slong k;
+
+    for (k = 0; k < nr; k++)
+        if (x[k] == g)
+            return 1;
+    return 0;
+}
+
+/* If the body of the loop B, made so far, copies into rdx one value v
+ * alone, for mulx, and pins nothing else to rdx, v made before the loop
+ * (not defined in the body, and not one of the nr registers x that the end
+ * of the loop writes), v is copied into rdx once, before the loop, and kept
+ * there over it, the copies in the body then left unused. */
+static void
+_hoist_rdx(x86_isel_struct * o, x86_block_struct * B, const uint32_t * x, slong nr)
+{
+    slp_mir_ptr m = o->m;
+    uint32_t v = SLP_NONE, r, * t;
+    slong nt = 0, ix, j, n = m->nr_ins;
+    slp_mins_struct y;
+
+    t = _slp_arena_alloc(o->a, FLINT_MAX(n - B->top, 1) * sizeof(uint32_t));
+    for (ix = B->top; ix < n; ix++)
+    {
+        const slp_mins_struct * z = m->ins + ix;
+        const uint32_t * op = m->opnd + z->opnd;
+
+        for (j = 0; j < z->nr_def; j++)
+            if (op[j] == v)
+                return;
+        if (z->op == SLP_MIR_COPY && z->nr_def == 1 && m->vreg[op[0]].reg == X86_RDX)
+        {
+            if (v != SLP_NONE && op[1] != v)
+                return;
+            v = op[1];
+            t[nt++] = op[0];
+        }
+    }
+    if (v == SLP_NONE || m->vreg[v].reg != SLP_NOREG || _among(v, x, nr))
+        return;
+    for (ix = B->top; ix < n; ix++)
+    {
+        const slp_mins_struct * z = m->ins + ix;
+        const uint32_t * op = m->opnd + z->opnd;
+
+        for (j = 0; j < z->nr_def + z->nr_use; j++)
+            if (op[j] == v && j < z->nr_def)
+                return;
+            else if (m->vreg[op[j]].cls == SLP_RC_GPR && m->vreg[op[j]].reg == X86_RDX
+                     && !_among(op[j], t, nt))
+                return;
+    }
+
+    /* r = copy v before the label of the loop, at top - 1 */
+    r = _pin(o, X86_RDX);
+    _op(o, SLP_MIR_COPY, 1, 1, OPS(r, v));
+    y = m->ins[n];
+    memmove(m->ins + B->top, m->ins + B->top - 1, (n - B->top + 1) * sizeof(slp_mins_struct));
+    m->ins[B->top - 1] = y;
+    B->top++;
+
+    for (ix = B->top; ix <= n; ix++)
+    {
+        const slp_mins_struct * z = m->ins + ix;
+
+        for (j = z->nr_def; j < z->nr_def + z->nr_use; j++)
+            if (_among(m->opnd[z->opnd + j], t, nt))
+                m->opnd[z->opnd + j] = r;
+    }
+}
+
 /* The end of a loop that counts down in cnt, to head: by dec, jnz, or with
- * a value in OF, which dec writes, by lea rcx, [cnt - 1]; jrcxz; jmp. */
+ * a value in OF, which dec writes, by lea rcx, [cnt - 1]; jrcxz; jmp,
+ * where cnt is pinned to rcx over the loop if nothing else in it is (else
+ * it is copied there). */
 static void
 _count_down(x86_isel_struct * o, x86_block_struct * B)
 {
     uint32_t f, t;
 
-    if (B->over)
+    if (B->over && _free_from(o, B->from, X86_RCX))
+    {
+        o->m->vreg[B->cnt].reg = X86_RCX;
+        _op(o, X86M_LEA, 1, 1, OPS(B->cnt, B->cnt))->imm = -1;
+        _op(o, X86M_JRCXNZ, 0, 1, OPS(B->cnt))->aux = B->head;
+    }
+    else if (B->over)
     {
         t = _pin(o, X86_RCX);
         _op(o, X86M_LEA, 1, 1, OPS(t, B->cnt))->imm = -1;
@@ -818,6 +917,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 if (skip)
                     _jcc(o, _zero(o, _get(o, s[0])), X86_E, B->exit);
                 B->cnt = _gpr(o);
+                B->from = o->m->nr_ins;
                 _copy_in(o, c, s + 1, nr, B->cnt, _get(o, s[0]), B->over);
             }
             else
@@ -843,6 +943,22 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             slp_val ix = s[nr];
             x86_block_struct * B = o->block + --o->depth;
             const uint32_t * c = o->map + ix + 1;
+
+            /* (the registers that the end of the loop writes) */
+            {
+                uint32_t * x = _slp_arena_alloc(o->a, (nr + o->nr_pt + 2) * sizeof(uint32_t));
+                slong nx = 0;
+
+                for (k = 0; k < nr; k++)
+                    x[nx++] = c[k];
+                for (k = 0; k < o->nr_pt; k++)
+                    x[nx++] = o->pt[k].reg;
+                if (o->map[ix] != SLP_NONE)
+                    x[nx++] = o->map[ix];
+                if (B->cnt != SLP_NONE)
+                    x[nx++] = B->cnt;
+                _hoist_rdx(o, B, x, nx);
+            }
 
             if (B->ptrs)
             {

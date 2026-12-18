@@ -216,6 +216,100 @@ _conflict(const slp_mir_struct * m, const slp_mins_struct * x, slong ax,
     return _slp_isel_may_alias(m, ax, m->opnd[x->opnd + 1], x->imm, y, ay);
 }
 
+/* The number of times instruction ix of m reads v, and whether it writes
+ * it (to *w). */
+static slong
+_reads(const slp_mir_struct * m, slong ix, uint32_t v, int * w)
+{
+    const slp_mins_struct * x = m->ins + ix;
+    const uint32_t * op = m->opnd + x->opnd;
+    slong j, n = 0;
+
+    *w = 0;
+    for (j = 0; j < x->nr_def; j++)
+        *w |= (op[j] == v);
+    for (j = x->nr_def; j < x->nr_def + x->nr_use; j++)
+        n += (op[j] == v);
+    return n;
+}
+
+/* An op of the body whose tied use is the copy t = copy c at MIR
+ * instruction cp, of the carried register c (as x86-64 makes a
+ * two-address op on a value), made in c instead, if c is not read again
+ * before it is written (by the next value made in it, or by the copy at
+ * the end of the loop, if its next value vc is not c), nor is the def of
+ * the op read after that: t = copy c; d = op t, ...  becomes c = op c,
+ * ..., and d is c after.  The nr next values v must not include d. */
+static void
+_coalesce_tied(slp_mir_ptr m, slong cp, uint32_t c, uint32_t vc, const uint32_t * v, slong nr)
+{
+    slong ix, y = -1, nd, j, n;
+    uint32_t t, d;
+    int w;
+
+    t = m->opnd[m->ins[cp].opnd];
+    if (m->vreg[t].reg != SLP_NOREG)
+        return;
+
+    /* read once after, as the tied use of op y, whose def d is not pinned */
+    for (ix = cp + 1, n = 0; ix < m->nr_ins; ix++)
+    {
+        slong r = _reads(m, ix, t, &w);
+
+        if (w)
+            return;
+        if (r != 0)
+        {
+            n += r;
+            y = ix;
+        }
+    }
+    if (n != 1)
+        return;
+    {
+        const slp_mins_struct * x = m->ins + y;
+
+        if (x->op < SLP_MIR_TARGET || !(_slp_mop_info(m, x->op)->flags & SLP_MOP_TIED)
+                || x->nr_def == 0 || m->opnd[x->opnd + x->nr_def] != t)
+            return;
+        d = m->opnd[x->opnd];
+    }
+    if (d == c || m->vreg[d].reg != SLP_NOREG || m->vreg[d].cls != SLP_RC_GPR)
+        return;
+    for (j = 0; j < nr; j++)
+        if (v[j] == d)
+            return;
+
+    /* c not read after the copy up to where it is written next (at nd,
+       after y, which must not read it), d not written again, nor read
+       after nd */
+    for (nd = cp + 1; nd < m->nr_ins; nd++)
+    {
+        if (_reads(m, nd, c, &w) != 0)
+            return;
+        if (w)
+            break;
+    }
+    if (nd <= y || (nd == m->nr_ins && vc == c))
+        return;
+    for (ix = y + 1; ix < m->nr_ins; ix++)
+    {
+        n = _reads(m, ix, d, &w);
+        if (w || (n != 0 && ix > nd))
+            return;
+    }
+
+    m->opnd[m->ins[y].opnd + m->ins[y].nr_def] = c;
+    for (ix = y; ix <= nd && ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        for (j = 0; j < x->nr_def + x->nr_use; j++)
+            if (m->opnd[x->opnd + j] == d)
+                m->opnd[x->opnd + j] = c;
+    }
+}
+
 /* Makes the next values of the carried registers c of a loop (nr of
  * them, the next values in the registers v, or SLP_NONE for constants) in
  * c where it can (and sets v[k] to c[k] then), so that the copy at the
@@ -223,7 +317,9 @@ _conflict(const slp_mir_struct * m, const slp_mins_struct * x, slong ax,
  * MIR instruction top, has no branch or label, and v[k] is a register
  * made in it, by an instruction after which c[k] is not read; v[k] must
  * not be the next value of another, nor c[k] the next value of any.  (The
- * instruction making v[k] may read c[k], as it reads before it writes.) */
+ * instruction making v[k] may read c[k], as it reads before it writes.)
+ * Then ops tied to copies of c[k] are made in c[k], where those copies are
+ * not needed (see _coalesce_tied). */
 void
 _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * c, uint32_t * v, slong nr)
 {
@@ -283,19 +379,20 @@ _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * c, uint32_t * v, s
         }
         v[k] = c[k];
     }
+
+    for (ix = top; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        if (x->op != SLP_MIR_COPY || x->nr_def != 1)
+            continue;
+        for (k = 0; k < nr; k++)
+            if (m->opnd[x->opnd + 1] == c[k] && m->vreg[c[k]].cls == SLP_RC_GPR
+                    && m->vreg[c[k]].reg == SLP_NOREG)
+                _coalesce_tied(m, ix, c[k], v[k], v, nr);
+    }
 }
 
-/* Reorders the instructions from top, a straight body without pairs,
- * keeping what each needs before it (registers, and memory that may be
- * the same), so that one value in the flags is used up before the next
- * is made where possible: of the instructions that may go next, the first
- * that does not write the flags while those are still needed goes, or
- * else the first.  So the carry chains of the copies of an unrolled body
- * run one after the other, each through all copies, instead of trading
- * the flags at each copy.  The flags in cin (or SLP_NONE) are those at
- * top, and the nr flags or registers out are needed after the body.
- * Memory accesses of distinct arrays (of the registers base of the nr_arrs
- * arrays, or of the nr_pt pointers pt) do not overlap. */
 /* The flags x of m defines (or SLP_NONE), and the groups of flags it then
  * writes: those it defines, if _slp_flags may make it write only those. */
 static uint32_t
@@ -369,6 +466,18 @@ _written(const slp_mir_struct * m, const slp_mins_struct * x, uint32_t * cur)
             cur[g] = (_slp_flags_read(m, d) & (1u << g)) ? d : SLP_NONE;
 }
 
+/* Reorders the instructions from top, a straight body without pairs,
+ * keeping what each needs before it (registers, and memory that may be
+ * the same), so that one value in the flags is used up before the next
+ * is made where possible: of the instructions that may go next, the first
+ * that does not write the flags while those are still needed goes, or
+ * else the first.  So the carry chains of the copies of an unrolled body
+ * run one after the other, each through all copies, instead of trading
+ * the flags at each copy, and so for each group of flags apart (as CF and
+ * OF with ADX).  The nr_cin flags cin are those at top, and the nr flags
+ * or registers out are needed after the body.
+ * Memory accesses of distinct arrays (of the registers base of the nr_arrs
+ * arrays, or of the nr_pt pointers pt) do not overlap. */
 void
 _slp_isel_schedule(slp_mir_ptr m, slong top, const uint32_t * cin, slong nr_cin,
         const uint32_t * out, slong nr, const uint32_t * base, slong nr_arrs,
