@@ -157,6 +157,55 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         }
     }
 
+    /* constants: t = movi w, then d, f = adcs d, t, f (or what the case
+       says), and whether t is made an immediate */
+    for (c = 0; c < 6; c++)
+    {
+        uint32_t d, f, t, e, g, y;
+        int64_t w = (c == 1) ? INT64_C(1) << 31 : (c == 4) ? -5 : 0;
+        int fold = (c == 0 || c == 4);
+        slong ix, nr_movi = 0;
+        const slp_mins_struct * u;
+
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        d = _slp_mir_vreg(&m, SLP_RC_GPR);
+        f = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { d })->imm = 0;
+        _slp_mir_add(&m, X86M_CLC, 1, 0, (const uint32_t []) { f });
+        t = _slp_mir_vreg(&m, SLP_RC_GPR);
+        if (c == 3)
+            m.vreg[t].reg = 3;
+        _slp_mir_add(&m, X86M_MOVI, 1, 0, (const uint32_t []) { t })->imm = w;
+        if (c == 2)
+        {
+            y = _slp_mir_vreg(&m, SLP_RC_GPR);
+            _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { y, t });
+        }
+        e = _slp_mir_vreg(&m, SLP_RC_GPR);
+        g = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        if (c == 4)
+            _slp_mir_add(&m, X86M_CMP, 1, 2, (const uint32_t []) { g, d, t });
+        else
+            _slp_mir_add(&m, (c == 5) ? X86M_ADCX : X86M_ADCS, 2, 3, (const uint32_t []) { e, g, d, t, f });
+        u = m.ins + m.nr_ins - 1;
+        _slp_mir_add(&m, SLP_MIR_RET, 0, 0, NULL);
+
+        _slp_arena_reset(&a);
+        _slp_x86_fold(&m, &a);
+        u = m.ins + m.nr_ins - 2;
+
+        for (ix = 0; ix < m.nr_ins; ix++)
+            nr_movi += (m.ins[ix].op == X86M_MOVI);
+        if (fold ? (nr_movi != 0 || u->imm != w || u->op != ((c == 4) ? X86M_CMPI : X86M_ADCSI)
+                    || u->nr_use != ((c == 4) ? 1 : 2)
+                    || (c != 4 && m.opnd[u->opnd + u->nr_def + 1] != f))
+                 : nr_movi != 1)
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("constant, case %d\n", c);
+        }
+    }
+
     _slp_arena_clear(&a);
     _slp_mir_clear(&m);
 

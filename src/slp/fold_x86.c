@@ -21,7 +21,13 @@
  * a label, a branch or a target-independent op other than a copy.  As
  * loads write no flags, this may come after _slp_flags; it comes before
  * register allocation, which sees the ops with memory operands as any
- * other. */
+ * other.
+ *
+ * So too a constant t = movi imm, with imm a sign-extended 32-bit
+ * immediate, whose value has one use, as the last register use of an op
+ * with an immediate form: c = movi 0; d = adc d, c, f becomes d = adci d,
+ * f (0).  (This after _slp_flags, as an adc it makes adcx has no such
+ * form.) */
 
 #include "jit.h"
 
@@ -48,6 +54,30 @@ _folded(unsigned op)
         case X86M_ADOX: return X86M_ADOXM;
         case X86M_CMP: return X86M_CMPM;
         case X86M_MULX: return X86M_MULXM;
+        default: return 0;
+    }
+}
+
+/* The op that takes its last register use (use 1) as an immediate
+ * instead, or 0. */
+static unsigned
+_immediate(unsigned op)
+{
+    switch (op)
+    {
+        case X86M_ADD: return X86M_ADDI;
+        case X86M_SUB: return X86M_SUBI;
+        case X86M_AND: return X86M_ANDI;
+        case X86M_OR: return X86M_ORI;
+        case X86M_XOR: return X86M_XORI;
+        case X86M_ADDS: return X86M_ADDSI;
+        case X86M_SUBS: return X86M_SUBSI;
+        case X86M_ADC: return X86M_ADCI;
+        case X86M_SBB: return X86M_SBBI;
+        case X86M_ADCS: return X86M_ADCSI;
+        case X86M_SBBS: return X86M_SBBSI;
+        case X86M_CMP: return X86M_CMPI;
+        case X86M_TEST: return X86M_TESTI;
         default: return 0;
     }
 }
@@ -116,6 +146,29 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
         unsigned f;
         slong u;
 
+        if (x->op == X86M_MOVI)
+        {
+            t = m->opnd[x->opnd];
+            if (nr_use[t] != 1 || m->vreg[t].reg != SLP_NOREG || at[t] <= ix
+                    || x->imm < INT32_MIN || x->imm > INT32_MAX)
+                continue;
+            y = m->ins + at[t];
+            if (y->op < SLP_MIR_TARGET || (f = _immediate(y->op)) == 0)
+                continue;
+            op = m->opnd + y->opnd + y->nr_def;
+            if (op[1] != t)
+                continue;
+
+            /* (the uses after it move down one) */
+            for (j = 1; j + 1 < y->nr_use; j++)
+                op[j] = op[j + 1];
+            y->nr_use--;
+            y->op = f;
+            y->imm = x->imm;
+            dead[ix] = 1;
+            any = 1;
+            continue;
+        }
         if (x->op != X86M_LOAD)
             continue;
         t = m->opnd[x->opnd];

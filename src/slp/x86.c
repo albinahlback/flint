@@ -146,6 +146,10 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "adoxm", X86_ADOX,  F_RMEM,  2, 3, TI | FL | CA | SLP_MOP_ONLYOVER | LD },
     { "cmpm",  X86_CMP_RM, F_CMPM, 1, 2, FL | LD },
     { "mulxm", X86_MULX,  F_MULXM, 2, 2, LD },
+    { "adci",  X86_ADCI,  F_ALUI,  1, 2, TI | FL | CL | CA },
+    { "sbbi",  X86_SBBI,  F_ALUI,  1, 2, TI | FL | CL | CA },
+    { "adcsi", X86_ADCI,  F_ALUI,  2, 2, TI | FL | CA },
+    { "sbbsi", X86_SBBI,  F_ALUI,  2, 2, TI | FL | CA },
 };
 
 #undef LD
@@ -174,6 +178,8 @@ _slp_x86_no_flags(unsigned op)
         case X86M_ADDSI: return X86M_ADDI;
         case X86M_SUBSI: return X86M_SUBI;
         case X86M_NEGS: return X86M_NEG;
+        case X86M_ADCSI: return X86M_ADCI;
+        case X86M_SBBSI: return X86M_SBBI;
         default: return 0;
     }
 }

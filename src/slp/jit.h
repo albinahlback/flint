@@ -602,6 +602,10 @@ typedef enum
     X86M_ADCXM, X86M_ADOXM,                 /* rd, f; rd, rb, f */
     X86M_CMPM,                              /* f; ra, rb */
     X86M_MULXM,                             /* rd, rd2; rdx, rb */
+    /* adc and sbb of an immediate (sign-extended 32 bits), from
+       _slp_x86_fold */
+    X86M_ADCI, X86M_SBBI,                   /* rd; rd, f, imm */
+    X86M_ADCSI, X86M_SBBSI,                 /* rd, f; rd, f, imm */
     X86M_END
 }
 x86_mop_t;
@@ -637,7 +641,8 @@ void _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a);
 
 /* Folds a load into the one instruction that uses it, as its operand in
  * memory, where the instruction has that form and the word cannot change
- * in between; for after _slp_flags. */
+ * in between, and a constant into the one that uses it, as an immediate;
+ * for after _slp_flags. */
 void _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a);
 
 /* Appends to b the boxed entry for p, which calls the native entry at
