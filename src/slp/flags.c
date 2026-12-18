@@ -13,7 +13,8 @@
 #include "jit.h"
 
 /* The flags are one register: an instruction that defines flags writes
- * them, and so ends any other value they held that is still live.  Such a
+ * them, and so ends any other value they held that is still live, as does
+ * one that clobbers them (SLP_MOP_CLOBBER).  Such a
  * value is moved: set to a general register (its home) after each def,
  * and made again in the flags from it before each use, which writes the
  * flags too, and so ends any other value live there.  A parallel copy
@@ -37,6 +38,7 @@
 #define _COPY   16
 #define _HOME   32              /* reads moved flags from the home: a cset */
 #define _BACK   64              /* a branch back */
+#define _CLOBBER 128            /* writes the flags, defining none */
 
 typedef struct
 {
@@ -173,6 +175,9 @@ _walk(_flags_struct * F, const _flags_ins * e)
         _remove(F, e->def);
     }
 
+    if (e->kind & _CLOBBER)
+        _end_live(F, SLP_NONE);
+
     if (e->use != SLP_NONE)
     {
         if (!F->spilled[e->use])
@@ -249,7 +254,7 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
         {
             unsigned fl = info[x->op - SLP_MIR_TARGET].flags;
 
-            if (!(fl & (SLP_MOP_FLAGS | SLP_MOP_BRANCH)))
+            if (!(fl & (SLP_MOP_FLAGS | SLP_MOP_BRANCH | SLP_MOP_CLOBBER)))
             {
 #if FLINT_WANT_ASSERT
                 for (k = 0; k < x->nr_def + x->nr_use; k++)
@@ -286,6 +291,7 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
             switch (m->arch)
             {
                 case SLP_ARCH_ARM64: op = _slp_arm64_no_flags(x->op); break;
+                case SLP_ARCH_X86_64: op = _slp_x86_no_flags(x->op); break;
                 default: op = 0;
             }
             if (op != 0)
@@ -298,6 +304,9 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
                 e.def = SLP_NONE;
             }
         }
+
+        if (x->op >= SLP_MIR_TARGET && (info[x->op - SLP_MIR_TARGET].flags & SLP_MOP_CLOBBER))
+            e.kind |= _CLOBBER;
 
         has_flags |= (e.def != SLP_NONE || e.use != SLP_NONE);
         if (e.kind != 0 || e.def != SLP_NONE || e.use != SLP_NONE)

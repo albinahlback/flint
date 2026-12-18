@@ -23,6 +23,7 @@
 #include "t-if.c"
 #include "t-loop.c"
 #include "t-mir.c"
+#include "t-mir_x86.c"
 #include "t-op_info.c"
 #include "t-randtest.c"
 #include "t-run.c"
@@ -49,6 +50,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_if),
     TEST_FUNCTION(slp_loop),
     TEST_FUNCTION(slp_mir),
+    TEST_FUNCTION(slp_mir_x86),
     TEST_FUNCTION(slp_op_info),
     TEST_FUNCTION(slp_randtest),
     TEST_FUNCTION(slp_run),

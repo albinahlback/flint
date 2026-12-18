@@ -12,6 +12,7 @@
 #include "jit.h"
 
 extern const slp_mop_info_struct _slp_arm64_mop_info[];
+extern const slp_mop_info_struct _slp_x86_mop_info[];
 
 static const slp_mop_info_struct _pseudo_info[] = {
     { "arg",   0, 0, 1, 0, 0 },
@@ -33,6 +34,9 @@ _slp_mop_info(const slp_mir_struct * m, unsigned op)
         case SLP_ARCH_ARM64:
             FLINT_ASSERT(op < A64M_END);
             return _slp_arm64_mop_info + (op - SLP_MIR_TARGET);
+        case SLP_ARCH_X86_64:
+            FLINT_ASSERT(op < X86M_END);
+            return _slp_x86_mop_info + (op - SLP_MIR_TARGET);
         default:
             flint_throw(FLINT_ERROR, "slp: no machine ops for arch %d\n", (int) m->arch);
     }
@@ -152,6 +156,10 @@ _slp_buf_grow(slp_buf_ptr b, size_t n)
 static void
 _print_vreg(const slp_mir_struct * m, uint32_t v)
 {
+    static const char * x86[] = {
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"
+    };
     const slp_vreg_struct * x = m->vreg + v;
 
     flint_printf("%%%u", (unsigned) v);
@@ -169,6 +177,8 @@ _print_vreg(const slp_mir_struct * m, uint32_t v)
         flint_printf("(xzr)");
     else if (m->arch == SLP_ARCH_ARM64)
         flint_printf("(x%d)", (int) x->reg);
+    else if (m->arch == SLP_ARCH_X86_64 && x->reg < 16)
+        flint_printf("(%s)", x86[x->reg]);
     else
         flint_printf("(r%d)", (int) x->reg);
 }
@@ -180,6 +190,8 @@ _slp_mir_print(const slp_mir_struct * m)
 {
     static const char * cond[] = { "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc",
                                    "hi", "ls", "ge", "lt", "gt", "le", "al" };
+    static const char * x86_cond[] = { "o", "no", "b", "ae", "e", "ne", "be", "a",
+                                       "s", "ns", "p", "np", "l", "ge", "le", "g" };
     slong ix, k;
 
     for (ix = 0; ix < m->nr_ins; ix++)
@@ -215,6 +227,9 @@ _slp_mir_print(const slp_mir_struct * m)
                     || x->op == A64M_CSNEG || x->op == A64M_CSET || x->op == A64M_CSETM
                     || x->op == A64M_BCOND))
             flint_printf(" %s", cond[x->cc]);
+        if (m->arch == SLP_ARCH_X86_64
+                && (x->op == X86M_SETCC || x->op == X86M_CMOV || x->op == X86M_JCC))
+            flint_printf(" %s", x86_cond[x->cc & 15]);
         if (info->flags & SLP_MOP_BRANCH)
             flint_printf(" L%u", (unsigned) x->aux);
 

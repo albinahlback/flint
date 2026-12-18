@@ -130,7 +130,10 @@ slp_mir_pseudo_t;
 #define SLP_MOP_VARIABLE    16  /* nr_use is given by the instruction */
 #define SLP_MOP_JUMP        32  /* a branch always taken */
 #define SLP_MOP_FLAGS       64  /* has a flags operand (a target op that
-                                   writes the flags defines them) */
+                                   writes the flags defines them, unless
+                                   SLP_MOP_CLOBBER) */
+#define SLP_MOP_CLOBBER     128 /* writes the flags, which it does not
+                                   define (no value is left in them) */
 
 typedef struct
 {
@@ -363,5 +366,76 @@ void _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a);
 /* Appends to b the boxed entry for p, which calls the native entry at
  * offset entry of b, and returns its offset. */
 size_t _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry);
+
+/* x86-64 *******************************************************************/
+
+/* The ops, with their operands as defs; uses.  Most are two-address: their
+ * first def is tied to their first use (SLP_MOP_TIED), and most write the
+ * flags, which those named with an S define, as on arm64, and the others
+ * clobber.  Operands that must be in a certain register (pinned by isel)
+ * are named after it.  imm holds an immediate (sign-extended from 32 bits
+ * but for MOVI), or a displacement. */
+typedef enum
+{
+    /* rd; rd, rs */
+    X86M_ADD = SLP_MIR_TARGET, X86M_SUB, X86M_AND, X86M_OR, X86M_XOR, X86M_IMUL,
+    X86M_ADDS, X86M_SUBS, X86M_ANDS,        /* rd, f; rd, rs */
+    X86M_ADC, X86M_SBB,                     /* rd; rd, rs, f */
+    X86M_ADCS, X86M_SBBS,                   /* rd, f; rd, rs, f */
+    X86M_CMP, X86M_TEST,                    /* f; ra, rb (ra - rb, ra & rb) */
+    /* rd; rd, imm */
+    X86M_ADDI, X86M_SUBI, X86M_ANDI, X86M_ORI, X86M_XORI,
+    X86M_ADDSI, X86M_SUBSI,                 /* rd, f; rd, imm */
+    X86M_CMPI, X86M_TESTI,                  /* f; ra, imm */
+    X86M_IMULI,                             /* rd; rs, imm (not tied) */
+    X86M_SHLI, X86M_SHRI, X86M_SARI,        /* rd; rd, imm the count */
+    X86M_SHL, X86M_SHR, X86M_SAR,           /* rd; rd, rcx */
+    X86M_SHLDI, X86M_SHRDI,                 /* rd; rd, rs, imm the count */
+    X86M_NEG, X86M_NOT,                     /* rd; rd (not writes no flags) */
+    X86M_NEGS,                              /* rd, f; rd (CF = rd != 0) */
+    X86M_MUL,                               /* rax, rdx; rax, rs: the full product */
+    X86M_DIV, X86M_IDIV,                    /* rax, rdx; rax, rdx, rs: q, r of rdx:rax / rs */
+    X86M_CQO,                               /* rdx; rax: the sign of rax (no flags) */
+    X86M_LZCNT, X86M_TZCNT, X86M_BSR,       /* rd; rs */
+    X86M_MULX,                              /* rd, rd2; rdx, rs: (hi, lo), no flags */
+    X86M_SHLX, X86M_SHRX, X86M_SARX,        /* rd; rs, rc: rs shifted by rc, no flags */
+    X86M_ANDN,                              /* rd; ra, rb: ~ra & rb */
+    /* no flags written */
+    X86M_MOVI,                              /* rd; imm (any 64 bits) */
+    X86M_LEA,                               /* rd; rb, imm: rb + imm */
+    X86M_LEAX,                              /* rd; rb, ri, imm: rb + ri + imm */
+    X86M_LOAD,                              /* rd; rb, imm: [rb + imm] */
+    X86M_LOADX,                             /* rd; rb, ri, imm: [rb + 8 ri + imm] */
+    X86M_STORE,                             /* ; rs, rb, imm */
+    X86M_STOREX,                            /* ; rs, rb, ri, imm */
+    X86M_SETCC,                             /* rd; f, cc: 0 or 1 (setcc, movzx) */
+    X86M_CMOV,                              /* rd; rd, rs, f, cc: rs if cc */
+    X86M_JMP,                               /* aux the label */
+    X86M_JCC,                               /* ; f, cc, aux */
+    X86M_END
+}
+x86_mop_t;
+
+/* If op, of x86-64, defines the flags, the op that only clobbers them
+ * (taking the same operands but those); else 0. */
+unsigned _slp_x86_no_flags(unsigned op);
+
+/* The register of argument k < 6 of the native entry (SysV). */
+unsigned _slp_x86_arg_reg(slong k);
+
+/* At most this many arguments are compiled for x86-64. */
+#define SLP_X86_MAX_ARGS 4000
+
+/* Appends the machine code of m, whose registers are assigned, to b, as a
+ * function of the SysV ABI: arguments 0 to 5 must be in their registers
+ * (_slp_x86_arg_reg); returned words are moved to rax and rdx.
+ * Callee-saved registers that are used are saved; rsp must not be used,
+ * nor xmm14 and xmm15, which copies through stack slots use.  Labels and
+ * branches are resolved.  Scratch memory comes from a. */
+void _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a);
+
+/* Appends to b the boxed entry for p, which calls the native entry at
+ * offset entry of b, and returns its offset. */
+size_t _slp_x86_boxed(slp_buf_ptr b, const slp_t p, size_t entry);
 
 #endif

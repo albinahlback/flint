@@ -33,6 +33,12 @@ static const uint8_t _arm64_gpr[] = {
     19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30
 };
 
+/* (rax, rcx and rdx late, as isel pins them; rsp never) */
+static const uint8_t _x86_gpr[] = {
+    8, 9, 10, 11, 6, 7, 1, 2, 0,        /* r8-r11, rsi, rdi, rcx, rdx, rax */
+    3, 5, 12, 13, 14, 15                /* rbx, rbp, r12-r15 */
+};
+
 slong
 _slp_regs(const uint8_t ** order, slp_arch_t arch)
 {
@@ -41,6 +47,9 @@ _slp_regs(const uint8_t ** order, slp_arch_t arch)
         case SLP_ARCH_ARM64:
             *order = _arm64_gpr;
             return sizeof(_arm64_gpr);
+        case SLP_ARCH_X86_64:
+            *order = _x86_gpr;
+            return sizeof(_x86_gpr);
         default:
             *order = NULL;
             return 0;

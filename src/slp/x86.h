@@ -106,8 +106,13 @@ x86_cond_t;
 #define X86_ADCX    X86_OP(1, 2, 0xf6, 1)   /* ADX: reg += rm + CF, only CF */
 #define X86_ADOX    X86_OP(2, 2, 0xf6, 1)   /* ADX: reg += rm + OF, only OF */
 #define X86_MOVZX8  (X86_OP(0, 1, 0xb6, 0) | X86_BYTE)  /* reg (32 bits) = rm (8 bits) */
-#define X86_MOVQ_XR X86_OP(1, 1, 0x6e, 1)   /* movq xmm reg, rm */
-#define X86_MOVQ_RX X86_OP(1, 1, 0x7e, 1)   /* movq rm, xmm reg */
+#define X86_MOVQ_XR X86_OP(1, 1, 0x6e, 1)   /* movq xmm reg, rm (register rm) */
+#define X86_MOVQ_RX X86_OP(1, 1, 0x7e, 1)   /* movq rm, xmm reg (register rm) */
+
+/* with rm in memory only */
+#define X86_LOAD32  X86_OP(0, 0, 0x8b, 0)   /* mov reg (32 bits, zero-extended), dword [rm] */
+#define X86_MOVQ_XM X86_OP(2, 1, 0x7e, 0)   /* movq xmm reg, qword [rm] */
+#define X86_MOVQ_MX X86_OP(1, 1, 0xd6, 0)   /* movq qword [rm], xmm reg */
 
 /* op rm, in x86_r and x86_m */
 #define X86_NOT     (X86_OP(0, 0, 0xf7, 1) | X86_EXT(2))
@@ -481,6 +486,13 @@ x86_jmp8(uint8_t * s, int32_t rel)
     s[0] = 0xeb;
     s[1] = (uint8_t) rel;
     return 2;
+}
+
+static inline unsigned
+x86_call(uint8_t * s, int32_t rel)
+{
+    s[0] = 0xe8;
+    return 1 + _x86_put32(s + 1, (uint32_t) rel);
 }
 
 static inline unsigned

@@ -16,11 +16,11 @@
 
 /* A disassembler for the x86-64 instructions the encoder (x86.h) makes, in
  * the forms it makes them: 64-bit operands (32 bits for mov of an
- * immediate and movzx, 8 for setcc), at most one legacy prefix, and a
- * three-byte VEX.  The text is LLVM's in Intel syntax (as llvm-mc
- * --disassemble --output-asm-variant=1 prints it, with single spaces), so
- * that the two can be compared.  Branch targets are offsets from the end of
- * the instruction. */
+ * immediate, movzx and loads of a dword, 8 for setcc), at most one legacy
+ * prefix, and a three-byte VEX.  The text is LLVM's in Intel syntax (as
+ * llvm-mc --disassemble --output-asm-variant=1 prints it, with single
+ * spaces), so that the two can be compared.  Branch targets are offsets
+ * from the end of the instruction. */
 
 static const char * _r64[16] = {
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
@@ -200,6 +200,14 @@ _map0(_dis * d, char * s, size_t n, unsigned op)
     switch (op)
     {
         case 0x85: case 0x89: case 0x8b: case 0x87: case 0x8d:
+            if (op == 0x8b && !d->w && d->pp == 0)
+            {
+                _modrm(d, rx, xx, bx);
+                if (d->mod == 3)
+                    d->ok = 0;
+                _out(s, n, "mov %s, dword ptr %s", _r32[d->reg], d->mem);
+                return 1;
+            }
             if (!d->w || d->pp != 0)
                 return 0;
             _modrm(d, rx, xx, bx);
@@ -387,9 +395,9 @@ _map0(_dis * d, char * s, size_t n, unsigned op)
         else _out(s, n, "j%s %d", _cond[op & 15], (int) rel);
         return 1;
     }
-    if (op == 0xe9)
+    if (op == 0xe9 || op == 0xe8)
     {
-        _out(s, n, "jmp %d", (int) _imm32(d));
+        _out(s, n, "%s %d", (op == 0xe9) ? "jmp" : "call", (int) _imm32(d));
         return 1;
     }
 
@@ -498,7 +506,24 @@ _map1(_dis * d, char * s, size_t n, unsigned op)
             return 1;
         }
 
-        case 0x6e: case 0x7e:
+        case 0x7e: case 0xd6:
+            /* movq between xmm and memory */
+            if (d->w || d->pp != ((op == 0x7e) ? 2 : 1))
+            {
+                if (op == 0xd6)
+                    return 0;
+            }
+            else
+            {
+                _modrm(d, rx, xx, bx);
+                if (d->mod == 3)
+                    d->ok = 0;
+                if (op == 0x7e) _out(s, n, "movq xmm%u, qword ptr %s", d->reg, d->mem);
+                else _out(s, n, "movq qword ptr %s, xmm%u", d->mem, d->reg);
+                return 1;
+            }
+            /* fall through */
+        case 0x6e:
             if (!d->w || d->pp != 1)
                 return 0;
             _modrm(d, rx, xx, bx);

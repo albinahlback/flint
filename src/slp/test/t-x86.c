@@ -43,6 +43,13 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 4, { 0x41, 0x0f, 0xb6, 0xd4 }, "movzx edx, r12b" },
     { 5, { 0x66, 0x4c, 0x0f, 0x6e, 0xf8 }, "movq xmm15, rax" },
     { 5, { 0x66, 0x49, 0x0f, 0x7e, 0xdb }, "movq r11, xmm3" },
+    { 3, { 0x8b, 0x43, 0x08 }, "mov eax, dword ptr [rbx + 8]" },
+    { 3, { 0x45, 0x8b, 0x12 }, "mov r10d, dword ptr [r10]" },
+    { 7, { 0xf3, 0x44, 0x0f, 0x7e, 0x7c, 0x24, 0x08 }, "movq xmm15, qword ptr [rsp + 8]" },
+    { 4, { 0xf3, 0x0f, 0x7e, 0x00 }, "movq xmm0, qword ptr [rax]" },
+    { 7, { 0x66, 0x44, 0x0f, 0xd6, 0x7c, 0x24, 0x08 }, "movq qword ptr [rsp + 8], xmm15" },
+    { 6, { 0x66, 0x41, 0x0f, 0xd6, 0x1c, 0x24 }, "movq qword ptr [r12], xmm3" },
+    { 5, { 0xe8, 0x10, 0x00, 0x00, 0x00 }, "call 16" },
     { 3, { 0x48, 0x8b, 0x10 }, "mov rdx, qword ptr [rax]" },
     { 3, { 0x4c, 0x89, 0x08 }, "mov qword ptr [rax], r9" },
     { 4, { 0x48, 0x8b, 0x7d, 0x00 }, "mov rdi, qword ptr [rbp]" },
@@ -218,6 +225,20 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_rr(s, X86_MOVQ_XR, 15, X86_RAX);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_rr(s, X86_MOVQ_RX, 3, X86_R11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD32, X86_RAX, x86_addr(X86_RBX, X86_NOREG, 0, 8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_LOAD32, X86_R10, x86_addr(X86_R10, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOVQ_XM, 15, x86_addr(X86_RSP, X86_NOREG, 0, 8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOVQ_XM, 0, x86_addr(X86_RAX, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOVQ_MX, 15, x86_addr(X86_RSP, X86_NOREG, 0, 8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOVQ_MX, 3, x86_addr(X86_R12, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_call(s, 16);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_rm(s, X86_LOAD, X86_RDX, x86_addr(X86_RAX, X86_NOREG, 0, 0));
     s = out + X86_MAX_LEN * n;
@@ -471,6 +492,11 @@ _x86_encode(uint8_t * out, unsigned * len)
  * and a few LLVM rejects (lea of a register, bad VEX fields). */
 static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 2, { 0x01, 0xd8 } },
+    { 2, { 0x8b, 0xc1 } },                          /* mov eax, ecx */
+    { 4, { 0xf3, 0x0f, 0x7e, 0xc1 } },              /* movq xmm0, xmm1 */
+    { 4, { 0x66, 0x0f, 0xd6, 0xc1 } },              /* movq xmm1, xmm0 */
+    { 4, { 0x66, 0x0f, 0x7e, 0x00 } },              /* movd dword ptr [rax], xmm0 */
+    { 5, { 0xf3, 0x48, 0x0f, 0x7e, 0x00 } },        /* REX.W */
     { 7, { 0x48, 0x81, 0xc0, 0x05, 0x00, 0x00, 0x00 } },
     { 7, { 0x48, 0x69, 0xc3, 0x05, 0x00, 0x00, 0x00 } },
     { 7, { 0x48, 0xc7, 0xc0, 0x05, 0x00, 0x00, 0x00 } },
