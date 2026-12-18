@@ -141,6 +141,8 @@ slp_mir_pseudo_t;
 #define SLP_MOP_KEEPCARRY   1024    /* defines flags, but leaves the carry
                                    flag: flags live there whose condition
                                    is one of a carry stay live */
+#define SLP_MOP_INDEXED     2048    /* a load or store at base + index */
+#define SLP_MOP_PAIR        4096    /* a load or store of two words */
 
 typedef struct
 {
@@ -193,6 +195,79 @@ slp_backend_struct;
 
 /* The back end of the JIT for arch, or NULL if there is none. */
 const slp_backend_struct * _slp_backend(slp_arch_t arch);
+
+/* Shared instruction selection (isel.c) *************************************/
+
+/* A pointer of a loop: to the elements of array arr at index addr (a
+ * value of p), starting at element x (or 0 if SLP_NONE), stepped by step
+ * bytes an iteration, in register reg (made by the target). */
+typedef struct
+{
+    slp_val addr;
+    slp_val x;
+    slong arr;
+    uint32_t reg;
+    int64_t step;
+}
+slp_ptr_struct;
+
+/* Scratch for finding the pointers of the loops of a program p, and
+ * skip: for each instruction of p, whether the pointers make it. */
+typedef struct
+{
+    uint8_t * role;             /* value of p -> its part in an address (0 if none) */
+    slp_val * ax;               /* ... the value x added to it, or SLP_NONE */
+    int64_t * astep;            /* ... its step in bytes */
+    char * skip;
+}
+slp_ptr_scan_struct;
+
+void _slp_isel_scan_init(slp_ptr_scan_struct * S, const slp_t p, slp_arena_ptr a);
+
+/* Whether the loop at LOOP_BEGIN ix of p reaches its arrays through
+ * pointers.  It does if its body is straight (no loop or if) and its
+ * index k is only used in addresses: as the index of a load or store, or
+ * in k << s (0 <= s < 8) or x + k or x + (k << s) with x from before the
+ * loop, which are only used as such indices, at offsets of lo to hi
+ * elements.  Then *pt is set to the *nr_pt pointers, one for each array
+ * and address, starting at the element x of the array (or 0), stepped by
+ * 2^s elements an iteration, without registers (in the order of their
+ * first accesses), and the instructions making the addresses are marked
+ * in S->skip. */
+int _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
+        const slp_t p, slong ix, int32_t lo, int32_t hi, slp_arena_ptr a);
+
+/* The pointer of the nr_pt pt to the elements of arr at index addr, or
+ * NULL. */
+const slp_ptr_struct * _slp_isel_ptr_of(const slp_ptr_struct * pt, slong nr_pt,
+        slong arr, slp_val addr);
+
+/* The array whose base (of the nr_arrs base) or pointer (of the nr_pt pt)
+ * is the register v, or -1. */
+slong _slp_isel_array_of(const uint32_t * base, slong nr_arrs, const slp_ptr_struct * pt,
+        slong nr_pt, uint32_t v);
+
+/* Whether the word at byte o1 from base b1 (of array a1, or -1 if not
+ * known) may be among the words the memory access z of m, of array a2,
+ * touches.  Distinct arrays do not overlap. */
+int _slp_isel_may_alias(const slp_mir_struct * m, slong a1, uint32_t b1, int64_t o1,
+        const slp_mins_struct * z, slong a2);
+
+/* Makes the next values of the nr carried registers c of a loop, whose
+ * body starts at instruction top of m, in c where it can.  The next values
+ * are in the registers v (SLP_NONE for a constant); v[k] is set to c[k]
+ * for those made in c. */
+void _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * c, uint32_t * v, slong nr);
+
+/* Reorders the instructions of m from top, a straight body without pairs,
+ * so that one value in the flags is used up before the next is made where
+ * possible.  The flags cin (or SLP_NONE) are live at top, and the nr flags
+ * or registers out after the body; accesses of distinct arrays (whose
+ * bases are the nr_arrs base, and the registers of the nr_pt pt) do not
+ * overlap. */
+void _slp_isel_schedule(slp_mir_ptr m, slong top, uint32_t cin, const uint32_t * out, slong nr,
+        const uint32_t * base, slong nr_arrs, const slp_ptr_struct * pt, slong nr_pt,
+        slp_arena_ptr a);
 
 void _slp_mir_init(slp_mir_ptr m);
 void _slp_mir_clear(slp_mir_ptr m);

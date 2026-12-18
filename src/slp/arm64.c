@@ -109,9 +109,9 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "cset",  A64_CSINC, F_CSET, 1, 1, FL | CC },
     { "csetm", A64_CSINV, F_CSET, 1, 1, FL | CC },
     { "ldr",   A64_LDR,   F_LD,   1, 1, LD },
-    { "ldrx",  A64_LDRR,  F_LDX,  1, 2, LD },
+    { "ldrx",  A64_LDRR,  F_LDX,  1, 2, LD | SLP_MOP_INDEXED },
     { "str",   A64_STR,   F_ST,   0, 2, ST },
-    { "strx",  A64_STRR,  F_STX,  0, 3, ST },
+    { "strx",  A64_STRR,  F_STX,  0, 3, ST | SLP_MOP_INDEXED },
     { "b",     A64_B,     F_B,    0, 0, BR | SLP_MOP_JUMP },
     { "b.",    A64_BCOND, F_BCOND, 0, 1, BR | FL | CC },
     { "cbz",   A64_CBZ,   F_CB,   0, 1, BR },
@@ -122,12 +122,12 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "cmnz",  A64_ADDS,  F_CMPZ, 1, 1, FL },
     { "cselz", A64_CSEL,  F_CSELZ, 1, 2, FL | CC },
     { "movi",  A64_ORRI,  F_MOVI, 1, 0, 0 },
-    { "ldp",   A64_LDP,   F_LDP,  2, 1, LD },
-    { "stp",   A64_STP,   F_STP,  0, 3, ST },
+    { "ldp",   A64_LDP,   F_LDP,  2, 1, LD | SLP_MOP_PAIR },
+    { "stp",   A64_STP,   F_STP,  0, 3, ST | SLP_MOP_PAIR },
     { "ldrpost", A64_LDR_POST, F_LDPOST, 2, 1, LD | SLP_MOP_TIED },
     { "strpost", A64_STR_POST, F_STPOST, 1, 2, ST | SLP_MOP_TIED },
-    { "ldppost", A64_LDP_POST, F_LDPPOST, 3, 1, LD | SLP_MOP_TIED },
-    { "stppost", A64_STP_POST, F_STPPOST, 1, 3, ST | SLP_MOP_TIED },
+    { "ldppost", A64_LDP_POST, F_LDPPOST, 3, 1, LD | SLP_MOP_TIED | SLP_MOP_PAIR },
+    { "stppost", A64_STP_POST, F_STPPOST, 1, 3, ST | SLP_MOP_TIED | SLP_MOP_PAIR },
 };
 
 #undef LD
