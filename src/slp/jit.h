@@ -134,6 +134,10 @@ slp_mir_pseudo_t;
                                    SLP_MOP_CLOBBER) */
 #define SLP_MOP_CLOBBER     128 /* writes the flags, which it does not
                                    define (no value is left in them) */
+#define SLP_MOP_CC          256 /* reads its flags as the condition cc of
+                                   the instruction */
+#define SLP_MOP_CARRY       512 /* reads its flags as a carry (into an add
+                                   or subtract with carry) */
 
 typedef struct
 {
@@ -142,9 +146,48 @@ typedef struct
     uint8_t fmt;                /* how operands go in it, by target */
     uint8_t nr_def;
     uint8_t nr_use;
-    uint8_t flags;              /* SLP_MOP_* */
+    uint16_t flags;             /* SLP_MOP_* */
 }
 slp_mop_info_struct;
+
+/* What the passes that are not of a target need of it. */
+typedef struct
+{
+    const slp_mop_info_struct * mop;    /* the ops, from SLP_MIR_TARGET */
+    unsigned end;                       /* the op after the last */
+    const uint8_t * regs;               /* the general registers that may be
+                                           given, in the order they are tried */
+    slong nr_regs;
+    const char * const * reg_name;      /* of the general registers */
+    const char * const * cond_name;     /* of the conditions */
+    unsigned home;                      /* the op rd; f, cc: rd = 1 if the
+                                           condition cc of the flags f holds,
+                                           else 0, writing no flags */
+    int cc_ne;                          /* the condition that a register is
+                                           not 0 after test (its negation is
+                                           cc_ne ^ 1, as for every condition) */
+    /* If op defines the flags besides what else it does, the op doing the
+       rest, which defines none (and takes the same operands but those);
+       else 0. */
+    unsigned (* no_flags)(unsigned op);
+    /* Appends to m an instruction making new flags whose condition cc is
+       g, a register 0 or 1, and returns them; cc is one of the conditions
+       of a carry, or cc_ne or its negation. */
+    uint32_t (* test)(slp_mir_ptr m, uint32_t g, int cc);
+    /* Appends to m instructions setting g = 1 - h, for h 0 or 1, which
+       write no flags. */
+    void (* negate)(slp_mir_ptr m, uint32_t g, uint32_t h);
+    /* Instruction selection (NULL if there is none yet), emission and the
+       boxed entry, as _slp_arm64_isel, _slp_arm64_emit and
+       _slp_arm64_boxed. */
+    int (* isel)(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_arena_ptr a);
+    void (* emit)(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a);
+    size_t (* boxed)(slp_buf_ptr b, const slp_t p, size_t entry);
+}
+slp_backend_struct;
+
+/* The back end of the JIT for arch, or NULL if there is none. */
+const slp_backend_struct * _slp_backend(slp_arch_t arch);
 
 void _slp_mir_init(slp_mir_ptr m);
 void _slp_mir_clear(slp_mir_ptr m);
@@ -154,6 +197,25 @@ void _slp_mir_reset(slp_mir_ptr m, slp_arch_t arch);
 
 /* The descriptor of op for the target of m. */
 const slp_mop_info_struct * _slp_mop_info(const slp_mir_struct * m, unsigned op);
+
+/* A step of a parallel copy, as _slp_pcopy_order makes them: dst = src, or
+ * the exchange of dst and src. */
+typedef struct
+{
+    uint32_t dst;
+    uint32_t src;
+    int swap;
+}
+slp_move_struct;
+
+/* Orders the parallel copy of src[k] to dst[k] for all k < n at once (the
+ * dst distinct; locations, as the caller numbers them) as steps one after
+ * the other, written to out, and returns their number (at most 2n).  A
+ * move is made once its destination is read by no other move left; what
+ * is left then is cycles, each broken by an exchange if tmp is SLP_NONE,
+ * else by moving one destination to the location tmp first, from where it
+ * is then read.  Copies to themselves are dropped.  Changes dst and src. */
+slong _slp_pcopy_order(slp_move_struct * out, uint32_t * dst, uint32_t * src, slong n, uint32_t tmp);
 
 /* A new virtual register of class cls. */
 uint32_t _slp_mir_vreg(slp_mir_ptr m, int cls);
@@ -212,8 +274,8 @@ int _slp_flags(slp_mir_ptr m, slp_arena_ptr a);
  * _slp_spill puts values in stack slots until the registers suffice, and
  * _slp_assign gives the registers. */
 
-/* The registers that may be given for arch, in the order they are tried;
- * returns their number. */
+/* The registers that may be given for arch, in the order they are tried
+ * (as its back end has them); returns their number. */
 slong _slp_regs(const uint8_t ** order, slp_arch_t arch);
 
 /* Live ranges, in the order of the instructions: virtual register v is
@@ -350,11 +412,11 @@ _slp_a64_test(int cc, int64_t * imm)
 unsigned _slp_arm64_no_flags(unsigned op);
 
 /* Appends to m, which must be empty, the machine code of p on virtual
- * registers, with arguments 0 to 7 in x0 to x7.  For now p must have no
- * UDIVREM_2BY1 or INV, its loops must run at least once (min >= 1), and
- * its MAIN values must be limbs.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p has what is not
+ * registers, with arguments 0 to 7 in x0 to x7, for the target t (of arm64).
+ * For now p must have no UDIVREM_2BY1 or INV, and its MAIN values must be
+ * limbs.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p has what is not
  * supported.  Scratch memory comes from a. */
-int _slp_arm64_isel(slp_mir_ptr m, const slp_t p, slp_arena_ptr a);
+int _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_arena_ptr a);
 
 /* Appends the machine code of m, whose registers are assigned, to b.
  * Registers x18 and x29 must not be used, and arguments 0 to 7 must be in
@@ -387,6 +449,7 @@ typedef enum
     X86M_ADDI, X86M_SUBI, X86M_ANDI, X86M_ORI, X86M_XORI,
     X86M_ADDSI, X86M_SUBSI,                 /* rd, f; rd, imm */
     X86M_CMPI, X86M_TESTI,                  /* f; ra, imm */
+    X86M_BTI,                               /* f; ra, imm: CF = bit imm of ra */
     X86M_IMULI,                             /* rd; rs, imm (not tied) */
     X86M_SHLI, X86M_SHRI, X86M_SARI,        /* rd; rd, imm the count */
     X86M_SHL, X86M_SHR, X86M_SAR,           /* rd; rd, rcx */

@@ -1751,11 +1751,13 @@ _step(a64_isel_struct * o, slong top)
 }
 
 int
-_slp_arm64_isel(slp_mir_ptr m, const slp_t p, slp_arena_ptr a)
+_slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_arena_ptr a)
 {
     a64_isel_struct o;
     slong ix, k;
     int status = SLP_SUCCESS;
+
+    (void) t;
 
     /* (so that the offsets of the arguments stay in what loads reach) */
     if (p->nr_args > SLP_A64_MAX_ARGS)

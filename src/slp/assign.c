@@ -26,36 +26,6 @@
  * its own, and that may leave none for it.  Such a value is marked
  * SLP_VREG_EVICT, to be spilled before trying again (see _slp_regalloc). */
 
-/* The registers that may be given, in the order they are tried: those the
- * caller saves first. */
-static const uint8_t _arm64_gpr[] = {
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
-    19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30
-};
-
-/* (rax, rcx and rdx late, as isel pins them; rsp never) */
-static const uint8_t _x86_gpr[] = {
-    8, 9, 10, 11, 6, 7, 1, 2, 0,        /* r8-r11, rsi, rdi, rcx, rdx, rax */
-    3, 5, 12, 13, 14, 15                /* rbx, rbp, r12-r15 */
-};
-
-slong
-_slp_regs(const uint8_t ** order, slp_arch_t arch)
-{
-    switch (arch)
-    {
-        case SLP_ARCH_ARM64:
-            *order = _arm64_gpr;
-            return sizeof(_arm64_gpr);
-        case SLP_ARCH_X86_64:
-            *order = _x86_gpr;
-            return sizeof(_x86_gpr);
-        default:
-            *order = NULL;
-            return 0;
-    }
-}
-
 /* Whether vreg v is a def of x. */
 static int
 _defines(const slp_mir_struct * m, slp_mins_srcptr x, slong v)

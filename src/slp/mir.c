@@ -11,8 +11,8 @@
 
 #include "jit.h"
 
-extern const slp_mop_info_struct _slp_arm64_mop_info[];
-extern const slp_mop_info_struct _slp_x86_mop_info[];
+extern const slp_backend_struct _slp_arm64_backend;
+extern const slp_backend_struct _slp_x86_backend;
 
 static const slp_mop_info_struct _pseudo_info[] = {
     { "arg",   0, 0, 1, 0, 0 },
@@ -23,23 +23,39 @@ static const slp_mop_info_struct _pseudo_info[] = {
     { "reload", 0, 0, 1, 0, 0 },
 };
 
+const slp_backend_struct *
+_slp_backend(slp_arch_t arch)
+{
+    switch (arch)
+    {
+        case SLP_ARCH_ARM64: return &_slp_arm64_backend;
+        case SLP_ARCH_X86_64: return &_slp_x86_backend;
+        default: return NULL;
+    }
+}
+
 const slp_mop_info_struct *
 _slp_mop_info(const slp_mir_struct * m, unsigned op)
 {
+    const slp_backend_struct * B;
+
     if (op < SLP_MIR_TARGET)
         return _pseudo_info + op;
 
-    switch (m->arch)
-    {
-        case SLP_ARCH_ARM64:
-            FLINT_ASSERT(op < A64M_END);
-            return _slp_arm64_mop_info + (op - SLP_MIR_TARGET);
-        case SLP_ARCH_X86_64:
-            FLINT_ASSERT(op < X86M_END);
-            return _slp_x86_mop_info + (op - SLP_MIR_TARGET);
-        default:
-            flint_throw(FLINT_ERROR, "slp: no machine ops for arch %d\n", (int) m->arch);
-    }
+    B = _slp_backend(m->arch);
+    if (B == NULL)
+        flint_throw(FLINT_ERROR, "slp: no machine ops for arch %d\n", (int) m->arch);
+    FLINT_ASSERT(op < B->end);
+    return B->mop + (op - SLP_MIR_TARGET);
+}
+
+slong
+_slp_regs(const uint8_t ** order, slp_arch_t arch)
+{
+    const slp_backend_struct * B = _slp_backend(arch);
+
+    *order = (B != NULL) ? B->regs : NULL;
+    return (B != NULL) ? B->nr_regs : 0;
 }
 
 void
@@ -156,11 +172,8 @@ _slp_buf_grow(slp_buf_ptr b, size_t n)
 static void
 _print_vreg(const slp_mir_struct * m, uint32_t v)
 {
-    static const char * x86[] = {
-        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
-        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"
-    };
     const slp_vreg_struct * x = m->vreg + v;
+    const slp_backend_struct * B = _slp_backend(m->arch);
 
     flint_printf("%%%u", (unsigned) v);
     if (x->spill != SLP_NONE)
@@ -173,12 +186,8 @@ _print_vreg(const slp_mir_struct * m, uint32_t v)
 
     if (x->cls == SLP_RC_FLAGS)
         flint_printf("(flags)");
-    else if (m->arch == SLP_ARCH_ARM64 && (x->flags & SLP_VREG_ZERO))
-        flint_printf("(xzr)");
-    else if (m->arch == SLP_ARCH_ARM64)
-        flint_printf("(x%d)", (int) x->reg);
-    else if (m->arch == SLP_ARCH_X86_64 && x->reg < 16)
-        flint_printf("(%s)", x86[x->reg]);
+    else if (B != NULL)
+        flint_printf("(%s)", B->reg_name[x->reg]);
     else
         flint_printf("(r%d)", (int) x->reg);
 }
@@ -188,10 +197,7 @@ _print_vreg(const slp_mir_struct * m, uint32_t v)
 void
 _slp_mir_print(const slp_mir_struct * m)
 {
-    static const char * cond[] = { "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc",
-                                   "hi", "ls", "ge", "lt", "gt", "le", "al" };
-    static const char * x86_cond[] = { "o", "no", "b", "ae", "e", "ne", "be", "a",
-                                       "s", "ns", "p", "np", "l", "ge", "le", "g" };
+    const slp_backend_struct * B = _slp_backend(m->arch);
     slong ix, k;
 
     for (ix = 0; ix < m->nr_ins; ix++)
@@ -222,19 +228,97 @@ _slp_mir_print(const slp_mir_struct * m)
 
         if (x->imm != 0 || x->op == SLP_MIR_ARG)
             flint_printf(" #%wd", (slong) x->imm);
-        if (m->arch == SLP_ARCH_ARM64 && x->op >= SLP_MIR_TARGET
-                && (x->op == A64M_CSEL || x->op == A64M_CSINC || x->op == A64M_CSINV
-                    || x->op == A64M_CSNEG || x->op == A64M_CSET || x->op == A64M_CSETM
-                    || x->op == A64M_BCOND))
-            flint_printf(" %s", cond[x->cc]);
-        if (m->arch == SLP_ARCH_X86_64
-                && (x->op == X86M_SETCC || x->op == X86M_CMOV || x->op == X86M_JCC))
-            flint_printf(" %s", x86_cond[x->cc & 15]);
+        if (info->flags & SLP_MOP_CC)
+            flint_printf(" %s", B->cond_name[x->cc]);
         if (info->flags & SLP_MOP_BRANCH)
             flint_printf(" L%u", (unsigned) x->aux);
 
         flint_printf("\n");
     }
+}
+
+/* Parallel copies ***********************************************************/
+
+slong
+_slp_pcopy_order(slp_move_struct * out, uint32_t * dst, uint32_t * src, slong n, uint32_t tmp)
+{
+    slong i, j, k, nr = 0;
+
+    for (i = k = 0; i < n; i++)
+        if (dst[i] != src[i])
+        {
+            dst[k] = dst[i];
+            src[k] = src[i];
+            k++;
+        }
+    n = k;
+
+    while (n > 0)
+    {
+        int moved = 0;
+
+        for (i = 0; i < n; i++)
+        {
+            for (j = 0; j < n && src[j] != dst[i]; j++)
+                ;
+            if (j == n)
+            {
+                out[nr].dst = dst[i];
+                out[nr].src = src[i];
+                out[nr++].swap = 0;
+                dst[i] = dst[n - 1];
+                src[i] = src[n - 1];
+                n--;
+                i--;
+                moved = 1;
+            }
+        }
+
+        if (moved)
+            continue;
+
+        if (tmp != SLP_NONE)
+        {
+            uint32_t d = dst[0];
+
+            /* d to tmp, which those reading d then read */
+            out[nr].dst = tmp;
+            out[nr].src = d;
+            out[nr++].swap = 0;
+            for (j = 0; j < n; j++)
+                if (src[j] == d)
+                    src[j] = tmp;
+        }
+        else
+        {
+            /* every dst is the src of exactly one move: a permutation */
+            uint32_t d = dst[0], r = src[0];
+
+            out[nr].dst = d;
+            out[nr].src = r;
+            out[nr++].swap = 1;
+
+            /* d is done, and what it held is in r; the move into r, which
+               closed the cycle, is now done too if it was from d */
+            dst[0] = dst[n - 1];
+            src[0] = src[n - 1];
+            n--;
+            for (j = 0; j < n; j++)
+            {
+                if (src[j] == d)
+                    src[j] = r;
+                if (src[j] == dst[j])
+                {
+                    dst[j] = dst[n - 1];
+                    src[j] = src[n - 1];
+                    n--;
+                    j--;
+                }
+            }
+        }
+    }
+
+    return nr;
 }
 
 /* Dead code *****************************************************************/

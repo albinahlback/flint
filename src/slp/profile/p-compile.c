@@ -196,7 +196,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
                     _slp_mir_init(&m[nr]);
                     _slp_mir_reset(&m[nr], SLP_ARCH_ARM64);
                     _slp_arena_reset(&a);
-                    _slp_arm64_isel(&m[nr], p[nr], &a);
+                    _slp_arm64_isel(&m[nr], p[nr], NULL, &a);
                     nr_isel[nr] = m[nr].nr_ins;
                     ins[nr] = flint_malloc(FLINT_MAX(m[nr].nr_ins, 1) * sizeof(slp_mins_struct));
                     memcpy(ins[nr], m[nr].ins, m[nr].nr_ins * sizeof(slp_mins_struct));
@@ -268,7 +268,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c)
             {
                 _slp_arena_reset(&a);
                 _slp_mir_reset(&c->mir, SLP_ARCH_ARM64);
-                h += _slp_arm64_isel(&c->mir, p[k], &a);
+                h += _slp_arm64_isel(&c->mir, p[k], NULL, &a);
             }
             TIMEIT_STOP_VALUES(tcpu, tisel);
 

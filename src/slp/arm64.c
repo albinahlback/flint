@@ -53,6 +53,8 @@ enum
 #define ST SLP_MOP_STORE
 #define BR SLP_MOP_BRANCH
 #define FL SLP_MOP_FLAGS
+#define CC SLP_MOP_CC
+#define CA SLP_MOP_CARRY
 
 const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "add",   A64_ADD,   F_RRRS, 1, 2, 0 },
@@ -76,10 +78,10 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "umulh", A64_UMULH, F_RRR,  1, 2, 0 },
     { "smulh", A64_SMULH, F_RRR,  1, 2, 0 },
     { "mul",   A64_MADD,  F_MUL,  1, 2, 0 },
-    { "adc",   A64_ADC,   F_RRR,  1, 3, FL },
-    { "sbc",   A64_SBC,   F_RRR,  1, 3, FL },
-    { "adcs",  A64_ADCS,  F_RRR,  2, 3, FL },
-    { "sbcs",  A64_SBCS,  F_RRR,  2, 3, FL },
+    { "adc",   A64_ADC,   F_RRR,  1, 3, FL | CA },
+    { "sbc",   A64_SBC,   F_RRR,  1, 3, FL | CA },
+    { "adcs",  A64_ADCS,  F_RRR,  2, 3, FL | CA },
+    { "sbcs",  A64_SBCS,  F_RRR,  2, 3, FL | CA },
     { "madd",  A64_MADD,  F_RRRR, 1, 3, 0 },
     { "msub",  A64_MSUB,  F_RRRR, 1, 3, 0 },
     { "clz",   A64_CLZ,   F_RR,   1, 1, 0 },
@@ -100,25 +102,25 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "lsri",  A64_UBFM,  F_LSRI, 1, 1, 0 },
     { "asri",  A64_SBFM,  F_ASRI, 1, 1, 0 },
     { "extr",  A64_EXTR,  F_EXTR, 1, 2, 0 },
-    { "csel",  A64_CSEL,  F_CSEL, 1, 3, FL },
-    { "csinc", A64_CSINC, F_CSEL, 1, 3, FL },
-    { "csinv", A64_CSINV, F_CSEL, 1, 3, FL },
-    { "csneg", A64_CSNEG, F_CSEL, 1, 3, FL },
-    { "cset",  A64_CSINC, F_CSET, 1, 1, FL },
-    { "csetm", A64_CSINV, F_CSET, 1, 1, FL },
+    { "csel",  A64_CSEL,  F_CSEL, 1, 3, FL | CC },
+    { "csinc", A64_CSINC, F_CSEL, 1, 3, FL | CC },
+    { "csinv", A64_CSINV, F_CSEL, 1, 3, FL | CC },
+    { "csneg", A64_CSNEG, F_CSEL, 1, 3, FL | CC },
+    { "cset",  A64_CSINC, F_CSET, 1, 1, FL | CC },
+    { "csetm", A64_CSINV, F_CSET, 1, 1, FL | CC },
     { "ldr",   A64_LDR,   F_LD,   1, 1, LD },
     { "ldrx",  A64_LDRR,  F_LDX,  1, 2, LD },
     { "str",   A64_STR,   F_ST,   0, 2, ST },
     { "strx",  A64_STRR,  F_STX,  0, 3, ST },
     { "b",     A64_B,     F_B,    0, 0, BR | SLP_MOP_JUMP },
-    { "b.",    A64_BCOND, F_BCOND, 0, 1, BR | FL },
+    { "b.",    A64_BCOND, F_BCOND, 0, 1, BR | FL | CC },
     { "cbz",   A64_CBZ,   F_CB,   0, 1, BR },
     { "cbnz",  A64_CBNZ,  F_CB,   0, 1, BR },
     { "neg",   A64_SUB,   F_NEG,  1, 1, 0 },
     { "mvn",   A64_ORN,   F_NEG,  1, 1, 0 },
     { "cmpz",  A64_SUBS,  F_CMPZ, 1, 1, FL },
     { "cmnz",  A64_ADDS,  F_CMPZ, 1, 1, FL },
-    { "cselz", A64_CSEL,  F_CSELZ, 1, 2, FL },
+    { "cselz", A64_CSEL,  F_CSELZ, 1, 2, FL | CC },
     { "movi",  A64_ORRI,  F_MOVI, 1, 0, 0 },
     { "ldp",   A64_LDP,   F_LDP,  2, 1, LD },
     { "stp",   A64_STP,   F_STP,  0, 3, ST },
@@ -132,6 +134,8 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
 #undef ST
 #undef BR
 #undef FL
+#undef CC
+#undef CA
 
 /* (one entry per op) */
 STATIC_ASSERT(sizeof(_slp_arm64_mop_info) / sizeof(_slp_arm64_mop_info[0])
@@ -153,6 +157,54 @@ _slp_arm64_no_flags(unsigned op)
         default: return 0;
     }
 }
+
+/* (x0 to x17 first, as the caller saves them) */
+static const uint8_t _gpr[] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+    19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30
+};
+
+static const char * const _reg_name[32] = {
+    "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+    "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18", "x19", "x20",
+    "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30",
+    "xzr"
+};
+
+static const char * const _cond_name[16] = {
+    "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc",
+    "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"
+};
+
+static uint32_t
+_test(slp_mir_ptr m, uint32_t g, int cc)
+{
+    uint32_t f = _slp_mir_vreg(m, SLP_RC_FLAGS), o[2];
+    int64_t imm;
+    unsigned op = _slp_a64_test(cc, &imm);
+
+    m->vreg[f].cc = (uint8_t) cc;
+    o[0] = f;
+    o[1] = g;
+    _slp_mir_add(m, op, 1, 1, o)->imm = imm;
+    return f;
+}
+
+static void
+_negate(slp_mir_ptr m, uint32_t g, uint32_t h)
+{
+    uint32_t o[2];
+
+    o[0] = g;
+    o[1] = h;
+    _slp_mir_add(m, A64M_EORI, 1, 1, o)->imm = 1;
+}
+
+const slp_backend_struct _slp_arm64_backend = {
+    _slp_arm64_mop_info, A64M_END, _gpr, sizeof(_gpr), _reg_name, _cond_name,
+    A64M_CSET, A64_NE, _slp_arm64_no_flags, _test, _negate,
+    _slp_arm64_isel, _slp_arm64_emit, _slp_arm64_boxed
+};
 
 /* Emission ******************************************************************/
 
@@ -264,70 +316,26 @@ _ret_moves(slp_buf_ptr b, int r0, int r1)
     }
 }
 
-/* Sets register dst[k] to what src[k] holds, for all k at once.  The dst
- * are distinct.  Moves are made once their destination is read by no
- * other pending move; what is left then is cycles, each broken by swapping
- * two registers with three EORs (which leave the flags alone). */
+/* Sets register dst[k] to what src[k] holds, for all k at once, with each
+ * cycle broken by swapping two registers with three EORs (which leave the
+ * flags alone). */
 static void
-_parallel_copy(slp_buf_ptr b, unsigned * dst, unsigned * src, slong n)
+_parallel_copy(slp_buf_ptr b, uint32_t * dst, uint32_t * src, slong n)
 {
-    slong i, j, k;
+    slp_move_struct mv[512];
+    slong k, nr = _slp_pcopy_order(mv, dst, src, n, SLP_NONE);
 
-    /* drop copies to themselves */
-    for (i = k = 0; i < n; i++)
-        if (dst[i] != src[i])
-        {
-            dst[k] = dst[i];
-            src[k] = src[i];
-            k++;
-        }
-    n = k;
-
-    while (n > 0)
+    for (k = 0; k < nr; k++)
     {
-        int moved = 0;
+        unsigned d = mv[k].dst, r = mv[k].src;
 
-        for (i = 0; i < n; i++)
+        if (!mv[k].swap)
+            _slp_put32(b, a64_mov(d, r));
+        else
         {
-            for (j = 0; j < n && src[j] != dst[i]; j++)
-                ;
-            if (j == n)
-            {
-                _slp_put32(b, a64_mov(dst[i], src[i]));
-                dst[i] = dst[n - 1];
-                src[i] = src[n - 1];
-                n--;
-                i--;
-                moved = 1;
-            }
-        }
-
-        if (!moved)
-        {
-            /* every dst is the src of exactly one move: a permutation */
-            unsigned d = dst[0], r = src[0];
-
             _slp_put32(b, a64_rrrs(A64_EOR, d, d, r, A64_LSL, 0));
             _slp_put32(b, a64_rrrs(A64_EOR, r, r, d, A64_LSL, 0));
             _slp_put32(b, a64_rrrs(A64_EOR, d, d, r, A64_LSL, 0));
-
-            /* d is done, and what it held is in r; the move into r, which
-               closed the cycle, is now done too if it was from d */
-            dst[0] = dst[n - 1];
-            src[0] = src[n - 1];
-            n--;
-            for (j = 0; j < n; j++)
-            {
-                if (src[j] == d)
-                    src[j] = r;
-                if (src[j] == dst[j])
-                {
-                    dst[j] = dst[n - 1];
-                    src[j] = src[n - 1];
-                    n--;
-                    j--;
-                }
-            }
         }
     }
 }
@@ -383,7 +391,6 @@ _move(const a64_emit_struct * e, uint32_t d, uint32_t s)
     }
 }
 
-/* Whether an operand of x is in a slot. */
 /* Whether the pair k of the copy x is of flags (to the flags: nothing to
  * do). */
 static int
@@ -408,15 +415,16 @@ _has_slot(const a64_emit_struct * e, slp_mins_srcptr x)
 }
 
 /* A parallel copy whose operands may be in slots.  As _parallel_copy, but
- * a cycle is broken by saving the location of one move in d30, and reading
- * it from there; d30 is free again once that cycle is done, before any
- * other is broken.  Moves from slot to slot go through d31.  (d30 and d31
- * are caller-saved, and not given to values.) */
+ * a cycle is broken by saving the location of one move in d30, and
+ * reading it from there; d30 is free again once that cycle is done,
+ * before any other is broken.  Moves from slot to slot go through d31.
+ * (d30 and d31 are caller-saved, and not given to values.) */
 static void
 _copy_mem(const a64_emit_struct * e, slp_mins_srcptr x)
 {
     uint32_t dst[256], src[256];
-    slong n = x->nr_use, i, j, k;
+    slp_move_struct mv[512];
+    slong n = x->nr_use, i, k;
 
     FLINT_ASSERT(x->nr_def == n);
     _slp_buf_fit(e->b, 4 * (3 * (size_t) n + 12));
@@ -427,40 +435,12 @@ _copy_mem(const a64_emit_struct * e, slp_mins_srcptr x)
             continue;
         dst[k] = _loc(e, x, i);
         src[k] = _loc(e, x, x->nr_def + i);
-        if (dst[k] != src[k])
-            k++;
+        k++;
     }
-    n = k;
 
-    while (n > 0)
-    {
-        int moved = 0;
-
-        for (i = 0; i < n; i++)
-        {
-            for (j = 0; j < n && src[j] != dst[i]; j++)
-                ;
-            if (j == n)
-            {
-                _move(e, dst[i], src[i]);
-                dst[i] = dst[n - 1];
-                src[i] = src[n - 1];
-                n--;
-                i--;
-                moved = 1;
-            }
-        }
-
-        if (!moved)
-        {
-            uint32_t d = dst[0];
-
-            _move(e, _LOC_C, d);
-            for (j = 0; j < n; j++)
-                if (src[j] == d)
-                    src[j] = _LOC_C;
-        }
-    }
+    n = _slp_pcopy_order(mv, dst, src, k, _LOC_C);
+    for (k = 0; k < n; k++)
+        _move(e, mv[k].dst, mv[k].src);
 }
 
 /* rd = rn +- imm, with imm below 2^24 as the op says */
@@ -575,7 +555,7 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                     continue;
                 }
             {
-                unsigned dst[256], src[256];
+                uint32_t dst[256], src[256];
                 slong n = 0;
 
                 FLINT_ASSERT(x->nr_def == x->nr_use);

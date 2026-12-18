@@ -122,7 +122,7 @@ _end_live(_flags_struct * F, uint32_t keep)
     }
 }
 
-static void _slp_arm64_flags_spill(slp_mir_ptr m, const uint8_t * spilled,
+static void _flags_move(slp_mir_ptr m, const slp_backend_struct * B, const uint8_t * spilled,
         const _flags_ins * E, slong nr_e, slp_arena_ptr a);
 
 /* One instruction, backwards, from what is live after it to before it. */
@@ -194,7 +194,8 @@ int
 _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
 {
     slong nr_vreg = m->nr_vreg, nr_ins = m->nr_ins, nr_e = 0, ix, k, v;
-    const slp_mop_info_struct * info = _slp_mop_info(m, SLP_MIR_TARGET);
+    const slp_backend_struct * B = _slp_backend(m->arch);
+    const slp_mop_info_struct * info = B->mop;
     _flags_struct F;
     _flags_ins * E;
     uint8_t * seen;             /* used (in the first walk: after) */
@@ -264,7 +265,7 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
             }
             if (fl & SLP_MOP_BRANCH)
                 e.kind = _BRANCH | ((fl & SLP_MOP_JUMP) ? _JUMP : 0) | (at[x->aux] ? 0 : _BACK);
-            if (m->arch == SLP_ARCH_ARM64 && x->op == A64M_CSET)
+            if (x->op == B->home)
                 e.kind |= _HOME;
         }
         else
@@ -286,14 +287,8 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
 
         if (e.def != SLP_NONE && !seen[e.def] && !(e.kind & _COPY) && x->nr_def >= 2)
         {
-            unsigned op;
+            unsigned op = B->no_flags(x->op);
 
-            switch (m->arch)
-            {
-                case SLP_ARCH_ARM64: op = _slp_arm64_no_flags(x->op); break;
-                case SLP_ARCH_X86_64: op = _slp_x86_no_flags(x->op); break;
-                default: op = 0;
-            }
             if (op != 0)
             {
                 for (k = 0; o[k] != e.def; k++)
@@ -338,19 +333,11 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
     if (k == nr_e)
         return SLP_SUCCESS;
 
-    switch (m->arch)
-    {
-        case SLP_ARCH_ARM64:
-            _slp_arm64_flags_spill(m, F.spilled, E, nr_e, a);
-            break;
-        default:
-            return SLP_ERR_UNSUPPORTED;
-    }
-
+    _flags_move(m, B, F.spilled, E, nr_e, a);
     return SLP_SUCCESS;
 }
 
-/* arm64 *********************************************************************/
+/* Moving *******************************************************************/
 
 static int
 _is_flags(const slp_mir_struct * m, uint32_t v)
@@ -358,26 +345,14 @@ _is_flags(const slp_mir_struct * m, uint32_t v)
     return m->vreg[v].cls == SLP_RC_FLAGS;
 }
 
-/* New flags, made from g as condition cc, before what comes next. */
-static uint32_t
-_a64_test(slp_mir_ptr m, uint32_t g, int cc)
-{
-    uint32_t f = _slp_mir_vreg(m, SLP_RC_FLAGS), o[2];
-    int64_t imm;
-    unsigned op = _slp_a64_test(cc, &imm);
-
-    m->vreg[f].cc = (uint8_t) cc;
-    o[0] = f;
-    o[1] = g;
-    _slp_mir_add(m, op, 1, 1, o)->imm = imm;
-    return f;
-}
-
-/* (the instructions not changed are copied as they are, and keep their
-   operands, which the new ones follow) */
+/* Gives each moved flags value v a home, a general register: set by the
+ * home op of the target after each def, and read by test before each use
+ * (or by a copy, for a home op reading v).  (The instructions not changed
+ * are copied as they are, and keep their operands, which the new ones
+ * follow.) */
 static void
-_slp_arm64_flags_spill(slp_mir_ptr m, const uint8_t * spilled, const _flags_ins * E, slong nr_e,
-        slp_arena_ptr a)
+_flags_move(slp_mir_ptr m, const slp_backend_struct * B, const uint8_t * spilled,
+        const _flags_ins * E, slong nr_e, slp_arena_ptr a)
 {
     slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, done = 0, i, k, v;
     slp_mins_struct * ins = _slp_arena_alloc(a, FLINT_MAX(nr_ins, 1) * sizeof(slp_mins_struct));
@@ -439,18 +414,16 @@ _slp_arm64_flags_spill(slp_mir_ptr m, const uint8_t * spilled, const _flags_ins 
                         g = _slp_mir_vreg(m, SLP_RC_GPR);
                         q[0] = g;
                         q[1] = s;
-                        _slp_mir_add(m, A64M_CSET, 1, 1, q)->cc = m->vreg[d].cc;
+                        _slp_mir_add(m, B->home, 1, 1, q)->cc = m->vreg[d].cc;
                         ops[nd + k] = g;
                     }
                     else if (m->vreg[d].cc == m->vreg[s].cc)
                         ops[nd + k] = home[s];
                     else
                     {
-                        FLINT_ASSERT(m->vreg[d].cc == (uint8_t) A64_INVERT(m->vreg[s].cc));
+                        FLINT_ASSERT(m->vreg[d].cc == (m->vreg[s].cc ^ 1));
                         g = _slp_mir_vreg(m, SLP_RC_GPR);
-                        q[0] = g;
-                        q[1] = home[s];
-                        _slp_mir_add(m, A64M_EORI, 1, 1, q)->imm = 1;
+                        B->negate(m, g, home[s]);
                         ops[nd + k] = g;
                     }
                 }
@@ -465,7 +438,7 @@ _slp_arm64_flags_spill(slp_mir_ptr m, const uint8_t * spilled, const _flags_ins 
                 uint32_t s = o[nd + remade];
 
                 /* the flags of s, read as d's condition */
-                ops[nd + remade] = _a64_test(m, home[s], m->vreg[s].cc);
+                ops[nd + remade] = B->test(m, home[s], m->vreg[s].cc);
             }
 
             y = _slp_mir_add(m, SLP_MIR_COPY, nd, nu, ops);
@@ -485,30 +458,31 @@ _slp_arm64_flags_spill(slp_mir_ptr m, const uint8_t * spilled, const _flags_ins 
                 continue;
 
             FLINT_ASSERT(ucc != SLP_NOCC);
-            if (x->op == A64M_CSET)
+            if (x->op == B->home)
             {
                 /* the home, or its negation */
-                FLINT_ASSERT(cc == ucc || cc == (int) A64_INVERT(ucc));
-                ops[1] = home[u];
+                FLINT_ASSERT(cc == ucc || cc == (ucc ^ 1));
                 if (cc == ucc)
+                {
+                    ops[1] = home[u];
                     _slp_mir_add(m, SLP_MIR_COPY, 1, 1, ops);
+                }
                 else
-                    _slp_mir_add(m, A64M_EORI, 1, 1, ops)->imm = 1;
+                    B->negate(m, ops[0], home[u]);
                 break;
             }
 
-            if (x->op == A64M_ADC || x->op == A64M_ADCS || x->op == A64M_SBC || x->op == A64M_SBCS)
+            if (_slp_mop_info(m, x->op)->flags & SLP_MOP_CARRY)
             {
-                /* the same carry flag (C is the home, or its negation) */
-                FLINT_ASSERT(ucc == A64_HS || ucc == A64_LO);
-                ops[nd + k] = _a64_test(m, home[u], ucc);
+                /* the same carry flag (the home, or its negation) */
+                ops[nd + k] = B->test(m, home[u], ucc);
             }
             else
             {
                 /* a condition: the home is not zero */
-                FLINT_ASSERT(cc == ucc || cc == (int) A64_INVERT(ucc));
-                ops[nd + k] = _a64_test(m, home[u], A64_NE);
-                cc = (cc == ucc) ? A64_NE : A64_EQ;
+                FLINT_ASSERT(cc == ucc || cc == (ucc ^ 1));
+                ops[nd + k] = B->test(m, home[u], B->cc_ne);
+                cc = (cc == ucc) ? B->cc_ne : (B->cc_ne ^ 1);
             }
         }
         if (k < nu)
@@ -533,7 +507,7 @@ _slp_arm64_flags_spill(slp_mir_ptr m, const uint8_t * spilled, const _flags_ins 
 
                 q[0] = home[o[k]];
                 q[1] = ops[k];
-                _slp_mir_add(m, A64M_CSET, 1, 1, q)->cc = m->vreg[o[k]].cc;
+                _slp_mir_add(m, B->home, 1, 1, q)->cc = m->vreg[o[k]].cc;
             }
     }
 }
