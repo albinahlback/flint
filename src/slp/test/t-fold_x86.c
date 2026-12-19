@@ -393,6 +393,52 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         }
     }
 
+    /* shared zeros: z1 = movi 0; e, g = adcx d, z1, f; z2 = movi 0; h, w =
+       adcx e, z2, g; ret h, where adcx has no immediate: z2 goes, h reading
+       z1, but not over a label (case 1) nor if z2 is fixed to a register
+       (case 2) */
+    for (c = 0; c < 3; c++)
+    {
+        uint32_t d, f, z1, z2, e, g, h, w;
+        slong ix, nr_movi = 0;
+        const slp_mins_struct * u;
+        int shared = (c == 0);
+
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        d = _slp_mir_vreg(&m, SLP_RC_GPR);
+        f = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        z1 = _slp_mir_vreg(&m, SLP_RC_GPR);
+        z2 = _slp_mir_vreg(&m, SLP_RC_GPR);
+        e = _slp_mir_vreg(&m, SLP_RC_GPR);
+        g = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        h = _slp_mir_vreg(&m, SLP_RC_GPR);
+        w = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        if (c == 2)
+            m.vreg[z2].reg = 3;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { d })->imm = 0;
+        _slp_mir_add(&m, X86M_CLC, 1, 0, (const uint32_t []) { f });
+        _slp_mir_add(&m, X86M_MOVI, 1, 0, (const uint32_t []) { z1 })->imm = 0;
+        _slp_mir_add(&m, X86M_ADCX, 2, 3, (const uint32_t []) { e, g, d, z1, f });
+        if (c == 1)
+            _slp_mir_add(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = _slp_mir_label(&m);
+        _slp_mir_add(&m, X86M_MOVI, 1, 0, (const uint32_t []) { z2 })->imm = 0;
+        _slp_mir_add(&m, X86M_ADCX, 2, 3, (const uint32_t []) { h, w, e, z2, g });
+        _slp_mir_add(&m, SLP_MIR_RET, 0, 1, (const uint32_t []) { h });
+
+        _slp_arena_reset(&a);
+        _slp_x86_peep(&m, &a);
+        u = m.ins + m.nr_ins - 2;
+
+        for (ix = 0; ix < m.nr_ins; ix++)
+            nr_movi += (m.ins[ix].op == X86M_MOVI);
+        if (u->op != X86M_ADCX || nr_movi != (shared ? 1 : 2)
+                || m.opnd[u->opnd + u->nr_def + 1] != (shared ? z1 : z2))
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("shared zero, case %d\n", c);
+        }
+    }
+
     _slp_arena_clear(&a);
     _slp_mir_clear(&m);
 

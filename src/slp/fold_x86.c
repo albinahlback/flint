@@ -46,7 +46,14 @@
  * = zero, xor z, z, which clears CF too: so a CF of 0 made by clc right
  * after, with nothing writing flags in between, is that f, and the clc
  * goes.  (After _slp_flags, which sees each instruction define one value
- * in the flags.) */
+ * in the flags.)
+ *
+ * The zeros z = movi 0 left (where an immediate does not do, as where the
+ * flags are live, in the top limb of a row of a product: t = 0; t = adcx
+ * t, t, CF; t = adox t, hi, OF) share the first of their block: each use
+ * of a later one reads that, and copies it to where it is written.  On
+ * Zen 4 the copy takes no ALU, as a mov of an immediate does: in
+ * mpn_mul_8_8 the 7 of them cost about 7 cycles of 74. */
 
 #include "jit.h"
 #include "x86.h"
@@ -242,6 +249,56 @@ _zero(slp_mir_ptr m, const slong * nr_use, const slong * nr_def, const slong * d
     return any;
 }
 
+/* The zeros z = movi 0 of m not in dead (and of a vreg defined only there,
+ * not fixed to a register) made the first of their block (from a label):
+ * the others marked in dead, and their uses reading the first.  With
+ * nr_def the defs of each vreg. */
+static int
+_shared_zero(slp_mir_ptr m, const slong * nr_def, slp_arena_ptr a, char * dead)
+{
+    slong ix, j;
+    uint32_t z = SLP_NONE, * ren = NULL;
+
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        uint32_t t;
+
+        if (x->op == SLP_MIR_LABEL)
+            z = SLP_NONE;
+        if (dead[ix] || x->op != X86M_MOVI || x->imm != 0)
+            continue;
+        t = m->opnd[x->opnd];
+        if (nr_def[t] != 1 || m->vreg[t].reg != SLP_NOREG)
+            continue;
+        if (z == SLP_NONE)
+        {
+            z = t;
+            continue;
+        }
+        if (ren == NULL)
+        {
+            ren = _slp_arena_alloc(a, m->nr_vreg * sizeof(uint32_t));
+            for (j = 0; j < m->nr_vreg; j++)
+                ren[j] = (uint32_t) j;
+        }
+        ren[t] = z;
+        dead[ix] = 1;
+    }
+
+    if (ren == NULL)
+        return 0;
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        uint32_t * op = m->opnd + x->opnd;
+
+        for (j = x->nr_def; j < x->nr_def + x->nr_use; j++)
+            op[j] = ren[op[j]];
+    }
+    return 1;
+}
+
 /* The uses and defs of each vreg of m, the instruction of its last use
  * (at) and of its last def (def); dead for each instruction, all 0. */
 static void
@@ -380,6 +437,8 @@ _slp_x86_peep(slp_mir_ptr m, slp_arena_ptr a)
         dead[ix] = 1;
         any = 1;
     }
+
+    any |= _shared_zero(m, nr_def, a, dead);
 
     if (any)
         _compact(m, dead);
