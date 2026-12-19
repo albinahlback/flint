@@ -1932,6 +1932,10 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             b = _get(o, s[!k]);
             t = _copy(o, a, SLP_NOREG);
             d = _gpr(o);
+            /* (a + a from the copy alone, which may then be a: as adc rax,
+               rax, which reads both before it writes) */
+            if (s[0] == s[1])
+                b = t;
 
             if (st == START_OVER)
             {

@@ -1209,6 +1209,85 @@ _nr_new_adc(const slp_col_struct * o, slong n0)
     return r;
 }
 
+/* Adds atom i (a word) to the chain of R. */
+static void
+_row_word(slp_col_struct * o, slp_col_rows * R, slong i, const slp_val * av,
+        const slong * ac, const ulong * ab)
+{
+    _add_at(R->bound, R->len, ac[i], ab[i]);
+    _row_step(o, R, ac[i], av[i]);
+}
+
+/* Adds the words a[0], ..., a[na - 1], then b[0], ..., b[nb - 1], two
+ * rows (in columns one after the other), in chains: one after the other,
+ * or, for a target of two carries, at once, each word of b after a has
+ * passed its column (as for the double of a sum and the squares added to
+ * it). */
+static void
+_row_words2(slp_col_struct * o, slp_col_rows * R, const slong * a, slong na,
+        const slong * b, slong nb, const slp_val * av, const slong * ac,
+        const ulong * ab)
+{
+    slong i, j = 0, ca = ac[a[na - 1]], cb = (nb > 0) ? ac[b[nb - 1]] : 0;
+    int64_t a_cy, b_cy = -1;
+    int done = 0;
+
+    if (o->carries < 2 || nb == 0)
+    {
+        for (i = 0; i < na; i++)
+            _row_word(o, R, a[i], av, ac, ab);
+        _row_finish(o, R, ca + 1);
+        for (i = 0; i < nb; i++)
+            _row_word(o, R, b[i], av, ac, ab);
+        if (nb > 0)
+            _row_finish(o, R, cb + 1);
+        return;
+    }
+
+    /* (R holds the carry of one chain: the other's is swapped in) */
+    a_cy = R->cy;
+    for (i = 0; i < nb; i++)
+    {
+        slong c = ac[b[i]];
+
+        R->cy = a_cy;
+        for ( ; j < na && ac[a[j]] <= c; j++)
+            _row_word(o, R, a[j], av, ac, ab);
+        if (j == na && c > ca && !done)
+        {
+            _row_finish(o, R, ca + 1);
+            done = 1;
+        }
+        a_cy = R->cy;
+        R->cy = b_cy;
+        _row_word(o, R, b[i], av, ac, ab);
+        b_cy = R->cy;
+    }
+    R->cy = a_cy;
+    for ( ; j < na; j++)
+        _row_word(o, R, a[j], av, ac, ab);
+    if (!done)
+        _row_finish(o, R, ca + 1);
+    R->cy = b_cy;
+    _row_finish(o, R, cb + 1);
+}
+
+/* Whether the words a[0], ..., a[na - 1] of a row only fill columns of R
+ * with none (adding nothing, so that it is no chain to make at once with
+ * another). */
+static int
+_fills(const slp_col_rows * R, const slong * a, slong na, const slong * ac)
+{
+    slong i;
+
+    if (R->cy >= 0)
+        return 0;
+    for (i = 0; i < na; i++)
+        if (ac[a[i]] <= R->m && R->acc[ac[a[i]]] >= 0)
+            return 0;
+    return 1;
+}
+
 /* Makes the new instructions of plan L (after the carries) from
  * o->nr_nw on; returns the number of ADCs. */
 static slong
@@ -1216,7 +1295,7 @@ _plan_emit(slp_col_struct * o, slp_col_rows * R, const slp_col_plan * L,
         const slp_col_prod * P, const slp_val * av, const slong * ac,
         const ulong * ab, const char * carry, slong na)
 {
-    slong i, j, n0 = o->nr_nw;
+    slong j, n0 = o->nr_nw;
 
     _plan_carries(o, R, av, ac, ab, carry, na);
     for (j = 0; j < L->nrow; j++)
@@ -1225,18 +1304,15 @@ _plan_emit(slp_col_struct * o, slp_col_rows * R, const slp_col_plan * L,
 
         if (L->rkind[t] == 1)
             _row_products(o, R, P, L->row + s, len, av);
-        else if (L->rkind[t] == 0)
+        else if (L->rkind[t] == 0 && j + 1 < L->nrow && L->rkind[L->ord[j + 1]] == 0
+                 && !_fills(R, L->row + s, len, ac))
         {
-            slong c = 0;
+            slong u = L->ord[++j], s2 = L->rstart[u];
 
-            for (i = 0; i < len; i++)
-            {
-                c = ac[L->row[s + i]];
-                _add_at(R->bound, R->len, c, ab[L->row[s + i]]);
-                _row_step(o, R, c, av[L->row[s + i]]);
-            }
-            _row_finish(o, R, c + 1);
+            _row_words2(o, R, L->row + s, len, L->row + s2, L->rstart[u + 1] - s2, av, ac, ab);
         }
+        else if (L->rkind[t] == 0)
+            _row_words2(o, R, L->row + s, len, NULL, 0, av, ac, ab);
     }
     return _nr_new_adc(o, n0);
 }
