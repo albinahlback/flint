@@ -444,7 +444,7 @@ _coalesce(a64_isel_struct * o, slong top, const uint32_t * c, const slp_val * s,
 
     for (k = 0; k < nr; k++)
         v[k] = _const(o, s[k], &w) ? SLP_NONE : o->map[s[k]];
-    _slp_isel_coalesce(o->m, top, c, v, nr);
+    _slp_isel_coalesce(o->m, top, NULL, c, v, nr);
     for (k = 0; k < nr; k++)
         if (v[k] != SLP_NONE)
             o->map[s[k]] = v[k];

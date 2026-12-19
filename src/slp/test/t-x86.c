@@ -180,12 +180,27 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 1, { 0xf8 }, "clc" },
     { 2, { 0x31, 0xc9 }, "xor ecx, ecx" },
     { 3, { 0x45, 0x31, 0xdb }, "xor r11d, r11d" },
+    { 7, { 0x48, 0x8d, 0x05, 0x10, 0x00, 0x00, 0x00 }, "lea rax, [rip + 16]" },
+    { 7, { 0x4c, 0x8d, 0x1d, 0xf0, 0xff, 0xff, 0xff }, "lea r11, [rip - 16]" },
+    { 7, { 0x48, 0x69, 0xc1, 0x13, 0x00, 0x00, 0x00 }, "imul rax, rcx, 19" },
+    { 7, { 0x4d, 0x69, 0xd8, 0x05, 0x00, 0x00, 0x00 }, "imul r11, r8, 5" },
+    { 3, { 0x41, 0xff, 0xe3 }, "jmp r11" },
+    { 2, { 0xff, 0xe0 }, "jmp rax" },
+    { 1, { 0x90 }, "nop" },
+    { 3, { 0x0f, 0x1f, 0x00 }, "nop dword ptr [rax]" },
+    { 4, { 0x0f, 0x1f, 0x40, 0x00 }, "nop dword ptr [rax]" },
+    { 5, { 0x0f, 0x1f, 0x44, 0x00, 0x00 }, "nop dword ptr [rax + rax]" },
+    { 6, { 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00 }, "nop word ptr [rax + rax]" },
+    { 7, { 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00 }, "nop dword ptr [rax]" },
+    { 8, { 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 }, "nop dword ptr [rax + rax]" },
+    { 9, { 0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 }, "nop word ptr [rax + rax]" },
 };
 
 static void
 _x86_encode(uint8_t * out, unsigned * len)
 {
     slong n = 0;
+    unsigned k;
     uint8_t * s;
 
     s = out + X86_MAX_LEN * n;
@@ -508,14 +523,32 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_rr(s, X86_OP(0, 0, 0x31, 0), X86_RCX, X86_RCX);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_rr(s, X86_OP(0, 0, 0x31, 0), X86_R11, X86_R11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_lea_rip(s, X86_RAX, 16);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_lea_rip(s, X86_R11, -16);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_imul_ri32(s, X86_RAX, X86_RCX, 19);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_imul_ri32(s, X86_R11, X86_R8, 5);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_jmp_r(s, X86_R11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_jmp_r(s, X86_RAX);
+    for (k = 1; k <= 9; k++)
+        if (k != 2)
+        {
+            s = out + X86_MAX_LEN * n;
+            len[n++] = x86_nop_n(s, k);
+        }
 }
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))
 
 /* Bytes the disassembler must not take, as the encoder does not make them:
- * other operand sizes, other forms of what it makes (longer immediates,
- * a shift by 1 with an imm8, xchg rax), ops outside the subset (rcl, bts,
- * shlx from memory), rip-relative and riz addresses, ah, extra prefixes,
+ * other operand sizes, other forms of what it makes (longer immediates
+ * but for imul, a shift by 1 with an imm8, xchg rax), ops outside the subset (rcl, bts,
+ * shlx from memory), rip-relative addresses but of lea, riz addresses, ah, extra prefixes,
  * and a few LLVM rejects (lea of a register, bad VEX fields). */
 static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 2, { 0x01, 0xd8 } },
@@ -525,14 +558,18 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 4, { 0x66, 0x0f, 0x7e, 0x00 } },              /* movd dword ptr [rax], xmm0 */
     { 5, { 0xf3, 0x48, 0x0f, 0x7e, 0x00 } },        /* REX.W */
     { 7, { 0x48, 0x81, 0xc0, 0x05, 0x00, 0x00, 0x00 } },
-    { 7, { 0x48, 0x69, 0xc3, 0x05, 0x00, 0x00, 0x00 } },
     { 7, { 0x48, 0xc7, 0xc0, 0x05, 0x00, 0x00, 0x00 } },
     { 10, { 0x48, 0xb8, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
     { 4, { 0x48, 0xc1, 0xe0, 0x01 } },
     { 4, { 0x48, 0xc1, 0xd0, 0x03 } },
     { 3, { 0x48, 0xd3, 0xd0 } },
     { 7, { 0x48, 0xf7, 0xc8, 0x01, 0x00, 0x00, 0x00 } },
-    { 7, { 0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00 } },
+    { 7, { 0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00 } },    /* mov rax, [rip] */
+    { 3, { 0x0f, 0x1f, 0xc0 } },                    /* nop eax */
+    { 4, { 0x48, 0x0f, 0x1f, 0x00 } },              /* nop qword ptr [rax] */
+    { 3, { 0x0f, 0x1f, 0x08 } },                    /* (reg 1) */
+    { 7, { 0x0f, 0x1f, 0x05, 0x00, 0x00, 0x00, 0x00 } },    /* nop [rip] */
+    { 3, { 0x48, 0xff, 0xe0 } },                    /* jmp rax with REX.W */
     { 4, { 0x48, 0x8b, 0x04, 0x60 } },
     { 3, { 0x0f, 0x92, 0xc4 } },
     { 3, { 0x0f, 0xb6, 0xc4 } },

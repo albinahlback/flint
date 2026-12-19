@@ -9,6 +9,7 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <string.h>
 #include "jit.h"
 #include "x86.h"
 
@@ -52,7 +53,10 @@ enum
     F_JRCX,                     /* ; rcx, aux */
     F_RMEM,                     /* rd; rd, rb, imm: op rd, [rb + imm] */
     F_CMPM,                     /* f; ra, rb, imm: op ra, [rb + imm] */
-    F_MULXM                     /* rd, rd2; rdx, rb, imm */
+    F_MULXM,                    /* rd, rd2; rdx, rb, imm */
+    F_LEARIP,                   /* rd; aux */
+    F_STRIDE,                   /* rd; rs, aux, imm */
+    F_JMPR                      /* ; rs */
 };
 
 #define LD SLP_MOP_LOAD
@@ -152,6 +156,9 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "sbbi",  X86_SBBI,  F_ALUI,  1, 2, TI | FL | CL | CA },
     { "adcsi", X86_ADCI,  F_ALUI,  2, 2, TI | FL | CA },
     { "sbbsi", X86_SBBI,  F_ALUI,  2, 2, TI | FL | CA },
+    { "learip", 0,        F_LEARIP, 1, 0, 0 },
+    { "stride", 0,        F_STRIDE, 1, 1, CL },
+    { "jmpr",  0,         F_JMPR,  0, 1, BR | SLP_MOP_JUMP },
 };
 
 #undef LD
@@ -286,12 +293,13 @@ _wide(const slp_target_struct * t)
     return 8;
 }
 
-/* none yet (isel does not know SEAMs) */
+/* (two of the 15 registers left for the entry and what the estimate of
+   _slp_unroll misses) */
 static int
 _enters(const slp_target_struct * t)
 {
     (void) t;
-    return 0;
+    return 13;
 }
 
 const slp_backend_struct _slp_x86_backend = {
@@ -509,13 +517,46 @@ _copy_mem(const x86_emit_struct * e, slp_mins_srcptr x)
         _move(e, mv[k].dst, mv[k].src);
 }
 
+/* Pads the u copies of a loop entered between them, whose first starts
+ * at label L of m (its offset in label[]), the others at L + 1, ...,
+ * where the last starts now (at the end of b), to one size S, by nops at
+ * their ends, moving them, so that copy j is at L + j S; the stride at
+ * offset at of b (the end of its imul) is set to S.  (The copies are
+ * straight, so that nothing in them is to be resolved.) */
+static void
+_pad_copies(slp_buf_ptr b, size_t * label, uint32_t L, slong u, size_t at)
+{
+    size_t p0 = label[L], S = 0, end = b->len, z, q;
+    slong j;
+
+    for (j = 0; j + 1 < u; j++)
+    {
+        z = ((j + 2 < u) ? label[L + j + 1] : end) - label[L + j];
+        S = FLINT_MAX(S, z);
+    }
+    FLINT_ASSERT(S <= INT32_MAX);
+
+    _slp_buf_fit(b, p0 + (u - 1) * S - end + 64);
+    for (j = u - 2; j >= 0; j--)
+    {
+        z = ((j + 2 < u) ? label[L + j + 1] : end) - label[L + j];
+        q = p0 + j * S;
+        memmove(b->data + q, b->data + label[L + j], z);
+        x86_nops(b->data + q + z, (unsigned) (S - z));
+    }
+    for (j = 0; j < u; j++)
+        label[L + j] = p0 + j * S;
+    b->len = p0 + (u - 1) * S;
+    _slp_set32(b, at - 4, (uint32_t) S);
+}
+
 void
 _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
 {
     x86_emit_struct e;
-    size_t * label, * fix_at;
-    slong * fix_ins, nr_fix = 0, ix, k;
-    uint32_t used = 0;
+    size_t * label, * fix_at, stride_at = 0;
+    slong * fix_ins, nr_fix = 0, ix, k, stride_u = 0;
+    uint32_t used = 0, stride_l = 0;
 
     FLINT_ASSERT(m->arch == SLP_ARCH_X86_64);
 
@@ -573,6 +614,13 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 _epilogue(&e);
                 continue;
             case SLP_MIR_LABEL:
+                /* (the last copy of a loop entered between its copies) */
+                if (stride_u != 0 && x->aux == stride_l + stride_u - 1)
+                {
+                    FLINT_ASSERT(nr_fix == 0 || fix_at[nr_fix - 1] <= label[stride_l]);
+                    _pad_copies(b, label, stride_l, stride_u, stride_at);
+                    stride_u = 0;
+                }
                 label[x->aux] = b->len;
                 continue;
             case SLP_MIR_SPILL:
@@ -702,6 +750,19 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 FLINT_ASSERT(U(0) == X86_RDX && D(0) != D(1));
                 b->len += x86_vex_m(s, info->base, D(0), D(1), x86_addr(U(1), X86_NOREG, 0, IMM32));
                 break;
+            case F_LEARIP:
+                b->len += x86_lea_rip(s, D(0), 0);
+                fix_at[nr_fix] = b->len;
+                fix_ins[nr_fix++] = ix;
+                break;
+            case F_STRIDE:
+                FLINT_ASSERT(stride_u == 0 && x->imm >= 2);
+                b->len += x86_imul_ri32(s, D(0), U(0), 0);
+                stride_at = b->len;
+                stride_l = x->aux;
+                stride_u = x->imm;
+                break;
+            case F_JMPR:  b->len += x86_jmp_r(s, U(0)); break;
             case F_JMP:
             case F_JCC:
             case F_JRCX:
@@ -723,7 +784,8 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
 #undef IMM32
     }
 
-    /* (offsets from the end of the branch, in its last four bytes) */
+    /* (offsets from the end of the branch, or lea, in its last four bytes) */
+    FLINT_ASSERT(stride_u == 0);
     for (k = 0; k < nr_fix; k++)
     {
         slp_mins_srcptr x = m->ins + fix_ins[k];

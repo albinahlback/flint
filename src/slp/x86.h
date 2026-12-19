@@ -577,4 +577,77 @@ x86_nop(uint8_t * s)
     return 1;
 }
 
+/* lea reg, [rip + disp]: the address disp bytes after the instruction. */
+static inline unsigned
+x86_lea_rip(uint8_t * s, unsigned reg, int32_t disp)
+{
+    FLINT_ASSERT(reg < 16);
+    s[0] = 0x48 | ((reg >> 3) & 1) << 2;
+    s[1] = 0x8d;
+    s[2] = (reg & 7) << 3 | 5;
+    return 3 + _x86_put32(s + 3, (uint32_t) disp);
+}
+
+/* imul reg, rm, imm with an imm32 always, for an imm set after (in the
+ * last four bytes). */
+static inline unsigned
+x86_imul_ri32(uint8_t * s, unsigned reg, unsigned rm, int32_t imm)
+{
+    unsigned n = x86_rr(s, X86_OP(0, 0, 0x69, 1), reg, rm);
+
+    return n + _x86_put32(s + n, (uint32_t) imm);
+}
+
+/* jmp r: to the address in r. */
+static inline unsigned
+x86_jmp_r(uint8_t * s, unsigned r)
+{
+    unsigned n = 0;
+
+    FLINT_ASSERT(r < 16);
+    if (r >= 8)
+        s[n++] = 0x41;
+    s[n++] = 0xff;
+    s[n++] = 0xe0 | (r & 7);
+    return n;
+}
+
+/* A nop of n bytes, 1 or 3 to 9 (nop, or nop dword or word ptr [rax], [rax
+ * + disp], [rax + rax + disp] with a disp8 or disp32 of 0). */
+static inline unsigned
+x86_nop_n(uint8_t * s, unsigned n)
+{
+    static const uint8_t nop[10][9] = {
+        { 0 }, { 0x90 }, { 0 },
+        { 0x0f, 0x1f, 0x00 },
+        { 0x0f, 0x1f, 0x40, 0x00 },
+        { 0x0f, 0x1f, 0x44, 0x00, 0x00 },
+        { 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00 },
+        { 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00 },
+        { 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 },
+        { 0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 }
+    };
+    unsigned k;
+
+    FLINT_ASSERT(n >= 1 && n <= 9 && n != 2);
+    for (k = 0; k < n; k++)
+        s[k] = nop[n][k];
+    return n;
+}
+
+/* Nops of n bytes in all, as few as may be. */
+static inline unsigned
+x86_nops(uint8_t * s, unsigned n)
+{
+    unsigned k = 0, m;
+
+    while (k < n)
+    {
+        m = n - k;
+        m = (m > 9) ? ((m == 11) ? 8 : 9) : (m == 2) ? 1 : m;
+        k += x86_nop_n(s + k, m);
+    }
+    return n;
+}
+
 #endif

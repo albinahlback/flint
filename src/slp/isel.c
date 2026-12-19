@@ -90,7 +90,7 @@ _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
     uint64_t w;
 
     for (end = ix + 1; end < p->nr_ins && p->ins[end].op != SLP_OP_LOOP_END; end++)
-        if (p->ins[end].op <= SLP_OP_FI)
+        if (p->ins[end].op <= SLP_OP_FI && p->ins[end].op != SLP_OP_SEAM)
             return 0;
     if (end == p->nr_ins)
         return 0;
@@ -163,6 +163,12 @@ _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
             e->step = S->astep[s[i]];
             e->x = S->ax[s[i]];
             e->reg = SLP_NONE;
+            for (e->dup = 0; e->dup < *nr_pt - 1; e->dup++)
+                if ((*pt)[e->dup].arr == e->arr && (*pt)[e->dup].x == e->x
+                        && (*pt)[e->dup].step == e->step && (*pt)[e->dup].dup < 0)
+                    break;
+            if (e->dup == *nr_pt - 1)
+                e->dup = -1;
         }
     }
 
@@ -319,9 +325,13 @@ _coalesce_tied(slp_mir_ptr m, slong cp, uint32_t c, uint32_t vc, const uint32_t 
  * not be the next value of another, nor c[k] the next value of any.  (The
  * instruction making v[k] may read c[k], as it reads before it writes.)
  * Then ops tied to copies of c[k] are made in c[k], where those copies are
- * not needed (see _coalesce_tied). */
+ * not needed (see _coalesce_tied); or of in[k], if in is not NULL, the
+ * register the body reads the carried value from, if not c[k] (in a loop
+ * entered between its copies, where it is written again before it is
+ * read, after the body). */
 void
-_slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * c, uint32_t * v, slong nr)
+_slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * in, const uint32_t * c,
+        uint32_t * v, slong nr)
 {
     slong k, j, ix, def;
 
@@ -387,9 +397,13 @@ _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * c, uint32_t * v, s
         if (x->op != SLP_MIR_COPY || x->nr_def != 1)
             continue;
         for (k = 0; k < nr; k++)
-            if (m->opnd[x->opnd + 1] == c[k] && m->vreg[c[k]].cls == SLP_RC_GPR
-                    && m->vreg[c[k]].reg == SLP_NOREG)
-                _coalesce_tied(m, ix, c[k], v[k], v, nr);
+        {
+            uint32_t r = (in != NULL) ? in[k] : c[k];
+
+            if (m->opnd[x->opnd + 1] == r && m->vreg[r].cls == SLP_RC_GPR
+                    && m->vreg[r].reg == SLP_NOREG)
+                _coalesce_tied(m, ix, r, (r == c[k]) ? v[k] : SLP_NONE, v, nr);
+        }
     }
 }
 

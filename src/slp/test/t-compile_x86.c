@@ -513,11 +513,10 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             }
         }
         /* (with the multiplier kept in rdx, the counter in rcx and the
-           adds tied to the carried word made in it, the unrolled loop
-           copies nothing, and its loads are all in the mulx and adox that
-           read them; the loop of one limb copies the high word made before
-           the last is added) */
-        if (nr_rcx != 2 || nr_ox == 0 || nr_moved != 0 || nr_copies != 0 || nr_loads != 0)
+           adds tied to the carried word made in it, the unrolled loop,
+           entered between its copies, copies nothing, and its loads are all
+           in the mulx and adox that read them) */
+        if (nr_rcx != 1 || nr_ox == 0 || nr_moved != 0 || nr_copies != 0 || nr_loads != 0)
         {
             _slp_mir_print(&c->mir);
             TEST_FUNCTION_FAIL("addmul_1 with ADX, case %wd: %wd loops by jrcxz, %wd adox, %wd carries moved, %wd copies, %wd loads\n",

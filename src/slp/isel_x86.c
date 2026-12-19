@@ -74,7 +74,28 @@
  *         else arm; copy res, ... <- yield, ...
  *     fi:
  *
- * where the copies are parallel. */
+ * where the copies are parallel.
+ *
+ * A loop of u copies split by SEAMs (u a power of two) is entered at the
+ * copy e = (-n) mod u, so that its first run makes the rest:
+ *
+ *         (test n, n; je exit)
+ *         trip = (n + u - 1) >> log2(u)
+ *         s = ((-n) & (u - 1)) S        (stride: imul, S set by the emitter)
+ *         copy carried, ..., cnt <- init, ..., trip
+ *         t = address of copy 0 + s     (lea, lea: no flags)
+ *         jmp t
+ *     copy 0:
+ *         body; copy carried', ... <- next, ...
+ *     copy 1:
+ *         ...
+ *
+ * where the emitter pads the copies to one size S (a constant n jumps to
+ * its copy instead, and none for e = 0).  A carried register is the same
+ * at every SEAM, but for a value read after its next is made (as the high
+ * word of a product, whose next is made before it is added), which takes
+ * turns with a second register: carried at even SEAMs, carried' at odd
+ * ones, both set before the jump.  Each copy is scheduled by itself. */
 
 /* A loop or if being made. */
 typedef struct
@@ -92,6 +113,17 @@ typedef struct
     int ptrs;                   /* a loop reaches its arrays through pointers */
     slong top;                  /* the first instruction of a loop body */
     uint32_t exit;              /* label after a loop that may run no times */
+    int late;                   /* ... copied into after its test, so that
+                                   the exit copies in too */
+    slong pre;                  /* where what is hoisted out of a loop goes */
+    slong seg;                  /* the first instruction of the copy being
+                                   made (else top) */
+    slong u;                    /* the copies of a loop entered between
+                                   them (else 1), whose labels follow head */
+    slong seam;                 /* ... the SEAMs made so far */
+    const uint32_t * carry;     /* ... its carried registers, */
+    uint32_t * alt;             /* ... the second of each (or SLP_NONE), */
+    uint32_t trip;              /* ... and the register of its trip count */
 }
 x86_block_struct;
 
@@ -758,13 +790,16 @@ _hoist_rdx(x86_isel_struct * o, x86_block_struct * B, const uint32_t * x, slong 
                 return;
     }
 
-    /* r = copy v before the label of the loop, at top - 1 */
+    /* r = copy v before the loop, at pre */
     r = _pin(o, X86_RDX);
     _op(o, SLP_MIR_COPY, 1, 1, OPS(r, v));
     y = m->ins[n];
-    memmove(m->ins + B->top, m->ins + B->top - 1, (n - B->top + 1) * sizeof(slp_mins_struct));
-    m->ins[B->top - 1] = y;
+    memmove(m->ins + B->pre + 1, m->ins + B->pre, (n - B->pre) * sizeof(slp_mins_struct));
+    m->ins[B->pre] = y;
     B->top++;
+    B->seg++;
+    if (B->from >= B->pre)
+        B->from++;
 
     for (ix = B->top; ix <= n; ix++)
     {
@@ -807,10 +842,11 @@ _count_down(x86_isel_struct * o, x86_block_struct * B)
 }
 
 /* Makes the next values s of p of the nr carried registers c of a loop,
- * whose body starts at MIR instruction top, in c where it can (as
- * _slp_isel_coalesce). */
+ * whose body starts at MIR instruction top and reads them from in (or c,
+ * if NULL), in c where it can (as _slp_isel_coalesce). */
 static void
-_coalesce(x86_isel_struct * o, slong top, const uint32_t * c, const slp_val * s, slong nr)
+_coalesce(x86_isel_struct * o, slong top, const uint32_t * in, const uint32_t * c,
+        const slp_val * s, slong nr)
 {
     uint32_t * v = _slp_arena_alloc(o->a, FLINT_MAX(nr, 1) * sizeof(uint32_t));
     uint64_t w;
@@ -818,7 +854,7 @@ _coalesce(x86_isel_struct * o, slong top, const uint32_t * c, const slp_val * s,
 
     for (k = 0; k < nr; k++)
         v[k] = _const(o, s[k], &w) ? SLP_NONE : o->map[s[k]];
-    _slp_isel_coalesce(o->m, top, c, v, nr);
+    _slp_isel_coalesce(o->m, top, in, c, v, nr);
     for (k = 0; k < nr; k++)
         if (v[k] != SLP_NONE)
             o->map[s[k]] = v[k];
@@ -856,7 +892,9 @@ _pointers(x86_isel_struct * o, slong ix)
         uint32_t base = o->base[e->arr];
         slp_val xv = e->x;
 
-        if (xv != SLP_NONE && (e->reg = _end_at(o, e->arr, xv)) != SLP_NONE)
+        if (e->dup >= 0)
+            e->reg = o->pt[e->dup].reg;
+        else if (xv != SLP_NONE && (e->reg = _end_at(o, e->arr, xv)) != SLP_NONE)
             ;
         else if (xv != SLP_NONE && _const(o, xv, &w) && w != 0)
         {
@@ -872,6 +910,177 @@ _pointers(x86_isel_struct * o, slong ix)
             e->reg = _copy(o, base, SLP_NOREG);
     }
     return 1;
+}
+
+/* The copies of the loop at LOOP_BEGIN ix of p: 1 + its SEAMs. */
+static slong
+_nr_copies(slp_srcptr p, slong ix)
+{
+    slong j, depth = 0, u = 1;
+
+    for (j = ix + 1; j < p->nr_ins; j++)
+    {
+        unsigned op = p->ins[j].op;
+
+        if (op == SLP_OP_LOOP_BEGIN || op == SLP_OP_DO_BEGIN || op == SLP_OP_IF)
+            depth++;
+        else if (op == SLP_OP_LOOP_END || op == SLP_OP_DO_END || op == SLP_OP_FI)
+        {
+            if (depth-- == 0)
+                break;
+        }
+        else if (op == SLP_OP_SEAM && depth == 0)
+            u++;
+    }
+    return u;
+}
+
+/* Whether the carried value k of the loop at LOOP_BEGIN ix of p, which
+ * has SEAMs, is read after its next value is made (by the first copy, in
+ * the order of p). */
+static int
+_alternates(slp_srcptr p, slong ix, slong k)
+{
+    slp_val c = p->ins[ix].out0 + 1 + k, v;
+    slong j, d, x;
+
+    for (j = ix + 1; p->ins[j].op != SLP_OP_SEAM; j++)
+        ;
+    v = _slots(p, p->ins + j)[k];
+    if (p->vals[v].kind != SLP_VAL_INS || (d = p->vals[v].aux) <= ix)
+        return 0;
+    for (x = d + 1; x <= j; x++)
+    {
+        slp_ins_srcptr ins = p->ins + x;
+        const uint32_t * s = _slots(p, ins);
+        slong i;
+
+        for (i = 0; i < ins->nr_in; i++)
+            if (s[i] == c)
+                return 1;
+    }
+    return 0;
+}
+
+/* Before the loop B at LOOP_BEGIN r (its index) of p, with trip count n
+ * (n of p), a test of n if skip, and the nr carried registers c to be
+ * set to init, which has SEAMs: its entry (see above). */
+static void
+_enter(x86_isel_struct * o, x86_block_struct * B, const uint32_t * c, slp_val n,
+        const slp_val * init, slong nr, int skip)
+{
+    slp_mir_ptr m = o->m;
+    slong u = B->u, sh = 0, k, nd = nr, j;
+    uint32_t L, st = SLP_NONE, * dst;
+    slp_val * src;
+    slp_mins_ptr y;
+    uint64_t w, e = 0;
+    int cn = _const(o, n, &w);
+
+    while ((WORD(1) << sh) < u)
+        sh++;
+    B->alt = _slp_arena_alloc(o->a, FLINT_MAX(nr, 1) * sizeof(uint32_t));
+    for (k = 0; k < nr; k++)
+        B->alt[k] = (m->vreg[c[k]].cls == SLP_RC_GPR && _alternates(o->p, o->ix, k))
+                  ? _gpr(o) : SLP_NONE;
+    L = _slp_mir_label(m);
+    for (j = 1; j < u; j++)
+        _slp_mir_label(m);
+
+    if (skip)
+        _jcc(o, _zero(o, _get(o, n)), X86_E, B->exit);
+    B->late = 1;
+
+    /* the trip count, and the copy entered */
+    if (cn)
+    {
+        B->trip = _make(o, (w + u - 1) >> sh);
+        e = (-w) & (u - 1);
+    }
+    else
+    {
+        uint32_t g = _get(o, n), f;
+
+        f = _gpr(o);
+        _op(o, X86M_LEA, 1, 1, OPS(f, g))->imm = u - 1;
+        B->trip = _unary_imm(o, X86M_SHRI, f, sh);
+        f = _unary_imm(o, X86M_ANDI, _unary(o, X86M_NEG, g), u - 1);
+        st = _gpr(o);
+        y = _op(o, X86M_STRIDE, 1, 1, OPS(st, f));
+        y->aux = L;
+        y->imm = u;
+    }
+
+    /* the copy in, to the second registers too */
+    dst = _slp_arena_alloc(o->a, 2 * FLINT_MAX(nr, 1) * sizeof(uint32_t));
+    src = _slp_arena_alloc(o->a, 2 * FLINT_MAX(nr, 1) * sizeof(slp_val));
+    for (k = 0; k < nr; k++)
+    {
+        dst[k] = c[k];
+        src[k] = init[k];
+        if (B->alt[k] != SLP_NONE)
+        {
+            dst[nd] = B->alt[k];
+            src[nd++] = init[k];
+        }
+    }
+    if (B->flags || B->ptrs)
+    {
+        B->cnt = _gpr(o);
+        B->from = m->nr_ins;
+    }
+    _copy_in(o, dst, src, nd, B->cnt, (B->cnt != SLP_NONE) ? B->trip : SLP_NONE, B->over);
+
+    /* the jump, which leaves the flags */
+    B->pre = m->nr_ins;
+    if (!cn)
+    {
+        uint32_t a = _gpr(o), d = _gpr(o);
+
+        _op(o, X86M_LEARIP, 1, 0, OPS(a))->aux = L;
+        _op(o, X86M_LEAX, 1, 2, OPS(d, a, st));
+        _op(o, X86M_JMPR, 0, 1, OPS(d))->aux = L;
+    }
+    else if (e != 0)
+        _op(o, X86M_JMP, 0, 0, NULL)->aux = L + e;
+
+    B->head = L;
+}
+
+/* The registers copy j of the loop B reads its nr carried values from (or
+ * NULL, if B is not entered between its copies, when they are B->carry). */
+static const uint32_t *
+_read(x86_isel_struct * o, const x86_block_struct * B, slong j, slong nr)
+{
+    slong k;
+    uint32_t * c;
+
+    if (B->u == 1)
+        return NULL;
+    c = _slp_arena_alloc(o->a, FLINT_MAX(nr, 1) * sizeof(uint32_t));
+    for (k = 0; k < nr; k++)
+        c[k] = (B->alt[k] != SLP_NONE && j % 2 != 0) ? B->alt[k] : B->carry[k];
+    return c;
+}
+
+/* Schedules the copy being made of the loop B, a pointer loop, whose next
+ * values are s of p (nr of them), carried in c. */
+static void
+_schedule(x86_isel_struct * o, x86_block_struct * B, const uint32_t * c, const slp_val * s, slong nr)
+{
+    uint32_t * out = _slp_arena_alloc(o->a, FLINT_MAX(nr, 1) * sizeof(uint32_t));
+    uint32_t cin[2];
+    slong k, nr_cin = 0;
+    uint64_t w;
+
+    for (k = 0; k < nr; k++)
+    {
+        out[k] = _const(o, s[k], &w) ? SLP_NONE : o->map[s[k]];
+        if (o->m->vreg[c[k]].cls == SLP_RC_FLAGS)
+            cin[nr_cin++] = c[k];
+    }
+    _slp_isel_schedule(o->m, B->seg, cin, nr_cin, out, nr, o->base, o->p->nr_arrs,
+            o->pt, o->nr_pt, o->a);
 }
 
 /* Instructions **************************************************************/
@@ -920,15 +1129,26 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             B->init = s + 1;
             B->exit = skip ? _slp_mir_label(o->m) : SLP_NONE;
             B->cnt = SLP_NONE;
+            B->from = -1;
+            B->u = _nr_copies(p, o->ix);
+            B->seam = 0;
+            B->carry = c;
+            B->trip = SLP_NONE;
             B->ptrs = _pointers(o, o->ix);
             o->nr_ends = 0;
+
+            /* (u is a power of two, as _slp_unroll makes it) */
+            if (B->u & (B->u - 1))
+                return SLP_ERR_UNSUPPORTED;
 
             if (!B->ptrs)
             {
                 index = _gpr(o);
                 _op(o, X86M_MOVI, 1, 0, OPS(index))->imm = 0;
             }
-            if (B->flags || B->ptrs)
+            if (B->u > 1)
+                _enter(o, B, c, s[0], s + 1, nr, skip);
+            else if (B->flags || B->ptrs)
             {
                 /* the test first, which would end a carry in (also when
                    there is none, as testing n may then be folded into
@@ -946,9 +1166,14 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                     _jcc(o, _zero(o, _get(o, s[0])), X86_E, B->exit);
             }
 
-            B->head = _slp_mir_label(o->m);
+            if (B->u == 1)
+            {
+                B->late = (B->cnt != SLP_NONE);
+                B->head = _slp_mir_label(o->m);
+                B->pre = o->m->nr_ins;
+            }
             _label(o, B->head);
-            B->top = o->m->nr_ins;
+            B->top = B->seg = o->m->nr_ins;
 
             o->map[r] = index;
             for (k = 0; k < nr; k++)
@@ -965,11 +1190,15 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
             /* (the registers that the end of the loop writes) */
             {
-                uint32_t * x = _slp_arena_alloc(o->a, (nr + o->nr_pt + 2) * sizeof(uint32_t));
+                uint32_t * x = _slp_arena_alloc(o->a, (2 * nr + o->nr_pt + 2) * sizeof(uint32_t));
                 slong nx = 0;
 
                 for (k = 0; k < nr; k++)
+                {
                     x[nx++] = c[k];
+                    if (B->u > 1 && B->alt[k] != SLP_NONE)
+                        x[nx++] = B->alt[k];
+                }
                 for (k = 0; k < o->nr_pt; k++)
                     x[nx++] = o->pt[k].reg;
                 if (o->map[ix] != SLP_NONE)
@@ -981,23 +1210,13 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
             if (B->ptrs)
             {
-                uint32_t * out = _slp_arena_alloc(o->a, FLINT_MAX(nr, 1) * sizeof(uint32_t));
-                uint32_t cin[2];
-                slong nr_cin = 0;
-
                 /* the body is straight: its carry chains are scheduled,
                    and its pointers stepped by lea, which leaves the flags */
-                for (k = 0; k < nr; k++)
-                {
-                    out[k] = _const(o, s[k], &w) ? SLP_NONE : o->map[s[k]];
-                    if (o->m->vreg[c[k]].cls == SLP_RC_FLAGS)
-                        cin[nr_cin++] = c[k];
-                }
-                _slp_isel_schedule(o->m, B->top, cin, nr_cin, out, nr, o->base, o->p->nr_arrs,
-                        o->pt, o->nr_pt, o->a);
+                _schedule(o, B, c, s, nr);
                 for (k = 0; k < o->nr_pt; k++)
-                    _op(o, X86M_LEA, 1, 1, OPS(o->pt[k].reg, o->pt[k].reg))->imm = o->pt[k].step;
-                _coalesce(o, B->top, c, s, nr);
+                    if (o->pt[k].dup < 0)
+                        _op(o, X86M_LEA, 1, 1, OPS(o->pt[k].reg, o->pt[k].reg))->imm = o->pt[k].step;
+                _coalesce(o, B->seg, _read(o, B, B->u - 1, nr), c, s, nr);
                 _copy_in(o, c, s, nr, SLP_NONE, SLP_NONE, 0);
                 _count_down(o, B);
 
@@ -1006,7 +1225,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 o->nr_ends = 0;
                 o->ends = _slp_arena_alloc(o->a, FLINT_MAX(o->nr_pt, 1) * sizeof(slp_ptr_struct));
                 for (k = 0; k < o->nr_pt; k++)
-                    if (o->pt[k].x == SLP_NONE && o->pt[k].step == 8)
+                    if (o->pt[k].x == SLP_NONE && o->pt[k].step == 8 && o->pt[k].dup < 0)
                     {
                         o->ends[o->nr_ends] = o->pt[k];
                         o->ends[o->nr_ends++].addr = B->n;
@@ -1017,7 +1236,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             {
                 uint32_t i, i0 = o->map[ix], d1 = i0;
 
-                _coalesce(o, B->top, c, s, nr);
+                _coalesce(o, B->seg, _read(o, B, B->u - 1, nr), c, s, nr);
 
                 /* the index stepped in its register, unless a next value is it */
                 for (k = 0; k < nr && (_const(o, s[k], &w) || o->map[s[k]] != i0); k++)
@@ -1037,11 +1256,17 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 _copy_in(o, c, s, nr, d1, i, 0);
                 if (B->flags)
                     _count_down(o, B);
+                else if (B->u > 1)
+                {
+                    f = _flags(o, X86_L);
+                    _op(o, X86M_CMP, 1, 2, OPS(f, i, B->trip));
+                    _jcc(o, f, X86_L, B->head);
+                }
                 else
                     _jcc(o, _cmp_reg(o, i, B->n, X86_L), X86_L, B->head);
             }
 
-            if (B->exit != SLP_NONE && B->cnt != SLP_NONE)
+            if (B->exit != SLP_NONE && B->late)
             {
                 /* (tested before the copy in) */
                 uint32_t done = _slp_mir_label(o->m);
@@ -1066,6 +1291,26 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 }
                 else
                     _set(o, r + k, c[k]);
+            return SLP_SUCCESS;
+        }
+
+        case SLP_OP_SEAM:
+        {
+            /* the next values of a copy to the registers of the next,
+               which starts at the next label */
+            x86_block_struct * B = o->block + o->depth - 1;
+            slong k, nr = ins->nr_in, j = ++B->seam;
+            const uint32_t * c = _read(o, B, j, nr);
+
+            if (B->ptrs)
+                _schedule(o, B, c, s, nr);
+            _coalesce(o, B->seg, _read(o, B, j - 1, nr), c, s, nr);
+            _copy_in(o, c, s, nr, SLP_NONE, SLP_NONE, 0);
+            _label(o, B->head + j);
+            B->seg = o->m->nr_ins;
+
+            for (k = 0; k < nr; k++)
+                _set(o, r + k, c[k]);
             return SLP_SUCCESS;
         }
 

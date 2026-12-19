@@ -237,7 +237,11 @@ unsigned _slp_flags_written(const slp_mir_struct * m, unsigned op);
 
 /* A pointer of a loop: to the elements of array arr at index addr (a
  * value of p), starting at element x (or 0 if SLP_NONE), stepped by step
- * bytes an iteration, in register reg (made by the target). */
+ * bytes an iteration, in register reg (made by the target).  If dup is
+ * not -1, the pointer dup before it is of the same array, start and step
+ * (at another value of p for the same index, as each copy of a loop
+ * entered between its copies makes its own), so that it may be the same
+ * register. */
 typedef struct
 {
     slp_val addr;
@@ -245,6 +249,7 @@ typedef struct
     slong arr;
     uint32_t reg;
     int64_t step;
+    slong dup;
 }
 slp_ptr_struct;
 
@@ -262,15 +267,15 @@ slp_ptr_scan_struct;
 void _slp_isel_scan_init(slp_ptr_scan_struct * S, const slp_t p, slp_arena_ptr a);
 
 /* Whether the loop at LOOP_BEGIN ix of p reaches its arrays through
- * pointers.  It does if its body is straight (no loop or if) and its
- * index k is only used in addresses: as the index of a load or store, or
- * in k << s (0 <= s < 8) or x + k or x + (k << s) with x from before the
- * loop, which are only used as such indices, at offsets of lo to hi
- * elements.  Then *pt is set to the *nr_pt pointers, one for each array
- * and address, starting at the element x of the array (or 0), stepped by
- * 2^s elements an iteration, without registers (in the order of their
- * first accesses), and the instructions making the addresses are marked
- * in S->skip. */
+ * pointers.  It does if its body is straight (no loop or if, but maybe
+ * SEAMs) and its index k is only used in addresses: as the index of a
+ * load or store, or in k << s (0 <= s < 8) or x + k or x + (k << s) with
+ * x from before the loop, which are only used as such indices, at offsets
+ * of lo to hi elements.  Then *pt is set to the *nr_pt pointers, one for
+ * each array and address, starting at the element x of the array (or 0),
+ * stepped by 2^s elements an iteration, without registers (in the order
+ * of their first accesses, with dup set), and the instructions making the
+ * addresses are marked in S->skip. */
 int _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
         const slp_t p, slong ix, int32_t lo, int32_t hi, slp_arena_ptr a);
 
@@ -293,8 +298,11 @@ int _slp_isel_may_alias(const slp_mir_struct * m, slong a1, uint32_t b1, int64_t
 /* Makes the next values of the nr carried registers c of a loop, whose
  * body starts at instruction top of m, in c where it can.  The next values
  * are in the registers v (SLP_NONE for a constant); v[k] is set to c[k]
- * for those made in c. */
-void _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * c, uint32_t * v, slong nr);
+ * for those made in c.  The body reads them from in, or c if in is NULL
+ * (in a loop entered between its copies, a copy may read a value from
+ * another register than the next copy). */
+void _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * in, const uint32_t * c,
+        uint32_t * v, slong nr);
 
 /* Reorders the instructions of m from top, a straight body without pairs,
  * so that one value in a group of flags is used up before the next is made
@@ -614,6 +622,14 @@ typedef enum
        _slp_x86_fold */
     X86M_ADCI, X86M_SBBI,                   /* rd; rd, f, imm */
     X86M_ADCSI, X86M_SBBSI,                 /* rd, f; rd, f, imm */
+    /* the entry of a loop between its copies, which start at the labels
+       L, L + 1, ..., L + imm - 1 (L its aux): the emitter pads them to one
+       size S, the stride of the loop, so that copy j is at L + j S */
+    X86M_LEARIP,                            /* rd; aux: the address of label aux */
+    X86M_STRIDE,                            /* rd; rs: rs S (imul, clobbering the
+                                               flags), for the loop at aux */
+    X86M_JMPR,                              /* ; rs: to the address rs, which is
+                                               a copy of the loop at label aux */
     X86M_END
 }
 x86_mop_t;

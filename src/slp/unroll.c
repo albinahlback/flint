@@ -37,7 +37,8 @@
  * each copy making its i, as a copy sees nothing made in the one before.
  * This if nothing is merged (see below), and the registers the copies
  * need at most fit in the budget, so that they need no spilling: the
- * carried words, a pointer for each array, the values from before the
+ * carried words (twice, as a word read after its next is made takes turns
+ * with a second register), a pointer for each array, the values from before the
  * loop that the body reads, a counter, and the most values the body has
  * live at once.  A copy reads the next values of the
  * copy before it for the carried values, and its loads and stores are at
@@ -231,6 +232,7 @@ _copy_ins(slp_unroll_struct * o, slong ix, slp_val index, slp_val i, int32_t del
     switch (op)
     {
         case SLP_OP_LOOP_END:
+        case SLP_OP_SEAM:
             u[nr_in] = o->map[s[nr_in]];
             break;
         case SLP_OP_DO_END:
@@ -849,10 +851,10 @@ _entered(const slp_unroll_struct * o, slong ix, slong end)
         if (p->vals[B->out0 + 1 + k].type == SLP_CARRY)
             carries++;
         else
-            words++;
+            words += 2;
     }
     if (carries > o->carries)
-        words += carries;
+        words += 2 * carries;
 
     for (x = ix + 1; x < end; x++)
     {

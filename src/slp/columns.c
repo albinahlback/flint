@@ -1813,6 +1813,7 @@ _copy_ins(slp_col_struct * o, slong ix)
     switch (ins->op)
     {
         case SLP_OP_LOOP_END:
+        case SLP_OP_SEAM:
             u[nr_in] = o->map[s[nr_in]];
             break;
         case SLP_OP_DO_END:

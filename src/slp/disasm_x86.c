@@ -17,7 +17,7 @@
 /* A disassembler for the x86-64 instructions the encoder (x86.h) makes, in
  * the forms it makes them: 64-bit operands (32 bits for mov of an
  * immediate, movzx and loads of a dword, 8 for setcc), at most one legacy
- * prefix, and a three-byte VEX.  The text is LLVM's in Intel syntax (as
+ * prefix, a three-byte VEX, and rip-relative addresses for lea alone.  The text is LLVM's in Intel syntax (as
  * llvm-mc --disassemble --output-asm-variant=1 prints it, with single
  * spaces), so that the two can be compared.  Branch targets are offsets
  * from the end of the instruction. */
@@ -57,6 +57,8 @@ typedef struct
     unsigned w;
     /* ModRM */
     unsigned mod, reg, rm;  /* reg and rm extended; rm the base if mod < 3 */
+    int rip;                /* the address is rip-relative ... */
+    int lea;                /* ... of a lea, which may have one */
     x86_mem m;
     char mem[64];           /* the memory operand, without its size */
 }
@@ -127,8 +129,14 @@ _modrm(_dis * d, unsigned rx, unsigned xx, unsigned bx)
     }
     else if ((b & 7) == 5 && d->mod == 0)
     {
-        /* rip-relative: not in the subset */
-        d->ok = 0;
+        disp = _imm32(d);
+        d->rip = 1;
+        d->m.base = d->m.index = X86_NOREG;
+        d->m.disp = disp;
+        if (disp < 0)
+            snprintf(s, n, "[rip - %lld]", -(long long) disp);
+        else
+            snprintf(s, n, "[rip + %d]", (int) disp);
         return;
     }
 
@@ -234,6 +242,7 @@ _map0(_dis * d, char * s, size_t n, unsigned op)
             {
                 if (d->mod == 3)
                     d->ok = 0;
+                d->lea = 1;
                 _out(s, n, "lea %s, %s", _r64[d->reg], d->mem);
             }
             return 1;
@@ -311,10 +320,10 @@ _map0(_dis * d, char * s, size_t n, unsigned op)
             if (d->mod != 3)
                 d->ok = 0;
         {
+            /* (with an imm32 that would fit in an imm8 too, for a stride
+               set after) */
             int32_t x = (op == 0x6b) ? _imm8(d) : _imm32(d);
 
-            if (op == 0x69 && x >= -128 && x <= 127)
-                d->ok = 0;
             _out(s, n, "imul %s, %s, %d", _r64[d->reg], _r64[d->rm], (int) x);
             return 1;
         }
@@ -468,6 +477,16 @@ _map1(_dis * d, char * s, size_t n, unsigned op)
         return 1;
     }
 
+    /* nop dword (or word) ptr m, of padding */
+    if (op == 0x1f && !d->w && d->rex == 0 && d->pp <= 1)
+    {
+        _modrm(d, 0, 0, 0);
+        if (d->mod == 3 || d->reg != 0 || d->rip)
+            d->ok = 0;
+        _out(s, n, "nop %s ptr %s", d->pp ? "word" : "dword", d->mem);
+        return 1;
+    }
+
     switch (op)
     {
         case 0xaf: case 0xbd: case 0xbc: case 0xb8:
@@ -615,6 +634,7 @@ _slp_x86_disasm(char * s, size_t n, const uint8_t * code, size_t len)
     d.pp = 0;
     d.rex = 0;
     d.mod = 3;
+    d.rip = d.lea = 0;
 
     op = _byte(&d);
     if (op == 0x66 || op == 0xf3 || op == 0xf2)
@@ -636,6 +656,8 @@ _slp_x86_disasm(char * s, size_t n, const uint8_t * code, size_t len)
     else
         found = _map0(&d, s, n, op);
 
+    if (d.rip && !d.lea)
+        d.ok = 0;
     if (!found || !d.ok)
     {
         _out(s, n, ".byte 0x%02x", (len > 0) ? code[0] : 0);
