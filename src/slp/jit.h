@@ -626,8 +626,8 @@ typedef enum
        L, L + 1, ..., L + imm - 1 (L its aux): the emitter pads them to one
        size S, the stride of the loop, so that copy j is at L + j S */
     X86M_LEARIP,                            /* rd; aux: the address of label aux */
-    X86M_STRIDE,                            /* rd; rs: rs S (imul, clobbering the
-                                               flags), for the loop at aux */
+    X86M_STRIDE,                            /* rd; rs: -rs S (imul, clobbering
+                                               the flags), for the loop at aux */
     X86M_JMPR,                              /* ; rs: to the address rs, which is
                                                a copy of the loop at label aux */
     X86M_END

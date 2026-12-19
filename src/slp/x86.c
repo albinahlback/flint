@@ -521,7 +521,7 @@ _copy_mem(const x86_emit_struct * e, slp_mins_srcptr x)
  * at label L of m (its offset in label[]), the others at L + 1, ...,
  * where the last starts now (at the end of b), to one size S, by nops at
  * their ends, moving them, so that copy j is at L + j S; the stride at
- * offset at of b (the end of its imul) is set to S.  (The copies are
+ * offset at of b (the end of its imul) is set to -S.  (The copies are
  * straight, so that nothing in them is to be resolved.) */
 static void
 _pad_copies(slp_buf_ptr b, size_t * label, uint32_t L, slong u, size_t at)
@@ -547,7 +547,7 @@ _pad_copies(slp_buf_ptr b, size_t * label, uint32_t L, slong u, size_t at)
     for (j = 0; j < u; j++)
         label[L + j] = p0 + j * S;
     b->len = p0 + (u - 1) * S;
-    _slp_set32(b, at - 4, (uint32_t) S);
+    _slp_set32(b, at - 4, (uint32_t) -(int32_t) S);
 }
 
 void

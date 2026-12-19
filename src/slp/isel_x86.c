@@ -77,11 +77,12 @@
  * where the copies are parallel.
  *
  * A loop of u copies split by SEAMs (u a power of two) is entered at the
- * copy e = (-n) mod u, so that its first run makes the rest:
+ * copy e = (-n) mod u, so that its first run makes the rest, from t = -e
+ * (which the copies add to their indices, as _slp_unroll makes them):
  *
  *         (test n, n; je exit)
  *         trip = (n + u - 1) >> log2(u)
- *         s = ((-n) & (u - 1)) S        (stride: imul, S set by the emitter)
+ *         s = t (-S)                    (stride: imul, S set by the emitter)
  *         copy carried, ..., cnt <- init, ..., trip
  *         t = address of copy 0 + s     (lea, lea: no flags)
  *         jmp t
@@ -962,6 +963,54 @@ _alternates(slp_srcptr p, slong ix, slong k)
     return 0;
 }
 
+/* Whether v of p is -((-n) & (u - 1)), as _slp_unroll makes it for the
+ * start of the indices of the loop, with n a value of p. */
+static int
+_is_minus_entry(const x86_isel_struct * o, slp_val v, slp_val n, slong u)
+{
+    slp_srcptr p = o->p;
+    slp_ins_srcptr x;
+    const uint32_t * s;
+    uint64_t w;
+
+    if (p->vals[v].kind != SLP_VAL_INS || (x = p->ins + p->vals[v].aux)->op != SLP_OP_NEG)
+        return 0;
+    v = _slots(p, x)[0];
+    if (p->vals[v].kind != SLP_VAL_INS || (x = p->ins + p->vals[v].aux)->op != SLP_OP_AND)
+        return 0;
+    s = _slots(p, x);
+    if (!_const(o, s[1], &w) || w != (uint64_t) (u - 1) || p->vals[s[0]].kind != SLP_VAL_INS)
+        return 0;
+    x = p->ins + p->vals[s[0]].aux;
+    return x->op == SLP_OP_NEG && _slots(p, x)[0] == n;
+}
+
+/* The register of -((-n) & (u - 1)) for the loop at LOOP_BEGIN ix of p,
+ * of u copies, with trip count n, which the copies add to their indices:
+ * made before it by _slp_unroll, or else here. */
+static uint32_t
+_minus_entry(x86_isel_struct * o, slong ix, slp_val n, slong u)
+{
+    slp_srcptr p = o->p;
+    slong j;
+
+    for (j = ix + 1; j < p->nr_ins && p->ins[j].op != SLP_OP_SEAM
+                                   && p->ins[j].op != SLP_OP_LOOP_END; j++)
+    {
+        slp_ins_srcptr x = p->ins + j;
+        const uint32_t * s = _slots(p, x);
+        int k;
+
+        if (x->op != SLP_OP_ADD)
+            continue;
+        for (k = 0; k < 2; k++)
+            if (_is_minus_entry(o, s[k], n, u) && o->map[s[k]] != SLP_NONE
+                    && !_in_flags(o, s[k]))
+                return o->map[s[k]];
+    }
+    return _unary(o, X86M_NEG, _unary_imm(o, X86M_ANDI, _unary(o, X86M_NEG, _get(o, n)), u - 1));
+}
+
 /* Before the loop B at LOOP_BEGIN r (its index) of p, with trip count n
  * (n of p), a test of n if skip, and the nr carried registers c to be
  * set to init, which has SEAMs: its entry (see above). */
@@ -1004,7 +1053,7 @@ _enter(x86_isel_struct * o, x86_block_struct * B, const uint32_t * c, slp_val n,
         f = _gpr(o);
         _op(o, X86M_LEA, 1, 1, OPS(f, g))->imm = u - 1;
         B->trip = _unary_imm(o, X86M_SHRI, f, sh);
-        f = _unary_imm(o, X86M_ANDI, _unary(o, X86M_NEG, g), u - 1);
+        f = _minus_entry(o, o->ix, n, u);
         st = _gpr(o);
         y = _op(o, X86M_STRIDE, 1, 1, OPS(st, f));
         y->aux = L;
