@@ -9,6 +9,7 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <stdlib.h>
 #include "gr.h"
 #include "jit.h"
 #include "x86.h"
@@ -161,6 +162,8 @@ typedef struct
     uint32_t rdx_reg;
     uint32_t * nr_mul;          /* value of p -> its uses by mulx still to come */
     uint32_t * nr_use;          /* value of p -> its uses */
+    slp_val * twin;             /* value of p -> the other half of its
+                                   product (see _twins), or SLP_NONE */
 }
 x86_isel_struct;
 
@@ -481,6 +484,74 @@ _shift(x86_isel_struct * o, slp_val a, slp_val n, int down, int limb)
     r = _gpr(o);
     _op(o, X86M_CMOV, 1, 3, OPS(r, t, z, f))->cc = X86_AE;
     return r;
+}
+
+typedef struct
+{
+    slong run;
+    slp_val a, b, out;
+    int hi;
+}
+x86_half_struct;
+
+static int
+_half_cmp(const void * x, const void * y)
+{
+    const x86_half_struct * u = x, * v = y;
+
+    if (u->run != v->run)
+        return (u->run > v->run) - (u->run < v->run);
+    if (u->a != v->a)
+        return (u->a > v->a) - (u->a < v->a);
+    if (u->b != v->b)
+        return (u->b > v->b) - (u->b < v->b);
+    return u->hi - v->hi;
+}
+
+/* Sets o->twin: of the low half (MUL, MULLO) and the high half (MULHI) of
+ * the product of the same values in one straight run of p, each to the
+ * other, so that both are made by one mulx (or mul), at the first, as the
+ * columns pass splits products into halves in different columns (which
+ * would else be made by imul, clobbering the flags, and mulx). */
+static void
+_twins(x86_isel_struct * o)
+{
+    slp_srcptr p = o->p;
+    x86_half_struct * h;
+    slong ix, k, j, n = 0, run = 0;
+
+    o->twin = _slp_arena_alloc(o->a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val));
+    for (k = 0; k < p->nr_vals; k++)
+        o->twin[k] = SLP_NONE;
+    h = _slp_arena_alloc(o->a, FLINT_MAX(p->nr_ins, 1) * sizeof(x86_half_struct));
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr x = p->ins + ix;
+        int64_t c;
+
+        if (x->op <= SLP_OP_FI)
+            run++;
+        else if ((x->op == SLP_OP_MUL || x->op == SLP_OP_MULLO || x->op == SLP_OP_MULHI)
+                 && !_imm(o, x->in[1], &c) && !_imm(o, x->in[0], &c))
+        {
+            h[n].run = run;
+            h[n].a = FLINT_MIN(x->in[0], x->in[1]);
+            h[n].b = FLINT_MAX(x->in[0], x->in[1]);
+            h[n].out = x->out0;
+            h[n++].hi = (x->op == SLP_OP_MULHI);
+        }
+    }
+    qsort(h, n, sizeof(x86_half_struct), _half_cmp);
+    for (k = 0; k < n; k = j)
+    {
+        for (j = k + 1; j < n && h[j].run == h[k].run && h[j].a == h[k].a && h[j].b == h[k].b; j++)
+            ;
+        if (!h[k].hi && h[j - 1].hi)
+        {
+            o->twin[h[k].out] = h[j - 1].out;
+            o->twin[h[j - 1].out] = h[k].out;
+        }
+    }
 }
 
 /* The full product of a and b of p, as (lo, hi), by mulx where there is
@@ -1656,6 +1727,17 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_MUL:
         case SLP_OP_MULLO:
         case SLP_OP_SQR:
+            /* (with its high half, made already, or now) */
+            if (op != SLP_OP_SQR && o->twin[r] != SLP_NONE)
+            {
+                if (o->map[r] == SLP_NONE)
+                {
+                    _mulfull(o, &d, &e, s[0], s[1]);
+                    o->map[r] = d;
+                    o->map[o->twin[r]] = e;
+                }
+                return SLP_SUCCESS;
+            }
             if (op != SLP_OP_SQR && _imm(o, s[1], &c)
                     && (c == 2 || c == 3 || c == 4 || c == 5 || c == 8 || c == 9))
             {
@@ -1685,8 +1767,15 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_MULHI:
         case SLP_OP_MULFULL:
+            if (op == SLP_OP_MULHI && o->map[r] != SLP_NONE)
+                return SLP_SUCCESS;
             _mulfull(o, &d, &e, s[0], s[1]);
-            if (op == SLP_OP_MULHI)
+            if (op == SLP_OP_MULHI && o->twin[r] != SLP_NONE)
+            {
+                o->map[r] = e;
+                o->map[o->twin[r]] = d;
+            }
+            else if (op == SLP_OP_MULHI)
                 o->map[r] = e;
             else
             {
@@ -1862,6 +1951,7 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
             o.nr_mul[ins->in[1]]++;
         }
     }
+    _twins(&o);
     o.pt = NULL;
     o.nr_pt = 0;
     o.nr_ends = 0;
