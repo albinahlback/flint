@@ -171,6 +171,75 @@ _ut_mul_1(slp_t p, gr_ctx_t limb, int kind)
  *        carry stays in the flags)
  *    10  only h + c1 used after the loop: not merged
  *    11  c1 also added in the body (to tp): not merged */
+/* r += a b over n words (with t beside, of len words, as r and a), from
+ * the word carried h: s, c = lo + h; s2, c2 = s + r; next h = (hi + 0 +
+ * c) + 0 + c2, the form split into hi, c and c2; or not, for kind
+ * 1: next h = (t + 0 + c) + 0 + c2 (for the bound);
+ * 2: s also stored to t (a sum of the A_i used elsewhere);
+ * 3: s2 = s + r + c3, c3 the carry of a + a (a carry in not 0);
+ * 4: s3 = s2 + t too (three carries, beyond the bound);
+ * 6: the carry of hi + 0 + c used, in a + a + it, stored to t;
+ * and kind 5, s3 = s2 + 0 too, split into three. */
+static void
+_ut_addmul(slp_t p, gr_ctx_t limb, int kind)
+{
+    slp_arr rp, ap, tp;
+    slp_val n, len, b, zl, zc, h, a, r, lo, hi, s, c, s2, c2, t1, t2, u, res;
+    slp_loop l;
+
+    slp_init(p, limb);
+    slp_fit_length(p, 48, 96, 16);
+    rp = slp_inplace(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    tp = slp_inplace(p, SLP_MAIN);
+    n = slp_scalar(p, SLP_Z64);
+    len = slp_scalar(p, SLP_Z64);
+    b = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, len);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, tp, len);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+
+    l = slp_loop_begin(p, n, 0, 1, 1, &zl);
+    h = slp_loop_carried(l, 0);
+    a = slp_load(p, ap, l.index, 0);
+    r = slp_load(p, rp, l.index, 0);
+    slp_mulfull(p, &lo, &hi, a, b);
+    slp_adc(p, &s, &c, lo, h, zc);
+    slp_adc(p, &t1, &u, (kind == 1) ? slp_load(p, tp, l.index, 0) : hi, zl, c);
+    if (kind == 6)
+    {
+        slp_val x, xc;
+
+        slp_adc(p, &x, &xc, a, a, u);
+        slp_store(p, tp, l.index, 0, x);
+    }
+    if (kind == 3)
+    {
+        slp_val x, c3;
+
+        slp_adc(p, &x, &c3, a, a, zc);
+        slp_adc(p, &s2, &c2, s, r, c3);
+    }
+    else
+        slp_adc(p, &s2, &c2, s, r, zc);
+    slp_adc(p, &t2, &u, t1, zl, c2);
+    if (kind == 2)
+        slp_store(p, tp, l.index, 0, s);
+    if (kind == 4 || kind == 5)
+    {
+        slp_val s3, c3;
+
+        slp_adc(p, &s3, &c3, s2, (kind == 4) ? slp_load(p, tp, l.index, 0) : zl, zc);
+        slp_adc(p, &t2, &u, t2, zl, c3);
+        s2 = s3;
+    }
+    slp_store(p, rp, l.index, 0, s2);
+    slp_loop_end(p, l, &t2, &res);
+    slp_return(p, res);
+}
+
 static void
 _ut_addmul_c(slp_t p, gr_ctx_t limb, int kind)
 {
@@ -588,6 +657,87 @@ TEST_FUNCTION_START(slp_unroll, state)
         }
         if (nr_wide == 0)
             TEST_FUNCTION_FAIL("addmul_1c: no loop with two carries kept\n");
+        gr_ctx_clear(limb);
+    }
+
+    /* a carried word made by ADCs adding carries is split into them when
+       the target keeps them all in its flags (see _ut_addmul): then
+       carried as hi, c and c2, and unrolled 8 times (kind 0; kind 5 has
+       a body too long for that, split in three); the sum is as before
+       for every n, with words all B - 1 at times */
+    {
+        gr_ctx_t limb;
+        slong nr_split = 0;
+
+        gr_ctx_init_limb(limb);
+        for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
+        {
+            slp_t p, q;
+            slong nr, where, j, carried, ncarried = 0;
+            int64_t n = (int64_t) n_randint(state, 21), len = 24;
+            ulong r[2][2][24], x[24], b;
+            uint64_t ret[2][2] = { { 0, 0 }, { 0, 0 } };
+            int ones = (n_randint(state, 3) == 0), kind = (int) n_randint(state, 7);
+            int carries = 1 + (int) n_randint(state, 3);
+            int split = (kind == 0 && carries >= 2) ? 2 : (kind == 5 && carries >= 3) ? 3 : 0;
+
+            _ut_addmul(p, limb, kind);
+            slp_init(q, limb);
+            _slp_arena_reset(&a);
+            _ut_p = p;
+            _ut_q = q;
+            nr = _slp_unroll(q, p, carries, (carries >= 2) ? 8 : 4, &a);
+            if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("addmul_1 (kind %d): %wd loops unrolled, or invalid\n", kind, nr);
+            }
+            carried = 0;
+            for (j = 0; j < q->nr_ins; j++)
+                if (q->ins[j].op == SLP_OP_LOOP_BEGIN)
+                {
+                    slong k;
+
+                    carried = FLINT_MAX(carried, q->ins[j].nr_in - 1);
+                    for (k = 0; k + 1 < q->ins[j].nr_in; k++)
+                        ncarried += (q->vals[q->ins[j].out0 + 1 + k].type == SLP_CARRY);
+                }
+            nr_split += (split != 0);
+            if (split ? (carried != split + 1 || (split == 2 && _ut_count(q, SLP_OP_MULFULL) < 8))
+                      : (carried != 1 || ncarried != 0))
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("addmul_1 (kind %d, %d carries): %wd carried, %wd products\n",
+                        kind, carries, carried, _ut_count(q, SLP_OP_MULFULL));
+            }
+
+            b = ones ? UWORD_MAX : n_randtest(state);
+            for (j = 0; j < 24; j++)
+            {
+                x[j] = ones ? UWORD_MAX : n_randtest(state);
+                r[0][0][j] = ones ? UWORD_MAX : n_randtest(state);
+                r[0][1][j] = ones ? UWORD_MAX : n_randtest(state);
+            }
+            memcpy(r[1], r[0], sizeof(r[0]));
+            for (j = 0; j < 2; j++)
+            {
+                void * args[6] = { r[j][0], x, r[j][1], &n, &len, &b };
+
+                if (slp_run(ret[j], j ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                    TEST_FUNCTION_FAIL("addmul_1 (kind %d): run failed\n", kind);
+            }
+            if (memcmp(r[0], r[1], sizeof(r[0])) != 0 || ret[0][0] != ret[1][0] || ret[0][1] != ret[1][1])
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("addmul_1 (kind %d): differs at n = %wd\n", kind, (slong) n);
+            }
+
+            _ut_p = _ut_q = NULL;
+            slp_clear(q);
+            slp_clear(p);
+        }
+        if (nr_split == 0)
+            TEST_FUNCTION_FAIL("addmul_1: none split\n");
         gr_ctx_clear(limb);
     }
 
