@@ -179,6 +179,39 @@ _features(int * vector_bits)
 
 #endif
 
+#ifdef SLP_HOST_X86_64
+
+/* The microarchitecture, for the ones the JIT tunes for. */
+static slp_model_t
+_model(void)
+{
+    uint32_t r0[4], r1[4], family, model;
+
+    _cpuid(r0, 0, 0);
+    _cpuid(r1, 1, 0);
+
+    /* "AuthenticAMD", in ebx, edx, ecx */
+    if (r0[1] != 0x68747541 || r0[3] != 0x69746e65 || r0[2] != 0x444d4163)
+        return SLP_MODEL_GENERIC;
+
+    family = (r1[0] >> 8) & 15;
+    model = (r1[0] >> 4) & 15;
+    if (family == 15)
+    {
+        family += (r1[0] >> 20) & 255;
+        model |= ((r1[0] >> 16) & 15) << 4;
+    }
+
+    /* family 19h is Zen 3 and Zen 4, by model */
+    if (family == 0x19 && ((model >= 0x10 && model <= 0x1f) || (model >= 0x60 && model <= 0x7f)
+                           || (model >= 0xa0 && model <= 0xaf)))
+        return SLP_MODEL_ZEN4;
+
+    return SLP_MODEL_GENERIC;
+}
+
+#endif
+
 /* Host **********************************************************************/
 
 void
@@ -190,6 +223,7 @@ slp_target_host(slp_target_t t)
 #ifdef SLP_HOST_X86_64
     t->arch = SLP_ARCH_X86_64;
     t->features = _features();
+    t->model = _model();
 #elif defined(SLP_HOST_ARM64)
     t->arch = SLP_ARCH_ARM64;
     t->features = _features(&t->vector_bits);
@@ -230,4 +264,7 @@ slp_target_print(const slp_target_t t)
 
     if (t->vector_bits != 0)
         flint_printf(" (%d-bit vectors)", t->vector_bits);
+
+    if (t->model == SLP_MODEL_ZEN4)
+        flint_printf(", zen4");
 }

@@ -148,7 +148,9 @@ _cx_check(slp_compiler_t c, const slp_t p, const slp_randtest_spec_t spec, uint6
         return 0;
     }
 
+    /* (tuned for Zen 4 at times: adcx by mulx) */
     _cx_target(&t, &opts, f);
+    t.model = n_randint(state, 2) ? SLP_MODEL_ZEN4 : SLP_MODEL_GENERIC;
     slp_code_init(code);
     status = slp_compile(code, c, p, &opts);
 
@@ -170,7 +172,7 @@ _cx_check(slp_compiler_t c, const slp_t p, const slp_randtest_spec_t spec, uint6
     if (!ok)
     {
         slp_print(p);
-        flint_printf("\nfeatures %wx, optimised:\n", (ulong) f);
+        flint_printf("\nfeatures %wx, model %d, optimised:\n", (ulong) f, (int) t.model);
         slp_print(&c->work);
         flint_printf("\n");
         _slp_mir_print(&c->mir);

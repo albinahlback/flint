@@ -189,6 +189,7 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     _slp_arena_reset(&c->arena);
     _slp_mir_reset(&c->mir, t->arch);
     c->mir.features = t->features;
+    c->mir.model = t->model;
     status = B->isel(&c->mir, &c->work, t, &c->arena);
     if (status == SLP_SUCCESS)
     {

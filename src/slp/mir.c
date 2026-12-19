@@ -79,6 +79,7 @@ _slp_mir_reset(slp_mir_ptr m, slp_arch_t arch)
 {
     m->arch = arch;
     m->features = 0;
+    m->model = SLP_MODEL_GENERIC;
     m->nr_ins = 0;
     m->nr_opnd = 0;
     m->nr_vreg = 0;

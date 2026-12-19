@@ -12,6 +12,7 @@
 #include "test_helpers.h"
 #include "slp.h"
 #include "../jit.h"
+#include "../x86.h"
 
 /* Cases of _slp_x86_fold, on any host: t = load b, 8, then what comes
  * between, then d, f = adcs d, t, f (or what the case says), and whether
@@ -203,6 +204,61 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         {
             _slp_mir_print(&m);
             TEST_FUNCTION_FAIL("constant, case %d\n", c);
+        }
+    }
+
+    /* adcx for the adds with carry of a run with a mulx, on Zen 4 with ADX:
+       d = arg; f = clc; [mulx;] [label;] e, g = adcs d, d, f (g read as
+       the cc case says) or e = adc d, d, f; ret e */
+    for (c = 0; c < 7; c++)
+    {
+        uint32_t d, f, e, g, r, h, l;
+        int zen4 = (c != 2), mulx = (c != 1), label = (c == 3), plain = (c == 4),
+            flagcc = (c == 5) ? X86_E : X86_B, adx = (c != 6);
+        int want = (c == 0 || c == 4);
+        const slp_mins_struct * u;
+        slong at;
+
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        m.model = zen4 ? SLP_MODEL_ZEN4 : SLP_MODEL_GENERIC;
+        m.features = adx ? SLP_X86_ADX | SLP_X86_BMI2 : SLP_X86_BMI2;
+        d = _slp_mir_vreg(&m, SLP_RC_GPR);
+        f = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        m.vreg[f].cc = X86_B;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { d })->imm = 0;
+        _slp_mir_add(&m, X86M_CLC, 1, 0, (const uint32_t []) { f });
+        if (mulx)
+        {
+            r = _slp_mir_vreg(&m, SLP_RC_GPR);
+            h = _slp_mir_vreg(&m, SLP_RC_GPR);
+            l = _slp_mir_vreg(&m, SLP_RC_GPR);
+            m.vreg[r].reg = 2;
+            _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { r, d });
+            _slp_mir_add(&m, X86M_MULX, 2, 2, (const uint32_t []) { h, l, r, d });
+        }
+        if (label)
+            _slp_mir_add(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = _slp_mir_label(&m);
+        e = _slp_mir_vreg(&m, SLP_RC_GPR);
+        g = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        m.vreg[g].cc = flagcc;
+        at = m.nr_ins;
+        if (plain)
+            _slp_mir_add(&m, X86M_ADC, 1, 3, (const uint32_t []) { e, d, d, f });
+        else
+            _slp_mir_add(&m, X86M_ADCS, 2, 3, (const uint32_t []) { e, g, d, d, f });
+        _slp_mir_add(&m, SLP_MIR_RET, 0, 1, (const uint32_t []) { e });
+
+        _slp_arena_reset(&a);
+        _slp_x86_fold(&m, &a);
+
+        u = m.ins + at;
+        if (want ? (u->op != X86M_ADCX || u->nr_def != 2 || u->nr_use != 3
+                    || m.opnd[u->opnd] != e || m.vreg[m.opnd[u->opnd + 1]].cls != SLP_RC_FLAGS
+                    || m.opnd[u->opnd + 2] != d || m.opnd[u->opnd + 3] != d || m.opnd[u->opnd + 4] != f)
+                 : u->op != (plain ? X86M_ADC : X86M_ADCS))
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("adcx with mulx, case %d\n", c);
         }
     }
 

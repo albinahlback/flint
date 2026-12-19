@@ -27,9 +27,16 @@
  * immediate, whose value has one use, as the last register use of an op
  * with an immediate form: c = movi 0; d = adc d, c, f becomes d = adci d,
  * f (0).  (This after _slp_flags, as an adc it makes adcx has no such
- * form.) */
+ * form.)
+ *
+ * Before both, on Zen 4 with ADX, the adds with carry of a straight run
+ * that also has a mulx are made adcx, where the flags they define are
+ * only read as the carry: there adc is slower than adcx (mpn_mul_1 takes
+ * 1.8 cycles a limb with adc, 1.57 with adcx, as GMP has it), while
+ * without a mulx it is not (mpn_add_n), and adc is the shorter. */
 
 #include "jit.h"
+#include "x86.h"
 
 /* The op that reads its last register use (use 1) from memory instead, or
  * 0. */
@@ -111,14 +118,71 @@ _may_move(const slp_mir_struct * m, slong ix, slong u, uint32_t b, int64_t imm)
     return 1;
 }
 
+/* Whether the model of m wants adcx for the adds with carry of a straight
+ * run with a mulx. */
+static int
+_adcx_by_mulx(const slp_mir_struct * m)
+{
+    return m->model == SLP_MODEL_ZEN4 && (m->features & SLP_X86_ADX);
+}
+
+/* The adds with carry of each straight run of m with a mulx made adcx,
+ * where the flags they define are only read as the carry (see above). */
+static void
+_adcx(slp_mir_ptr m)
+{
+    slong ix, top, j;
+
+    for (top = 0; top < m->nr_ins; top = ix + 1)
+    {
+        int mulx = 0;
+
+        for (ix = top; ix < m->nr_ins; ix++)
+        {
+            unsigned op = m->ins[ix].op;
+
+            if (op == SLP_MIR_LABEL || (op >= SLP_MIR_TARGET
+                    && (_slp_mop_info(m, op)->flags & SLP_MOP_BRANCH)))
+                break;
+            mulx |= (op == X86M_MULX);
+        }
+        if (!mulx)
+            continue;
+
+        for (j = top; j < ix; j++)
+        {
+            unsigned op = m->ins[j].op;
+            const uint32_t * o = m->opnd + m->ins[j].opnd;
+
+            if (op == X86M_ADCS && _slp_flags_read(m, o[1]) == SLP_FLAGS_CARRY)
+                m->ins[j].op = X86M_ADCX;
+            else if (op == X86M_ADC)
+            {
+                /* adc defines no flags: adcx defines a carry that nothing
+                   reads (appended, then moved to j) */
+                uint32_t w[5], f = _slp_mir_vreg(m, SLP_RC_FLAGS);
+
+                w[0] = o[0]; w[1] = f; w[2] = o[1]; w[3] = o[2]; w[4] = o[3];
+                m->vreg[f].cc = X86_B;
+                _slp_mir_add(m, X86M_ADCX, 2, 3, w);
+                m->ins[j] = m->ins[--m->nr_ins];
+            }
+        }
+    }
+}
+
 void
 _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
 {
-    slong nv = m->nr_vreg, ix, k, j;
+    slong nv, ix, k, j;
     slong * nr_use, * at;
     char * dead;
     int any = 0;
 
+    if (_adcx_by_mulx(m))
+        _adcx(m);
+
+    nv = m->nr_vreg;
     nr_use = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
     at = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
     dead = _slp_arena_alloc(a, FLINT_MAX(m->nr_ins, 1));

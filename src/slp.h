@@ -332,7 +332,8 @@ slp_arch_t;
 
 typedef enum
 {
-    SLP_MODEL_GENERIC           /* no tuning for a microarchitecture */
+    SLP_MODEL_GENERIC,          /* no tuning for a microarchitecture */
+    SLP_MODEL_ZEN4              /* AMD Zen 4 (x86-64) */
 }
 slp_model_t;
 
@@ -599,6 +600,7 @@ typedef struct
 {
     slp_arch_t arch;
     uint64_t features;          /* of the target, that the code may use */
+    slp_model_t model;          /* of the target, that the code is tuned for */
     slp_mins_struct * ins;
     slong nr_ins;
     slong alloc_ins;
