@@ -43,6 +43,19 @@ _ut_throw(flint_err_t exc, const char * msg, va_list ap)
     flint_abort();
 }
 
+/* A register budget for loops entered between their copies: none, enough
+ * for the loops here, or any. */
+static int
+_ut_budget(flint_rand_t state)
+{
+    ulong r = n_randint(state, 3);
+
+    return (r == 0) ? 0 : (r == 1) ? 13 : (int) n_randint(state, 16);
+}
+
+/* Loops entered between their copies, seen over the tests below. */
+static slong _ut_seamed = 0;
+
 static slong
 _ut_count(const slp_t p, slp_op_t op)
 {
@@ -390,7 +403,7 @@ TEST_FUNCTION_START(slp_unroll, state)
         _slp_arena_reset(&a);
         _ut_p = &c->work;
         _ut_q = q;
-        nr = _slp_unroll(q, &c->work, 1, 4, &a);
+        nr = _slp_unroll(q, &c->work, 1, 4, _ut_budget(state), &a);
 
         if (nr == 0)
         {
@@ -407,7 +420,9 @@ TEST_FUNCTION_START(slp_unroll, state)
                 TEST_FUNCTION_FAIL("error %d at %wd\n", err, where);
             }
             /* (an unrolled loop is a main loop and a rest loop, or one
-               of them for a constant trip count) */
+               of them for a constant trip count, or one entered between
+               its copies) */
+            _ut_seamed += (_ut_count(q, SLP_OP_SEAM) != 0);
             loops = _ut_count(q, SLP_OP_LOOP_BEGIN) - _ut_count(&c->work, SLP_OP_LOOP_BEGIN);
             if (loops < 0 || loops > nr || q->nr_args != p->nr_args)
                 TEST_FUNCTION_FAIL("%wd loops unrolled into %wd more\n", nr, loops);
@@ -432,7 +447,9 @@ TEST_FUNCTION_START(slp_unroll, state)
 
     /* an add of n limbs is unrolled 4 times, with a rest loop unless 4
        divides mult (or the constant trip count), and a main loop unless
-       the constant trip count is below 4; it adds as before for every n */
+       the constant trip count is below 4; or, with enough registers, as
+       one loop entered between its 4 copies (8: three pointers, a counter
+       and four values at once); it adds as before for every n */
     {
         gr_ctx_t limb;
 
@@ -443,7 +460,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             int64_t cn = -1, n;
             slp_t p, q;
             slong nr, loops, where;
-            int rest, full;
+            int rest, full, budget = _ut_budget(state), seamed;
 
             if (n_randint(state, 2))
                 do
@@ -455,14 +472,21 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, 1, 4, &a);
+            nr = _slp_unroll(q, p, 1, 4, budget, &a);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("add_n: %wd loops unrolled, or invalid\n", nr);
 
-            rest = (cn >= 0) ? (cn % 4 != 0) : (mult % 4 != 0);
-            full = (cn < 0 || cn >= 4);
+            seamed = (_ut_count(q, SLP_OP_SEAM) != 0);
+            _ut_seamed += seamed;
+            rest = seamed ? 0 : (cn >= 0) ? (cn % 4 != 0) : (mult % 4 != 0);
+            full = seamed || cn < 0 || cn >= 4;
             loops = _ut_count(q, SLP_OP_LOOP_BEGIN);
-            if (loops != rest + full || _ut_count(q, SLP_OP_ADC) != rest + 4 * full
+            if (seamed != (budget >= 8))
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("add_n (budget %d): seamed %d\n", budget, seamed);
+            }
+            if ((seamed && _ut_count(q, SLP_OP_SEAM) != 3) || loops != rest + full || _ut_count(q, SLP_OP_ADC) != rest + 4 * full
                     || _ut_count(q, SLP_OP_LOAD) != 2 * (rest + 4 * full))
                 TEST_FUNCTION_FAIL("add_n (min %d, mult %d, n %wd): %wd loops\n",
                         (int) min, (int) mult, (slong) cn, loops);
@@ -507,6 +531,8 @@ TEST_FUNCTION_START(slp_unroll, state)
         gr_ctx_t limb;
         int kind;
 
+        slong seamed = 0;
+
         gr_ctx_init_limb(limb);
         for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
         {
@@ -523,7 +549,8 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, 1, 4, &a);
+            nr = _slp_unroll(q, p, 1, 4, _ut_budget(state), &a);
+            seamed += (_ut_count(q, SLP_OP_SEAM) != 0);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
             {
                 _ut_print();
@@ -569,6 +596,9 @@ TEST_FUNCTION_START(slp_unroll, state)
             slp_clear(q);
             slp_clear(p);
         }
+        if (seamed == 0)
+            TEST_FUNCTION_FAIL("mul_1: no loop entered between its copies\n");
+        _ut_seamed += seamed;
         gr_ctx_clear(limb);
     }
 
@@ -582,6 +612,8 @@ TEST_FUNCTION_START(slp_unroll, state)
         int kind;
 
         slong nr_wide = 0;
+
+        slong seamed = 0;
 
         gr_ctx_init_limb(limb);
         for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
@@ -599,11 +631,18 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, adx ? 2 : 1, adx ? 8 : 4, &a);
+            nr = _slp_unroll(q, p, adx ? 2 : 1, adx ? 8 : 4, _ut_budget(state), &a);
+            seamed += (_ut_count(q, SLP_OP_SEAM) != 0);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
             {
                 _ut_print();
                 TEST_FUNCTION_FAIL("addmul_1c (kind %d): %wd loops unrolled, or invalid\n", kind, nr);
+            }
+            /* (never entered between its copies if its carries are merged) */
+            if (!adx && kind <= 2 && _ut_count(q, SLP_OP_SEAM) != 0)
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("addmul_1c (kind %d): merged, and entered\n", kind);
             }
             carried = 0;
             for (j = 0; j < q->nr_ins; j++)
@@ -657,6 +696,9 @@ TEST_FUNCTION_START(slp_unroll, state)
         }
         if (nr_wide == 0)
             TEST_FUNCTION_FAIL("addmul_1c: no loop with two carries kept\n");
+        if (seamed == 0)
+            TEST_FUNCTION_FAIL("addmul_1c: no loop entered between its copies\n");
+        _ut_seamed += seamed;
         gr_ctx_clear(limb);
     }
 
@@ -668,6 +710,8 @@ TEST_FUNCTION_START(slp_unroll, state)
     {
         gr_ctx_t limb;
         slong nr_split = 0;
+
+        slong seamed = 0;
 
         gr_ctx_init_limb(limb);
         for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
@@ -686,7 +730,8 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, carries, (carries >= 2) ? 8 : 4, &a);
+            nr = _slp_unroll(q, p, carries, (carries >= 2) ? 8 : 4, _ut_budget(state), &a);
+            seamed += (_ut_count(q, SLP_OP_SEAM) != 0);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
             {
                 _ut_print();
@@ -738,8 +783,15 @@ TEST_FUNCTION_START(slp_unroll, state)
         }
         if (nr_split == 0)
             TEST_FUNCTION_FAIL("addmul_1: none split\n");
+        if (seamed == 0)
+            TEST_FUNCTION_FAIL("addmul_1: no loop entered between its copies\n");
+        _ut_seamed += seamed;
         gr_ctx_clear(limb);
     }
+
+    /* (some loop must have been entered between its copies) */
+    if (_ut_seamed == 0)
+        TEST_FUNCTION_FAIL("no loop entered between its copies\n");
 
     _slp_arena_clear(&a);
     TEST_FUNCTION_END(state);

@@ -206,6 +206,9 @@ typedef struct
     /* How many copies to make of a short loop body that keeps more than
        one carry in its flags (4 or 8), for code for t. */
     int (* wide)(const slp_target_struct * t);
+    /* The registers a loop entered between its copies (made of SEAMs) may
+       need at most, for code for t, or 0 if the target enters none. */
+    int (* enters)(const slp_target_struct * t);
     /* Instruction selection (NULL if there is none yet), emission and the
        boxed entry, as _slp_arm64_isel, _slp_arm64_emit and
        _slp_arm64_boxed. */

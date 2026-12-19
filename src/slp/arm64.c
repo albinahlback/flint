@@ -216,10 +216,18 @@ _wide(const slp_target_struct * t)
     return 4;
 }
 
+/* none (its rest loop is cheap: see unroll.c) */
+static int
+_enters(const slp_target_struct * t)
+{
+    (void) t;
+    return 0;
+}
+
 const slp_backend_struct _slp_arm64_backend = {
     _slp_arm64_mop_info, A64M_END, _gpr, sizeof(_gpr), _reg_name, _cond_name,
     A64M_CSET, A64_NE, A64_HS, -1, _slp_arm64_no_flags, NULL, _test, _negate,
-    _carries, _wide, _slp_arm64_isel, NULL, _slp_arm64_emit, _slp_arm64_boxed
+    _carries, _wide, _enters, _slp_arm64_isel, NULL, _slp_arm64_emit, _slp_arm64_boxed
 };
 
 /* Emission ******************************************************************/

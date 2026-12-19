@@ -25,7 +25,21 @@
  *         body at i, body at i + 1, ..., body at i + u - 1
  *
  * where the rest is left out (and i = k << log2(u)) if u divides mult, or
- * n is a constant that it divides.  A copy reads the next values of the
+ * n is a constant that it divides.  Or, for a target that can enter a
+ * loop between its copies (budget > 0), as one loop of the copies split
+ * by SEAMs (see SLP_OP_SEAM), of the same count, entered so that the
+ * first run makes the rest:
+ *
+ *     t = -((-n) & (u - 1))
+ *     loop n (min, mult): copy j (after a SEAM of the carried values, if
+ *         j > 0), with i = (k << log2(u)) + t, body at i + j
+ *
+ * each copy making its i, as a copy sees nothing made in the one before.
+ * This if nothing is merged (see below), and the registers the copies
+ * need at most fit in the budget, so that they need no spilling: the
+ * carried words, a pointer for each array, the values from before the
+ * loop that the body reads, a counter, and the most values the body has
+ * live at once.  A copy reads the next values of the
  * copy before it for the carried values, and its loads and stores are at
  * the offsets plus its number.  Everything else is copied as it is.
  *
@@ -127,6 +141,11 @@ typedef struct
                                    its flags around a loop */
     int wide;                   /* the copies of a short body keeping more
                                    than one there */
+    int budget;                 /* the registers for a loop entered between
+                                   its copies, or 0 if none is */
+    int seams;                  /* the loop unrolled is so entered: */
+    slp_loop sl;                /* that loop of q, */
+    slp_val shift, t;           /* log2(u) and t (above), of q */
 }
 slp_unroll_struct;
 
@@ -808,9 +827,94 @@ _deferral(const slp_unroll_struct * o, slong ix, slong end, slong j, slong kept,
     return (kept + n <= o->carries) ? n : 0;
 }
 
+/* Whether the loop at instruction ix of p (to end), its carried values
+ * kept, deferred or split as o has it (nothing merged), may be entered
+ * between its copies: whether the registers its copies need at most fit
+ * in o->budget (see above). */
+static int
+_entered(const slp_unroll_struct * o, slong ix, slong end)
+{
+    slp_srcptr p = o->p;
+    slp_ins_srcptr B = p->ins + ix;
+    slong nr = B->nr_in - 1, words = 0, carries = o->nd, nr_arr = 0, nr_inv = 0, most = 0;
+    slong k, x, j;
+    slp_val seen[2 * (UNROLL_BODY + 1) * 4];
+    slong arrs[UNROLL_BODY + 1];
+
+    if (o->budget <= 0 || o->mh >= 0)
+        return 0;
+
+    for (k = 0; k < nr; k++)
+    {
+        if (p->vals[B->out0 + 1 + k].type == SLP_CARRY)
+            carries++;
+        else
+            words++;
+    }
+    if (carries > o->carries)
+        words += carries;
+
+    for (x = ix + 1; x < end; x++)
+    {
+        slp_ins_srcptr ins = p->ins + x;
+        const uint32_t * s = _slots(p, ins);
+        int i = (ins->op == SLP_OP_LOAD) ? 1 : (ins->op == SLP_OP_STORE) ? 2 : -1;
+
+        if (o->skip[x])
+            continue;
+
+        /* (an array once, a value from before the loop once) */
+        if (i >= 0)
+        {
+            for (j = 0; j < nr_arr && arrs[j] != (slong) s[i]; j++)
+                ;
+            if (j == nr_arr)
+                arrs[nr_arr++] = s[i];
+        }
+        for (k = 0; k < ins->nr_in; k++)
+        {
+            slp_val_info_srcptr v = p->vals + s[k];
+
+            if (v->kind == SLP_VAL_CONST || (v->kind == SLP_VAL_INS && (slong) v->aux >= ix))
+                continue;
+            for (j = 0; j < nr_inv && seen[j] != s[k]; j++)
+                ;
+            if (j == nr_inv && nr_inv < (slong) (sizeof(seen) / sizeof(seen[0])))
+                seen[nr_inv++] = s[k];
+        }
+
+        /* the values of the body live at x: made at or before it, and
+           used at or after it (or made at it) */
+        {
+            slong live = 0, d;
+
+            for (d = ix + 1; d <= x; d++)
+            {
+                slp_ins_srcptr di = p->ins + d;
+
+                if (o->skip[d])
+                    continue;
+                for (k = 0; k < di->nr_out; k++)
+                {
+                    slp_val v = di->out0 + k;
+                    slong at = d, sl;
+
+                    if (_uses_of(p, v, x, end, &at, &sl) != 0 || d == x)
+                        live++;
+                }
+            }
+            most = FLINT_MAX(most, live);
+        }
+    }
+
+    return words + nr_arr + nr_inv + 1 + most <= o->budget;
+}
+
 /* Copies of the body of the loop at instruction ix of p (to end) into q,
  * from carried values c of q (the deferred carries after the others), with
- * its index at i; the next values of the last are written to next. */
+ * its index at i, or if o->seams, each copy making its own and the copies
+ * split by SEAMs (see above); the next values of the last are written to
+ * next. */
 static void
 _copies(slp_unroll_struct * o, slong ix, slong end, const slp_val * c, slp_val i,
         slong u, slp_val * next)
@@ -826,6 +930,13 @@ _copies(slp_unroll_struct * o, slong ix, slong end, const slp_val * c, slp_val i
         next[k] = c[k];
     for (j = 0; j < u; j++)
     {
+        if (o->seams)
+        {
+            slp_fit_length(o->q, 3, 2 + nc + o->nd, 1 + nc + o->nd);
+            if (j > 0)
+                slp_seam(o->q, o->sl, next, next);
+            i = slp_add(o->q, slp_mul_2exp(o->q, slp_loop_index(o->sl), o->shift), o->t);
+        }
         for (k = 0; k < nr; k++)
             o->map[B->out0 + 1 + k] = (o->slot[k] >= 0) ? next[o->slot[k]] : o->zc;
         for (x = ix + 1; x < end; x++)
@@ -954,45 +1065,73 @@ _unrolled(slp_unroll_struct * o, slong ix, slong end, slong u)
         for (y = 0; y < o->ndef[k]; y++)
             c[o->pos[UNROLL_SPLIT * k + y]] = slp_const_carry(q, 0);
 
-    /* (a constant trip count is split here, as nothing simplifies the
-       program after) */
-    if (cn)
-        rest = ((w & (u - 1)) != 0);
-
-    /* (constants are made before the room for the instructions, as they
-       take room of their own) */
-    if (rest)
+    /* one loop entered between its copies (see above), or a loop for the
+       rest and one of the copies */
+    o->seams = _entered(o, ix, end);
+    if (o->seams)
     {
-        slp_val mask = slp_const_z64(q, cn ? (w & (u - 1)) : (u - 1));
+        o->shift = slp_const_z64(q, sh);
+        if (cn)
+        {
+            o->t = slp_const_z64(q, -(int64_t) ((-(uint64_t) w) & (u - 1)));
+        }
+        else
+        {
+            slp_val mask = slp_const_z64(q, u - 1);
 
-        slp_fit_length(q, 3, 2 + nc, 3 + nc);
-        rem = cn ? mask : slp_and(q, n, mask);
-        l = slp_loop_begin(q, rem, cn ? (int32_t) (w & (u - 1)) : 0, 1, nc, c);
+            slp_fit_length(q, 3, 3, 0);
+            o->t = slp_neg(q, slp_and(q, slp_neg(q, n), mask));
+        }
+        slp_fit_length(q, 1, 1 + nc, 3 + nc);
+        o->sl = slp_loop_begin(q, n, min, mult, nc, c);
         for (k = 0; k < nc; k++)
-            c[k] = slp_loop_carried(l, k);
-        _copies(o, ix, end, c, slp_loop_index(l), 1, next);
+            c[k] = slp_loop_carried(o->sl, k);
+        _copies(o, ix, end, c, SLP_NONE, u, next);
         slp_fit_length(q, 1, nc, 1 + nc);
-        slp_loop_end(q, l, next, c);
+        slp_loop_end(q, o->sl, next, c);
     }
-
-    /* (no main loop for a constant trip count below u) */
-    if (!cn || (w >> sh) != 0)
+    else
     {
-        slp_val shift = slp_const_z64(q, sh), kw;
+        /* (a constant trip count is split here, as nothing simplifies the
+           program after) */
+        if (cn)
+            rest = ((w & (u - 1)) != 0);
 
-        m = cn ? slp_const_z64(q, w >> sh) : SLP_NONE;
-        slp_fit_length(q, 4, 4 + nc, 3 + nc);
-        if (!cn)
-            m = slp_div_2exp(q, n, shift);
-        l = slp_loop_begin(q, m, cn ? (int32_t) (w >> sh) : (min >> sh),
-                (mult % u == 0) ? mult / (int32_t) u : 1, nc, c);
-        for (k = 0; k < nc; k++)
-            c[k] = slp_loop_carried(l, k);
-        kw = slp_mul_2exp(q, slp_loop_index(l), shift);
-        i = rest ? slp_add(q, rem, kw) : kw;
-        _copies(o, ix, end, c, i, u, next);
-        slp_fit_length(q, 1, nc, 1 + nc);
-        slp_loop_end(q, l, next, c);
+        /* (constants are made before the room for the instructions, as
+           they take room of their own) */
+        if (rest)
+        {
+            slp_val mask = slp_const_z64(q, cn ? (w & (u - 1)) : (u - 1));
+
+            slp_fit_length(q, 3, 2 + nc, 3 + nc);
+            rem = cn ? mask : slp_and(q, n, mask);
+            l = slp_loop_begin(q, rem, cn ? (int32_t) (w & (u - 1)) : 0, 1, nc, c);
+            for (k = 0; k < nc; k++)
+                c[k] = slp_loop_carried(l, k);
+            _copies(o, ix, end, c, slp_loop_index(l), 1, next);
+            slp_fit_length(q, 1, nc, 1 + nc);
+            slp_loop_end(q, l, next, c);
+        }
+
+        /* (no main loop for a constant trip count below u) */
+        if (!cn || (w >> sh) != 0)
+        {
+            slp_val shift = slp_const_z64(q, sh), kw;
+
+            m = cn ? slp_const_z64(q, w >> sh) : SLP_NONE;
+            slp_fit_length(q, 4, 4 + nc, 3 + nc);
+            if (!cn)
+                m = slp_div_2exp(q, n, shift);
+            l = slp_loop_begin(q, m, cn ? (int32_t) (w >> sh) : (min >> sh),
+                    (mult % u == 0) ? mult / (int32_t) u : 1, nc, c);
+            for (k = 0; k < nc; k++)
+                c[k] = slp_loop_carried(l, k);
+            kw = slp_mul_2exp(q, slp_loop_index(l), shift);
+            i = rest ? slp_add(q, rem, kw) : kw;
+            _copies(o, ix, end, c, i, u, next);
+            slp_fit_length(q, 1, nc, 1 + nc);
+            slp_loop_end(q, l, next, c);
+        }
     }
 
     /* the deferred carries are added to their word after the loop */
@@ -1051,7 +1190,7 @@ _signature(slp_unroll_struct * o)
 }
 
 slong
-_slp_unroll(slp_t q, const slp_t p, int carries, int wide, slp_arena_ptr a)
+_slp_unroll(slp_t q, const slp_t p, int carries, int wide, int budget, slp_arena_ptr a)
 {
     slp_unroll_struct o;
     slong ix, end, u, nr = 0, width = 1;
@@ -1061,6 +1200,8 @@ _slp_unroll(slp_t q, const slp_t p, int carries, int wide, slp_arena_ptr a)
     o.q = q;
     o.carries = carries;
     o.wide = wide;
+    o.budget = budget;
+    o.seams = 0;
 
     /* (q is left empty if nothing is unrolled) */
     for (ix = 0; ix < p->nr_ins; ix++)

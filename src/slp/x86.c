@@ -286,10 +286,18 @@ _wide(const slp_target_struct * t)
     return 8;
 }
 
+/* none yet (isel does not know SEAMs) */
+static int
+_enters(const slp_target_struct * t)
+{
+    (void) t;
+    return 0;
+}
+
 const slp_backend_struct _slp_x86_backend = {
     _slp_x86_mop_info, X86M_END, _gpr, sizeof(_gpr), _reg_name, _cond_name,
     X86M_SETCC, X86_NE, X86_B, X86_O, _slp_x86_no_flags, _slp_x86_narrow, _test, _negate,
-    _carries, _wide, _slp_x86_isel, _slp_x86_fold, _slp_x86_emit, _slp_x86_boxed
+    _carries, _wide, _enters, _slp_x86_isel, _slp_x86_fold, _slp_x86_emit, _slp_x86_boxed
 };
 
 /* Emission ******************************************************************/

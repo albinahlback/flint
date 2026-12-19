@@ -723,9 +723,11 @@ slong _slp_licm(slp_licm_ptr h, const slp_t p, slp_arena_ptr a);
  * slp_compile does after slp_compiler_optimize, and returns how many were;
  * if none, q is left empty.  The target keeps at most carries carries in
  * its flags around a loop (at least 1), and a short loop keeping more than
- * one there is unrolled wide times (4 or 8), for what its end costs.
+ * one there is unrolled wide times (4 or 8), for what its end costs.  A
+ * loop may be made one entered between its copies if the target can
+ * enter one so and its copies need at most budget registers (0: never).
  * Scratch memory comes from a.  q must be empty and not p. */
-slong _slp_unroll(slp_t q, const slp_t p, int carries, int wide, slp_arena_ptr a);
+slong _slp_unroll(slp_t q, const slp_t p, int carries, int wide, int budget, slp_arena_ptr a);
 
 /* Sets q to p with its carry networks summed again in chains (see
  * columns.c), which slp_compile does after _slp_unroll, and returns how
