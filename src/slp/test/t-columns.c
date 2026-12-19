@@ -225,7 +225,7 @@ _col_passes(slp_t q, slp_compiler_t c, slp_arena_struct * a, const slp_t p)
     if (_slp_unroll(&c->tmp, &c->work, 1, 4, 0, a) != 0)
         FLINT_SWAP(slp_struct, c->work, c->tmp);
     _slp_arena_reset(a);
-    return _slp_columns(q, &c->work, a);
+    return _slp_columns(q, &c->work, 1, a);
 }
 
 /* rp, ap, n, b -> rp + ap b, the carry limb, carrying it (with ASSUMEs
@@ -766,7 +766,7 @@ TEST_FUNCTION_START(slp_columns, state)
                     (iter & 2) ? 13 : 0, &a) != 0)
             FLINT_SWAP(slp_struct, c->work, c->tmp);
         _slp_arena_reset(&a);
-        nr = _slp_columns(q, &c->work, &a);
+        nr = _slp_columns(q, &c->work, 1 + (int) (iter & 1), &a);
         if (nr != 0)
         {
             nr_rewritten++;

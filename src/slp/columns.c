@@ -68,7 +68,9 @@
  * word, unless what has been added is below B^(that column) at most, when
  * it is 0.  The new instructions of such a network are made in that
  * order, and those of such networks one network after the other (as the
- * carry flag holds one chain at a time).  Networks whose outputs include
+ * carry flag holds one chain at a time); but for a target that keeps two
+ * carries apart, the two chains of a row of products are made at once,
+ * the high word of each product after the low word of the next.  Networks whose outputs include
  * a carry (as an add of words carrying its carry around a loop) are left
  * as they are. */
 
@@ -148,6 +150,7 @@ typedef struct
     uint32_t * imap;
     uint32_t * tmp;
     slp_val zw, zc;             /* zeros of q */
+    int carries;                /* the carries the target keeps apart */
 }
 slp_col_struct;
 
@@ -1077,56 +1080,88 @@ typedef struct
 }
 slp_col_prod;
 
+/* Adds the low half of product x to the chain of R: B - 1 (or a carry
+ * passing a product without one). */
+static void
+_row_lo(slp_col_struct * o, slp_col_rows * R, const slp_col_prod * x, const slp_val * av)
+{
+    slp_ins_srcptr y = o->p->ins + x->d;
+
+    if (x->lo < 0)
+    {
+        if (R->cy >= 0)
+            _row_step(o, R, x->c, REF_ZW);
+        return;
+    }
+    _add_at(R->bound, R->len, x->c, UWORD_MAX);
+    _row_step(o, R, x->c, x->split ? _new_mul(o, SLP_OP_MUL, y->in[0], y->in[1]) : av[x->lo]);
+}
+
+/* Adds the high half of product x to the chain of R: with the low, the
+ * product is (B - 1)^2, so (B - 1) (B - 2) = 2 + (B - 3) B more; alone,
+ * B - 2. */
+static void
+_row_hi(slp_col_struct * o, slp_col_rows * R, const slp_col_prod * x, const slp_val * av)
+{
+    slp_ins_srcptr y = o->p->ins + x->d;
+
+    if (x->hi < 0)
+    {
+        if (R->cy >= 0)
+            _row_step(o, R, x->c + 1, REF_ZW);
+        return;
+    }
+    if (x->lo >= 0)
+    {
+        _add_at(R->bound, R->len, x->c, 2);
+        _add_at(R->bound, R->len, x->c + 1, UWORD_MAX - 2);
+    }
+    else
+        _add_at(R->bound, R->len, x->c + 1, UWORD_MAX - 1);
+    _row_step(o, R, x->c + 1, x->split ? _new_mul(o, SLP_OP_MULHI, y->in[0], y->in[1]) : av[x->hi]);
+}
+
 /* Adds the products row[0], ..., row[len - 1] of a row (in columns one
- * after the other): the low halves in one chain, then the high halves. */
+ * after the other): the low halves in one chain, then the high halves; or,
+ * for a target of two carries, the two chains at once, the high half of
+ * each product after the low half of the next (which made the word it is
+ * added to), so that the target may keep their carries apart (on x86-64,
+ * by adcx and adox). */
 static void
 _row_products(slp_col_struct * o, slp_col_rows * R, const slp_col_prod * P,
         const slong * row, slong len, const slp_val * av)
 {
-    slp_srcptr p = o->p;
-    slong i, c = 0;
+    slong i, c = P[row[len - 1]].c;
+    int64_t lo_cy, hi_cy;
 
-    /* the low halves: B - 1 each (a carry passing a product without one) */
-    for (i = 0; i < len; i++)
+    if (o->carries < 2 || len < 2)
     {
-        const slp_col_prod * x = P + row[i];
-        slp_ins_srcptr y = p->ins + x->d;
-
-        c = x->c;
-        if (x->lo < 0)
-        {
-            if (R->cy >= 0)
-                _row_step(o, R, c, REF_ZW);
-            continue;
-        }
-        _add_at(R->bound, R->len, c, UWORD_MAX);
-        _row_step(o, R, c, x->split ? _new_mul(o, SLP_OP_MUL, y->in[0], y->in[1]) : av[x->lo]);
+        for (i = 0; i < len; i++)
+            _row_lo(o, R, P + row[i], av);
+        _row_finish(o, R, c + 1);
+        for (i = 0; i < len; i++)
+            _row_hi(o, R, P + row[i], av);
+        _row_finish(o, R, c + 2);
+        return;
     }
+
+    /* (R holds the carry of one chain: the other's is swapped in) */
+    _row_lo(o, R, P + row[0], av);
+    lo_cy = R->cy;
+    hi_cy = -1;
+    for (i = 1; i < len; i++)
+    {
+        R->cy = lo_cy;
+        _row_lo(o, R, P + row[i], av);
+        lo_cy = R->cy;
+        R->cy = hi_cy;
+        _row_hi(o, R, P + row[i - 1], av);
+        hi_cy = R->cy;
+    }
+    R->cy = lo_cy;
     _row_finish(o, R, c + 1);
-
-    /* the high halves: with the low, the product is (B - 1)^2, so (B - 1)
-       (B - 2) = 2 + (B - 3) B more each; alone, B - 2 */
-    for (i = 0; i < len; i++)
-    {
-        const slp_col_prod * x = P + row[i];
-        slp_ins_srcptr y = p->ins + x->d;
-
-        c = x->c;
-        if (x->hi < 0)
-        {
-            if (R->cy >= 0)
-                _row_step(o, R, c + 1, REF_ZW);
-            continue;
-        }
-        if (x->lo >= 0)
-        {
-            _add_at(R->bound, R->len, c, 2);
-            _add_at(R->bound, R->len, c + 1, UWORD_MAX - 2);
-        }
-        else
-            _add_at(R->bound, R->len, c + 1, UWORD_MAX - 1);
-        _row_step(o, R, c + 1, x->split ? _new_mul(o, SLP_OP_MULHI, y->in[0], y->in[1]) : av[x->hi]);
-    }
+    R->cy = hi_cy;
+    _row_hi(o, R, P + row[len - 1], av);
     _row_finish(o, R, c + 2);
 }
 
@@ -2247,7 +2282,7 @@ _signature(slp_col_struct * o)
 }
 
 slong
-_slp_columns(slp_t q, const slp_t p, slp_arena_ptr a)
+_slp_columns(slp_t q, const slp_t p, int carries, slp_arena_ptr a)
 {
     slp_col_struct o;
     slong nv = FLINT_MAX(p->nr_vals, 1), ni = FLINT_MAX(p->nr_ins, 1);
@@ -2281,6 +2316,7 @@ _slp_columns(slp_t q, const slp_t p, slp_arena_ptr a)
     o.p = p;
     o.q = q;
     o.a = a;
+    o.carries = carries;
     _defs(&o);
     _uses(&o);
     _networks(&o);

@@ -276,7 +276,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
             {
                 _slp_arena_reset(&a);
                 _slp_reset(&c->tmp, ctx);
-                h += _slp_columns(&c->tmp, w[k], &a);
+                h += _slp_columns(&c->tmp, w[k], 1, &a);
             }
             TIMEIT_STOP_VALUES(tcpu, tcolumns);
 

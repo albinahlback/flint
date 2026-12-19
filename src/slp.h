@@ -730,10 +730,11 @@ slong _slp_licm(slp_licm_ptr h, const slp_t p, slp_arena_ptr a);
 slong _slp_unroll(slp_t q, const slp_t p, int carries, int wide, int budget, slp_arena_ptr a);
 
 /* Sets q to p with its carry networks summed again in chains (see
- * columns.c), which slp_compile does after _slp_unroll, and returns how
- * many were; if none, q is left empty.  Scratch memory comes from a.  q
- * must be empty and not p. */
-slong _slp_columns(slp_t q, const slp_t p, slp_arena_ptr a);
+ * columns.c), for a target that keeps carries apart (as _slp_unroll),
+ * which slp_compile does after _slp_unroll, and returns how many were; if
+ * none, q is left empty.  Scratch memory comes from a.  q must be empty
+ * and not p. */
+slong _slp_columns(slp_t q, const slp_t p, int carries, slp_arena_ptr a);
 
 /* Compiled code *************************************************************/
 

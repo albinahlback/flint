@@ -164,6 +164,9 @@ typedef struct
     uint32_t * nr_use;          /* value of p -> its uses */
     slp_val * twin;             /* value of p -> the other half of its
                                    product (see _twins), or SLP_NONE */
+    uint8_t * start;            /* instruction of p -> how its chain of
+                                   carries starts (see _starts), or 0 */
+    uint32_t over0;             /* OF clear, for the chain to start in it */
 }
 x86_isel_struct;
 
@@ -550,6 +553,82 @@ _twins(x86_isel_struct * o)
         {
             o->twin[h[k].out] = h[j - 1].out;
             o->twin[h[j - 1].out] = h[k].out;
+        }
+    }
+}
+
+/* Sets o->start, with ADX: of an ADC of p whose carry in is 0, that starts
+ * a chain (of the ADCs each taking the carry of the one before) while the
+ * carry of another, started by an ADC whose carry in is 0 too, is still to
+ * be used, in one straight run, to START_OVER, as the chain is to be kept
+ * in OF, by adox, and of the ADC starting the other to START_BOTH, as it
+ * is to clear OF (by test) and then CF (by clc, which leaves OF), to take
+ * the carry in from, and keep the carry in CF, by adcx (as columns makes
+ * two chains at once for such a target). */
+#define START_OVER 1
+#define START_BOTH 2
+
+static const uint32_t * _slots(slp_srcptr p, slp_ins_srcptr ins);
+
+static void
+_starts(x86_isel_struct * o)
+{
+    slp_srcptr p = o->p;
+    slong * chain, * end, ix, k, cf = -1, of = -1;
+    uint64_t w;
+
+    o->start = _slp_arena_alloc(o->a, FLINT_MAX(p->nr_ins, 1));
+    memset(o->start, 0, p->nr_ins);
+    if (!(o->features & SLP_X86_ADX))
+        return;
+    chain = _slp_arena_alloc(o->a, FLINT_MAX(p->nr_ins, 1) * sizeof(slong));
+    end = _slp_arena_alloc(o->a, FLINT_MAX(p->nr_ins, 1) * sizeof(slong));
+
+    /* the chain of each ADC (the instruction starting it, or -1), and
+       the last instruction using the carry of each chain */
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr x = p->ins + ix;
+        const uint32_t * s = _slots(p, x);
+
+        chain[ix] = -1;
+        end[ix] = ix;
+        for (k = 0; k < x->nr_in && x->op > SLP_OP_FI; k++)
+        {
+            slp_val v = s[k];
+            slong d;
+
+            if (v == SLP_NONE || v >= (slp_val) p->nr_vals || p->vals[v].kind != SLP_VAL_INS)
+                continue;
+            d = p->vals[v].aux;
+            if (p->ins[d].op == SLP_OP_ADC && v == p->ins[d].out0 + 1 && chain[d] >= 0)
+            {
+                end[chain[d]] = FLINT_MAX(end[chain[d]], ix);
+                if (x->op == SLP_OP_ADC && k == 2)
+                    chain[ix] = chain[d];
+            }
+        }
+        if (x->op == SLP_OP_ADC && chain[ix] < 0 && _const(o, s[2], &w) && w == 0)
+            chain[ix] = ix;
+    }
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        if (p->ins[ix].op <= SLP_OP_FI)
+            cf = of = -1;
+        if (cf >= 0 && end[cf] <= ix)
+            cf = -1;
+        if (of >= 0 && end[of] <= ix)
+            of = -1;
+        if (chain[ix] != ix)
+            continue;
+        if (cf < 0)
+            cf = ix;
+        else if (of < 0 && o->start[cf] == 0)
+        {
+            o->start[cf] = START_BOTH;
+            o->start[ix] = START_OVER;
+            of = ix;
         }
     }
 }
@@ -1843,8 +1922,8 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_ADC:
         case SLP_OP_SBB:
         {
-            int sbb = (op == SLP_OP_SBB), k;
-            int ov = (!sbb && _in_flags(o, s[2]) && _cc(o, s[2]) == X86_O);
+            int sbb = (op == SLP_OP_SBB), k, st = o->start[o->ix];
+            int ov = (!sbb && ((_in_flags(o, s[2]) && _cc(o, s[2]) == X86_O) || st == START_OVER));
             uint32_t f2 = _flags(o, ov ? X86_O : X86_B), t;
 
             /* (the operands first, as making them may read other flags) */
@@ -1854,10 +1933,22 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             t = _copy(o, a, SLP_NOREG);
             d = _gpr(o);
 
-            if (ov)
+            if (st == START_OVER)
+            {
+                /* (OF cleared at the start of the chain in CF) */
+                _op(o, X86M_ADOX, 2, 3, OPS(d, f2, t, b, o->over0));
+            }
+            else if (ov)
             {
                 /* the carry in OF (and out, by adox) */
                 _op(o, X86M_ADOX, 2, 3, OPS(d, f2, t, b, o->map[s[2]]));
+            }
+            else if (st == START_BOTH)
+            {
+                o->over0 = _flags_as(o, s[2], X86_O);
+                f = _flags(o, X86_B);
+                _op(o, X86M_CLC, 1, 0, OPS(f));
+                _op(o, X86M_ADCS, 2, 3, OPS(d, f2, t, b, f));
             }
             else if (_const(o, s[2], &w) && w == 0)
                 _op(o, sbb ? X86M_SUBS : X86M_ADDS, 2, 2, OPS(d, f2, t, b));
@@ -1952,6 +2043,7 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
         }
     }
     _twins(&o);
+    _starts(&o);
     o.pt = NULL;
     o.nr_pt = 0;
     o.nr_ends = 0;
