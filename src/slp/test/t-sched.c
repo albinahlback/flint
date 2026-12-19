@@ -137,46 +137,50 @@ TEST_FUNCTION_START(slp_sched, state)
     if (_slp_dag(&D, &m, 0, m.nr_ins, &a))
         TEST_FUNCTION_FAIL("arguments taken\n");
 
-    /* the pass: nr loads t[i] = [b + 8 i], then s = t[0] + ... + t[nr - 1],
-       stored: with 20, more than the 15 registers are live in that order,
-       and each load goes just before its use; with 8, none moves */
+    /* the pass: c = b (a copy in the run, as of an argument), nr loads t[i]
+       = [c + 8 i], then s = t[0] + ... + t[nr - 1], stored: with 20, more
+       than the 15 registers are live in that order, and each load goes just
+       before its use (c, which they all read, then live longer); with 8,
+       none moves */
     for (k = 0; k < 2; k++)
     {
         slong nr = (k == 0) ? 20 : 8, i, j, seen;
-        uint32_t b, s, t[20];
+        uint32_t b, c, s, t[20];
 
         _slp_arena_reset(&a);
         _slp_mir_reset(&m, SLP_ARCH_X86_64);
         b = _slp_mir_vreg(&m, SLP_RC_GPR);
+        c = _slp_mir_vreg(&m, SLP_RC_GPR);
         s = _slp_mir_vreg(&m, SLP_RC_GPR);
         for (i = 0; i < nr; i++)
             t[i] = _slp_mir_vreg(&m, SLP_RC_GPR);
         _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { b })->imm = 0;
         top = m.nr_ins;
+        _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { c, b });
         for (i = 0; i < nr; i++)
         {
-            u = _slp_mir_add(&m, X86M_LOAD, 1, 1, (const uint32_t []) { t[i], b });
+            u = _slp_mir_add(&m, X86M_LOAD, 1, 1, (const uint32_t []) { t[i], c });
             u->imm = 8 * i;
             u->aux = 1;
         }
         _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { s, t[0] });
         for (i = 1; i < nr; i++)
             _slp_mir_add(&m, X86M_ADD, 1, 2, (const uint32_t []) { s, s, t[i] });
-        u = _slp_mir_add(&m, X86M_STORE, 0, 2, (const uint32_t []) { s, b });
+        u = _slp_mir_add(&m, X86M_STORE, 0, 2, (const uint32_t []) { s, c });
         u->imm = 8 * nr;
         u->aux = 2;
 
         _slp_sched(&m, &a);
 
-        if (m.nr_ins != top + 2 * nr + 1)
+        if (m.nr_ins != top + 2 * nr + 2 || m.ins[top].op != SLP_MIR_COPY)
             TEST_FUNCTION_FAIL("instructions lost\n");
-        for (i = top, seen = 0; i < m.nr_ins; i++)
+        for (i = top + 1, seen = 0; i < m.nr_ins; i++)
         {
             const slp_mins_struct * x = m.ins + i;
             const uint32_t * op = m.opnd + x->opnd;
 
-            if (k == 1 && x->op != ((i < top + nr) ? X86M_LOAD
-                        : (i == top + nr) ? SLP_MIR_COPY : (i < m.nr_ins - 1) ? X86M_ADD : X86M_STORE))
+            if (k == 1 && x->op != ((i < top + 1 + nr) ? X86M_LOAD
+                        : (i == top + 1 + nr) ? SLP_MIR_COPY : (i < m.nr_ins - 1) ? X86M_ADD : X86M_STORE))
             {
                 _slp_mir_print(&m);
                 TEST_FUNCTION_FAIL("moved with registers to spare\n");

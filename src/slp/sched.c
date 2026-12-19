@@ -484,34 +484,49 @@ _pop(ulong * bm, slong * head, const slong * next, slong * lo)
 }
 
 /* Sets the priority pr of each instruction of the run of S, with graph D
- * (see below), the least 0, and returns the greatest + 1. */
+ * (see below), the least 0, and returns the greatest + 1.  lu (of the
+ * instances) is scratch. */
 static slong
-_priorities(const slp_sched_struct * S, const slp_dag_struct * D, slong * pr)
+_priorities(const slp_sched_struct * S, const slp_dag_struct * D, slong * pr, slong * lu)
 {
     slong n = S->n, i, j, lo, hi;
 
     /* the priority of each instruction: its place, as 2 i, but for one
-       that reads only values live at top and defines some, but no flags
-       (a load, a constant, a copy of an argument), just before the first
-       that needs it, and for one that defines nothing (a store), just
-       after the last it needs: as neither writes flags, the order keeps
-       the flags as they were (and the ready instruction of least priority
-       goes next) */
+       that defines some values, but no flags, and reads only values that
+       stay live until the first that needs it anyway (live at top, read
+       after the run, or read again from there on, in this order), or that
+       others read too (the base of loads, which one register keeps for
+       them all: a load, a constant, a copy of an argument), just before
+       that first, and for one that defines nothing (a store), just after the
+       last it needs: as neither writes flags, the order keeps the flags as
+       they were (and the ready instruction of least priority goes next) */
     for (i = 0; i < n; i++)
+    {
+        const slp_mins_struct * x = S->m->ins + S->top + i;
+
         pr[i] = 2 * i;
+        for (j = x->nr_def; j < x->nr_def + x->nr_use; j++)
+            if (S->inst[S->at[i] + j] >= 0)
+                lu[S->inst[S->at[i] + j]] = i;
+    }
     for (i = n - 1; i >= 0; i--)
     {
         const slp_mins_struct * x = S->m->ins + S->top + i;
         const uint32_t * op = S->m->opnd + x->opnd;
         slong first = WORD_MAX;
 
+        slong next = WORD_MAX;
+
         if (x->nr_def == 0 || D->first[i] == D->first[i + 1] || S->fd[i] != SLP_NONE || S->fw[i] != 0)
             continue;
+        for (j = D->first[i]; j < D->first[i + 1]; j++)
+            next = FLINT_MIN(next, D->succ[j]);
         for (j = x->nr_def; j < x->nr_def + x->nr_use; j++)
         {
             slong e = S->inst[S->at[i] + j];
 
-            if (S->m->vreg[op[j]].cls != SLP_RC_GPR || (e >= 0 && !S->in[e]))
+            if (S->m->vreg[op[j]].cls != SLP_RC_GPR
+                    || (e >= 0 && !S->in[e] && !S->out[e] && lu[e] < next && S->nr_use[e] < 2))
                 break;
         }
         if (j < x->nr_def + x->nr_use)
@@ -723,7 +738,7 @@ _run(slp_mir_ptr m, slong top, slong n, const slong * last, slong k, const char 
         {
             if (excess[0] == 0 || !_slp_dag(&D, m, top, n, a))
                 break;
-            nr_pr = _priorities(&S, &D, pr);
+            nr_pr = _priorities(&S, &D, pr, _slp_arena_alloc(a, FLINT_MAX(nr_inst, 1) * sizeof(slong)));
             nr_bm = (nr_pr - 1) / FLINT_BITS + 1;
             bm = _slp_arena_alloc(a, nr_bm * sizeof(ulong));
             head = _slp_arena_alloc(a, nr_pr * sizeof(slong));
