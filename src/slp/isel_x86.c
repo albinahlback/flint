@@ -819,22 +819,38 @@ _hoist_rdx(x86_isel_struct * o, x86_block_struct * B, const uint32_t * x, slong 
     }
 }
 
+/* Whether the body of the loop B, made so far, has a mulx. */
+static int
+_has_mulx(const x86_isel_struct * o, const x86_block_struct * B)
+{
+    slong ix;
+
+    for (ix = B->top; ix < o->m->nr_ins; ix++)
+        if (o->m->ins[ix].op == X86M_MULX)
+            return 1;
+    return 0;
+}
+
 /* The end of a loop that counts down in cnt, to head: by dec, jnz, or with
  * a value in OF, which dec writes, by lea rcx, [cnt - 1]; jrcxz; jmp,
  * where cnt is pinned to rcx over the loop if nothing else in it is (else
- * it is copied there). */
+ * it is copied there).  So too where its carry is made by adcx (see
+ * _slp_x86_adcx_by_mulx), which writes CF alone: dec, writing the other
+ * flags, would then be merged with each adcx (on Zen 4, 1.41 ticks a limb
+ * for mul_1, against 1.20 with jrcxz). */
 static void
 _count_down(x86_isel_struct * o, x86_block_struct * B)
 {
     uint32_t f, t;
+    int jr = B->over || (_slp_x86_adcx_by_mulx(o->m) && _has_mulx(o, B));
 
-    if (B->over && _free_from(o, B->from, X86_RCX))
+    if (jr && _free_from(o, B->from, X86_RCX))
     {
         o->m->vreg[B->cnt].reg = X86_RCX;
         _op(o, X86M_LEA, 1, 1, OPS(B->cnt, B->cnt))->imm = -1;
         _op(o, X86M_JRCXNZ, 0, 1, OPS(B->cnt))->aux = B->head;
     }
-    else if (B->over)
+    else if (jr)
     {
         t = _pin(o, X86_RCX);
         _op(o, X86M_LEA, 1, 1, OPS(t, B->cnt))->imm = -1;

@@ -124,10 +124,8 @@ _may_move(const slp_mir_struct * m, slong ix, slong u, uint32_t b, int64_t imm)
     return 1;
 }
 
-/* Whether the model of m wants adcx for the adds with carry of a straight
- * run with a mulx. */
-static int
-_adcx_by_mulx(const slp_mir_struct * m)
+int
+_slp_x86_adcx_by_mulx(const slp_mir_struct * m)
 {
     return m->model == SLP_MODEL_ZEN4 && (m->features & SLP_X86_ADX);
 }
@@ -247,7 +245,7 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
     char * dead;
     int any = 0;
 
-    if (_adcx_by_mulx(m))
+    if (_slp_x86_adcx_by_mulx(m))
         _adcx(m);
 
     nv = m->nr_vreg;

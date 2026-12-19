@@ -642,6 +642,10 @@ unsigned _slp_x86_no_flags(unsigned op);
  * defines (adcx for adcs, with ADX among the features of m); else 0. */
 unsigned _slp_x86_narrow(const slp_mir_struct * m, unsigned op);
 
+/* Whether the model of m wants adcx for the adds with carry of a straight
+ * run with a mulx (as _slp_x86_fold makes them). */
+int _slp_x86_adcx_by_mulx(const slp_mir_struct * m);
+
 /* The register of argument k < 6 of the native entry (SysV). */
 unsigned _slp_x86_arg_reg(slong k);
 
