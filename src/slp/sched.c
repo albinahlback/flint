@@ -543,13 +543,70 @@ _priorities(const slp_sched_struct * S, const slp_dag_struct * D, slong * pr)
     return hi - lo + 1;
 }
 
+/* Whether more than k general registers (those v with gpr[v]) are live
+ * after some instruction of the run of n instructions of m from top, in
+ * its order, by a backward sweep from those read after the run (last[v],
+ * as below).  live (all 0, per register) and vt (of nr_opnd, the operands
+ * of the run) are scratch, live left as it was. */
+static int
+_crowded(const slp_mir_struct * m, slong top, slong n, const slong * last, slong k,
+        const char * gpr, char * live, uint32_t * vt)
+{
+    slong nr = 0, nr_vt = 0, i, j;
+    int more = 0;
+
+    /* live[v]: 2 if live (at first, if read after the run), 1 if not, 0 if
+       not a general register of the run */
+    for (i = 0; i < n; i++)
+    {
+        const slp_mins_struct * x = m->ins + top + i;
+        const uint32_t * op = m->opnd + x->opnd;
+
+        for (j = 0; j < x->nr_def + x->nr_use; j++)
+        {
+            uint32_t v = op[j];
+
+            if (live[v] == 0 && gpr[v])
+            {
+                live[v] = 1 + (last[v] > top + n - 1);
+                nr += (live[v] == 2);
+                vt[nr_vt++] = v;
+            }
+        }
+    }
+
+    for (i = n - 1; i >= 0 && !more; i--)
+    {
+        const slp_mins_struct * x = m->ins + top + i;
+        const uint32_t * op = m->opnd + x->opnd;
+
+        more = (nr > k);
+        for (j = 0; j < x->nr_def; j++)
+            if (live[op[j]] == 2)
+            {
+                live[op[j]] = 1;
+                nr--;
+            }
+        for (j = x->nr_def; j < x->nr_def + x->nr_use; j++)
+            if (live[op[j]] == 1)
+            {
+                live[op[j]] = 2;
+                nr++;
+            }
+    }
+
+    for (j = 0; j < nr_vt; j++)
+        live[vt[j]] = 0;
+    return more;
+}
+
 /* Reorders the run of n instructions of m from top, with k general
  * registers, if that leaves fewer registers live beyond k, without more
  * flags that are written while still needed.  last[v] is the last
  * instruction of m with an operand v; curi (all -1), seen (all 0) and
  * left (all 0) are scratch, per register, and are left so. */
 static void
-_run(slp_mir_ptr m, slong top, slong n, const slong * last, slong k,
+_run(slp_mir_ptr m, slong top, slong n, const slong * last, slong k, const char * gpr,
         slong * curi, char * seen, slong * left, slp_arena_ptr a)
 {
     slp_sched_struct S;
@@ -562,6 +619,12 @@ _run(slp_mir_ptr m, slong top, slong n, const slong * last, slong k,
 
     if (n < 3)
         return;
+    for (i = 0; i < n; i++)
+        nr_opnd += m->ins[top + i].nr_def + m->ins[top + i].nr_use;
+    vt = _slp_arena_alloc(a, FLINT_MAX(nr_opnd, 1) * sizeof(uint32_t));
+    if (!_crowded(m, top, n, last, k, gpr, seen, vt))
+        return;
+    nr_opnd = 0;
 
     S.m = m;
     S.top = top;
@@ -584,7 +647,6 @@ _run(slp_mir_ptr m, slong top, slong n, const slong * last, slong k,
     for (i = 0; i < n; i++)
         S.fd[i] = _flags_def(m, m->ins + top + i, 1, S.fw + i);
     S.nr_in = 0;
-    vt = _slp_arena_alloc(a, FLINT_MAX(nr_opnd, 1) * sizeof(uint32_t));
     cin = _slp_arena_alloc(a, FLINT_MAX(nr_opnd, 1) * sizeof(uint32_t));
 
     /* the instances, in order */
@@ -724,45 +786,54 @@ _slp_sched(slp_mir_ptr m, slp_arena_ptr a)
     const slp_backend_struct * B = _slp_backend(m->arch);
     slong nv = m->nr_vreg, n = m->nr_ins, ix, top, j;
     slong * last, * curi, * left, * label, * depth;
-    char * seen;
+    char * seen, * gpr, * brk;
 
     last = _slp_arena_alloc(a, 3 * FLINT_MAX(nv, 1) * sizeof(slong));
     curi = last + nv;
     left = curi + nv;
-    seen = _slp_arena_alloc(a, FLINT_MAX(nv, 1));
+    seen = _slp_arena_alloc(a, 2 * FLINT_MAX(nv, 1) + n + 1);
+    gpr = seen + nv;
+    brk = gpr + nv;
     for (j = 0; j < nv; j++)
     {
         last[j] = -1;
         curi[j] = -1;
         left[j] = 0;
         seen[j] = 0;
+        gpr[j] = (m->vreg[j].cls == SLP_RC_GPR && !(m->vreg[j].flags & SLP_VREG_ZERO));
     }
     label = _slp_arena_alloc(a, (FLINT_MAX(m->nr_label, 1) + n + 1) * sizeof(slong));
     depth = label + FLINT_MAX(m->nr_label, 1);
+
+    /* brk[ix]: 2 if a branch, 1 if no other target op nor a copy (ending
+       a run), else 0 */
+    for (ix = 0; ix < n; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        unsigned c = x->op, fl;
+
+        if (c < SLP_MIR_TARGET)
+            brk[ix] = (c != SLP_MIR_COPY);
+        else
+        {
+            fl = B->mop[c - SLP_MIR_TARGET].flags;
+            brk[ix] = (fl & SLP_MOP_BRANCH) ? 2 : (fl & SLP_MOP_VARIABLE) ? 1 : 0;
+        }
+        if (c == SLP_MIR_LABEL)
+            label[x->aux] = ix;
+        for (j = 0; j < x->nr_def + x->nr_use; j++)
+            last[m->opnd[x->opnd + j]] = ix;
+    }
 
     /* the instructions in loops (from a label to a branch back to it) */
     for (ix = 0; ix <= n; ix++)
         depth[ix] = 0;
     for (ix = 0; ix < n; ix++)
-    {
-        const slp_mins_struct * x = m->ins + ix;
-
-        if (x->op == SLP_MIR_LABEL)
-            label[x->aux] = ix;
-        for (j = 0; j < x->nr_def + x->nr_use; j++)
-            last[m->opnd[x->opnd + j]] = ix;
-    }
-    for (ix = 0; ix < n; ix++)
-    {
-        const slp_mins_struct * x = m->ins + ix;
-
-        if (x->op >= SLP_MIR_TARGET && (_slp_mop_info(m, x->op)->flags & SLP_MOP_BRANCH)
-                && label[x->aux] <= ix)
+        if (brk[ix] == 2 && label[m->ins[ix].aux] <= ix)
         {
-            depth[label[x->aux]]++;
+            depth[label[m->ins[ix].aux]]++;
             depth[ix + 1]--;
         }
-    }
     for (ix = 1; ix <= n; ix++)
         depth[ix] += depth[ix - 1];
 
@@ -771,15 +842,10 @@ _slp_sched(slp_mir_ptr m, slp_arena_ptr a)
        compared stay few) */
     for (top = 0; top < n; top = ix + 1)
     {
-        for (ix = top; ix < n; ix++)
-        {
-            unsigned c = m->ins[ix].op;
-
-            if (depth[ix] != 0 || (c < SLP_MIR_TARGET ? c != SLP_MIR_COPY
-                    : (_slp_mop_info(m, c)->flags & (SLP_MOP_BRANCH | SLP_MOP_VARIABLE)) != 0))
-                break;
-        }
+        for (ix = top; ix < n && depth[ix] == 0 && brk[ix] == 0; ix++)
+            ;
         for (j = top; j < ix; j += SLP_SCHED_RUN)
-            _run(m, j, FLINT_MIN(ix - j, SLP_SCHED_RUN), last, B->nr_regs, curi, seen, left, a);
+            _run(m, j, FLINT_MIN(ix - j, SLP_SCHED_RUN), last, B->nr_regs, gpr, curi, seen,
+                    left, a);
     }
 }
