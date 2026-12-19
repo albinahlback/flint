@@ -81,6 +81,19 @@ slp_type_t;
  * each iteration; in an arm of an if, on that arm).  An ASSUME of the
  * constant 0 marks code that is never reached.
  *
+ * SEAM splits the body of a counted loop into copies, to be entered in the
+ * middle (it is made by unrolling, after which slp_compile does nothing
+ * to the program that a SEAM would change: slp_compile rejects a program
+ * that has SEAMs, and slp_compiler_optimize must not be given one).  A
+ * loop whose body has s SEAMs, not inside its ifs or inner loops, is of u
+ * = s + 1 copies, and its count n is of copies: it runs ceil(n / u) times,
+ * its index counting the runs, and the first run starts after SEAM e = (u
+ * - n mod u) mod u (the top if e is 0), whose results are then the carried
+ * values.  Otherwise a SEAM passes its operands through, as its results.
+ * Its operands are as many as the carried values, of their types; a value
+ * made in a copy is only seen in that copy (as from one arm of an if to
+ * the next).  min and mult are of n.
+ *
  * Limbs are MAIN values over the limb ring (gr_ctx_init_limb).  Ops flagged
  * SLP_OP_LIMB in slp_op_info act on MAIN values only over the limb ring;
  * ops flagged SLP_OP_ORDERED (comparing unsigned over the limb ring) only
@@ -92,6 +105,8 @@ typedef enum
                              * out: index, carried... */
     SLP_OP_LOOP_END,        /* in: next...      imm: loop (its index value)
                              * out: result... */
+    SLP_OP_SEAM,            /* in: state...     imm: loop (its index value)
+                             * out: state... */
     SLP_OP_DO_BEGIN,        /* in: init...
                              * out: carried... */
     SLP_OP_DO_END,          /* in: c, next...   imm: do (its instruction)
@@ -1224,6 +1239,42 @@ slp_loop_end(slp_t p, slp_loop l, const slp_val * next, slp_val * res)
     s = _slp_ins_alloc_slots(p, ins, 1 + nr_carried);
     for (k = 0; k < nr_carried; k++)
         s[k] = next[k];
+    s[nr_carried] = l.index;
+
+    for (k = 0; k < nr_carried; k++)
+    {
+        p->vals[r + k].type = p->vals[l.index + 1 + k].type;
+        p->vals[r + k].kind = SLP_VAL_INS;
+        p->vals[r + k].aux = p->nr_ins;
+
+        if (res != NULL) res[k] = r + k;
+    }
+
+    p->nr_ins++;
+    p->nr_vals += nr_carried;
+}
+
+/* A SEAM of l (see SLP_OP_SEAM) between the copies of its body, of the
+ * state of the copy before (as many values as l carries); res[k] (if res
+ * is not NULL) is set to value k of the state of the copies after.  Uses
+ * 1 + nr_carried operand slots. */
+SLP_INLINE void
+slp_seam(slp_t p, slp_loop l, const slp_val * state, slp_val * res)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slong nr_carried = l.nr_carried;
+    slp_val r = (nr_carried != 0) ? p->nr_vals : SLP_NONE;
+    uint32_t * s;
+    slong k;
+
+    ins->op = SLP_OP_SEAM;
+    ins->nr_in = nr_carried;
+    ins->nr_out = nr_carried;
+    ins->out0 = r;
+
+    s = _slp_ins_alloc_slots(p, ins, 1 + nr_carried);
+    for (k = 0; k < nr_carried; k++)
+        s[k] = state[k];
     s[nr_carried] = l.index;
 
     for (k = 0; k < nr_carried; k++)

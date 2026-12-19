@@ -22,9 +22,13 @@ typedef struct
 {
     slp_srcptr p;
     uint32_t * scope;       /* per value: defining scope, or SLP_NONE */
-    char * open;            /* per scope */
+    char * open;            /* per scope: an instruction, the top level
+                               (nr_ins), or the body of the LOOP_BEGIN at
+                               ix up to its first SEAM (nr_ins + 1 + ix) */
     slong * stack;          /* LOOP_BEGIN, DO_BEGIN or IF of each open block */
-    slong * arm;            /* per open block: its ELSE, or -1 */
+    slong * arm;            /* per open block: the scope of what it defines
+                               now (an IF, its ELSE, a DO_BEGIN, or the
+                               body of a LOOP_BEGIN or its last SEAM) */
     char * done;            /* per depth: whether the innermost arm returns */
     char * then_done;       /* per open if: whether its then arm returns */
     slong depth;
@@ -278,12 +282,31 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
                 TRY(_check_type(V, op, t[k]));
                 res[k] = t[k];
             }
+            /* (its index and carried values are seen in all its body,
+               what its body defines only up to the next SEAM) */
             V->stack[V->depth] = ix;
-            V->arm[V->depth] = ix;
+            V->arm[V->depth] = p->nr_ins + 1 + ix;
             V->depth++;
             V->done[V->depth] = 0;
             V->loop_depth++;
             V->open[ix] = 1;
+            V->open[p->nr_ins + 1 + ix] = 1;
+            *scope = ix;
+            return SLP_SUCCESS;
+
+        case SLP_OP_SEAM:
+            top = _top(V, SLP_OP_LOOP_BEGIN);
+            if (top < 0 || s[nr_in] != p->ins[top].out0 || nr_in != p->ins[top].nr_in - 1)
+                return SLP_ERR_LOOP;
+            for (k = 0; k < nr_in; k++)
+            {
+                res[k] = p->vals[p->ins[top].out0 + 1 + k].type;
+                if (t[k] != res[k])
+                    return SLP_ERR_TYPE;
+            }
+            V->open[V->arm[V->depth - 1]] = 0;
+            V->open[ix] = 1;
+            V->arm[V->depth - 1] = ix;
             *scope = ix;
             return SLP_SUCCESS;
 
@@ -297,6 +320,7 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
                 if (t[k] != res[k])
                     return SLP_ERR_TYPE;
             }
+            V->open[V->arm[V->depth - 1]] = 0;
             V->open[top] = 0;
             V->depth--;
             V->loop_depth--;
@@ -478,6 +502,7 @@ _verify_format(const uint32_t ** s, slp_srcptr p, slp_ins_srcptr ins)
                 return SLP_ERR_FORMAT;
             break;
         case SLP_OP_LOOP_END:
+        case SLP_OP_SEAM:
         case SLP_OP_DO_BEGIN:
         case SLP_OP_FI:
             if (ins->nr_out != ins->nr_in)
@@ -551,7 +576,7 @@ _verify(slong * where, slp_verifier * V)
 
     for (ix = 0; ix < p->nr_vals; ix++)
         V->scope[ix] = (p->vals[ix].kind == SLP_VAL_INS) ? SLP_NONE : (uint32_t) p->nr_ins;
-    for (ix = 0; ix < p->nr_ins; ix++)
+    for (ix = 0; ix < 2 * p->nr_ins + 1; ix++)
         V->open[ix] = 0;
     V->open[p->nr_ins] = 1;
 
@@ -598,7 +623,7 @@ slp_verify(slong * where, const slp_t p)
 
     V.p = p;
     V.scope = flint_malloc(FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
-    V.open = flint_malloc(p->nr_ins + 1);
+    V.open = flint_malloc(2 * p->nr_ins + 1);
     V.stack = flint_malloc(FLINT_MAX(p->nr_ins, 1) * sizeof(slong));
     V.arm = flint_malloc(FLINT_MAX(p->nr_ins, 1) * sizeof(slong));
     V.done = flint_malloc(p->nr_ins + 1);

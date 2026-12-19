@@ -160,12 +160,18 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     const slp_target_struct * t = (opts != NULL && opts->target != NULL) ? opts->target : &c->host;
     const slp_backend_struct * B = _slp_backend(t->arch);
     size_t boxed;
+    slong ix;
     int status;
 
     if (opts != NULL && opts->nr_bind != 0)
         return SLP_ERR_UNSUPPORTED;
     if (B == NULL || B->isel == NULL)
         return SLP_ERR_UNSUPPORTED;
+    /* (SEAMs are made by unrolling, which the passes before it do not
+       expect) */
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_SEAM)
+            return SLP_ERR_UNSUPPORTED;
 
     slp_compiler_optimize(c, p);
 

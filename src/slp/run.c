@@ -30,7 +30,9 @@
  * value among them is defined inside the block and occurs once in the list,
  * so that it is dead after the copy and may be swapped instead, and no word
  * among them is a carried value, which the copy may overwrite before
- * reading it; else CLS_MAIN.  Everything else has CLS_NONE. */
+ * reading it; else CLS_MAIN.  A SEAM has CLS_WORD if its values are
+ * words, else CLS_MAIN, and a LOOP_BEGIN has CLS_WORD if its loop has
+ * SEAMs.  Everything else has CLS_NONE. */
 
 enum { CLS_NONE, CLS_WORD, CLS_Z64, CLS_CARRY, CLS_LIMB, CLS_MAIN, CLS_SWAP };
 
@@ -214,8 +216,12 @@ _list_cls(const slp_runner * R, const uint32_t * src, slong len, slong lo, slong
 
 /* Decodes p.  Besides the class, this sets
  *
- *      LOOP_BEGIN:  jump = its LOOP_END, aux = the first result
+ *      LOOP_BEGIN:  jump = its LOOP_END, aux = the first result, or its
+ *                   first SEAM if it has SEAMs (its results are then
+ *                   those of its LOOP_END)
  *      LOOP_END:    jump = its LOOP_BEGIN, aux = the index
+ *      SEAM:        jump = the next SEAM of its loop, or -1, aux = the
+ *                   first carried value
  *      DO_END:      jump = its DO_BEGIN, aux = the first carried value
  *      IF:          jump = its ELSE, or its FI if there is none
  *      ELSE:        jump = its FI, aux = the first result
@@ -226,7 +232,7 @@ static void
 _decode(slp_runner * R, int64_t * stack)
 {
     slp_srcptr p = R->p;
-    slong ix, depth = 0;
+    slong ix, k, depth = 0;
 
     for (ix = 0; ix < p->nr_ins; ix++)
     {
@@ -272,8 +278,27 @@ _decode(slp_runner * R, int64_t * stack)
                 d->jump = top;
                 d->aux = p->ins[top].out0;
                 R->dins[top].jump = ix;
-                R->dins[top].aux = ins->out0;
+                if (R->dins[top].code == CODE(CLS_NONE, SLP_OP_LOOP_BEGIN))
+                    R->dins[top].aux = ins->out0;
                 cls = _list_cls(R, s, ins->nr_in, top, ix);
+                break;
+            /* (the jump of the LOOP_BEGIN is its last SEAM so far, until
+               its LOOP_END) */
+            case SLP_OP_SEAM:
+                top = stack[depth - 1];
+                if (R->dins[top].code == CODE(CLS_NONE, SLP_OP_LOOP_BEGIN))
+                {
+                    R->dins[top].code = CODE(CLS_WORD, SLP_OP_LOOP_BEGIN);
+                    R->dins[top].aux = ix;
+                }
+                else
+                    R->dins[R->dins[top].jump].jump = ix;
+                R->dins[top].jump = ix;
+                d->aux = p->ins[top].out0 + 1;
+                cls = CLS_WORD;
+                for (k = 0; k < ins->nr_in; k++)
+                    if (!_is_word(R, ins->out0 + k))
+                        cls = CLS_MAIN;
                 break;
             case SLP_OP_FI:
                 top = stack[--depth];
@@ -692,6 +717,58 @@ _run(uint64_t * ret, slp_runner * R, int debug)
                 }
                 break;
             }
+
+            /* a loop of u copies (see SLP_OP_SEAM): its first run
+               starts after SEAM e */
+            case CODE(CLS_WORD, SLP_OP_LOOP_BEGIN):
+            {
+                int64_t n = (int64_t) W(s[0]), u = 1, e;
+                int32_t min = (int32_t) s[nr_in], mult = (int32_t) s[nr_in + 1];
+                slong seam;
+
+                CHECK(n >= min, "trip count below min");
+                CHECK(n % mult == 0, "trip count not a multiple of mult");
+
+                for (seam = d->aux; seam >= 0; seam = dins[seam].jump)
+                    u++;
+                W(r) = 0;
+                TRY(_copy_list(R, r + 1, s + 1, nr_in - 1));
+
+                if (n > 0)
+                {
+                    R->trip[ix] = n / u + (n % u != 0);
+                    e = (u - n % u) % u;
+                    if (e == 0)
+                    {
+                        ix++;
+                    }
+                    else
+                    {
+                        for (seam = d->aux; --e > 0; seam = dins[seam].jump)
+                            ;
+                        for (k = 0; k < nr_in - 1; k++)
+                            TRY(_copy(R, dins[seam].r + k, r + 1 + k));
+                        ix = seam + 1;
+                    }
+                }
+                else
+                {
+                    _swap_range(R, dins[d->jump].r, r + 1, nr_in - 1);
+                    ix = d->jump + 1;
+                }
+                break;
+            }
+
+            case CODE(CLS_WORD, SLP_OP_SEAM):
+                for (k = 0; k < nr_in; k++)
+                    W(r + k) = W(s[k]);
+                ix++;
+                break;
+
+            case CODE(CLS_MAIN, SLP_OP_SEAM):
+                TRY(_copy_list(R, r, s, nr_in));
+                ix++;
+                break;
 
             case CODE(CLS_WORD, SLP_OP_LOOP_END):
             {

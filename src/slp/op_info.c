@@ -24,6 +24,7 @@ const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
     [SLP_OP_RETURN]        = {"return",        0, 2, 0, Z | C | M, L},
     [SLP_OP_LOOP_BEGIN]    = {"loop_begin",    2, V, V, Z | C | M, 0},
     [SLP_OP_LOOP_END]      = {"loop_end",      1, V, V, Z | C | M, 0},
+    [SLP_OP_SEAM]          = {"seam",          1, V, V, Z | C | M, 0},
     [SLP_OP_DO_BEGIN]      = {"do_begin",      0, V, V, Z | C | M, 0},
     [SLP_OP_DO_END]        = {"do_end",        1, V, V, Z | C | M, 0},
     [SLP_OP_IF]            = {"if",            0, 1, 0, C,         0},

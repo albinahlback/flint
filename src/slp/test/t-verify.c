@@ -518,6 +518,79 @@ TEST_FUNCTION_START(slp_verify, state)
         TEST_FUNCTION_FAIL("\n");
     slp_clear(p);
 
+    /* seams: what a copy makes is seen only up to the next SEAM, the index
+       and carried values everywhere; a SEAM is of the carried values, at
+       the top of the body of a counted loop */
+    {
+        slp_val i, t;
+
+#define SEAM_PROG                                                       \
+        do {                                                            \
+            slp_init(p, zz);                                            \
+            slp_fit_length(p, 16, 32, 16);                              \
+            n = slp_scalar(p, SLP_Z64);                                 \
+            c = slp_lt(p, n, n);                    /* 0 */             \
+            l = slp_loop_begin(p, n, 0, 1, 1, &n);  /* 1 */             \
+            i = slp_loop_index(l);                                      \
+            t = slp_loop_carried(l, 0);                                 \
+            v = slp_add(p, t, n);                   /* 2 */             \
+            slp_seam(p, l, &v, &w);                 /* 3 */             \
+            y = slp_add(p, w, i);                   /* 4 */             \
+            y = slp_add(p, y, t);                   /* 5 */             \
+            slp_loop_end(p, l, &y, &res);           /* 6 */             \
+        } while (0)
+
+        SEAM_PROG;
+        slp_return(p, res);                         /* 7 */
+        if (_check_verify(p, SLP_SUCCESS, -1, "seam"))
+            TEST_FUNCTION_FAIL("\n");
+        p->ins[4].in[0] = v;
+        if (_check_verify(p, SLP_ERR_SCOPE, 4, "value of the copy before a seam"))
+            TEST_FUNCTION_FAIL("\n");
+        p->ins[4].in[0] = w;
+        p->ins[6].in[0] = v;
+        if (_check_verify(p, SLP_ERR_SCOPE, 6, "next value of the first copy"))
+            TEST_FUNCTION_FAIL("\n");
+        p->ins[6].in[0] = y;
+        p->ins[7].in[0] = w;
+        if (_check_verify(p, SLP_ERR_SCOPE, 7, "seam value after the loop"))
+            TEST_FUNCTION_FAIL("\n");
+        p->ins[7].in[0] = res;
+        p->ins[3].in[0] = c;
+        if (_check_verify(p, SLP_ERR_TYPE, 3, "seam of another type"))
+            TEST_FUNCTION_FAIL("\n");
+        p->ins[3].in[0] = v;
+        p->ins[3].in[1] = n;
+        if (_check_verify(p, SLP_ERR_LOOP, 3, "seam naming no loop"))
+            TEST_FUNCTION_FAIL("\n");
+        p->ins[3].in[1] = i;
+        p->ins[3].nr_in = p->ins[3].nr_out = 0;
+        p->ins[3].out0 = SLP_NONE;
+        if (_check_verify(p, SLP_ERR_LOOP, 3, "seam of fewer values"))
+            TEST_FUNCTION_FAIL("\n");
+        slp_clear(p);
+
+        SEAM_PROG;
+        slp_seam(p, l, &n, NULL);                   /* 7 */
+        if (_check_verify(p, SLP_ERR_LOOP, 7, "seam after its loop"))
+            TEST_FUNCTION_FAIL("\n");
+        slp_clear(p);
+
+        slp_init(p, zz);
+        slp_fit_length(p, 16, 32, 16);
+        n = slp_scalar(p, SLP_Z64);
+        c = slp_lt(p, n, n);                        /* 0 */
+        l = slp_loop_begin(p, n, 0, 1, 1, &n);      /* 1 */
+        h = slp_if(p, c, 0);                        /* 2 */
+        slp_seam(p, l, &n, NULL);                   /* 3 */
+        slp_fi(p, h, NULL, NULL);
+        slp_loop_end(p, l, &n, NULL);
+        if (_check_verify(p, SLP_ERR_LOOP, 3, "seam inside an if"))
+            TEST_FUNCTION_FAIL("\n");
+        slp_clear(p);
+#undef SEAM_PROG
+    }
+
     gr_ctx_clear(limb);
     gr_ctx_clear(zz);
     gr_ctx_clear(zn);
