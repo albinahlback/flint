@@ -75,7 +75,8 @@ _horner(slp_t p, slong n, flint_rand_t state)
     slp_val x, acc;
     slong k;
 
-    slp_fit_length(p, n + 2, n + 2, 0);
+    /* (the values: x, and a product, a constant and a sum per step) */
+    slp_fit_length(p, n + 2, 3 * (n / 2) + 2, 0);
     x = slp_scalar(p, SLP_MAIN);
     acc = x;
     for (k = 0; k < n / 2; k++)
