@@ -84,15 +84,20 @@
  *         trip = (n + u - 1) >> log2(u)
  *         s = t (-S)                    (stride: imul, S set by the emitter)
  *         copy carried, ..., cnt <- init, ..., trip
- *         t = address of copy 0 + s     (lea, lea: no flags)
- *         jmp t
+ *         a = address of stub 0 + s     (lea, lea: no flags)
+ *         jmp a
+ *     stub e, for e < u:
+ *         p = p - 8 e, for each pointer p
+ *         jmp copy e
  *     copy 0:
  *         body; copy carried', ... <- next, ...
  *     copy 1:
  *         ...
  *
- * where the emitter pads the copies to one size S (a constant n jumps to
- * its copy instead, and none for e = 0).  A carried register is the same
+ * where the emitter pads the stubs to one size S, and the pointers start
+ * at their bases, so that they are not made from n, which the jump, being
+ * predicted, does not wait for (a constant n jumps to its copy instead,
+ * and none for e = 0, with the pointers made before).  A carried register is the same
  * at every SEAM, but for a value read after its next is made (as the high
  * word of a product, whose next is made before it is added), which takes
  * turns with a second register: carried at even SEAMs, carried' at odd
@@ -146,6 +151,8 @@ typedef struct
     slp_ptr_scan_struct scan;   /* for finding the pointers of loops */
     slp_ptr_struct * pt;        /* the pointers of the loop being made */
     slong nr_pt;
+    uint8_t * adj;              /* ... which start at the copy entered,
+                                   from their base, made at the entry */
     slp_ptr_struct * ends;      /* pointers left by the pointer loop just
                                    made, at element addr (its trip count) */
     slong nr_ends;
@@ -874,12 +881,20 @@ _end_at(x86_isel_struct * o, slong arr, slp_val x)
     return SLP_NONE;
 }
 
-/* Whether the loop at LOOP_BEGIN ix of p reaches its arrays through
- * pointers (as _slp_isel_pointers, at offsets whose bytes are 32-bit
- * displacements), which are then made, before it, by lea. */
+static int _is_minus_entry(const x86_isel_struct * o, slp_val v, slp_val n, slong u);
+
+/* Whether the loop at LOOP_BEGIN ix of p, of u copies (1 if it has no
+ * SEAMs), reaches its arrays through pointers (as _slp_isel_pointers, at
+ * offsets whose bytes are 32-bit displacements), which are then made,
+ * before it, by lea.  But a pointer of a loop entered between its copies
+ * by a jump (for a trip count that is not constant) that starts where the
+ * copies start, at -((-n) & (u - 1)), starts at its base, and is moved by
+ * the entry (see above), so that it is made from the base alone (as is
+ * set in o->adj). */
 static int
-_pointers(x86_isel_struct * o, slong ix)
+_pointers(x86_isel_struct * o, slong ix, slong u)
 {
+    slp_val n = _slots(o->p, o->p->ins + ix)[0];
     slong k;
     uint64_t w;
 
@@ -887,14 +902,19 @@ _pointers(x86_isel_struct * o, slong ix)
                             -(INT32_C(1) << 27), (INT32_C(1) << 27) - 1, o->a))
         return 0;
 
+    o->adj = _slp_arena_alloc(o->a, FLINT_MAX(o->nr_pt, 1));
     for (k = 0; k < o->nr_pt; k++)
     {
         slp_ptr_struct * e = o->pt + k;
         uint32_t base = o->base[e->arr];
         slp_val xv = e->x;
 
+        o->adj[k] = (u > 1 && e->dup < 0 && xv != SLP_NONE && !_const(o, n, &w)
+                     && _is_minus_entry(o, xv, n, u));
         if (e->dup >= 0)
             e->reg = o->pt[e->dup].reg;
+        else if (o->adj[k])
+            e->reg = _copy(o, base, SLP_NOREG);
         else if (xv != SLP_NONE && (e->reg = _end_at(o, e->arr, xv)) != SLP_NONE)
             ;
         else if (xv != SLP_NONE && _const(o, xv, &w) && w != 0)
@@ -1020,7 +1040,7 @@ _enter(x86_isel_struct * o, x86_block_struct * B, const uint32_t * c, slp_val n,
 {
     slp_mir_ptr m = o->m;
     slong u = B->u, sh = 0, k, nd = nr, j;
-    uint32_t L, st = SLP_NONE, * dst;
+    uint32_t L, E, st = SLP_NONE, * dst;
     slp_val * src;
     slp_mins_ptr y;
     uint64_t w, e = 0;
@@ -1033,6 +1053,9 @@ _enter(x86_isel_struct * o, x86_block_struct * B, const uint32_t * c, slp_val n,
         B->alt[k] = (m->vreg[c[k]].cls == SLP_RC_GPR && _alternates(o->p, o->ix, k))
                   ? _gpr(o) : SLP_NONE;
     L = _slp_mir_label(m);
+    for (j = 1; j < u; j++)
+        _slp_mir_label(m);
+    E = _slp_mir_label(m);
     for (j = 1; j < u; j++)
         _slp_mir_label(m);
 
@@ -1056,7 +1079,7 @@ _enter(x86_isel_struct * o, x86_block_struct * B, const uint32_t * c, slp_val n,
         f = _minus_entry(o, o->ix, n, u);
         st = _gpr(o);
         y = _op(o, X86M_STRIDE, 1, 1, OPS(st, f));
-        y->aux = L;
+        y->aux = E;
         y->imm = u;
     }
 
@@ -1086,9 +1109,19 @@ _enter(x86_isel_struct * o, x86_block_struct * B, const uint32_t * c, slp_val n,
     {
         uint32_t a = _gpr(o), d = _gpr(o);
 
-        _op(o, X86M_LEARIP, 1, 0, OPS(a))->aux = L;
+        _op(o, X86M_LEARIP, 1, 0, OPS(a))->aux = E;
         _op(o, X86M_LEAX, 1, 2, OPS(d, a, st));
-        _op(o, X86M_JMPR, 0, 1, OPS(d))->aux = L;
+        _op(o, X86M_JMPR, 0, 1, OPS(d))->aux = E;
+
+        /* the stubs, moving the pointers that start at the copy entered */
+        for (j = 0; j < u; j++)
+        {
+            _label(o, E + j);
+            for (k = 0; k < o->nr_pt && j != 0; k++)
+                if (o->adj[k])
+                    _op(o, X86M_LEA, 1, 1, OPS(o->pt[k].reg, o->pt[k].reg))->imm = -8 * j;
+            _op(o, X86M_JMP, 0, 0, NULL)->aux = L + j;
+        }
     }
     else if (e != 0)
         _op(o, X86M_JMP, 0, 0, NULL)->aux = L + e;
@@ -1183,7 +1216,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             B->seam = 0;
             B->carry = c;
             B->trip = SLP_NONE;
-            B->ptrs = _pointers(o, o->ix);
+            B->ptrs = _pointers(o, o->ix, B->u);
             o->nr_ends = 0;
 
             /* (u is a power of two, as _slp_unroll makes it) */

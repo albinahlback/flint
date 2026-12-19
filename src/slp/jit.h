@@ -622,14 +622,14 @@ typedef enum
        _slp_x86_fold */
     X86M_ADCI, X86M_SBBI,                   /* rd; rd, f, imm */
     X86M_ADCSI, X86M_SBBSI,                 /* rd, f; rd, f, imm */
-    /* the entry of a loop between its copies, which start at the labels
-       L, L + 1, ..., L + imm - 1 (L its aux): the emitter pads them to one
-       size S, the stride of the loop, so that copy j is at L + j S */
+    /* the entry of a loop between its copies, by stubs that start at the
+       labels L, L + 1, ..., L + imm - 1 (L its aux): the emitter pads them
+       to one size S, so that stub j is at L + j S */
     X86M_LEARIP,                            /* rd; aux: the address of label aux */
     X86M_STRIDE,                            /* rd; rs: -rs S (imul, clobbering
-                                               the flags), for the loop at aux */
+                                               the flags), for the stubs at aux */
     X86M_JMPR,                              /* ; rs: to the address rs, which is
-                                               a copy of the loop at label aux */
+                                               a stub at label aux or after */
     X86M_END
 }
 x86_mop_t;

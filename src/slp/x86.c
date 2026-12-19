@@ -517,17 +517,18 @@ _copy_mem(const x86_emit_struct * e, slp_mins_srcptr x)
         _move(e, mv[k].dst, mv[k].src);
 }
 
-/* Pads the u copies of a loop entered between them, whose first starts
- * at label L of m (its offset in label[]), the others at L + 1, ...,
- * where the last starts now (at the end of b), to one size S, by nops at
- * their ends, moving them, so that copy j is at L + j S; the stride at
- * offset at of b (the end of its imul) is set to -S.  (The copies are
- * straight, so that nothing in them is to be resolved.) */
+/* Pads the u stubs of the entry of a loop, whose first starts at label L
+ * of m (its offset in label[]), the others at L + 1, ..., where the last
+ * starts now (at the end of b), to one size S, by nops at their ends,
+ * moving them (and the nr_fix branches to resolve, at fix_at, that are in
+ * them), so that stub j is at L + j S; the stride at offset at of b (the
+ * end of its imul) is set to -S. */
 static void
-_pad_copies(slp_buf_ptr b, size_t * label, uint32_t L, slong u, size_t at)
+_pad_stubs(slp_buf_ptr b, size_t * label, uint32_t L, slong u, size_t at,
+        size_t * fix_at, slong nr_fix)
 {
     size_t p0 = label[L], S = 0, end = b->len, z, q;
-    slong j;
+    slong j, k;
 
     for (j = 0; j + 1 < u; j++)
     {
@@ -537,6 +538,13 @@ _pad_copies(slp_buf_ptr b, size_t * label, uint32_t L, slong u, size_t at)
     FLINT_ASSERT(S <= INT32_MAX);
 
     _slp_buf_fit(b, p0 + (u - 1) * S - end + 64);
+    for (k = 0; k < nr_fix; k++)
+        for (j = 0; j + 1 < u; j++)
+            if (fix_at[k] > label[L + j] && fix_at[k] <= ((j + 2 < u) ? label[L + j + 1] : end))
+            {
+                fix_at[k] += p0 + j * S - label[L + j];
+                break;
+            }
     for (j = u - 2; j >= 0; j--)
     {
         z = ((j + 2 < u) ? label[L + j + 1] : end) - label[L + j];
@@ -614,11 +622,10 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 _epilogue(&e);
                 continue;
             case SLP_MIR_LABEL:
-                /* (the last copy of a loop entered between its copies) */
+                /* (the last stub of the entry of a loop) */
                 if (stride_u != 0 && x->aux == stride_l + stride_u - 1)
                 {
-                    FLINT_ASSERT(nr_fix == 0 || fix_at[nr_fix - 1] <= label[stride_l]);
-                    _pad_copies(b, label, stride_l, stride_u, stride_at);
+                    _pad_stubs(b, label, stride_l, stride_u, stride_at, fix_at, nr_fix);
                     stride_u = 0;
                 }
                 label[x->aux] = b->len;
