@@ -29,6 +29,7 @@
 #include "t-op_info.c"
 #include "t-randtest.c"
 #include "t-run.c"
+#include "t-sched.c"
 #include "t-seam.c"
 #include "t-simplify.c"
 #include "t-target.c"
@@ -59,6 +60,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_op_info),
     TEST_FUNCTION(slp_randtest),
     TEST_FUNCTION(slp_run),
+    TEST_FUNCTION(slp_sched),
     TEST_FUNCTION(slp_seam),
     TEST_FUNCTION(slp_simplify),
     TEST_FUNCTION(slp_target),

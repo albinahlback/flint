@@ -1327,8 +1327,7 @@ _schedule(x86_isel_struct * o, x86_block_struct * B, const uint32_t * c, const s
         if (o->m->vreg[c[k]].cls == SLP_RC_FLAGS)
             cin[nr_cin++] = c[k];
     }
-    _slp_isel_schedule(o->m, B->seg, cin, nr_cin, out, nr, o->base, o->p->nr_arrs,
-            o->pt, o->nr_pt, o->a);
+    _slp_isel_schedule(o->m, B->seg, cin, nr_cin, out, nr, o->a);
 }
 
 /* Instructions **************************************************************/

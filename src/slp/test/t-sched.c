@@ -1,0 +1,143 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include "test_helpers.h"
+#include "slp.h"
+#include "../jit.h"
+#include "../x86.h"
+
+/* Whether D has an edge from i to j, and whether j lists i as a
+ * predecessor as often as i lists j as a successor. */
+static int
+_edge(const slp_dag_struct * D, slong i, slong j)
+{
+    slong k, ns = 0, np = 0;
+
+    for (k = D->first[i]; k < D->first[i + 1]; k++)
+        ns += (D->succ[k] == j);
+    for (k = D->pfirst[j]; k < D->pfirst[j + 1]; k++)
+        np += (D->pred[k] == i);
+    if (ns != np)
+        flint_abort();
+    return ns != 0;
+}
+
+/* Edges of _slp_dag, on x86-64 machine IR (on any host). */
+TEST_FUNCTION_START(slp_sched, state)
+{
+    slp_mir_struct m;
+    slp_arena_struct a;
+    slp_dag_struct D;
+    uint32_t b0, b1, x, t0, t1, t2, y, z, r, h, l, r2, zz, w1, w2;
+    slp_mins_ptr u;
+    slong top, k;
+    /* edges that must be there, and some that must not (-1 ends) */
+    static const slong want[][2] = {
+        { 0, 2 }, { 1, 4 }, { 2, 4 }, { 0, 5 }, { 1, 5 }, { 2, 5 }, { 3, 5 }, { 4, 5 },
+        { 3, 6 }, { 1, 6 }, { 5, 6 }, { 0, 7 }, { 0, 8 }, { 7, 8 }, { 9, 10 }, { 10, 11 },
+        { -1, -1 } };
+    static const slong not[][2] = {
+        { 0, 1 }, { 1, 2 }, { 2, 3 }, { 0, 3 }, { 0, 4 }, { 3, 4 }, { 2, 6 }, { 0, 6 },
+        { 12, 13 }, { -1, -1 } };
+
+    _slp_mir_init(&m);
+    _slp_arena_init(&a);
+    _slp_mir_reset(&m, SLP_ARCH_X86_64);
+
+    b0 = _slp_mir_vreg(&m, SLP_RC_GPR);
+    b1 = _slp_mir_vreg(&m, SLP_RC_GPR);
+    x = _slp_mir_vreg(&m, SLP_RC_GPR);
+    t0 = _slp_mir_vreg(&m, SLP_RC_GPR);
+    t1 = _slp_mir_vreg(&m, SLP_RC_GPR);
+    t2 = _slp_mir_vreg(&m, SLP_RC_GPR);
+    y = _slp_mir_vreg(&m, SLP_RC_GPR);
+    z = _slp_mir_vreg(&m, SLP_RC_GPR);
+    r = _slp_mir_vreg(&m, SLP_RC_GPR);
+    h = _slp_mir_vreg(&m, SLP_RC_GPR);
+    l = _slp_mir_vreg(&m, SLP_RC_GPR);
+    r2 = _slp_mir_vreg(&m, SLP_RC_GPR);
+    zz = _slp_mir_vreg(&m, SLP_RC_GPR);
+    w1 = _slp_mir_vreg(&m, SLP_RC_GPR);
+    w2 = _slp_mir_vreg(&m, SLP_RC_GPR);
+    m.vreg[r].reg = X86_RDX;
+    m.vreg[r2].reg = X86_RDX;
+    m.vreg[zz].reg = X86_RBX;
+    m.vreg[zz].flags |= SLP_VREG_ZERO;
+
+    _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { b0 })->imm = 0;
+    _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { b1 })->imm = 1;
+    _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { x })->imm = 2;
+    top = m.nr_ins;
+
+    /* 0: t0 = [b0] of array 0 */
+    u = _slp_mir_add(&m, X86M_LOAD, 1, 1, (const uint32_t []) { t0, b0 });
+    u->imm = 0;
+    u->aux = 1;
+    /* 1: [b0 + 8] = x (another word: not after 0) */
+    u = _slp_mir_add(&m, X86M_STORE, 0, 2, (const uint32_t []) { x, b0 });
+    u->imm = 8;
+    u->aux = 1;
+    /* 2: [b0] = x (the word of 0, not of 1) */
+    u = _slp_mir_add(&m, X86M_STORE, 0, 2, (const uint32_t []) { x, b0 });
+    u->imm = 0;
+    u->aux = 1;
+    /* 3: t1 = [b1] of array 1 (of another array than 0, 1, 2) */
+    u = _slp_mir_add(&m, X86M_LOAD, 1, 1, (const uint32_t []) { t1, b1 });
+    u->imm = 0;
+    u->aux = 2;
+    /* 4: t2 = [b0 + 8 x] of array 0 (after the stores 1, 2; not the load 0) */
+    u = _slp_mir_add(&m, X86M_LOADX, 1, 2, (const uint32_t []) { t2, b0, x });
+    u->imm = 0;
+    u->aux = 1;
+    /* 5: [b1 + 8 x] = x, of an array not known: after every access */
+    u = _slp_mir_add(&m, X86M_STOREX, 0, 3, (const uint32_t []) { x, b1, x });
+    u->imm = 0;
+    u->aux = 0;
+    /* 6: y = t1 + [b0 + 8], folded: after 3 (t1), 1 (the word) and 5 */
+    u = _slp_mir_add(&m, X86M_ADDM, 1, 2, (const uint32_t []) { y, t1, b0 });
+    u->imm = 8;
+    u->aux = 1;
+    /* 7: z = t0; 8: t0 = 5 (after 0, its def, and 7, its use) */
+    _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { z, t0 });
+    _slp_mir_add(&m, X86M_MOVI, 1, 0, (const uint32_t []) { t0 })->imm = 5;
+    /* 9: rdx = x; 10: h, l = mulx rdx, x; 11: rdx = t1 (after 10) */
+    _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { r, x });
+    _slp_mir_add(&m, X86M_MULX, 2, 2, (const uint32_t []) { h, l, r, x });
+    _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { r2, t1 });
+    /* 12: w1 = zz; 13: w2 = zz, of the zero register: in either order */
+    _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { w1, zz });
+    _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { w2, zz });
+
+    if (!_slp_dag(&D, &m, top, m.nr_ins - top, &a) || D.nr != m.nr_ins - top)
+        TEST_FUNCTION_FAIL("not a straight run\n");
+    for (k = 0; want[k][0] >= 0; k++)
+        if (!_edge(&D, want[k][0], want[k][1]))
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("no edge %wd -> %wd\n", want[k][0], want[k][1]);
+        }
+    for (k = 0; not[k][0] >= 0; k++)
+        if (_edge(&D, not[k][0], not[k][1]))
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("edge %wd -> %wd\n", not[k][0], not[k][1]);
+        }
+
+    /* with the arguments, not a straight run of target ops and copies */
+    _slp_arena_reset(&a);
+    if (_slp_dag(&D, &m, 0, m.nr_ins, &a))
+        TEST_FUNCTION_FAIL("arguments taken\n");
+
+    _slp_arena_clear(&a);
+    _slp_mir_clear(&m);
+
+    TEST_FUNCTION_END(state);
+}

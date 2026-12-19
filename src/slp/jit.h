@@ -332,12 +332,31 @@ void _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * in, const uin
 /* Reorders the instructions of m from top, a straight body without pairs,
  * so that one value in a group of flags is used up before the next is made
  * there where possible.  The nr_cin flags cin are live at top, and the nr
- * flags or registers out after the body; accesses of distinct arrays
- * (whose bases are the nr_arrs base, and the registers of the nr_pt pt) do
- * not overlap. */
+ * flags or registers out after the body. */
 void _slp_isel_schedule(slp_mir_ptr m, slong top, const uint32_t * cin, slong nr_cin,
-        const uint32_t * out, slong nr, const uint32_t * base, slong nr_arrs,
-        const slp_ptr_struct * pt, slong nr_pt, slp_arena_ptr a);
+        const uint32_t * out, slong nr, slp_arena_ptr a);
+
+/* Scheduling (sched.c) ******************************************************/
+
+/* The dependency graph of nr instructions: the successors of instruction i
+ * (those that must stay after it) are succ[first[i]] ... succ[first[i + 1]
+ * - 1], and its predecessors pred[pfirst[i]] ... pred[pfirst[i + 1] - 1],
+ * an edge given more than once where it is due more than once. */
+typedef struct
+{
+    slong nr;
+    slong * first;
+    slong * succ;
+    slong * pfirst;
+    slong * pred;
+}
+slp_dag_struct;
+
+/* Sets D to the dependency graph of the n instructions of m from top, with
+ * instruction top as 0 (see sched.c), and returns 1; or returns 0 if they
+ * are not a straight run, of target ops without branches or a variable
+ * number of operands, and copies. */
+int _slp_dag(slp_dag_struct * D, const slp_mir_struct * m, slong top, slong n, slp_arena_ptr a);
 
 void _slp_mir_init(slp_mir_ptr m);
 void _slp_mir_clear(slp_mir_ptr m);

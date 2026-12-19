@@ -209,19 +209,6 @@ _slp_isel_may_alias(const slp_mir_struct * m, slong a1, uint32_t b1, int64_t o1,
     return 1;
 }
 
-/* Whether memory accesses x and y (not pairs), of arrays ax and ay (or
- * -1), may touch a word in common. */
-static int
-_conflict(const slp_mir_struct * m, const slp_mins_struct * x, slong ax,
-        const slp_mins_struct * y, slong ay)
-{
-    if (ax >= 0 && ay >= 0 && ax != ay)
-        return 0;
-    if (_slp_mop_info(m, x->op)->flags & SLP_MOP_INDEXED)
-        return 1;
-    return _slp_isel_may_alias(m, ax, m->opnd[x->opnd + 1], x->imm, y, ay);
-}
-
 /* The number of times instruction ix of m reads v, and whether it writes
  * it (to *w). */
 static slong
@@ -489,20 +476,16 @@ _written(const slp_mir_struct * m, const slp_mins_struct * x, uint32_t * cur)
  * run one after the other, each through all copies, instead of trading
  * the flags at each copy, and so for each group of flags apart (as CF and
  * OF with ADX).  The nr_cin flags cin are those at top, and the nr flags
- * or registers out are needed after the body.
- * Memory accesses of distinct arrays (of the registers base of the nr_arrs
- * arrays, or of the nr_pt pointers pt) do not overlap. */
+ * or registers out are needed after the body. */
 void
 _slp_isel_schedule(slp_mir_ptr m, slong top, const uint32_t * cin, slong nr_cin,
-        const uint32_t * out, slong nr, const uint32_t * base, slong nr_arrs,
-        const slp_ptr_struct * pt, slong nr_pt, slp_arena_ptr a)
+        const uint32_t * out, slong nr, slp_arena_ptr a)
 {
-    slong n = m->nr_ins - top, ne = 0, nm = 0, i, j, k, lo, done;
-    slong * def, * head, * next, * from, * to, * first, * succ, * npred, * arr, * mem, * order, * left;
+    slong n = m->nr_ins - top, i, j, k, lo, done;
+    slong * npred, * order, * left;
     slp_mins_struct * ins;
+    slp_dag_struct D;
     uint32_t cur[3];
-    slong pin[64];              /* register -> the last instruction with an
-                                   operand pinned to it, or -1 */
 
     if (n < 3)
         return;
@@ -539,140 +522,33 @@ _slp_isel_schedule(slp_mir_ptr m, slong top, const uint32_t * cin, slong nr_cin,
     }
     if (i == n)
         return;
+
+    for (i = 0; i < n; i++)
+        if (_MEM(m, m->ins[top + i].op, SLP_MOP_PAIR | SLP_MOP_TIED))
+            return;
+    if (!_slp_dag(&D, m, top, n, a))
+        return;
+
     _start(m, cur, cin, nr_cin);
     for (k = 0; k < m->nr_vreg; k++)
         left[k] = 0;
-
-    /* the last def of a register, and the uses since (a list through next) */
-    def = _slp_arena_alloc(a, 2 * m->nr_vreg * sizeof(slong));
-    head = def + m->nr_vreg;
-    for (k = 0; k < m->nr_vreg; k++)
-        def[k] = head[k] = -1;
-
-    /* edges: at most a def and the uses before it, per operand, the last
-     * instruction with an operand pinned to the same register, per such
-     * operand, and the memory accesses before, per access */
-    for (i = k = 0; i < n; i++)
-        k += m->ins[top + i].nr_def + m->ins[top + i].nr_use;
-    next = _slp_arena_alloc(a, 2 * (k + 1) * sizeof(slong));
-    from = _slp_arena_alloc(a, (3 * k + n * n / 2 + 1) * sizeof(slong));
-    to = _slp_arena_alloc(a, (3 * k + n * n / 2 + 1) * sizeof(slong));
-    for (j = 0; j < 64; j++)
-        pin[j] = -1;
-    arr = _slp_arena_alloc(a, 5 * n * sizeof(slong) + sizeof(slong));
-    mem = arr + n;
-    npred = mem + n;
-    order = npred + n;
-    first = order + n;
-
-    for (i = 0, k = 0; i < n; i++)
+    for (i = 0; i < n; i++)
     {
         const slp_mins_struct * x = m->ins + top + i;
         const uint32_t * op = m->opnd + x->opnd;
-        unsigned c = x->op;
-
-        if (c < SLP_MIR_TARGET ? (c != SLP_MIR_COPY)
-                : (_slp_mop_info(m, c)->flags & (SLP_MOP_BRANCH | SLP_MOP_VARIABLE)) != 0
-                    || _MEM(m, c, SLP_MOP_PAIR | SLP_MOP_TIED))
-            return;
 
         for (j = x->nr_def; j < x->nr_def + x->nr_use; j++)
-        {
-            uint32_t v = op[j];
-
-            if (m->vreg[v].flags & SLP_VREG_ZERO)
-                continue;
-            if (def[v] >= 0)
-            {
-                from[ne] = def[v];
-                to[ne++] = i;
-            }
-            next[k] = head[v];
-            next[k + 1] = i;
-            head[v] = k;
-            k += 2;
-            left[v]++;
-        }
-        for (j = 0; j < x->nr_def; j++)
-        {
-            uint32_t v = op[j];
-            slong u;
-
-            if (def[v] >= 0)
-            {
-                from[ne] = def[v];
-                to[ne++] = i;
-            }
-            for (u = head[v]; u >= 0; u = next[u])
-                if (next[u + 1] != i)
-                {
-                    from[ne] = next[u + 1];
-                    to[ne++] = i;
-                }
-            head[v] = -1;
-            def[v] = i;
-        }
-
-        /* (operands pinned to a register keep their order, so that their
-           ranges do not meet) */
-        for (j = 0; j < x->nr_def + x->nr_use; j++)
-        {
-            unsigned r = m->vreg[op[j]].reg;
-
-            if (m->vreg[op[j]].cls != SLP_RC_GPR || r == SLP_NOREG)
-                continue;
-            FLINT_ASSERT(r < 64);
-            if (pin[r] >= 0 && pin[r] != i)
-            {
-                from[ne] = pin[r];
-                to[ne++] = i;
-            }
-            pin[r] = i;
-        }
-
-        arr[i] = -1;
-        if (_MEM(m, c, 0))
-        {
-            int st = (_slp_mop_info(m, c)->flags & SLP_MOP_STORE) != 0;
-
-            arr[i] = _slp_isel_array_of(base, nr_arrs, pt, nr_pt, op[1]);
-            for (j = 0; j < nm; j++)
-            {
-                const slp_mins_struct * y = m->ins + top + mem[j];
-                int yst = (_slp_mop_info(m, y->op)->flags & SLP_MOP_STORE) != 0;
-
-                if ((st || yst) && _conflict(m, x, arr[i], y, arr[mem[j]]))
-                {
-                    from[ne] = mem[j];
-                    to[ne++] = i;
-                }
-            }
-            mem[nm++] = i;
-        }
+            if (!(m->vreg[op[j]].flags & SLP_VREG_ZERO))
+                left[op[j]]++;
     }
-
-    /* successors, by source */
-    succ = _slp_arena_alloc(a, (ne + 1) * sizeof(slong));
-    for (i = 0; i <= n; i++)
-        first[i] = 0;
-    for (i = 0; i < n; i++)
-        npred[i] = 0;
-    for (j = 0; j < ne; j++)
-    {
-        first[from[j] + 1]++;
-        npred[to[j]]++;
-    }
-    for (i = 0; i < n; i++)
-        first[i + 1] += first[i];
-    for (j = 0; j < ne; j++)
-        succ[first[from[j]]++] = to[j];
-    for (i = n; i > 0; i--)
-        first[i] = first[i - 1];
-    first[0] = 0;
-
     for (k = 0; k < nr; k++)
         if (out[k] != SLP_NONE && m->vreg[out[k]].cls == SLP_RC_FLAGS)
             left[out[k]]++;
+
+    npred = _slp_arena_alloc(a, 2 * n * sizeof(slong));
+    order = npred + n;
+    for (i = 0; i < n; i++)
+        npred[i] = D.pfirst[i + 1] - D.pfirst[i];
 
     for (done = 0, lo = 0; done < n; done++)
     {
@@ -703,8 +579,8 @@ _slp_isel_schedule(slp_mir_ptr m, slong top, const uint32_t * cin, slong nr_cin,
         }
         order[done] = pick;
         npred[pick] = -1;
-        for (j = first[pick]; j < first[pick + 1]; j++)
-            npred[succ[j]]--;
+        for (j = D.first[pick]; j < D.first[pick + 1]; j++)
+            npred[D.succ[j]]--;
     }
 
     ins = _slp_arena_alloc(a, n * sizeof(slp_mins_struct));

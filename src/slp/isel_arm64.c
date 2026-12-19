@@ -616,8 +616,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                     if (o->m->vreg[c[k]].cls == SLP_RC_FLAGS)
                         cin = c[k];
                 }
-                _slp_isel_schedule(o->m, B->top, &cin, cin != SLP_NONE, out, nr,
-                        o->base, o->p->nr_arrs, o->pt, o->nr_pt, o->a);
+                _slp_isel_schedule(o->m, B->top, &cin, cin != SLP_NONE, out, nr, o->a);
                 _pair(o, B->top);
                 _step(o, B->top);
                 _coalesce(o, B->top, c, s, nr);
