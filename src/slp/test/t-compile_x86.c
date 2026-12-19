@@ -55,13 +55,14 @@ _cx_spec(slp_randtest_spec_t spec, const slp_t p)
     spec->edge = 300;
 }
 
-/* Features to compile with: where the code runs, none or those of the
- * host (half the time each); else any. */
+/* Features to compile with: where the code runs, those of the host (half
+ * the time), none, or any of them; else any. */
 static uint64_t
 _cx_features(flint_rand_t state, const slp_target_struct * host)
 {
     if (_CX_RUNS)
-        return n_randint(state, 2) ? host->features : 0;
+        return n_randint(state, 2) ? host->features
+             : n_randint(state, 2) ? 0 : host->features & n_randlimb(state);
     return n_randint(state, 2) ? _CX_ALL : n_randlimb(state) & _CX_ALL;
 }
 
@@ -522,6 +523,11 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             TEST_FUNCTION_FAIL("addmul_1 with ADX, case %wd: %wd loops by jrcxz, %wd adox, %wd carries moved, %wd copies, %wd loads\n",
                     k, nr_rcx, nr_ox, nr_moved, nr_copies, nr_loads);
         }
+
+        /* (and without ADX, BMI2 or either) */
+        for (j = 0; j < 3; j++)
+            if (!_cx_check(c, p, spec, (j & 1) * SLP_X86_ADX | (j & 2) / 2 * SLP_X86_BMI2, state, 40))
+                TEST_FUNCTION_FAIL("addmul_1 with features %wd, case %wd\n", j, k);
 
         slp_clear(p);
         slp_randtest_spec_clear(spec);
