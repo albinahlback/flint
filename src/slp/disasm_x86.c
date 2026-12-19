@@ -197,6 +197,16 @@ _map0(_dis * d, char * s, size_t n, unsigned op)
         return 1;
     }
 
+    /* xor r32, r32 (as zeroing is), with no REX.W or REX.X */
+    if (op == 0x31 && !d->w && d->pp == 0 && (d->rex == 0 || (d->rex & 0xfa) == 0x40))
+    {
+        _modrm(d, rx, xx, bx);
+        if (d->mod != 3)
+            return 0;
+        _out(s, n, "xor %s, %s", _r32[d->rm], _r32[d->reg]);
+        return 1;
+    }
+
     switch (op)
     {
         case 0x85: case 0x89: case 0x8b: case 0x87: case 0x8d:

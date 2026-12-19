@@ -29,7 +29,13 @@
  * f (0).  (This after _slp_flags, as an adc it makes adcx has no such
  * form.)
  *
- * Before both, on Zen 4 with ADX, the adds with carry of a straight run
+ * A zero z = movi 0 used only by an OF of 0, f = test z, z, becomes z, f
+ * = zero, xor z, z, which clears CF too: so a CF of 0 made by clc right
+ * after, with nothing writing flags in between, is that f, and the clc
+ * goes.  (This after _slp_flags, which sees each instruction define one
+ * value in the flags.)
+ *
+ * Before all, on Zen 4 with ADX, the adds with carry of a straight run
  * that also has a mulx are made adcx, where the flags they define are
  * only read as the carry: there adc is slower than adcx (mpn_mul_1 takes
  * 1.8 cycles a limb with adc, 1.57 with adcx, as GMP has it), while
@@ -171,11 +177,73 @@ _adcx(slp_mir_ptr m)
     }
 }
 
+/* Whether instruction ix of m may write flags or move control. */
+static int
+_flags_barrier(const slp_mir_struct * m, slong ix)
+{
+    unsigned op = m->ins[ix].op;
+
+    if (op < SLP_MIR_TARGET)
+        return op != SLP_MIR_COPY;
+    return (_slp_mop_info(m, op)->flags & (SLP_MOP_FLAGS | SLP_MOP_CLOBBER | SLP_MOP_BRANCH)) != 0;
+}
+
+/* The test z, z of a z = movi 0 used by it alone made zero (see above),
+ * and a clc after it removed, its CF that of the zero; with nr_use and
+ * nr_def the uses and defs of each vreg, def the instruction of a def.
+ * Instructions removed are marked in dead. */
+static int
+_zero(slp_mir_ptr m, const slong * nr_use, const slong * nr_def, const slong * def, char * dead)
+{
+    slong ix, j, k;
+    int any = 0;
+
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        slp_mins_struct * x = m->ins + ix;
+        uint32_t * op = m->opnd + x->opnd, t, f, c;
+
+        if (x->op != X86M_TEST || op[1] != op[2])
+            continue;
+        f = op[0];
+        t = op[1];
+        if (nr_def[t] != 1 || nr_use[t] != 2 || def[t] >= ix
+                || m->ins[def[t]].op != X86M_MOVI || m->ins[def[t]].imm != 0)
+            continue;
+
+        dead[def[t]] = 1;
+        x->op = X86M_ZERO;
+        x->nr_def = 2;
+        x->nr_use = 0;
+        op[0] = t;
+        op[1] = f;
+        any = 1;
+
+        for (j = ix + 1; j < m->nr_ins && m->ins[j].op != X86M_CLC; j++)
+            if (_flags_barrier(m, j))
+                break;
+        if (j == m->nr_ins || m->ins[j].op != X86M_CLC)
+            continue;
+        c = m->opnd[m->ins[j].opnd];
+        dead[j] = 1;
+        for (ix = j + 1; ix < m->nr_ins; ix++)
+        {
+            x = m->ins + ix;
+            op = m->opnd + x->opnd;
+            for (k = x->nr_def; k < x->nr_def + x->nr_use; k++)
+                if (op[k] == c)
+                    op[k] = f;
+        }
+        ix = j;
+    }
+    return any;
+}
+
 void
 _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
 {
     slong nv, ix, k, j;
-    slong * nr_use, * at;
+    slong * nr_use, * at, * nr_def, * def;
     char * dead;
     int any = 0;
 
@@ -185,14 +253,24 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
     nv = m->nr_vreg;
     nr_use = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
     at = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
+    nr_def = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
+    def = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
     dead = _slp_arena_alloc(a, FLINT_MAX(m->nr_ins, 1));
     memset(nr_use, 0, nv * sizeof(slong));
+    memset(nr_def, 0, nv * sizeof(slong));
     memset(dead, 0, m->nr_ins);
 
     for (ix = 0; ix < m->nr_ins; ix++)
     {
         const slp_mins_struct * x = m->ins + ix;
 
+        for (j = 0; j < x->nr_def; j++)
+        {
+            uint32_t v = m->opnd[x->opnd + j];
+
+            nr_def[v]++;
+            def[v] = ix;
+        }
         for (j = x->nr_def; j < x->nr_def + x->nr_use; j++)
         {
             uint32_t v = m->opnd[x->opnd + j];
@@ -202,6 +280,8 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
         }
     }
 
+    any = _zero(m, nr_use, nr_def, def, dead);
+
     for (ix = 0; ix < m->nr_ins; ix++)
     {
         const slp_mins_struct * x = m->ins + ix;
@@ -209,6 +289,9 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
         uint32_t t, b, * op;
         unsigned f;
         slong u;
+
+        if (dead[ix])
+            continue;
 
         if (x->op == X86M_MOVI)
         {

@@ -567,6 +567,8 @@ typedef enum
     X86M_CMPI, X86M_TESTI,                  /* f; ra, imm */
     X86M_BTI,                               /* f; ra, imm: CF = bit imm of ra */
     X86M_CLC,                               /* f: CF = 0, alone */
+    X86M_ZERO,                              /* rd, f: 0, by xor rd, rd (CF =
+                                               OF = 0), from _slp_x86_fold */
     X86M_IMULI,                             /* rd; rs, imm (not tied) */
     X86M_SHLI, X86M_SHRI, X86M_SARI,        /* rd; rd, imm the count */
     X86M_SHL, X86M_SHR, X86M_SAR,           /* rd; rd, rcx */

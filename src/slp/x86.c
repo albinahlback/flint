@@ -24,6 +24,7 @@ enum
     F_CMPI,                     /* f; ra, imm */
     F_BT,                       /* f; ra, imm */
     F_CLC,                      /* f */
+    F_ZERO,                     /* rd, f: xor rd, rd (32-bit) */
     F_IMULI,                    /* rd; rs, imm */
     F_SHI,                      /* rd; rd, imm */
     F_SHCL,                     /* rd; rd, rcx */
@@ -92,6 +93,7 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "testi", X86_TESTI, F_CMPI,  1, 1, FL },
     { "bti",   X86_BTI,   F_BT,    1, 1, FL },
     { "clc",   0,         F_CLC,   1, 0, FL | SLP_MOP_ONLYCARRY },
+    { "zero",  X86_OP(0, 0, 0x31, 0), F_ZERO, 2, 0, FL },
     { "imuli", 0,         F_IMULI, 1, 1, CL },
     { "shli",  X86_SHLI,  F_SHI,   1, 1, TI | CL },
     { "shri",  X86_SHRI,  F_SHI,   1, 1, TI | CL },
@@ -627,6 +629,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_CMPI:  b->len += x86_ri(s, info->base, U(0), IMM32); break;
             case F_BT:    b->len += x86_ri8(s, info->base, U(0), (unsigned) x->imm); break;
             case F_CLC:   b->len += x86_clc(s); break;
+            case F_ZERO:  b->len += x86_rr(s, info->base, D(0), D(0)); break;
             case F_IMULI: b->len += x86_imul_ri(s, D(0), U(0), IMM32); break;
             case F_SHI:   b->len += x86_ri8(s, info->base, D(0), (unsigned) x->imm); break;
             case F_SHCL:

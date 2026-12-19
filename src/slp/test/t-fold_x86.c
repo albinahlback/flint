@@ -262,6 +262,71 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         }
     }
 
+    /* z = movi w; o = test z, z; [between]; c = clc; d = arg; e, g =
+       adcx d, d, c [; ret z]; ret e: with w = 0, the test is z, o = zero
+       and the clc goes, the adcx then reading o, unless what is between
+       writes flags (case 1), z has another use (case 2) or w is not 0
+       (case 3), or the test is z, d (case 6, z returned too); case 4 has
+       a copy between, case 5 no clc */
+    for (c = 0; c < 7; c++)
+    {
+        uint32_t z, of, cf, d, e, g, y, w;
+        slong at, k, nr_clc = 0;
+        int zero = (c != 2 && c != 3 && c != 6), merge = zero && (c != 1 && c != 5);
+        const slp_mins_struct * u;
+
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        m.features = SLP_X86_ADX | SLP_X86_BMI2;
+        z = _slp_mir_vreg(&m, SLP_RC_GPR);
+        of = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        cf = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        d = _slp_mir_vreg(&m, SLP_RC_GPR);
+        e = _slp_mir_vreg(&m, SLP_RC_GPR);
+        g = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        y = _slp_mir_vreg(&m, SLP_RC_GPR);
+        w = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        m.vreg[of].cc = X86_O;
+        m.vreg[cf].cc = X86_B;
+        m.vreg[g].cc = X86_B;
+        m.vreg[w].cc = X86_E;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { d })->imm = 0;
+        _slp_mir_add(&m, X86M_MOVI, 1, 0, (const uint32_t []) { z })->imm = (c == 3) ? 5 : 0;
+        at = m.nr_ins;
+        _slp_mir_add(&m, X86M_TEST, 1, 2, (const uint32_t []) { of, z, (c == 6) ? d : z });
+        if (c == 1)
+            _slp_mir_add(&m, X86M_CMP, 1, 2, (const uint32_t []) { w, d, d });
+        if (c == 4)
+            _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { y, d });
+        if (c != 5)
+            _slp_mir_add(&m, X86M_CLC, 1, 0, (const uint32_t []) { cf });
+        _slp_mir_add(&m, X86M_ADCX, 2, 3, (const uint32_t []) { e, g, d, d, (c == 5) ? of : cf });
+        if (c == 2 || c == 6)
+            _slp_mir_add(&m, SLP_MIR_RET, 0, 1, (const uint32_t []) { z });
+        _slp_mir_add(&m, SLP_MIR_RET, 0, 1, (const uint32_t []) { e });
+
+        _slp_arena_reset(&a);
+        _slp_x86_fold(&m, &a);
+
+        for (k = 0; k < m.nr_ins; k++)
+            nr_clc += (m.ins[k].op == X86M_CLC);
+        u = m.ins + (zero ? at - 1 : at);
+        if (zero ? (u->op != X86M_ZERO || u->nr_def != 2 || u->nr_use != 0
+                    || m.opnd[u->opnd] != z || m.opnd[u->opnd + 1] != of)
+                 : (u->op != X86M_TEST || m.ins[at - 1].op != X86M_MOVI))
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("zero, case %d\n", c);
+        }
+        for (k = 0; k < m.nr_ins && m.ins[k].op != X86M_ADCX; k++)
+            ;
+        if (nr_clc != (c != 5 && !merge) || k == m.nr_ins
+                || m.opnd[m.ins[k].opnd + 4] != ((merge || c == 5) ? of : cf))
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("zero and clc, case %d\n", c);
+        }
+    }
+
     _slp_arena_clear(&a);
     _slp_mir_clear(&m);
 
