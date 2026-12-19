@@ -26,18 +26,30 @@
  *     be the same: not if they are of distinct arrays (which do not
  *     overlap), nor if they have the same base and their offsets from it
  *     do not overlap.  (A base written between them orders them through
- *     its register.) */
+ *     its register.)
+ *
+ * The pre-RA scheduler, _slp_sched, is for out-of-order machines: it
+ * reorders a run only for fewer registers live at once, beyond those the
+ * back end has, and leaves latency to the machine.  It keeps the order but
+ * for loads, constants and copies of values live at the start of the run,
+ * which go just before their first use, and stores, which go just after
+ * the last instruction they need; nothing that writes flags moves.  The new
+ * order is taken only if it leaves fewer registers live beyond those there
+ * are (summed over the run) without more flags written while still
+ * needed. */
 
+#include "longlong.h"
 #include "jit.h"
 
-/* The base register of the memory access x of m, with the offset in bytes
- * from it of the first word that x touches (to *off), and the words it
- * touches (to *nr_word); SLP_NONE as the base if not known (indexed). */
+/* The base register of the memory access x of m, of op flags fl, with the
+ * offset in bytes from it of the first word that x touches (to *off), and
+ * the words it touches (to *nr_word); SLP_NONE as the base if not known
+ * (indexed). */
 static uint32_t
-_addr(const slp_mir_struct * m, const slp_mins_struct * x, int64_t * off, slong * nr_word)
+_addr(const slp_mir_struct * m, const slp_mins_struct * x, unsigned fl, int64_t * off,
+        slong * nr_word)
 {
     const uint32_t * op = m->opnd + x->opnd;
-    unsigned fl = _slp_mop_info(m, x->op)->flags;
     int pair = (fl & SLP_MOP_PAIR) != 0;
 
     *off = x->imm;
@@ -55,9 +67,11 @@ _addr(const slp_mir_struct * m, const slp_mins_struct * x, int64_t * off, slong 
     return op[x->nr_def + ((fl & SLP_MOP_STORE) ? 1 + pair : 0)];
 }
 
-/* Whether the memory accesses x and y of m may touch a word in common. */
+/* Whether the memory accesses x and y of m, of op flags fx and fy, may
+ * touch a word in common. */
 static int
-_overlap(const slp_mir_struct * m, const slp_mins_struct * x, const slp_mins_struct * y)
+_overlap(const slp_mir_struct * m, const slp_mins_struct * x, unsigned fx,
+        const slp_mins_struct * y, unsigned fy)
 {
     slong ax = _slp_mins_arr(x), ay = _slp_mins_arr(y), nx, ny;
     int64_t ox, oy;
@@ -65,30 +79,159 @@ _overlap(const slp_mir_struct * m, const slp_mins_struct * x, const slp_mins_str
 
     if (ax >= 0 && ay >= 0 && ax != ay)
         return 0;
-    bx = _addr(m, x, &ox, &nx);
-    by = _addr(m, y, &oy, &ny);
+    bx = _addr(m, x, fx, &ox, &nx);
+    by = _addr(m, y, fy, &oy, &ny);
     if (bx == SLP_NONE || bx != by)
         return 1;
     return ox < oy + 8 * ny && oy < ox + 8 * nx;
 }
 
+/* The flags x of m defines (or SLP_NONE), and the groups of flags it then
+ * writes: those it defines, if _slp_flags may make it write only those;
+ * or, if it clobbers the flags, defining none, those it clobbers if clob
+ * (else none).  A copy writes none (its flags are those it copies). */
+static uint32_t
+_flags_def(const slp_mir_struct * m, const slp_mins_struct * x, int clob, unsigned * writes)
+{
+    const uint32_t * op = m->opnd + x->opnd;
+    const slp_backend_struct * B = _slp_backend(m->arch);
+    slong k;
+
+    *writes = 0;
+    if (x->op < SLP_MIR_TARGET)
+        return SLP_NONE;
+    for (k = 0; k < x->nr_def; k++)
+        if (m->vreg[op[k]].cls == SLP_RC_FLAGS)
+        {
+            *writes = (B->narrow != NULL && B->narrow(m, x->op) != 0)
+                ? _slp_flags_read(m, op[k]) : _slp_flags_written(m, x->op);
+            return op[k];
+        }
+    *writes = (clob && (_slp_mop_info(m, x->op)->flags & SLP_MOP_CLOBBER))
+        ? _slp_flags_written(m, x->op) : 0;
+    return SLP_NONE;
+}
+
+void
+_slp_sched_start(const slp_mir_struct * m, uint32_t * cur, const uint32_t * f, slong nr)
+{
+    slong g, k;
+
+    for (g = 0; g < 3; g++)
+        cur[g] = SLP_NONE;
+    for (k = 0; k < nr; k++)
+        for (g = 0; g < 3; g++)
+            if (_slp_flags_read(m, f[k]) & (1u << g))
+                cur[g] = f[k];
+}
+
+/* _slp_sched_clobbers, for x writing the groups w */
+static int
+_clobbers(const slp_mir_struct * m, const slp_mins_struct * x, unsigned w,
+        const uint32_t * cur, const slong * left)
+{
+    const uint32_t * op = m->opnd + x->opnd;
+    slong g, k;
+
+    for (g = 0; g < 3; g++)
+    {
+        slong mine = 0;
+
+        if (!(w & (1u << g)) || cur[g] == SLP_NONE)
+            continue;
+        for (k = x->nr_def; k < x->nr_def + x->nr_use; k++)
+            mine += (op[k] == cur[g]);
+        if (left[cur[g]] > mine)
+            return 1;
+    }
+    return 0;
+}
+
+int
+_slp_sched_clobbers(const slp_mir_struct * m, const slp_mins_struct * x, int clob,
+        const uint32_t * cur, const slong * left)
+{
+    unsigned w;
+
+    _flags_def(m, x, clob, &w);
+    return _clobbers(m, x, w, cur, left);
+}
+
+/* _slp_sched_written, for x defining the flags d and writing the groups
+ * w */
+static void
+_written(const slp_mir_struct * m, const slp_mins_struct * x, uint32_t d, unsigned w,
+        uint32_t * cur)
+{
+    slong g, k;
+
+    /* (the flags a copy makes are those it copies: they stand for them
+       from there, as their uses are mostly the copy's) */
+    if (x->op == SLP_MIR_COPY)
+    {
+        const uint32_t * op = m->opnd + x->opnd;
+
+        for (k = 0; k < x->nr_def; k++)
+            for (g = 0; g < 3; g++)
+                if (cur[g] == op[x->nr_def + k] && m->vreg[op[k]].cls == SLP_RC_FLAGS)
+                    cur[g] = op[k];
+        return;
+    }
+
+    for (g = 0; g < 3; g++)
+        if (w & (1u << g))
+            cur[g] = (d != SLP_NONE && (_slp_flags_read(m, d) & (1u << g))) ? d : SLP_NONE;
+}
+
+void
+_slp_sched_written(const slp_mir_struct * m, const slp_mins_struct * x, int clob, uint32_t * cur)
+{
+    unsigned w;
+    uint32_t d = _flags_def(m, x, clob, &w);
+
+    _written(m, x, d, w, cur);
+}
+
 int
 _slp_dag(slp_dag_struct * D, const slp_mir_struct * m, slong top, slong n, slp_arena_ptr a)
 {
-    slong nr_vreg = m->nr_vreg, nr_edge = 0, nr_mem = 0, nr_opnd = 0, i, j, k;
-    slong * def, * head, * next, * from, * to, * mem;
+    slong nr_vreg = m->nr_vreg, nr_edge = 0, nr_mem = 0, nr_opnd = 0, nr_aux = 1, max_edge, i, j, k;
+    slong * def, * head, * next, * from, * to, * mem, * mnext, * mlast, * nr_st;
+    unsigned * fl;              /* instruction -> the flags of its op (0 for a
+                                   pseudo op) */
     slong pin[64];              /* register -> the last instruction with an
                                    operand fixed to it, or -1 */
 
+    fl = _slp_arena_alloc(a, FLINT_MAX(n, 1) * sizeof(unsigned));
     for (i = 0; i < n; i++)
     {
         const slp_mins_struct * x = m->ins + top + i;
         unsigned c = x->op;
 
+        fl[i] = (c < SLP_MIR_TARGET) ? 0 : _slp_mop_info(m, c)->flags;
         if (c < SLP_MIR_TARGET ? (c != SLP_MIR_COPY)
-                : (_slp_mop_info(m, c)->flags & (SLP_MOP_BRANCH | SLP_MOP_VARIABLE)) != 0)
+                : (fl[i] & (SLP_MOP_BRANCH | SLP_MOP_VARIABLE)) != 0)
             return 0;
         nr_opnd += x->nr_def + x->nr_use;
+        if (fl[i] & (SLP_MOP_LOAD | SLP_MOP_STORE))
+        {
+            nr_mem++;
+            nr_aux = FLINT_MAX(nr_aux, (slong) x->aux + 1);
+        }
+    }
+
+    /* the stores of each array (aux 0: not known), and the accesses of each,
+       a list from mlast[aux] back through mnext (of places in mem) */
+    nr_st = _slp_arena_alloc(a, 2 * nr_aux * sizeof(slong));
+    mlast = nr_st + nr_aux;
+    for (j = 0; j < nr_aux; j++)
+        nr_st[j] = 0, mlast[j] = -1;
+    for (i = 0; i < n; i++)
+    {
+        const slp_mins_struct * x = m->ins + top + i;
+
+        if (fl[i] & SLP_MOP_STORE)
+            nr_st[x->aux]++;
     }
 
     /* the last def of a register, and the uses since (a list through next) */
@@ -100,10 +243,13 @@ _slp_dag(slp_dag_struct * D, const slp_mir_struct * m, slong top, slong n, slp_a
     /* edges: at most a def and the uses before it, and the last instruction
        with an operand fixed to the same register, per operand, and the
        memory accesses before, per access */
+    max_edge = 3 * nr_opnd + nr_mem * (nr_mem - 1) / 2 + 1;
     next = _slp_arena_alloc(a, 2 * (nr_opnd + 1) * sizeof(slong));
-    from = _slp_arena_alloc(a, 2 * (3 * nr_opnd + n * n / 2 + 1) * sizeof(slong));
-    to = from + 3 * nr_opnd + n * n / 2 + 1;
-    mem = _slp_arena_alloc(a, FLINT_MAX(n, 1) * sizeof(slong));
+    from = _slp_arena_alloc(a, 2 * max_edge * sizeof(slong));
+    to = from + max_edge;
+    mem = _slp_arena_alloc(a, 2 * FLINT_MAX(nr_mem, 1) * sizeof(slong));
+    mnext = mem + FLINT_MAX(nr_mem, 1);
+    nr_mem = 0;
     for (j = 0; j < 64; j++)
         pin[j] = -1;
 
@@ -164,25 +310,39 @@ _slp_dag(slp_dag_struct * D, const slp_mir_struct * m, slong top, slong n, slp_a
             pin[r] = i;
         }
 
-        if (x->op >= SLP_MIR_TARGET
-                && (_slp_mop_info(m, x->op)->flags & (SLP_MOP_LOAD | SLP_MOP_STORE)))
+        /* (an access of a known array needs only those of that array and
+           of none known: none, if a load where neither is stored) */
+        if (fl[i] & (SLP_MOP_LOAD | SLP_MOP_STORE))
         {
-            int st = (_slp_mop_info(m, x->op)->flags & SLP_MOP_STORE) != 0;
+            int st = (fl[i] & SLP_MOP_STORE) != 0;
+            slong g, l;
 
-            for (j = 0; j < nr_mem; j++)
+            if (!st && x->aux != 0 && nr_st[x->aux] == 0 && nr_st[0] == 0)
+                continue;
+            for (g = 0; g < 2; g++)
             {
-                const slp_mins_struct * y = m->ins + top + mem[j];
-
-                if ((st || (_slp_mop_info(m, y->op)->flags & SLP_MOP_STORE))
-                        && _overlap(m, x, y))
+                if (g == 1 && x->aux == 0)
+                    break;
+                for (l = (x->aux == 0) ? nr_mem - 1 : mlast[g == 0 ? x->aux : 0]; l >= 0;
+                        l = (x->aux == 0) ? l - 1 : mnext[l])
                 {
-                    from[nr_edge] = mem[j];
-                    to[nr_edge++] = i;
+                    const slp_mins_struct * y = m->ins + top + mem[l];
+
+                    if ((st || (fl[mem[l]] & SLP_MOP_STORE))
+                            && _overlap(m, x, fl[i], y, fl[mem[l]]))
+                    {
+                        from[nr_edge] = mem[l];
+                        to[nr_edge++] = i;
+                    }
                 }
             }
-            mem[nr_mem++] = i;
+            mem[nr_mem] = i;
+            mnext[nr_mem] = mlast[x->aux];
+            mlast[x->aux] = nr_mem++;
         }
     }
+
+    FLINT_ASSERT(nr_edge <= max_edge);
 
     /* successors and predecessors, by instruction */
     D->first = _slp_arena_alloc(a, 2 * (n + 1) * sizeof(slong));
@@ -215,4 +375,411 @@ _slp_dag(slp_dag_struct * D, const slp_mir_struct * m, slong top, slong n, slp_a
     D->nr = n;
 
     return 1;
+}
+
+/* The pre-RA scheduler ******************************************************/
+
+#define SLP_SCHED_RUN 512
+
+/* A run being scheduled, of n instructions of m from top.  Each operand of
+ * a general register (not the zero register) is of an instance of it: the
+ * value one def leaves there, or the value at top, read by the uses up to
+ * the next def.  An instance is live from its def (or top) to its last use,
+ * or to the end if it is still read after the run (out). */
+typedef struct
+{
+    slp_mir_ptr m;
+    slong top;
+    slong n;
+    slong * at;                 /* instruction -> its first operand in inst */
+    slong * inst;               /* operand -> its instance, or -1 */
+    slong * nr_use;             /* instance -> its uses in the run */
+    char * out;                 /* instance -> whether read after the run */
+    char * in;                  /* instance -> whether live at top */
+    slong nr_in;                /* instances live at top */
+    slong * rem;                /* instance -> uses not yet placed */
+    slong * left;               /* register -> uses not yet placed, and 1
+                                   if read after the run (for the flags) */
+    uint32_t * fd;              /* instruction -> the flags it defines, or
+                                   SLP_NONE */
+    unsigned * fw;              /* instruction -> the groups of flags it
+                                   writes (as _flags_def, clobbers too) */
+    uint32_t cur[3];            /* the flags, as _slp_sched_start */
+    slong live;                 /* general registers live */
+}
+slp_sched_struct;
+
+/* Instruction i placed next: its uses read (an instance whose last use
+ * it is ends, once however often it is read there), and its defs made (an
+ * instance that is read starts). */
+static void
+_place(slp_sched_struct * S, slong i)
+{
+    const slp_mins_struct * x = S->m->ins + S->top + i;
+    const uint32_t * op = S->m->opnd + x->opnd;
+    const slong * inst = S->inst + S->at[i];
+    slong j;
+
+    for (j = x->nr_def; j < x->nr_def + x->nr_use; j++)
+    {
+        slong e = inst[j];
+
+        S->left[op[j]]--;
+        if (e >= 0 && --S->rem[e] == 0 && !S->out[e])
+            S->live--;
+    }
+    for (j = 0; j < x->nr_def; j++)
+    {
+        slong e = inst[j];
+
+        if (e >= 0 && (S->nr_use[e] != 0 || S->out[e]))
+            S->live++;
+    }
+    _written(S->m, x, S->fd[i], S->fw[i], S->cur);
+}
+
+/* S set to the start of the run (no instruction placed): left from the
+ * nr_vt registers vt of the run. */
+static void
+_restart(slp_sched_struct * S, slong nr_inst, const uint32_t * cin, slong nr_cin,
+        const slong * left, const uint32_t * vt, slong nr_vt)
+{
+    slong k;
+
+    memcpy(S->rem, S->nr_use, nr_inst * sizeof(slong));
+    for (k = 0; k < nr_vt; k++)
+        S->left[vt[k]] = left[vt[k]];
+    _slp_sched_start(S->m, S->cur, cin, nr_cin);
+    S->live = S->nr_in;
+}
+
+/* The ready instructions, by priority: each priority p (from 0, and few
+ * more than 2 n, as _priorities makes them) has a bit in the bitmap bm,
+ * with the instructions of that priority in a list from head[p] through
+ * next, and no word of bm below *lo has a bit set. */
+static void
+_push(ulong * bm, slong * head, slong * next, slong * lo, slong i, const slong * pr)
+{
+    slong b = pr[i];
+
+    next[i] = head[b];
+    head[b] = i;
+    bm[b / FLINT_BITS] |= UWORD(1) << (b % FLINT_BITS);
+    *lo = FLINT_MIN(*lo, b / FLINT_BITS);
+}
+
+static slong
+_pop(ulong * bm, slong * head, const slong * next, slong * lo)
+{
+    slong b, i;
+
+    while (bm[*lo] == 0)
+        (*lo)++;
+    b = *lo * FLINT_BITS + flint_ctz(bm[*lo]);
+    i = head[b];
+    head[b] = next[i];
+    if (head[b] < 0)
+        bm[b / FLINT_BITS] &= ~(UWORD(1) << (b % FLINT_BITS));
+    return i;
+}
+
+/* Sets the priority pr of each instruction of the run of S, with graph D
+ * (see below), the least 0, and returns the greatest + 1. */
+static slong
+_priorities(const slp_sched_struct * S, const slp_dag_struct * D, slong * pr)
+{
+    slong n = S->n, i, j, lo, hi;
+
+    /* the priority of each instruction: its place, as 2 i, but for one
+       that reads only values live at top and defines some, but no flags
+       (a load, a constant, a copy of an argument), just before the first
+       that needs it, and for one that defines nothing (a store), just
+       after the last it needs: as neither writes flags, the order keeps
+       the flags as they were (and the ready instruction of least priority
+       goes next) */
+    for (i = 0; i < n; i++)
+        pr[i] = 2 * i;
+    for (i = n - 1; i >= 0; i--)
+    {
+        const slp_mins_struct * x = S->m->ins + S->top + i;
+        const uint32_t * op = S->m->opnd + x->opnd;
+        slong first = WORD_MAX;
+
+        if (x->nr_def == 0 || D->first[i] == D->first[i + 1] || S->fd[i] != SLP_NONE || S->fw[i] != 0)
+            continue;
+        for (j = x->nr_def; j < x->nr_def + x->nr_use; j++)
+        {
+            slong e = S->inst[S->at[i] + j];
+
+            if (S->m->vreg[op[j]].cls != SLP_RC_GPR || (e >= 0 && !S->in[e]))
+                break;
+        }
+        if (j < x->nr_def + x->nr_use)
+            continue;
+        for (j = D->first[i]; j < D->first[i + 1]; j++)
+            first = FLINT_MIN(first, pr[D->succ[j]]);
+        pr[i] = first - 1;
+    }
+    for (i = 0; i < n; i++)
+    {
+        const slp_mins_struct * x = S->m->ins + S->top + i;
+        slong last = -1;
+
+        if (x->nr_def != 0 || D->pfirst[i] == D->pfirst[i + 1] || S->fd[i] != SLP_NONE || S->fw[i] != 0)
+            continue;
+        for (j = D->pfirst[i]; j < D->pfirst[i + 1]; j++)
+            last = FLINT_MAX(last, pr[D->pred[j]]);
+        pr[i] = last + 1;
+    }
+
+    /* (chains of openers, or of stores, go below -1 or above 2 n + 1) */
+    for (i = 0, lo = hi = pr[0]; i < n; i++)
+    {
+        lo = FLINT_MIN(lo, pr[i]);
+        hi = FLINT_MAX(hi, pr[i]);
+    }
+    for (i = 0; i < n; i++)
+        pr[i] -= lo;
+    return hi - lo + 1;
+}
+
+/* Reorders the run of n instructions of m from top, with k general
+ * registers, if that leaves fewer registers live beyond k, without more
+ * flags that are written while still needed.  last[v] is the last
+ * instruction of m with an operand v; curi (all -1), seen (all 0) and
+ * left (all 0) are scratch, per register, and are left so. */
+static void
+_run(slp_mir_ptr m, slong top, slong n, const slong * last, slong k,
+        slong * curi, char * seen, slong * left, slp_arena_ptr a)
+{
+    slp_sched_struct S;
+    slp_dag_struct D;
+    slong nr_opnd = 0, nr_inst = 0, nr_vt = 0, nr_cin = 0, nr_bm = 0, nr_pr = 0, lo = 0, i, j, e, pass;
+    slong * pr, * npred, * rdy, * head = NULL, * order, excess[2] = { 0, 0 }, clob[2] = { 0, 0 };
+    ulong * bm = NULL;
+    uint32_t * vt, * cin;
+    slp_mins_struct * ins;
+
+    if (n < 3)
+        return;
+
+    S.m = m;
+    S.top = top;
+    S.n = n;
+    S.at = _slp_arena_alloc(a, (n + 1) * sizeof(slong));
+    for (i = 0; i < n; i++)
+    {
+        S.at[i] = nr_opnd;
+        nr_opnd += m->ins[top + i].nr_def + m->ins[top + i].nr_use;
+    }
+    S.at[n] = nr_opnd;
+    S.inst = _slp_arena_alloc(a, FLINT_MAX(nr_opnd, 1) * sizeof(slong));
+    S.nr_use = _slp_arena_alloc(a, 2 * FLINT_MAX(nr_opnd, 1) * sizeof(slong));
+    S.rem = S.nr_use + FLINT_MAX(nr_opnd, 1);
+    S.out = _slp_arena_alloc(a, 2 * FLINT_MAX(nr_opnd, 1));
+    S.in = S.out + FLINT_MAX(nr_opnd, 1);
+    S.left = _slp_arena_alloc(a, m->nr_vreg * sizeof(slong));
+    S.fd = _slp_arena_alloc(a, n * sizeof(uint32_t));
+    S.fw = _slp_arena_alloc(a, n * sizeof(unsigned));
+    for (i = 0; i < n; i++)
+        S.fd[i] = _flags_def(m, m->ins + top + i, 1, S.fw + i);
+    S.nr_in = 0;
+    vt = _slp_arena_alloc(a, FLINT_MAX(nr_opnd, 1) * sizeof(uint32_t));
+    cin = _slp_arena_alloc(a, FLINT_MAX(nr_opnd, 1) * sizeof(uint32_t));
+
+    /* the instances, in order */
+    for (i = 0; i < n; i++)
+    {
+        const slp_mins_struct * x = m->ins + top + i;
+        const uint32_t * op = m->opnd + x->opnd;
+
+        for (j = x->nr_def; j < x->nr_def + x->nr_use; j++)
+        {
+            uint32_t v = op[j];
+            int gpr = (m->vreg[v].cls == SLP_RC_GPR && !(m->vreg[v].flags & SLP_VREG_ZERO));
+
+            if (!seen[v])
+            {
+                seen[v] = 1;
+                vt[nr_vt++] = v;
+                if (gpr)
+                {
+                    S.nr_use[nr_inst] = 0;
+                    S.out[nr_inst] = 0;
+                    S.in[nr_inst] = 1;
+                    curi[v] = nr_inst++;
+                    S.nr_in++;
+                }
+                else if (m->vreg[v].cls == SLP_RC_FLAGS)
+                    cin[nr_cin++] = v;
+            }
+            left[v]++;
+            S.inst[S.at[i] + j] = gpr ? curi[v] : -1;
+            if (gpr)
+                S.nr_use[curi[v]]++;
+        }
+        for (j = 0; j < x->nr_def; j++)
+        {
+            uint32_t v = op[j];
+            int gpr = (m->vreg[v].cls == SLP_RC_GPR && !(m->vreg[v].flags & SLP_VREG_ZERO));
+
+            if (!seen[v])
+            {
+                seen[v] = 1;
+                vt[nr_vt++] = v;
+            }
+            S.inst[S.at[i] + j] = -1;
+            if (gpr)
+            {
+                S.nr_use[nr_inst] = 0;
+                S.out[nr_inst] = 0;
+                S.in[nr_inst] = 0;
+                S.inst[S.at[i] + j] = nr_inst;
+                curi[v] = nr_inst++;
+            }
+        }
+    }
+    for (j = 0; j < nr_vt; j++)
+        if (last[vt[j]] >= top + n)
+        {
+            if (curi[vt[j]] >= 0)
+                S.out[curi[vt[j]]] = 1;
+            left[vt[j]]++;
+        }
+
+    order = _slp_arena_alloc(a, 4 * n * sizeof(slong));
+    pr = order + n;
+    npred = pr + n;
+    rdy = npred + n;            /* (next, of _push) */
+
+    /* the registers live beyond k, and the flags written while still
+       needed, in order (pass 0): nothing to gain if none are, else as
+       scheduled (pass 1) */
+    for (pass = 0; pass < 2; pass++)
+    {
+        if (pass == 1)
+        {
+            if (excess[0] == 0 || !_slp_dag(&D, m, top, n, a))
+                break;
+            nr_pr = _priorities(&S, &D, pr);
+            nr_bm = (nr_pr - 1) / FLINT_BITS + 1;
+            bm = _slp_arena_alloc(a, nr_bm * sizeof(ulong));
+            head = _slp_arena_alloc(a, nr_pr * sizeof(slong));
+        }
+
+        _restart(&S, nr_inst, cin, nr_cin, left, vt, nr_vt);
+        excess[pass] = clob[pass] = 0;
+        if (pass == 1)
+        {
+            for (j = 0; j < nr_bm; j++)
+                bm[j] = 0;
+            for (j = 0; j < nr_pr; j++)
+                head[j] = -1;
+            lo = nr_bm - 1;
+            for (i = 0; i < n; i++)
+            {
+                npred[i] = D.pfirst[i + 1] - D.pfirst[i];
+                if (npred[i] == 0)
+                    _push(bm, head, rdy, &lo, i, pr);
+            }
+        }
+
+        for (e = 0; e < n; e++)
+        {
+            slong pick = e;
+
+            if (pass == 1)
+            {
+                pick = _pop(bm, head, rdy, &lo);
+                for (j = D.first[pick]; j < D.first[pick + 1]; j++)
+                    if (--npred[D.succ[j]] == 0)
+                        _push(bm, head, rdy, &lo, D.succ[j], pr);
+            }
+            clob[pass] += _clobbers(m, m->ins + top + pick, S.fw[pick], S.cur, S.left);
+            _place(&S, pick);
+            excess[pass] += FLINT_MAX(S.live - k, 0);
+            order[e] = pick;
+        }
+    }
+
+    if (pass == 2 && clob[1] <= clob[0] && excess[1] < excess[0])
+    {
+        ins = _slp_arena_alloc(a, n * sizeof(slp_mins_struct));
+        for (i = 0; i < n; i++)
+            ins[i] = m->ins[top + order[i]];
+        memcpy(m->ins + top, ins, n * sizeof(slp_mins_struct));
+    }
+
+    for (j = 0; j < nr_vt; j++)
+    {
+        curi[vt[j]] = -1;
+        seen[vt[j]] = 0;
+        left[vt[j]] = 0;
+    }
+}
+
+void
+_slp_sched(slp_mir_ptr m, slp_arena_ptr a)
+{
+    const slp_backend_struct * B = _slp_backend(m->arch);
+    slong nv = m->nr_vreg, n = m->nr_ins, ix, top, j;
+    slong * last, * curi, * left, * label, * depth;
+    char * seen;
+
+    last = _slp_arena_alloc(a, 3 * FLINT_MAX(nv, 1) * sizeof(slong));
+    curi = last + nv;
+    left = curi + nv;
+    seen = _slp_arena_alloc(a, FLINT_MAX(nv, 1));
+    for (j = 0; j < nv; j++)
+    {
+        last[j] = -1;
+        curi[j] = -1;
+        left[j] = 0;
+        seen[j] = 0;
+    }
+    label = _slp_arena_alloc(a, (FLINT_MAX(m->nr_label, 1) + n + 1) * sizeof(slong));
+    depth = label + FLINT_MAX(m->nr_label, 1);
+
+    /* the instructions in loops (from a label to a branch back to it) */
+    for (ix = 0; ix <= n; ix++)
+        depth[ix] = 0;
+    for (ix = 0; ix < n; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        if (x->op == SLP_MIR_LABEL)
+            label[x->aux] = ix;
+        for (j = 0; j < x->nr_def + x->nr_use; j++)
+            last[m->opnd[x->opnd + j]] = ix;
+    }
+    for (ix = 0; ix < n; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        if (x->op >= SLP_MIR_TARGET && (_slp_mop_info(m, x->op)->flags & SLP_MOP_BRANCH)
+                && label[x->aux] <= ix)
+        {
+            depth[label[x->aux]]++;
+            depth[ix + 1]--;
+        }
+    }
+    for (ix = 1; ix <= n; ix++)
+        depth[ix] += depth[ix - 1];
+
+    /* the runs of target ops (but branches) and copies outside loops, of
+       at most SLP_SCHED_RUN instructions (so that the memory accesses
+       compared stay few) */
+    for (top = 0; top < n; top = ix + 1)
+    {
+        for (ix = top; ix < n; ix++)
+        {
+            unsigned c = m->ins[ix].op;
+
+            if (depth[ix] != 0 || (c < SLP_MIR_TARGET ? c != SLP_MIR_COPY
+                    : (_slp_mop_info(m, c)->flags & (SLP_MOP_BRANCH | SLP_MOP_VARIABLE)) != 0))
+                break;
+        }
+        for (j = top; j < ix; j += SLP_SCHED_RUN)
+            _run(m, j, FLINT_MIN(ix - j, SLP_SCHED_RUN), last, B->nr_regs, curi, seen, left, a);
+    }
 }

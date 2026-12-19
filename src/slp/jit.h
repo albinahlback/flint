@@ -358,6 +358,24 @@ slp_dag_struct;
  * number of operands, and copies. */
 int _slp_dag(slp_dag_struct * D, const slp_mir_struct * m, slong top, slong n, slp_arena_ptr a);
 
+/* The values in the flags, by group: cur[g] for the group 2^g (or
+ * SLP_NONE).  Sets cur to the nr flags f being live. */
+void _slp_sched_start(const slp_mir_struct * m, uint32_t * cur, const uint32_t * f, slong nr);
+
+/* Whether x writes flags in cur that are still needed after it: by left[v]
+ * uses of v, of which x has some.  An op that clobbers the flags, defining
+ * none, writes them only if clob. */
+int _slp_sched_clobbers(const slp_mir_struct * m, const slp_mins_struct * x, int clob,
+        const uint32_t * cur, const slong * left);
+
+/* Sets cur to the flags after x (with clob as for _slp_sched_clobbers). */
+void _slp_sched_written(const slp_mir_struct * m, const slp_mins_struct * x, int clob, uint32_t * cur);
+
+/* Reorders the instructions of each straight run of m outside loops so
+ * that fewer values are live at once, for fewer spills (see sched.c); for
+ * after B->fold, before _slp_flags. */
+void _slp_sched(slp_mir_ptr m, slp_arena_ptr a);
+
 void _slp_mir_init(slp_mir_ptr m);
 void _slp_mir_clear(slp_mir_ptr m);
 
