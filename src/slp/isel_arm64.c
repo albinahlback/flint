@@ -825,7 +825,11 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             {
                 d = _gpr(o);
                 if (k == SLP_NONE)
+                {
                     _op(o, A64M_LDR, 1, 1, OPS(d, base))->imm = byte;
+                    if (o->p->arrs[s[1]].kind == SLP_ARR_INPUT)
+                        o->m->vreg[d].flags |= SLP_VREG_REMAT;
+                }
                 else
                     _op(o, A64M_LDRX, 1, 2, OPS(d, base, k));
                 o->map[r] = d;

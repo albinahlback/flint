@@ -817,6 +817,64 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_clear(p);
     }
 
+    /* spilling: K words loaded from an input, all live at once (loaded in
+       order, used in reverse by ops of every kind, each changing the
+       result), which may be loaded again where they are used rather than
+       given slots (see t-compile_x86) */
+    for (iter = 0; iter < 4 * flint_test_multiplier(); iter++)
+    {
+        slp_t p;
+        slp_arr x;
+        slp_val * v, t, s, cy, z;
+        ulong * xa;
+        void * args[2];
+        slong k, K = 20 + n_randint(state, 200);
+
+        xa = flint_malloc(K * sizeof(ulong));
+        for (k = 0; k < K; k++)
+            xa[k] = n_randtest(state);
+        args[0] = xa;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 8 * K + 16, 8 * K + 16, 0);
+        v = flint_malloc(K * sizeof(slp_val));
+        x = slp_input(p, SLP_MAIN);
+        s = slp_scalar(p, SLP_MAIN);
+        slp_arr_len(p, x, slp_const_z64(p, K));
+        z = slp_const_main(p, (ulong []) { 0 });
+        for (k = 0; k < K; k++)
+            v[k] = slp_load(p, x, slp_const_z64(p, 0), (int32_t) k);
+        t = s;
+        for (k = K - 1; k >= 0; k--)
+        {
+            switch (n_randint(state, 7))
+            {
+                case 0: t = slp_add(p, t, v[k]); break;
+                case 1: t = slp_xor(p, v[k], t); break;
+                case 2: t = slp_sub(p, t, v[k]); break;
+                case 3: t = slp_add(p, slp_mul(p, t, v[k]), v[k]); break;
+                case 4: t = slp_xor(p, slp_mulhi(p, v[k], t), t); break;
+                case 5: t = slp_add(p, slp_mulhi(p, v[k], v[k]), t); break;
+                default:
+                    slp_adc(p, &t, &cy, t, v[k], slp_const_carry(p, 0));
+                    slp_adc(p, &t, &cy, t, z, cy);
+                    break;
+            }
+        }
+        slp_return(p, t);
+
+        {
+            ulong sv = n_randtest(state);
+
+            args[1] = &sv;
+            _compile_check_args(c, p, args, "loads live at once");
+        }
+
+        flint_free(v);
+        flint_free(xa);
+        slp_clear(p);
+    }
+
     /* many arguments, all live to the end, and each changing the result
        (t = 3t ^ v[k]): those from 8 on are loaded from
        above a frame of many slots, beyond what one load reaches; past the

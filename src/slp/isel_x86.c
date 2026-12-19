@@ -1704,7 +1704,11 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             {
                 d = _gpr(o);
                 if (k == SLP_NONE)
+                {
                     _op(o, X86M_LOAD, 1, 1, OPS(d, base))->imm = disp;
+                    if (o->p->arrs[s[1]].kind == SLP_ARR_INPUT)
+                        o->m->vreg[d].flags |= SLP_VREG_REMAT;
+                }
                 else
                     _op(o, X86M_LOADX, 1, 2, OPS(d, base, k))->imm = disp;
                 o->map[r] = d;

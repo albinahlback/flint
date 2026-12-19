@@ -37,7 +37,17 @@
  * each def (of a temporary) and loaded into a temporary before each
  * instruction using it, but for copies.  The temporaries are live around
  * one instruction, so their ranges are known, as are the others' (moved
- * with their instructions). */
+ * with their instructions).
+ *
+ * But a value loaded from an input array (SLP_VREG_REMAT), with no label
+ * or branch in its range, is made again instead (rematerialized): its load
+ * is gone, and each instruction using it loads it again, from its base,
+ * into a temporary, or reads it from memory itself, where the target has
+ * that form (the hook folded), as mulx [base + imm] on x86-64; a copy of
+ * it is a load into the copy's def, after the copy (unless that def is
+ * spilled, when it has a slot after all).  So its base is kept (never spilled, and live to
+ * its end, if that is later, as it is defined once), and it costs only its
+ * uses, at half the weight. */
 
 /* At most this many slots (so that their offsets from sp stay in what
    loads and stores reach). */
@@ -57,6 +67,7 @@ typedef struct
     slong * opix;               /* last instruction each value is an operand of */
     uint8_t * isdef;            /* a def there */
     uint8_t * isuse;            /* a use there */
+    uint8_t * keep;             /* the base of a value made again: never spilled */
 }
 _spill_struct;
 
@@ -162,7 +173,7 @@ _victim(const _spill_struct * S, slong ix, const double * cost)
                 continue;
         }
 
-        if (m->vreg[v].flags & SLP_VREG_TEMP)
+        if ((m->vreg[v].flags & SLP_VREG_TEMP) || S->keep[v])
             continue;
 
         c = cost[v] / (double) (S->L->end[v] - ix + 1);
@@ -189,10 +200,13 @@ _temp(slp_mir_ptr m, slong * start, slong * end, uint32_t v, slong s, slong e)
     return t;
 }
 
-/* Rewrites m for the spilled values, and sets L to the new live ranges. */
+/* Rewrites m for the spilled values, those with a slot and those made
+ * again (by the instruction remat[v] of m, or -1, as above; remat may be
+ * NULL), and sets L to the new live ranges. */
 static void
-_rewrite(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
+_rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
 {
+    const slp_backend_struct * B = _slp_backend(m->arch);
     slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, ix, k, j, v;
     slp_mins_struct * ins = _slp_arena_alloc(a, FLINT_MAX(nr_ins, 1) * sizeof(slp_mins_struct));
     uint32_t * opnd = _slp_arena_alloc(a, FLINT_MAX(m->nr_opnd, 1) * sizeof(uint32_t));
@@ -200,7 +214,14 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     /* (at most a temporary an operand) */
     slong * start = _slp_arena_alloc(a, FLINT_MAX(nr_vreg + m->nr_opnd, 1) * sizeof(slong));
     slong * end = _slp_arena_alloc(a, FLINT_MAX(nr_vreg + m->nr_opnd, 1) * sizeof(slong));
-    uint32_t ops[2 * 256];
+    uint32_t ops[2 * 256], two[2];
+    /* the new place of the def of a value copied from one made again */
+    slong * moved = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
+    /* the last such load from each base */
+    slong * late = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
+
+    for (v = 0; v < nr_vreg; v++)
+        moved[v] = late[v] = -1;
 
     memcpy(ins, m->ins, nr_ins * sizeof(slp_mins_struct));
     memcpy(opnd, m->opnd, m->nr_opnd * sizeof(uint32_t));
@@ -212,12 +233,58 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
         const slp_mins_struct * x = ins + ix;
         const uint32_t * o = opnd + x->opnd;
         slong nd = x->nr_def, nu = x->nr_use, first = m->nr_ins, here;
+        unsigned op = x->op;
+        int64_t imm = x->imm;
         slp_mins_ptr y;
+
+        /* (the load of a value made again is gone) */
+        if (remat != NULL && nd == 1 && remat[o[0]] == ix)
+        {
+            newpos[ix] = m->nr_ins;
+            continue;
+        }
 
         if (x->op == SLP_MIR_COPY)
         {
-            for (k = 0; k < nd + nu; k++)
-                ops[k] = o[k];
+            /* (but the pairs of a value made again, loaded after) */
+            slong n = 0;
+
+            for (k = 0; k < nd; k++)
+                if (remat == NULL || remat[o[nd + k]] < 0)
+                {
+                    ops[n] = o[k];
+                    ops[nd + n++] = o[nd + k];
+                }
+            for (k = 0; k < n; k++)
+                ops[n + k] = ops[nd + k];
+            if (n < nd)
+            {
+                here = m->nr_ins;
+                if (n > 0)
+                {
+                    y = _slp_mir_add(m, SLP_MIR_COPY, n, n, ops);
+                    y->cc = x->cc;
+                    y->aux = x->aux;
+                    y->imm = x->imm;
+                }
+                newpos[ix] = here;
+                for (k = 0; k < nd; k++)
+                    if (remat[o[nd + k]] >= 0)
+                    {
+                        const slp_mins_struct * d = ins + remat[o[nd + k]];
+
+                        two[0] = o[k];
+                        two[1] = opnd[d->opnd + 1];
+                        y = _slp_mir_add(m, d->op, 1, 1, two);
+                        y->aux = d->aux;
+                        y->imm = d->imm;
+                        y->cc = d->cc;
+                        if (L->start[o[k]] == ix)
+                            moved[o[k]] = m->nr_ins - 1;
+                        late[two[1]] = m->nr_ins - 1;
+                    }
+                continue;
+            }
         }
         else
         {
@@ -227,6 +294,42 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
             {
                 v = o[nd + k];
                 ops[nd + k] = (uint32_t) v;
+                if (remat != NULL && remat[v] >= 0)
+                {
+                    const slp_mins_struct * d = ins + remat[v];
+                    uint32_t b = opnd[d->opnd + 1], t;
+
+                    for (j = 0; j < nu && (j == k || o[nd + j] != (uint32_t) v); j++)
+                        ;
+                    /* read from memory by the instruction itself, or loaded
+                       into a temporary */
+                    if (k == 1 && j == nu && op == x->op && x->op >= SLP_MIR_TARGET
+                            && B->folded != NULL && B->folded(x->op) != 0
+                            && m->vreg[v].reg == SLP_NOREG)
+                    {
+                        op = B->folded(x->op);
+                        imm = d->imm;
+                        ops[nd + k] = b;
+                        continue;
+                    }
+                    for (j = 0; j < k && o[nd + j] != (uint32_t) v; j++)
+                        ;
+                    if (j < k)
+                    {
+                        ops[nd + k] = ops[nd + j];
+                        continue;
+                    }
+                    t = _temp(m, start, end, v, m->nr_ins, -1);
+                    m->vreg[t].reg = m->vreg[v].reg;
+                    two[0] = t;
+                    two[1] = b;
+                    y = _slp_mir_add(m, d->op, 1, 1, two);
+                    y->aux = d->aux;
+                    y->imm = d->imm;
+                    y->cc = d->cc;
+                    ops[nd + k] = t;
+                    continue;
+                }
                 if (m->vreg[v].spill == SLP_NONE)
                     continue;
 
@@ -260,10 +363,10 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
         }
 
         here = m->nr_ins;
-        y = _slp_mir_add(m, x->op, nd, nu, ops);
+        y = _slp_mir_add(m, op, nd, nu, ops);
         y->cc = x->cc;
         y->aux = x->aux;
-        y->imm = x->imm;
+        y->imm = imm;
         newpos[ix] = here;
 
         for (j = first; j < here; j++)
@@ -282,12 +385,12 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
 
     for (v = 0; v < nr_vreg; v++)
     {
-        if (L->start[v] < 0 || m->vreg[v].spill != SLP_NONE)
+        if (L->start[v] < 0 || m->vreg[v].spill != SLP_NONE || (remat != NULL && remat[v] >= 0))
             start[v] = end[v] = -1;
         else
         {
-            start[v] = newpos[L->start[v]];
-            end[v] = newpos[L->end[v]];
+            start[v] = (moved[v] >= 0) ? moved[v] : newpos[L->start[v]];
+            end[v] = FLINT_MAX(newpos[L->end[v]], late[v]);
         }
     }
 
@@ -339,15 +442,85 @@ _max_need(const slp_mir_struct * m, const slp_live_struct * L, slp_arena_ptr a)
     return max;
 }
 
+/* Sets remat[v] to the instruction of m loading v, if v may be made again
+ * (see above), else to -1, keep[b] for the base b of each, extending its
+ * range in L to cover v, and cost[v] for each to its uses, by their
+ * weights w[] (those of their instructions), halved. */
+static void
+_remat(slong * remat, uint8_t * keep, double * cost, const slp_mir_struct * m,
+        slp_live_ptr L, const double * w, slp_arena_ptr a)
+{
+    slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, ix, k, v;
+    slong * ndef = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
+    slong * ctl = _slp_arena_alloc(a, (nr_ins + 1) * sizeof(slong));
+
+    for (v = 0; v < nr_vreg; v++)
+    {
+        ndef[v] = 0;
+        remat[v] = -1;
+    }
+
+    /* the defs of each value, those copies use, and the labels and
+       branches before each instruction */
+    ctl[0] = 0;
+    for (ix = 0; ix < nr_ins; ix++)
+    {
+        slp_mins_srcptr x = m->ins + ix;
+        const uint32_t * o = m->opnd + x->opnd;
+
+        for (k = 0; k < x->nr_def; k++)
+            ndef[o[k]]++;
+        ctl[ix + 1] = ctl[ix] + (x->op < SLP_MIR_TARGET ? x->op == SLP_MIR_LABEL
+                                 : (_slp_mop_info(m, x->op)->flags & SLP_MOP_BRANCH) != 0);
+    }
+
+    for (ix = 0; ix < nr_ins; ix++)
+    {
+        slp_mins_srcptr x = m->ins + ix;
+        const uint32_t * o = m->opnd + x->opnd;
+        uint32_t b;
+
+        if (x->nr_def != 1 || x->nr_use != 1 || x->op < SLP_MIR_TARGET)
+            continue;
+        v = o[0];
+        b = o[1];
+        if (!(m->vreg[v].flags & SLP_VREG_REMAT) || ndef[v] != 1
+                || L->start[v] != ix || L->end[v] <= ix || ndef[b] != 1
+                || !_gpr(m, b) || L->start[b] < 0 || L->start[b] >= ix
+                || (m->vreg[b].flags & (SLP_VREG_TEMP | SLP_VREG_ZERO))
+                || ctl[L->end[v] + 1] != ctl[L->start[b]])
+            continue;
+        remat[v] = ix;
+        keep[b] = 1;
+        L->end[b] = FLINT_MAX(L->end[b], L->end[v]);
+    }
+
+    /* (the costs of their uses alone) */
+    for (v = 0; v < nr_vreg; v++)
+        if (remat[v] >= 0)
+            cost[v] = 0;
+    for (ix = 0; ix < nr_ins; ix++)
+    {
+        slp_mins_srcptr x = m->ins + ix;
+
+        for (k = 0; k < x->nr_use; k++)
+        {
+            v = m->opnd[x->opnd + x->nr_def + k];
+            if (remat[v] >= 0)
+                cost[v] += w[ix] / 2;
+        }
+    }
+}
+
 int
 _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
 {
     const uint8_t * order;
     slong nr_reg = _slp_regs(&order, m->arch);
-    slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, nr_spill = 0, ix, k, v;
+    slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, nr_spill = 0, nr_slot = 0, ix, k, v;
     _spill_struct S;
-    slong * head, * next, * label, * depth, * dying;
-    double * cost;
+    slong * head, * next, * label, * depth, * dying, * remat;
+    double * cost, * w;
 
     if (nr_reg == 0)
         return SLP_ERR_UNSUPPORTED;
@@ -364,7 +537,11 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     S.opix = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
     S.isdef = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1));
     S.isuse = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1));
+    S.keep = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1));
+    memset(S.keep, 0, FLINT_MAX(nr_vreg, 1));
     S.nr_act = 0;
+    remat = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
+    w = _slp_arena_alloc(a, FLINT_MAX(nr_ins, 1) * sizeof(double));
     cost = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(double));
     next = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
     dying = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
@@ -404,12 +581,13 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     for (ix = 0; ix < nr_ins; ix++)
     {
         slp_mins_srcptr x = m->ins + ix;
-        double w = _weight[FLINT_MIN(depth[ix], (slong) (sizeof(_weight) / sizeof(_weight[0])) - 1)];
 
+        w[ix] = _weight[FLINT_MIN(depth[ix], (slong) (sizeof(_weight) / sizeof(_weight[0])) - 1)];
         head[ix] = -1;
         for (k = 0; k < x->nr_def + x->nr_use; k++)
-            cost[m->opnd[x->opnd + k]] += w;
+            cost[m->opnd[x->opnd + k]] += w[ix];
     }
+    _remat(remat, S.keep, cost, m, L, w, a);
     for (v = 0; v < nr_vreg; v++)
         if (L->start[v] >= 0 && _gpr(m, v))
         {
@@ -469,13 +647,31 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     if (nr_spill == 0)
         return SLP_SUCCESS;
 
-    if (m->nr_slot + nr_spill > SLP_MAX_SLOTS)
+    /* (slots for those not made again, as those copied to a value
+       spilled) */
+    for (ix = 0; ix < nr_ins; ix++)
+    {
+        slp_mins_srcptr x = m->ins + ix;
+        const uint32_t * o = m->opnd + x->opnd;
+
+        if (x->op == SLP_MIR_COPY)
+            for (k = 0; k < x->nr_def; k++)
+                if (S.spill[o[k]])
+                    remat[o[x->nr_def + k]] = -1;
+    }
+    for (v = 0; v < nr_vreg; v++)
+    {
+        if (!S.spill[v])
+            remat[v] = -1;
+        nr_slot += (S.spill[v] && remat[v] < 0);
+    }
+    if (m->nr_slot + nr_slot > SLP_MAX_SLOTS)
         return SLP_ERR_UNSUPPORTED;
     for (v = 0; v < nr_vreg; v++)
-        if (S.spill[v])
+        if (S.spill[v] && remat[v] < 0)
             m->vreg[v].spill = (uint32_t) m->nr_slot++;
 
-    _rewrite(m, L, a);
+    _rewrite(m, L, remat, a);
 
     FLINT_ASSERT(_max_need(m, L, a) <= nr_reg);
 
@@ -500,6 +696,6 @@ _slp_spill_evicted(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
             m->vreg[v].spill = (uint32_t) m->nr_slot++;
         }
 
-    _rewrite(m, L, a);
+    _rewrite(m, L, NULL, a);
     return SLP_SUCCESS;
 }

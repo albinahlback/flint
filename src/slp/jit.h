@@ -107,6 +107,11 @@ _slp_set32(slp_buf_ptr b, size_t off, uint32_t x)
                                    live range */
 #define SLP_VREG_EVICT  4       /* left without a register by _slp_assign, to
                                    be spilled */
+#define SLP_VREG_REMAT  8       /* defined once, by a load (of one def and one
+                                   use, its base, with no index) of a word
+                                   of an input array, which nothing writes,
+                                   so that _slp_spill may load it again
+                                   where its base is */
 
 /* Pseudo ops, for every target; the ops of a target follow. */
 typedef enum
@@ -216,6 +221,10 @@ typedef struct
     /* Loads folded into the instructions that use them, after _slp_flags
        (NULL if there is no such pass), as _slp_x86_fold. */
     void (* fold)(slp_mir_ptr m, slp_arena_ptr a);
+    /* If op has a form that reads its last register use (use 1) from
+       memory instead, at [base + imm], with base in its place, that op;
+       else 0 (NULL if there is none), as _slp_x86_folded. */
+    unsigned (* folded)(unsigned op);
     void (* emit)(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a);
     size_t (* boxed)(slp_buf_ptr b, const slp_t p, size_t entry);
 }
@@ -672,6 +681,10 @@ void _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a);
  * in between, and a constant into the one that uses it, as an immediate;
  * for after _slp_flags. */
 void _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a);
+
+/* The op that reads its last register use (use 1) from memory instead, or
+ * 0. */
+unsigned _slp_x86_folded(unsigned op);
 
 /* Appends to b the boxed entry for p, which calls the native entry at
  * offset entry of b, and returns its offset. */

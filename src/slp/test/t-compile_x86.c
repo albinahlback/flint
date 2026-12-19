@@ -533,6 +533,61 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_randtest_spec_clear(spec);
     }
 
+    /* K words loaded from an input, all live at once (loaded in order, used
+       in reverse by ops of every kind, each changing the result), are
+       loaded again where they are used (into the instruction, as mulx
+       [base + imm], or into a temporary, or into the register a copy
+       makes), rather than given slots */
+    for (k = 0; k < 6 * flint_test_multiplier(); k++)
+    {
+        slp_randtest_spec_t spec;
+        slp_arr x;
+        slp_val * v, t, cy, z;
+        slp_t p;
+        slong j, K = 20 + n_randint(state, 200);
+
+        slp_init(p, limb);
+        slp_fit_length(p, 8 * K + 16, 8 * K + 16, 0);
+        slp_randtest_spec_init(spec);
+        v = flint_malloc(K * sizeof(slp_val));
+        x = slp_input(p, SLP_MAIN);
+        t = slp_scalar(p, SLP_MAIN);
+        slp_arr_len(p, x, slp_const_z64(p, K));
+        z = slp_const_main(p, (ulong []) { 0 });
+        for (j = 0; j < K; j++)
+            v[j] = slp_load(p, x, slp_const_z64(p, 0), (int32_t) j);
+        for (j = K - 1; j >= 0; j--)
+        {
+            switch (n_randint(state, 7))
+            {
+                case 0: t = slp_add(p, t, v[j]); break;
+                case 1: t = slp_xor(p, v[j], t); break;
+                case 2: t = slp_sub(p, t, v[j]); break;
+                case 3: t = slp_add(p, slp_mul(p, t, v[j]), v[j]); break;
+                case 4: t = slp_xor(p, slp_mulhi(p, v[j], t), t); break;
+                case 5: t = slp_add(p, slp_mulhi(p, v[j], v[j]), t); break;
+                default:
+                    slp_adc(p, &t, &cy, t, v[j], slp_const_carry(p, 0));
+                    slp_adc(p, &t, &cy, t, z, cy);
+                    break;
+            }
+        }
+        slp_return(p, t);
+        _cx_spec(spec, p);
+
+        if (!_cx_check(c, p, spec, _cx_features(state, host), state, 4))
+            TEST_FUNCTION_FAIL("%wd loads live at once\n", K);
+        if (c->mir.nr_slot > K / 8)
+        {
+            _slp_mir_print(&c->mir);
+            TEST_FUNCTION_FAIL("%wd loads live at once: %wd slots\n", K, (slong) c->mir.nr_slot);
+        }
+
+        flint_free(v);
+        slp_clear(p);
+        slp_randtest_spec_clear(spec);
+    }
+
     /* loops through pointers that start at a variable element: R[x + i] =
        A[x + i] + 1 for i < n, then R[n + j] = A[n + j] ^ 5 for j < m (where
        the first loop's pointers, which end at x + n, must not be taken for

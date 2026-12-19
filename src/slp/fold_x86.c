@@ -44,10 +44,8 @@
 #include "jit.h"
 #include "x86.h"
 
-/* The op that reads its last register use (use 1) from memory instead, or
- * 0. */
-static unsigned
-_folded(unsigned op)
+unsigned
+_slp_x86_folded(unsigned op)
 {
     switch (op)
     {
@@ -322,7 +320,7 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
             continue;
         u = at[t];
         y = m->ins + u;
-        if (y->op < SLP_MIR_TARGET || (f = _folded(y->op)) == 0)
+        if (y->op < SLP_MIR_TARGET || (f = _slp_x86_folded(y->op)) == 0)
             continue;
         op = m->opnd + y->opnd + y->nr_def;
         if (op[1] != t || !_may_move(m, ix, u, b, x->imm))
