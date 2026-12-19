@@ -235,6 +235,7 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
         slong nd = x->nr_def, nu = x->nr_use, first = m->nr_ins, here;
         unsigned op = x->op;
         int64_t imm = x->imm;
+        uint32_t aux = x->aux;
         slp_mins_ptr y;
 
         /* (the load of a value made again is gone) */
@@ -309,6 +310,7 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
                     {
                         op = B->folded(x->op);
                         imm = d->imm;
+                        aux = d->aux;
                         ops[nd + k] = b;
                         continue;
                     }
@@ -365,7 +367,7 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
         here = m->nr_ins;
         y = _slp_mir_add(m, op, nd, nu, ops);
         y->cc = x->cc;
-        y->aux = x->aux;
+        y->aux = aux;
         y->imm = imm;
         newpos[ix] = here;
 

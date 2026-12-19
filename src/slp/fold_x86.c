@@ -329,6 +329,7 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
 
         y->op = f;
         y->imm = x->imm;
+        y->aux = x->aux;
         op[1] = b;
         dead[ix] = 1;
         any = 1;

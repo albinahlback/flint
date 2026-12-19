@@ -68,7 +68,9 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         t = _slp_mir_vreg(&m, SLP_RC_GPR);
         if (c == FX_PINNED)
             m.vreg[t].reg = 3;
-        _slp_mir_add(&m, X86M_LOAD, 1, 1, (const uint32_t []) { t, b })->imm = 8;
+        z = _slp_mir_add(&m, X86M_LOAD, 1, 1, (const uint32_t []) { t, b });
+        z->imm = 8;
+        z->aux = 3;
 
         switch (c)
         {
@@ -143,7 +145,7 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         {
             const slp_mins_struct * u = m.ins + use - 1;
 
-            if (nr_load != 0 || m.nr_ins != nr_ins - 1 || u->imm != 8
+            if (nr_load != 0 || m.nr_ins != nr_ins - 1 || u->imm != 8 || u->aux != 3
                     || m.opnd[u->opnd + u->nr_def + 1] != b
                     || u->op != (c == FX_MULX ? X86M_MULXM : c == FX_CMP ? X86M_CMPM : X86M_ADCSM))
             {

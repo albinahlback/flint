@@ -810,6 +810,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             uint32_t base = o->base[s[load ? 1 : 2]], k;
             int64_t byte = 0;
             const slp_ptr_struct * e = _slp_isel_ptr_of(o->pt, o->nr_pt, s[load ? 1 : 2], i);
+            slp_mins_ptr x;
 
             if (e != NULL)
             {
@@ -826,22 +827,27 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 d = _gpr(o);
                 if (k == SLP_NONE)
                 {
-                    _op(o, A64M_LDR, 1, 1, OPS(d, base))->imm = byte;
+                    x = _op(o, A64M_LDR, 1, 1, OPS(d, base));
+                    x->imm = byte;
                     if (o->p->arrs[s[1]].kind == SLP_ARR_INPUT)
                         o->m->vreg[d].flags |= SLP_VREG_REMAT;
                 }
                 else
-                    _op(o, A64M_LDRX, 1, 2, OPS(d, base, k));
+                    x = _op(o, A64M_LDRX, 1, 2, OPS(d, base, k));
                 o->map[r] = d;
             }
             else
             {
                 a = _getz(o, s[0]);
                 if (k == SLP_NONE)
-                    _op(o, A64M_STR, 0, 2, OPS(a, base))->imm = byte;
+                {
+                    x = _op(o, A64M_STR, 0, 2, OPS(a, base));
+                    x->imm = byte;
+                }
                 else
-                    _op(o, A64M_STRX, 0, 3, OPS(a, base, k));
+                    x = _op(o, A64M_STRX, 0, 3, OPS(a, base, k));
             }
+            x->aux = 1 + s[load ? 1 : 2];
             return SLP_SUCCESS;
         }
 
@@ -1160,24 +1166,29 @@ _pair(a64_isel_struct * o, slong top)
 
             if (load)
             {
-                uint32_t d0 = m->opnd[x->opnd], d1 = m->opnd[y->opnd];
+                uint32_t d0 = m->opnd[x->opnd], d1 = m->opnd[y->opnd], aux = x->aux;
                 slp_mins_struct t;
 
                 if (y->imm < x->imm)
                     FLINT_SWAP(uint32_t, d0, d1);
-                _op(o, A64M_LDP, 2, 1, OPS(d0, d1, b))->imm = lo;
-                t = m->ins[--m->nr_ins];
+                /* (x may move as _op grows m) */
+                t = *_op(o, A64M_LDP, 2, 1, OPS(d0, d1, b));
+                t.imm = lo;
+                t.aux = aux;
+                m->nr_ins--;
                 m->ins[top + i] = t;
             }
             else
             {
-                uint32_t v0 = m->opnd[x->opnd], v1 = m->opnd[y->opnd];
+                uint32_t v0 = m->opnd[x->opnd], v1 = m->opnd[y->opnd], aux = x->aux;
                 slp_mins_struct t;
 
                 if (y->imm < x->imm)
                     FLINT_SWAP(uint32_t, v0, v1);
-                _op(o, A64M_STP, 0, 3, OPS(v0, v1, b))->imm = lo;
-                t = m->ins[--m->nr_ins];
+                t = *_op(o, A64M_STP, 0, 3, OPS(v0, v1, b));
+                t.imm = lo;
+                t.aux = aux;
+                m->nr_ins--;
                 m->ins[top + j] = t;
             }
             gone[load ? j : i] = 1;
@@ -1291,6 +1302,7 @@ _step(a64_isel_struct * o, slong top)
         {
             slp_mins_struct * x = m->ins + first[k];
             const uint32_t * op = m->opnd + x->opnd;
+            uint32_t aux = x->aux;      /* (x may move as _op grows m) */
             slp_mins_struct t;
 
             /* (made at the end, and moved to the place of the access) */
@@ -1303,6 +1315,7 @@ _step(a64_isel_struct * o, slong top)
             }
             t = m->ins[--m->nr_ins];
             t.imm = c;
+            t.aux = aux;
             m->ins[first[k]] = t;
         }
     }

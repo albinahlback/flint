@@ -60,6 +60,7 @@ enum
 };
 
 #define LD SLP_MOP_LOAD
+#define FO (SLP_MOP_LOAD | SLP_MOP_FOLDED)
 #define ST SLP_MOP_STORE
 #define BR SLP_MOP_BRANCH
 #define FL SLP_MOP_FLAGS
@@ -136,22 +137,22 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "jmp",   0,         F_JMP,   0, 0, BR | SLP_MOP_JUMP },
     { "jcc",   0,         F_JCC,   0, 1, BR | FL | CC },
     { "jrcxnz", 0,        F_JRCX,  0, 1, BR },
-    { "addm",  X86_ADD_RM, F_RMEM, 1, 2, TI | CL | LD },
-    { "subm",  X86_SUB_RM, F_RMEM, 1, 2, TI | CL | LD },
-    { "andm",  X86_AND_RM, F_RMEM, 1, 2, TI | CL | LD },
-    { "orm",   X86_OR_RM,  F_RMEM, 1, 2, TI | CL | LD },
-    { "xorm",  X86_XOR_RM, F_RMEM, 1, 2, TI | CL | LD },
-    { "imulm", X86_IMUL,  F_RMEM,  1, 2, TI | CL | LD },
-    { "addsm", X86_ADD_RM, F_RMEM, 2, 2, TI | FL | LD },
-    { "subsm", X86_SUB_RM, F_RMEM, 2, 2, TI | FL | LD },
-    { "adcm",  X86_ADC_RM, F_RMEM, 1, 3, TI | FL | CL | CA | LD },
-    { "sbbm",  X86_SBB_RM, F_RMEM, 1, 3, TI | FL | CL | CA | LD },
-    { "adcsm", X86_ADC_RM, F_RMEM, 2, 3, TI | FL | CA | LD },
-    { "sbbsm", X86_SBB_RM, F_RMEM, 2, 3, TI | FL | CA | LD },
-    { "adcxm", X86_ADCX,  F_RMEM,  2, 3, TI | FL | CA | SLP_MOP_ONLYCARRY | LD },
-    { "adoxm", X86_ADOX,  F_RMEM,  2, 3, TI | FL | CA | SLP_MOP_ONLYOVER | LD },
-    { "cmpm",  X86_CMP_RM, F_CMPM, 1, 2, FL | LD },
-    { "mulxm", X86_MULX,  F_MULXM, 2, 2, LD },
+    { "addm",  X86_ADD_RM, F_RMEM, 1, 2, TI | CL | FO },
+    { "subm",  X86_SUB_RM, F_RMEM, 1, 2, TI | CL | FO },
+    { "andm",  X86_AND_RM, F_RMEM, 1, 2, TI | CL | FO },
+    { "orm",   X86_OR_RM,  F_RMEM, 1, 2, TI | CL | FO },
+    { "xorm",  X86_XOR_RM, F_RMEM, 1, 2, TI | CL | FO },
+    { "imulm", X86_IMUL,  F_RMEM,  1, 2, TI | CL | FO },
+    { "addsm", X86_ADD_RM, F_RMEM, 2, 2, TI | FL | FO },
+    { "subsm", X86_SUB_RM, F_RMEM, 2, 2, TI | FL | FO },
+    { "adcm",  X86_ADC_RM, F_RMEM, 1, 3, TI | FL | CL | CA | FO },
+    { "sbbm",  X86_SBB_RM, F_RMEM, 1, 3, TI | FL | CL | CA | FO },
+    { "adcsm", X86_ADC_RM, F_RMEM, 2, 3, TI | FL | CA | FO },
+    { "sbbsm", X86_SBB_RM, F_RMEM, 2, 3, TI | FL | CA | FO },
+    { "adcxm", X86_ADCX,  F_RMEM,  2, 3, TI | FL | CA | SLP_MOP_ONLYCARRY | FO },
+    { "adoxm", X86_ADOX,  F_RMEM,  2, 3, TI | FL | CA | SLP_MOP_ONLYOVER | FO },
+    { "cmpm",  X86_CMP_RM, F_CMPM, 1, 2, FL | FO },
+    { "mulxm", X86_MULX,  F_MULXM, 2, 2, FO },
     { "adci",  X86_ADCI,  F_ALUI,  1, 2, TI | FL | CL | CA },
     { "sbbi",  X86_SBBI,  F_ALUI,  1, 2, TI | FL | CL | CA },
     { "adcsi", X86_ADCI,  F_ALUI,  2, 2, TI | FL | CA },
@@ -162,6 +163,7 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
 };
 
 #undef LD
+#undef FO
 #undef ST
 #undef BR
 #undef FL

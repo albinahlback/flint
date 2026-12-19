@@ -150,6 +150,18 @@ slp_mir_pseudo_t;
 #define SLP_MOP_PAIR        4096    /* a load or store of two words */
 #define SLP_MOP_ONLYCARRY   8192    /* writes only the carry flag */
 #define SLP_MOP_ONLYOVER    16384   /* writes only the overflow flag */
+#define SLP_MOP_FOLDED      32768   /* a load of the word at [use 1 + imm],
+                                   which is its base, into the op (as
+                                   _slp_x86_fold makes them), instead of
+                                   the register use 1 of the op it was */
+
+/* The aux of a load or store (SLP_MOP_LOAD, SLP_MOP_STORE) is 1 + the array
+ * of the program it accesses, or 0 if that is not known. */
+static inline slong
+_slp_mins_arr(const slp_mins_struct * x)
+{
+    return (slong) x->aux - 1;
+}
 
 /* The flags, as groups that ops write apart: the carry flag, the overflow
  * flag (on targets with ops writing only one of the two), and the rest. */

@@ -1678,6 +1678,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             int64_t off = (int32_t) s[load ? 2 : 3], disp;
             uint32_t base = o->base[s[load ? 1 : 2]], k = SLP_NONE;
             const slp_ptr_struct * e = _slp_isel_ptr_of(o->pt, o->nr_pt, s[load ? 1 : 2], i);
+            slp_mins_ptr x;
 
             /* [ptr + disp], [base + disp], or [base + 8 k + disp] */
             if (e != NULL)
@@ -1705,22 +1706,24 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 d = _gpr(o);
                 if (k == SLP_NONE)
                 {
-                    _op(o, X86M_LOAD, 1, 1, OPS(d, base))->imm = disp;
+                    x = _op(o, X86M_LOAD, 1, 1, OPS(d, base));
                     if (o->p->arrs[s[1]].kind == SLP_ARR_INPUT)
                         o->m->vreg[d].flags |= SLP_VREG_REMAT;
                 }
                 else
-                    _op(o, X86M_LOADX, 1, 2, OPS(d, base, k))->imm = disp;
+                    x = _op(o, X86M_LOADX, 1, 2, OPS(d, base, k));
                 o->map[r] = d;
             }
             else
             {
                 a = _get(o, s[0]);
                 if (k == SLP_NONE)
-                    _op(o, X86M_STORE, 0, 2, OPS(a, base))->imm = disp;
+                    x = _op(o, X86M_STORE, 0, 2, OPS(a, base));
                 else
-                    _op(o, X86M_STOREX, 0, 3, OPS(a, base, k))->imm = disp;
+                    x = _op(o, X86M_STOREX, 0, 3, OPS(a, base, k));
             }
+            x->imm = disp;
+            x->aux = 1 + s[load ? 1 : 2];
             return SLP_SUCCESS;
         }
 
