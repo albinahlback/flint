@@ -14,9 +14,9 @@
 #include "../jit.h"
 #include "../x86.h"
 
-/* Cases of _slp_x86_fold, on any host: t = load b, 8, then what comes
- * between, then d, f = adcs d, t, f (or what the case says), and whether
- * the load is folded. */
+/* Cases of _slp_x86_fold and _slp_x86_peep, on any host.  First of
+ * loads: t = load b, 8, then what comes between, then d, f = adcs d, t, f
+ * (or what the case says), and whether the load is folded. */
 enum
 {
     FX_PLAIN,           /* nothing between: folded */
@@ -192,7 +192,7 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         _slp_mir_add(&m, SLP_MIR_RET, 0, 0, NULL);
 
         _slp_arena_reset(&a);
-        _slp_x86_fold(&m, &a);
+        _slp_x86_peep(&m, &a);
         u = m.ins + m.nr_ins - 2;
 
         for (ix = 0; ix < m.nr_ins; ix++)
@@ -305,7 +305,7 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         _slp_mir_add(&m, SLP_MIR_RET, 0, 1, (const uint32_t []) { e });
 
         _slp_arena_reset(&a);
-        _slp_x86_fold(&m, &a);
+        _slp_x86_peep(&m, &a);
 
         for (k = 0; k < m.nr_ins; k++)
             nr_clc += (m.ins[k].op == X86M_CLC);
@@ -324,6 +324,70 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         {
             _slp_mir_print(&m);
             TEST_FUNCTION_FAIL("zero and clc, case %d\n", c);
+        }
+    }
+
+    /* a load folded before _slp_flags, into an add with carry over which
+       an OF stays live: z = movi 0; o = test z, z; f = clc; t = load b, 8;
+       e, g = adcs d, t, f; h, w = adox e, d, o; k, y = adcs h, d, g; ret
+       k.  With ADX, _slp_flags makes the adcsm adcxm, keeping o in the
+       flags; without, it moves o through a register. */
+    for (c = 0; c < 2; c++)
+    {
+        uint32_t b, d, z, o, f, t, e, g, h, w, k, y;
+        slong ix, nr_setcc = 0, nr_adcxm = 0, nr_adcsm = 0;
+        int adx = (c == 0);
+
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        m.features = adx ? SLP_X86_ADX | SLP_X86_BMI2 : SLP_X86_BMI2;
+        b = _slp_mir_vreg(&m, SLP_RC_GPR);
+        d = _slp_mir_vreg(&m, SLP_RC_GPR);
+        z = _slp_mir_vreg(&m, SLP_RC_GPR);
+        o = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        f = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        t = _slp_mir_vreg(&m, SLP_RC_GPR);
+        e = _slp_mir_vreg(&m, SLP_RC_GPR);
+        g = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        h = _slp_mir_vreg(&m, SLP_RC_GPR);
+        w = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        k = _slp_mir_vreg(&m, SLP_RC_GPR);
+        y = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        m.vreg[o].cc = X86_O;
+        m.vreg[f].cc = X86_B;
+        m.vreg[g].cc = X86_B;
+        m.vreg[w].cc = X86_O;
+        m.vreg[y].cc = X86_B;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { b })->imm = 0;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { d })->imm = 1;
+        _slp_mir_add(&m, X86M_MOVI, 1, 0, (const uint32_t []) { z })->imm = 0;
+        _slp_mir_add(&m, X86M_TEST, 1, 2, (const uint32_t []) { o, z, z });
+        _slp_mir_add(&m, X86M_CLC, 1, 0, (const uint32_t []) { f });
+        _slp_mir_add(&m, X86M_LOAD, 1, 1, (const uint32_t []) { t, b })->imm = 8;
+        _slp_mir_add(&m, X86M_ADCS, 2, 3, (const uint32_t []) { e, g, d, t, f });
+        _slp_mir_add(&m, X86M_ADOX, 2, 3, (const uint32_t []) { h, w, e, d, o });
+        _slp_mir_add(&m, X86M_ADCS, 2, 3, (const uint32_t []) { k, y, h, d, g });
+        _slp_mir_add(&m, SLP_MIR_RET, 0, 1, (const uint32_t []) { k });
+
+        _slp_arena_reset(&a);
+        _slp_x86_fold(&m, &a);
+        _slp_arena_reset(&a);
+        if (_slp_flags(&m, &a) != SLP_SUCCESS)
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("narrow, case %d: flags failed\n", c);
+        }
+
+        for (ix = 0; ix < m.nr_ins; ix++)
+        {
+            nr_setcc += (m.ins[ix].op == X86M_SETCC);
+            nr_adcxm += (m.ins[ix].op == X86M_ADCXM);
+            nr_adcsm += (m.ins[ix].op == X86M_ADCSM);
+        }
+        if (adx ? (nr_adcxm != 1 || nr_adcsm != 0 || nr_setcc != 0)
+                : (nr_adcxm != 0 || nr_adcsm != 1 || nr_setcc == 0))
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("narrow, case %d\n", c);
         }
     }
 

@@ -9,7 +9,11 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
-/* Folding of loads, on x86-64.
+/* Folding of loads and constants, on x86-64, in two passes.
+ *
+ * _slp_x86_fold comes right after _slp_mir_dce, before the flags are
+ * placed (and before scheduling, which so sees the instructions there will
+ * be, a folded load taking no register):
  *
  * A load t = [rb + imm] whose value has one use, as the last register use
  * of an op with a form reading it from memory (add, adc, adcx, mulx, cmp,
@@ -18,28 +22,31 @@
  * the op no instruction before it.  The load moves down to the op, so
  * between them no instruction may write rb, store to a word that may be
  * the same (a store through rb to another word may be in between), or be
- * a label, a branch or a target-independent op other than a copy.  As
- * loads write no flags, this may come after _slp_flags; it comes before
- * register allocation, which sees the ops with memory operands as any
- * other.
+ * a label, a branch or a target-independent op other than a copy.  As the
+ * ops with a memory form define and read the same flags as those without,
+ * _slp_flags sees them as any other (the hooks no_flags and narrow know
+ * both forms).
  *
- * So too a constant t = movi imm, with imm a sign-extended 32-bit
- * immediate, whose value has one use, as the last register use of an op
- * with an immediate form: c = movi 0; d = adc d, c, f becomes d = adci d,
- * f (0).  (This after _slp_flags, as an adc it makes adcx has no such
- * form.)
+ * Before that, on Zen 4 with ADX, the adds with carry of a straight run
+ * that also has a mulx are made adcx, where the flags they define are
+ * only read as the carry: there adc is slower than adcx (mpn_mul_1 takes
+ * 1.8 cycles a limb with adc, 1.57 with adcx, as GMP has it), while
+ * without a mulx it is not (mpn_add_n), and adc is the shorter.  So
+ * _slp_flags knows that they write the carry alone.
+ *
+ * _slp_x86_peep comes after _slp_flags, before register allocation:
+ *
+ * A constant t = movi imm, with imm a sign-extended 32-bit immediate,
+ * whose value has one use, as the last register use of an op with an
+ * immediate form: c = movi 0; d = adc d, c, f becomes d = adci d, f (0).
+ * (After _slp_flags, as an adc it makes adcx has no such form, and so
+ * that the constants _slp_flags makes are folded too.)
  *
  * A zero z = movi 0 used only by an OF of 0, f = test z, z, becomes z, f
  * = zero, xor z, z, which clears CF too: so a CF of 0 made by clc right
  * after, with nothing writing flags in between, is that f, and the clc
- * goes.  (This after _slp_flags, which sees each instruction define one
- * value in the flags.)
- *
- * Before all, on Zen 4 with ADX, the adds with carry of a straight run
- * that also has a mulx are made adcx, where the flags they define are
- * only read as the carry: there adc is slower than adcx (mpn_mul_1 takes
- * 1.8 cycles a limb with adc, 1.57 with adcx, as GMP has it), while
- * without a mulx it is not (mpn_add_n), and adc is the shorter. */
+ * goes.  (After _slp_flags, which sees each instruction define one value
+ * in the flags.) */
 
 #include "jit.h"
 #include "x86.h"
@@ -235,26 +242,22 @@ _zero(slp_mir_ptr m, const slong * nr_use, const slong * nr_def, const slong * d
     return any;
 }
 
-void
-_slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
+/* The uses and defs of each vreg of m, the instruction of its last use
+ * (at) and of its last def (def); dead for each instruction, all 0. */
+static void
+_count(const slp_mir_struct * m, slp_arena_ptr a, slong ** nr_use, slong ** at,
+        slong ** nr_def, slong ** def, char ** dead)
 {
-    slong nv, ix, k, j;
-    slong * nr_use, * at, * nr_def, * def;
-    char * dead;
-    int any = 0;
+    slong nv = m->nr_vreg, ix, j;
 
-    if (_slp_x86_adcx_by_mulx(m))
-        _adcx(m);
-
-    nv = m->nr_vreg;
-    nr_use = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
-    at = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
-    nr_def = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
-    def = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
-    dead = _slp_arena_alloc(a, FLINT_MAX(m->nr_ins, 1));
-    memset(nr_use, 0, nv * sizeof(slong));
-    memset(nr_def, 0, nv * sizeof(slong));
-    memset(dead, 0, m->nr_ins);
+    *nr_use = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
+    *at = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
+    *nr_def = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
+    *def = _slp_arena_alloc(a, FLINT_MAX(nv, 1) * sizeof(slong));
+    *dead = _slp_arena_alloc(a, FLINT_MAX(m->nr_ins, 1));
+    memset(*nr_use, 0, nv * sizeof(slong));
+    memset(*nr_def, 0, nv * sizeof(slong));
+    memset(*dead, 0, m->nr_ins);
 
     for (ix = 0; ix < m->nr_ins; ix++)
     {
@@ -264,19 +267,43 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
         {
             uint32_t v = m->opnd[x->opnd + j];
 
-            nr_def[v]++;
-            def[v] = ix;
+            (*nr_def)[v]++;
+            (*def)[v] = ix;
         }
         for (j = x->nr_def; j < x->nr_def + x->nr_use; j++)
         {
             uint32_t v = m->opnd[x->opnd + j];
 
-            nr_use[v]++;
-            at[v] = ix;
+            (*nr_use)[v]++;
+            (*at)[v] = ix;
         }
     }
+}
 
-    any = _zero(m, nr_use, nr_def, def, dead);
+/* The instructions of m marked in dead removed. */
+static void
+_compact(slp_mir_ptr m, const char * dead)
+{
+    slong ix, k;
+
+    for (ix = k = 0; ix < m->nr_ins; ix++)
+        if (!dead[ix])
+            m->ins[k++] = m->ins[ix];
+    m->nr_ins = k;
+}
+
+void
+_slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
+{
+    slong ix;
+    slong * nr_use, * at, * nr_def, * def;
+    char * dead;
+    int any = 0;
+
+    if (_slp_x86_adcx_by_mulx(m))
+        _adcx(m);
+
+    _count(m, a, &nr_use, &at, &nr_def, &def, &dead);
 
     for (ix = 0; ix < m->nr_ins; ix++)
     {
@@ -286,32 +313,6 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
         unsigned f;
         slong u;
 
-        if (dead[ix])
-            continue;
-
-        if (x->op == X86M_MOVI)
-        {
-            t = m->opnd[x->opnd];
-            if (nr_use[t] != 1 || m->vreg[t].reg != SLP_NOREG || at[t] <= ix
-                    || x->imm < INT32_MIN || x->imm > INT32_MAX)
-                continue;
-            y = m->ins + at[t];
-            if (y->op < SLP_MIR_TARGET || (f = _immediate(y->op)) == 0)
-                continue;
-            op = m->opnd + y->opnd + y->nr_def;
-            if (op[1] != t)
-                continue;
-
-            /* (the uses after it move down one) */
-            for (j = 1; j + 1 < y->nr_use; j++)
-                op[j] = op[j + 1];
-            y->nr_use--;
-            y->op = f;
-            y->imm = x->imm;
-            dead[ix] = 1;
-            any = 1;
-            continue;
-        }
         if (x->op != X86M_LOAD)
             continue;
         t = m->opnd[x->opnd];
@@ -333,10 +334,52 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
         any = 1;
     }
 
-    if (!any)
-        return;
-    for (ix = k = 0; ix < m->nr_ins; ix++)
-        if (!dead[ix])
-            m->ins[k++] = m->ins[ix];
-    m->nr_ins = k;
+    if (any)
+        _compact(m, dead);
+}
+
+void
+_slp_x86_peep(slp_mir_ptr m, slp_arena_ptr a)
+{
+    slong ix, j;
+    slong * nr_use, * at, * nr_def, * def;
+    char * dead;
+    int any;
+
+    _count(m, a, &nr_use, &at, &nr_def, &def, &dead);
+
+    any = _zero(m, nr_use, nr_def, def, dead);
+
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        slp_mins_struct * y;
+        uint32_t t, * op;
+        unsigned f;
+
+        if (dead[ix] || x->op != X86M_MOVI)
+            continue;
+        t = m->opnd[x->opnd];
+        if (nr_use[t] != 1 || m->vreg[t].reg != SLP_NOREG || at[t] <= ix
+                || x->imm < INT32_MIN || x->imm > INT32_MAX)
+            continue;
+        y = m->ins + at[t];
+        if (y->op < SLP_MIR_TARGET || (f = _immediate(y->op)) == 0)
+            continue;
+        op = m->opnd + y->opnd + y->nr_def;
+        if (op[1] != t)
+            continue;
+
+        /* (the uses after it move down one) */
+        for (j = 1; j + 1 < y->nr_use; j++)
+            op[j] = op[j + 1];
+        y->nr_use--;
+        y->op = f;
+        y->imm = x->imm;
+        dead[ix] = 1;
+        any = 1;
+    }
+
+    if (any)
+        _compact(m, dead);
 }

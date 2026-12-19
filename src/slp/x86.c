@@ -189,6 +189,10 @@ _slp_x86_no_flags(unsigned op)
         case X86M_NEGS: return X86M_NEG;
         case X86M_ADCSI: return X86M_ADCI;
         case X86M_SBBSI: return X86M_SBBI;
+        case X86M_ADDSM: return X86M_ADDM;
+        case X86M_SUBSM: return X86M_SUBM;
+        case X86M_ADCSM: return X86M_ADCM;
+        case X86M_SBBSM: return X86M_SBBM;
         default: return 0;
     }
 }
@@ -196,7 +200,9 @@ _slp_x86_no_flags(unsigned op)
 unsigned
 _slp_x86_narrow(const slp_mir_struct * m, unsigned op)
 {
-    return (op == X86M_ADCS && (m->features & SLP_X86_ADX)) ? X86M_ADCX : 0;
+    if (!(m->features & SLP_X86_ADX))
+        return 0;
+    return (op == X86M_ADCS) ? X86M_ADCX : (op == X86M_ADCSM) ? X86M_ADCXM : 0;
 }
 
 /* The registers of the arguments, of the SysV ABI. */
@@ -305,8 +311,8 @@ _enters(const slp_target_struct * t)
 const slp_backend_struct _slp_x86_backend = {
     _slp_x86_mop_info, X86M_END, _gpr, sizeof(_gpr), _reg_name, _cond_name,
     X86M_SETCC, X86_NE, X86_B, X86_O, _slp_x86_no_flags, _slp_x86_narrow, _test, _negate,
-    _carries, _wide, _enters, _slp_x86_isel, _slp_x86_fold, _slp_x86_folded, _slp_x86_emit,
-    _slp_x86_boxed
+    _carries, _wide, _enters, _slp_x86_isel, _slp_x86_fold, _slp_x86_peep, _slp_x86_folded,
+    _slp_x86_emit, _slp_x86_boxed
 };
 
 /* Emission ******************************************************************/

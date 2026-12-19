@@ -35,12 +35,14 @@
  *     isel      instruction selection alone, reusing the MIR and arena
  *     mdce      _slp_mir_dce alone, on a copy of the instructions from isel
  *               (the copying included)
- *     flags     _slp_flags alone, on a copy of the machine IR from mdce
- *               (the copying included)
  *     fold      the folding of loads of the back end alone (x86-64), on a
+ *               copy of the machine IR from mdce (the copying included)
+ *     flags     _slp_flags alone, on a copy of the machine IR from fold
+ *               (the copying included)
+ *     peep      the peephole rewrites of the back end alone (x86-64), on a
  *               copy of the machine IR from flags (the copying included)
- *     live      _slp_live alone, on the machine IR from fold
- *     spill     _slp_spill alone, on a copy of the machine IR from fold and
+ *     live      _slp_live alone, on the machine IR from peep
+ *     spill     _slp_spill alone, on a copy of the machine IR from peep and
  *               its live ranges (the copying included)
  *     assign    _slp_assign alone, on a copy of the virtual registers from
  *               spill (the copying included)
@@ -130,9 +132,9 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
 
     flint_printf("\n%s back end, ns per instruction (of the optimised program)\n\n",
             (arch == SLP_ARCH_ARM64) ? "arm64" : "x86-64");
-    flint_printf("%-9s %6s %8s %6s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %6s %6s\n", "preset", "size",
-            "ins", "fail", "unroll", "columns", "isel", "mdce", "flags", "fold", "live", "spill", "assign", "emit", "code",
-            "compile", "mins", "bytes");
+    flint_printf("%-9s %6s %8s %6s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %6s %6s\n", "preset", "size",
+            "ins", "fail", "unroll", "columns", "isel", "mdce", "fold", "flags", "peep", "live", "spill", "assign", "emit",
+            "code", "compile", "mins", "bytes");
 
     for (i = 0; i < 3; i++)
     {
@@ -144,11 +146,16 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
             slp_mins_struct * ins[NR_PROGS], * dins[NR_PROGS];
             uint32_t * opnd[NR_PROGS];
             slong nr_isel[NR_PROGS], nr_dce[NR_PROGS], nr_opnd[NR_PROGS], nr_vreg[NR_PROGS];
-            slp_mins_struct * fins[NR_PROGS];               /* after fold */
+            slp_mins_struct * kins[NR_PROGS];               /* after fold */
+            uint32_t * kopnd[NR_PROGS];
+            slp_vreg_struct * kv[NR_PROGS];
+            slong nr_kins[NR_PROGS], nr_kopnd[NR_PROGS], nr_kvreg[NR_PROGS];
+            slp_mins_struct * fins[NR_PROGS];               /* after peep */
             uint32_t * fopnd[NR_PROGS];
             slp_mins_struct * gins[NR_PROGS];               /* after flags */
             uint32_t * gopnd[NR_PROGS];
-            slong nr_gins[NR_PROGS];
+            slp_vreg_struct * gv[NR_PROGS];
+            slong nr_gins[NR_PROGS], nr_gopnd[NR_PROGS], nr_gvreg[NR_PROGS];
             slp_vreg_struct * fv[NR_PROGS];
             slong nr_fins[NR_PROGS], nr_fopnd[NR_PROGS], nr_fvreg[NR_PROGS];
             slp_vreg_struct * v2[NR_PROGS];                 /* after spill */
@@ -159,7 +166,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
             slp_randtest_opts_struct o;
             slp_randtest_spec_t spec;
             slong nr = 0, tries = 0, nr_ins = 0, nr_mins = 0, nr_bytes = 0;
-            double tcpu, tunroll, tcolumns, tisel, tdce, tflags, tfold = 0, tlive, tspill, tassign, temit, tcode = 0, tcompile;
+            double tcpu, tunroll, tcolumns, tisel, tdce, tflags, tfold = 0, tpeep = 0, tlive, tspill, tassign, temit, tcode = 0, tcompile;
             volatile ulong h = 0;
 
             slp_randtest_spec_init(spec);
@@ -219,17 +226,36 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
                     v[nr] = flint_malloc(FLINT_MAX(m[nr].nr_vreg, 1) * sizeof(slp_vreg_struct));
                     memcpy(v[nr], m[nr].vreg, m[nr].nr_vreg * sizeof(slp_vreg_struct));
 
-                    _slp_arena_reset(&a);
-                    _slp_flags(&m[nr], &a);
-                    nr_gins[nr] = m[nr].nr_ins;
-                    gins[nr] = flint_malloc(FLINT_MAX(m[nr].nr_ins, 1) * sizeof(slp_mins_struct));
-                    memcpy(gins[nr], m[nr].ins, m[nr].nr_ins * sizeof(slp_mins_struct));
-                    gopnd[nr] = flint_malloc(FLINT_MAX(m[nr].nr_opnd, 1) * sizeof(uint32_t));
-                    memcpy(gopnd[nr], m[nr].opnd, m[nr].nr_opnd * sizeof(uint32_t));
                     if (B->fold != NULL)
                     {
                         _slp_arena_reset(&a);
                         B->fold(&m[nr], &a);
+                    }
+                    nr_kins[nr] = m[nr].nr_ins;
+                    kins[nr] = flint_malloc(FLINT_MAX(m[nr].nr_ins, 1) * sizeof(slp_mins_struct));
+                    memcpy(kins[nr], m[nr].ins, m[nr].nr_ins * sizeof(slp_mins_struct));
+                    nr_kopnd[nr] = m[nr].nr_opnd;
+                    kopnd[nr] = flint_malloc(FLINT_MAX(m[nr].nr_opnd, 1) * sizeof(uint32_t));
+                    memcpy(kopnd[nr], m[nr].opnd, m[nr].nr_opnd * sizeof(uint32_t));
+                    nr_kvreg[nr] = m[nr].nr_vreg;
+                    kv[nr] = flint_malloc(FLINT_MAX(m[nr].nr_vreg, 1) * sizeof(slp_vreg_struct));
+                    memcpy(kv[nr], m[nr].vreg, m[nr].nr_vreg * sizeof(slp_vreg_struct));
+
+                    _slp_arena_reset(&a);
+                    _slp_flags(&m[nr], &a);
+                    nr_gins[nr] = m[nr].nr_ins;
+                    nr_gopnd[nr] = m[nr].nr_opnd;
+                    nr_gvreg[nr] = m[nr].nr_vreg;
+                    gins[nr] = flint_malloc(FLINT_MAX(m[nr].nr_ins, 1) * sizeof(slp_mins_struct));
+                    memcpy(gins[nr], m[nr].ins, m[nr].nr_ins * sizeof(slp_mins_struct));
+                    gopnd[nr] = flint_malloc(FLINT_MAX(m[nr].nr_opnd, 1) * sizeof(uint32_t));
+                    memcpy(gopnd[nr], m[nr].opnd, m[nr].nr_opnd * sizeof(uint32_t));
+                    gv[nr] = flint_malloc(FLINT_MAX(m[nr].nr_vreg, 1) * sizeof(slp_vreg_struct));
+                    memcpy(gv[nr], m[nr].vreg, m[nr].nr_vreg * sizeof(slp_vreg_struct));
+                    if (B->peep != NULL)
+                    {
+                        _slp_arena_reset(&a);
+                        B->peep(&m[nr], &a);
                     }
                     nr_fins[nr] = m[nr].nr_ins;
                     nr_fopnd[nr] = m[nr].nr_opnd;
@@ -302,37 +328,57 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
             }
             TIMEIT_STOP_VALUES(tcpu, tdce);
 
-            TIMEIT_START
-            for (k = 0; k < NR_PROGS; k++)
-            {
-                _slp_arena_reset(&a);
-                memcpy(m[k].ins, dins[k], nr_dce[k] * sizeof(slp_mins_struct));
-                memcpy(m[k].opnd, opnd[k], nr_opnd[k] * sizeof(uint32_t));
-                memcpy(m[k].vreg, v[k], nr_vreg[k] * sizeof(slp_vreg_struct));
-                m[k].nr_ins = nr_dce[k];
-                m[k].nr_opnd = nr_opnd[k];
-                m[k].nr_vreg = nr_vreg[k];
-                h += _slp_flags(&m[k], &a);
-            }
-            TIMEIT_STOP_VALUES(tcpu, tflags);
-
             if (B->fold != NULL)
             {
                 TIMEIT_START
                 for (k = 0; k < NR_PROGS; k++)
                 {
                     _slp_arena_reset(&a);
-                    memcpy(m[k].ins, gins[k], nr_gins[k] * sizeof(slp_mins_struct));
-                    memcpy(m[k].opnd, gopnd[k], nr_fopnd[k] * sizeof(uint32_t));
-                    m[k].nr_ins = nr_gins[k];
-                    m[k].nr_opnd = nr_fopnd[k];
+                    memcpy(m[k].ins, dins[k], nr_dce[k] * sizeof(slp_mins_struct));
+                    memcpy(m[k].opnd, opnd[k], nr_opnd[k] * sizeof(uint32_t));
+                    memcpy(m[k].vreg, v[k], nr_vreg[k] * sizeof(slp_vreg_struct));
+                    m[k].nr_ins = nr_dce[k];
+                    m[k].nr_opnd = nr_opnd[k];
+                    m[k].nr_vreg = nr_vreg[k];
                     B->fold(&m[k], &a);
                     h += m[k].nr_ins;
                 }
                 TIMEIT_STOP_VALUES(tcpu, tfold);
             }
 
-            /* (the machine IR from fold, untimed: live only reads) */
+            TIMEIT_START
+            for (k = 0; k < NR_PROGS; k++)
+            {
+                _slp_arena_reset(&a);
+                memcpy(m[k].ins, kins[k], nr_kins[k] * sizeof(slp_mins_struct));
+                memcpy(m[k].opnd, kopnd[k], nr_kopnd[k] * sizeof(uint32_t));
+                memcpy(m[k].vreg, kv[k], nr_kvreg[k] * sizeof(slp_vreg_struct));
+                m[k].nr_ins = nr_kins[k];
+                m[k].nr_opnd = nr_kopnd[k];
+                m[k].nr_vreg = nr_kvreg[k];
+                h += _slp_flags(&m[k], &a);
+            }
+            TIMEIT_STOP_VALUES(tcpu, tflags);
+
+            if (B->peep != NULL)
+            {
+                TIMEIT_START
+                for (k = 0; k < NR_PROGS; k++)
+                {
+                    _slp_arena_reset(&a);
+                    memcpy(m[k].ins, gins[k], nr_gins[k] * sizeof(slp_mins_struct));
+                    memcpy(m[k].opnd, gopnd[k], nr_gopnd[k] * sizeof(uint32_t));
+                    memcpy(m[k].vreg, gv[k], nr_gvreg[k] * sizeof(slp_vreg_struct));
+                    m[k].nr_ins = nr_gins[k];
+                    m[k].nr_opnd = nr_gopnd[k];
+                    m[k].nr_vreg = nr_gvreg[k];
+                    B->peep(&m[k], &a);
+                    h += m[k].nr_ins;
+                }
+                TIMEIT_STOP_VALUES(tcpu, tpeep);
+            }
+
+            /* (the machine IR from peep, untimed: live only reads) */
             for (k = 0; k < NR_PROGS; k++)
             {
                 memcpy(m[k].ins, fins[k], nr_fins[k] * sizeof(slp_mins_struct));
@@ -407,11 +453,16 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
             (void) h;
 
 #define NS(t) (1e9 * (t) / nr_ins)
-            flint_printf("%-9s %6wd %8.0f %5.0f%% %9.2f %9.2f %9.2f %9.2f %9.2f ", names[i], sizes[j],
+            flint_printf("%-9s %6wd %8.0f %5.0f%% %9.2f %9.2f %9.2f %9.2f ", names[i], sizes[j],
                     (double) nr_ins / NR_PROGS, 100.0 * (tries - NR_PROGS) / tries,
-                    NS(tunroll), NS(tcolumns), NS(tisel), NS(tdce), NS(tflags));
+                    NS(tunroll), NS(tcolumns), NS(tisel), NS(tdce));
             if (B->fold != NULL)
                 flint_printf("%9.2f ", NS(tfold));
+            else
+                flint_printf("%9s ", "-");
+            flint_printf("%9.2f ", NS(tflags));
+            if (B->peep != NULL)
+                flint_printf("%9.2f ", NS(tpeep));
             else
                 flint_printf("%9s ", "-");
             flint_printf("%9.2f %9.2f %9.2f %9.2f ", NS(tlive), NS(tspill), NS(tassign), NS(temit));
@@ -434,8 +485,12 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
                 flint_free(dins[k]);
                 flint_free(opnd[k]);
                 flint_free(fins[k]);
+                flint_free(kins[k]);
+                flint_free(kopnd[k]);
+                flint_free(kv[k]);
                 flint_free(gins[k]);
                 flint_free(gopnd[k]);
+                flint_free(gv[k]);
                 flint_free(fopnd[k]);
                 flint_free(fv[k]);
                 flint_free(v2[k]);

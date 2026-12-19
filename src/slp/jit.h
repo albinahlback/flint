@@ -218,9 +218,13 @@ typedef struct
        boxed entry, as _slp_arm64_isel, _slp_arm64_emit and
        _slp_arm64_boxed. */
     int (* isel)(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_arena_ptr a);
-    /* Loads folded into the instructions that use them, after _slp_flags
-       (NULL if there is no such pass), as _slp_x86_fold. */
+    /* Loads folded into the instructions that use them, after _slp_mir_dce
+       and before _slp_flags (NULL if there is no such pass), as
+       _slp_x86_fold. */
     void (* fold)(slp_mir_ptr m, slp_arena_ptr a);
+    /* Peephole rewrites after _slp_flags, before register allocation
+       (NULL if there are none), as _slp_x86_peep. */
+    void (* peep)(slp_mir_ptr m, slp_arena_ptr a);
     /* If op has a form that reads its last register use (use 1) from
        memory instead, at [base + imm], with base in its place, that op;
        else 0 (NULL if there is none), as _slp_x86_folded. */
@@ -588,7 +592,7 @@ typedef enum
     X86M_BTI,                               /* f; ra, imm: CF = bit imm of ra */
     X86M_CLC,                               /* f: CF = 0, alone */
     X86M_ZERO,                              /* rd, f: 0, by xor rd, rd (CF =
-                                               OF = 0), from _slp_x86_fold */
+                                               OF = 0), from _slp_x86_peep */
     X86M_IMULI,                             /* rd; rs, imm (not tied) */
     X86M_SHLI, X86M_SHRI, X86M_SARI,        /* rd; rd, imm the count */
     X86M_SHL, X86M_SHR, X86M_SAR,           /* rd; rd, rcx */
@@ -628,7 +632,7 @@ typedef enum
     X86M_CMPM,                              /* f; ra, rb */
     X86M_MULXM,                             /* rd, rd2; rdx, rb */
     /* adc and sbb of an immediate (sign-extended 32 bits), from
-       _slp_x86_fold */
+       _slp_x86_peep */
     X86M_ADCI, X86M_SBBI,                   /* rd; rd, f, imm */
     X86M_ADCSI, X86M_SBBSI,                 /* rd, f; rd, f, imm */
     /* the entry of a loop between its copies, by stubs that start at the
@@ -678,9 +682,14 @@ void _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a);
 
 /* Folds a load into the one instruction that uses it, as its operand in
  * memory, where the instruction has that form and the word cannot change
- * in between, and a constant into the one that uses it, as an immediate;
- * for after _slp_flags. */
+ * in between (on Zen 4 with ADX, first making adcx the adds with carry of
+ * runs with a mulx); for after _slp_mir_dce, before _slp_flags. */
 void _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a);
+
+/* Folds a constant into the one instruction that uses it, as an
+ * immediate, and makes a zero whose OF is read by xor, removing a clc
+ * after it; for after _slp_flags. */
+void _slp_x86_peep(slp_mir_ptr m, slp_arena_ptr a);
 
 /* The op that reads its last register use (use 1) from memory instead, or
  * 0. */
