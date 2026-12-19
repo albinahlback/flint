@@ -203,6 +203,9 @@ typedef struct
     /* The most carries that code for t keeps in its flags around a loop
        (at least 1). */
     int (* carries)(const slp_target_struct * t);
+    /* How many copies to make of a short loop body that keeps more than
+       one carry in its flags (4 or 8), for code for t. */
+    int (* wide)(const slp_target_struct * t);
     /* Instruction selection (NULL if there is none yet), emission and the
        boxed entry, as _slp_arm64_isel, _slp_arm64_emit and
        _slp_arm64_boxed. */

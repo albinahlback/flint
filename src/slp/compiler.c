@@ -172,7 +172,7 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     /* (what unroll makes needs no simplifying) */
     _slp_arena_reset(&c->arena);
     _slp_reset(&c->tmp, p->ctx);
-    if (_slp_unroll(&c->tmp, &c->work, B->carries(t), &c->arena) != 0)
+    if (_slp_unroll(&c->tmp, &c->work, B->carries(t), B->wide(t), &c->arena) != 0)
     {
         _check(&c->tmp, "_slp_unroll");
         FLINT_SWAP(slp_struct, c->work, c->tmp);

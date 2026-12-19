@@ -222,7 +222,7 @@ _col_passes(slp_t q, slp_compiler_t c, slp_arena_struct * a, const slp_t p)
     slp_compiler_optimize(c, p);
     _slp_arena_reset(a);
     _slp_reset(&c->tmp, p->ctx);
-    if (_slp_unroll(&c->tmp, &c->work, 1, a) != 0)
+    if (_slp_unroll(&c->tmp, &c->work, 1, 4, a) != 0)
         FLINT_SWAP(slp_struct, c->work, c->tmp);
     _slp_arena_reset(a);
     return _slp_columns(q, &c->work, a);
@@ -760,7 +760,7 @@ TEST_FUNCTION_START(slp_columns, state)
         slp_compiler_optimize(c, p);
         _slp_arena_reset(&a);
         _slp_reset(&c->tmp, limb);
-        if (_slp_unroll(&c->tmp, &c->work, 1, &a) != 0)
+        if (_slp_unroll(&c->tmp, &c->work, 1, 4, &a) != 0)
             FLINT_SWAP(slp_struct, c->work, c->tmp);
         _slp_arena_reset(&a);
         nr = _slp_columns(q, &c->work, &a);

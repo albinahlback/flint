@@ -63,7 +63,11 @@
  * mpn_addmul_1 with its two carry chains carried apart, which
  * _slp_columns may then rechain as one.  But carries that the target can
  * all keep in its flags around the loop (as x86-64 with ADX keeps two, in
- * CF and OF) are not merged: they are then carried as they are. */
+ * CF and OF) are not merged: they are then carried as they are.  A short
+ * loop that keeps more than one carry in the flags so is unrolled by the
+ * factor the target asks for that (wide, 8 on x86-64, where such a loop
+ * ends by jrcxz, which is slow on Zen 4, as GMP's mpn_addmul_1 runs it
+ * once every 8 limbs). */
 
 /* The most instructions of a body that is unrolled, and the most it may
  * have for 4 copies (else 2).  ASSUMEs, and NOTs only feeding ASSUMEs, are
@@ -95,6 +99,8 @@ typedef struct
     slp_val zc, zw;             /* 0, as a carry and as a word of q */
     int carries;                /* the most carries the target keeps in
                                    its flags around a loop */
+    int wide;                   /* the copies of a short body keeping more
+                                   than one there */
 }
 slp_unroll_struct;
 
@@ -263,9 +269,15 @@ _factor(const slp_unroll_struct * o, slong ix, slong * end)
                 return 1;
         if (op == SLP_OP_LOOP_END)
         {
+            slong ncy = 0;
+
             *end = e;
             for (k = ix + 1; k < e; k++)
                 size += !_fact(p, k, e);
+            for (k = 0; k + 1 < B->nr_in; k++)
+                ncy += (p->vals[index + 1 + k].type == SLP_CARRY);
+            if (size <= UNROLL_BODY_4 && ncy > 1 && ncy <= o->carries)
+                return o->wide;
             return (size <= UNROLL_BODY_4) ? 4 : 2;
         }
         if (op <= SLP_OP_FI)
@@ -846,14 +858,16 @@ _signature(slp_unroll_struct * o)
 }
 
 slong
-_slp_unroll(slp_t q, const slp_t p, int carries, slp_arena_ptr a)
+_slp_unroll(slp_t q, const slp_t p, int carries, int wide, slp_arena_ptr a)
 {
     slp_unroll_struct o;
     slong ix, end, u, nr = 0, width = 1;
 
+    FLINT_ASSERT(wide == 4 || wide == 8);
     o.p = p;
     o.q = q;
     o.carries = carries;
+    o.wide = wide;
 
     /* (q is left empty if nothing is unrolled) */
     for (ix = 0; ix < p->nr_ins; ix++)

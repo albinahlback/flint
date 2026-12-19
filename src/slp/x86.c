@@ -274,10 +274,20 @@ _carries(const slp_target_struct * t)
     return (t != NULL && (t->features & SLP_X86_ADX)) ? 2 : 1;
 }
 
+/* eight, as such a loop ends by lea rcx, [cnt - 1]; jrcxz; jmp, which is
+   slow (on Zen 4, mpn_addmul_1 takes 0.19 cycles a limb more with four
+   copies than with eight, as GMP has) */
+static int
+_wide(const slp_target_struct * t)
+{
+    (void) t;
+    return 8;
+}
+
 const slp_backend_struct _slp_x86_backend = {
     _slp_x86_mop_info, X86M_END, _gpr, sizeof(_gpr), _reg_name, _cond_name,
     X86M_SETCC, X86_NE, X86_B, X86_O, _slp_x86_no_flags, _slp_x86_narrow, _test, _negate,
-    _carries, _slp_x86_isel, _slp_x86_fold, _slp_x86_emit, _slp_x86_boxed
+    _carries, _wide, _slp_x86_isel, _slp_x86_fold, _slp_x86_emit, _slp_x86_boxed
 };
 
 /* Emission ******************************************************************/

@@ -195,7 +195,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
                     _slp_dce(u[nr], &c->work, &a);
                     _slp_arena_reset(&a);
                     _slp_reset(&c->tmp, ctx);
-                    if (_slp_unroll(&c->tmp, u[nr], 1, &a) != 0)
+                    if (_slp_unroll(&c->tmp, u[nr], 1, 4, &a) != 0)
                         _slp_dce(w[nr], &c->tmp, &a);
                     else
                         _slp_dce(w[nr], u[nr], &a);
@@ -267,7 +267,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
             {
                 _slp_arena_reset(&a);
                 _slp_reset(&c->tmp, ctx);
-                h += _slp_unroll(&c->tmp, u[k], 1, &a);
+                h += _slp_unroll(&c->tmp, u[k], 1, 4, &a);
             }
             TIMEIT_STOP_VALUES(tcpu, tunroll);
 

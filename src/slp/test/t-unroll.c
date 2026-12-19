@@ -321,7 +321,7 @@ TEST_FUNCTION_START(slp_unroll, state)
         _slp_arena_reset(&a);
         _ut_p = &c->work;
         _ut_q = q;
-        nr = _slp_unroll(q, &c->work, 1, &a);
+        nr = _slp_unroll(q, &c->work, 1, 4, &a);
 
         if (nr == 0)
         {
@@ -386,7 +386,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, 1, &a);
+            nr = _slp_unroll(q, p, 1, 4, &a);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("add_n: %wd loops unrolled, or invalid\n", nr);
 
@@ -454,7 +454,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, 1, &a);
+            nr = _slp_unroll(q, p, 1, 4, &a);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
             {
                 _ut_print();
@@ -505,10 +505,14 @@ TEST_FUNCTION_START(slp_unroll, state)
 
     /* carries carried beside a word are merged into it when that may be
        (see _ut_addmul_c), and the sum is as before for every n, with words
-       all B - 1 at times */
+       all B - 1 at times; or, for a target keeping two carries in its
+       flags (adx), not merged if there are two, the loop then unrolled 8
+       times (all its products made 8 times, or 9 with the rest) */
     {
         gr_ctx_t limb;
         int kind;
+
+        slong nr_wide = 0;
 
         gr_ctx_init_limb(limb);
         for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
@@ -518,7 +522,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             int64_t n = (int64_t) n_randint(state, 21), len = 24;
             ulong r[2][2][24], x[24], b;
             uint64_t ret[2][2] = { { 0, 0 }, { 0, 0 } };
-            int ones = (n_randint(state, 3) == 0);
+            int ones = (n_randint(state, 3) == 0), adx = n_randint(state, 2), ncy = 0;
 
             kind = (int) n_randint(state, 12);
             _ut_addmul_c(p, limb, kind);
@@ -526,7 +530,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, 1, &a);
+            nr = _slp_unroll(q, p, adx ? 2 : 1, adx ? 8 : 4, &a);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
             {
                 _ut_print();
@@ -536,10 +540,25 @@ TEST_FUNCTION_START(slp_unroll, state)
             for (j = 0; j < q->nr_ins; j++)
                 if (q->ins[j].op == SLP_OP_LOOP_BEGIN)
                     carried = FLINT_MAX(carried, q->ins[j].nr_in - 1);
-            if ((carried == 1) != (kind <= 2))
+            for (j = 0; j < p->nr_ins; j++)
+                if (p->ins[j].op == SLP_OP_LOOP_BEGIN)
+                {
+                    slong k;
+
+                    for (k = 0; k + 1 < p->ins[j].nr_in; k++)
+                        ncy += (p->vals[p->ins[j].out0 + 1 + k].type == SLP_CARRY);
+                }
+            if (!adx && (carried == 1) != (kind <= 2))
             {
                 _ut_print();
                 TEST_FUNCTION_FAIL("addmul_1c (kind %d): %wd carried\n", kind, carried);
+            }
+            nr_wide += (adx && ncy == 2);
+            if (adx && ncy == 2 && (carried != 3 || _ut_count(q, SLP_OP_MULFULL) < 8))
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("addmul_1c (kind %d), two carries kept: %wd carried, %wd products\n",
+                        kind, carried, _ut_count(q, SLP_OP_MULFULL));
             }
 
             b = ones ? UWORD_MAX : n_randtest(state);
@@ -567,6 +586,8 @@ TEST_FUNCTION_START(slp_unroll, state)
             slp_clear(q);
             slp_clear(p);
         }
+        if (nr_wide == 0)
+            TEST_FUNCTION_FAIL("addmul_1c: no loop with two carries kept\n");
         gr_ctx_clear(limb);
     }
 
