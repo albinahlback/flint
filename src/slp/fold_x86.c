@@ -27,6 +27,13 @@
  * _slp_flags sees them as any other (the hooks no_flags and narrow know
  * both forms).
  *
+ * A load of a word of an input array (SLP_VREG_REMAT, which nothing
+ * writes) from a base defined once, whose uses are all such operands, with
+ * no label or branch up to the last, becomes each of them: so the limbs of
+ * the first operand of a product take no registers, each mulx reading its
+ * limb from memory, as FLINT's mpn_mul_8_8 has it.
+
+ *
  * Before that, on Zen 4 with ADX, the adds with carry of a straight run
  * that also has a mulx are made adcx, where the flags they define are
  * only read as the carry: there adc is slower than adcx (mpn_mul_1 takes
@@ -133,6 +140,52 @@ _may_move(const slp_mir_struct * m, slong ix, slong u, uint32_t b, int64_t imm)
                 || op[y->nr_def + 1] != b || (y->imm < imm + 8 && imm < y->imm + 8)))
             return 0;
     }
+    return 1;
+}
+
+/* Whether the load at ix, of t = [b + imm], is of an input array, from a b
+ * defined once, with each use of t the last register use of an op with a
+ * memory form, which it then becomes, and no label or branch up to the
+ * last (at[t]).  With nr_def the defs of each vreg. */
+static int
+_fold_all(slp_mir_ptr m, slong ix, const slong * nr_def, const slong * at)
+{
+    const slp_mins_struct * x = m->ins + ix;
+    uint32_t t = m->opnd[x->opnd], b = m->opnd[x->opnd + 1];
+    slong j, k;
+    int pass;
+
+    if (!(m->vreg[t].flags & SLP_VREG_REMAT) || m->vreg[t].reg != SLP_NOREG
+            || nr_def[t] != 1 || nr_def[b] != 1 || at[t] <= ix)
+        return 0;
+
+    /* (checked, then made) */
+    for (pass = 0; pass < 2; pass++)
+        for (j = ix + 1; j <= at[t]; j++)
+        {
+            slp_mins_struct * y = m->ins + j;
+            uint32_t * op = m->opnd + y->opnd;
+            slong n = 0;
+
+            if (y->op < SLP_MIR_TARGET ? y->op == SLP_MIR_LABEL
+                    : (_slp_mop_info(m, y->op)->flags & SLP_MOP_BRANCH) != 0)
+                return 0;
+            for (k = 0; k < y->nr_def + y->nr_use; k++)
+                n += (op[k] == t);
+            if (n == 0)
+                continue;
+            if (pass == 0)
+            {
+                if (n != 1 || y->op < SLP_MIR_TARGET || _slp_x86_folded(y->op) == 0
+                        || y->nr_use < 2 || op[y->nr_def + 1] != t)
+                    return 0;
+                continue;
+            }
+            y->op = _slp_x86_folded(y->op);
+            y->imm = x->imm;
+            y->aux = x->aux;
+            op[y->nr_def + 1] = b;
+        }
     return 1;
 }
 
@@ -374,6 +427,12 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
             continue;
         t = m->opnd[x->opnd];
         b = m->opnd[x->opnd + 1];
+        if (nr_use[t] > 1 && _fold_all(m, ix, nr_def, at))
+        {
+            dead[ix] = 1;
+            any = 1;
+            continue;
+        }
         if (nr_use[t] != 1 || m->vreg[t].reg != SLP_NOREG || at[t] <= ix)
             continue;
         u = at[t];

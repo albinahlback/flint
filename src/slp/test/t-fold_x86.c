@@ -439,6 +439,56 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         }
     }
 
+    /* loads of an input array folded into all their uses: t = load b, 8
+       (of an input array), then h1, l1 = mulx r, t; h2, l2 = mulx r, t;
+       ret h1, h2 (r = rdx, an argument): both become mulxm b, 8, but not if
+       t is not of an input array (case 1), nor if a use has no memory form
+       (case 2, y = copy t, y returned too) */
+    for (c = 0; c < 3; c++)
+    {
+        uint32_t b, r, t, h1, l1, h2, l2, y;
+        slong ix, nr_load = 0, nr_mulxm = 0;
+        int fold = (c == 0);
+
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        b = _slp_mir_vreg(&m, SLP_RC_GPR);
+        r = _slp_mir_vreg(&m, SLP_RC_GPR);
+        t = _slp_mir_vreg(&m, SLP_RC_GPR);
+        h1 = _slp_mir_vreg(&m, SLP_RC_GPR);
+        l1 = _slp_mir_vreg(&m, SLP_RC_GPR);
+        h2 = _slp_mir_vreg(&m, SLP_RC_GPR);
+        l2 = _slp_mir_vreg(&m, SLP_RC_GPR);
+        y = _slp_mir_vreg(&m, SLP_RC_GPR);
+        m.vreg[r].reg = X86_RDX;
+        if (c != 1)
+            m.vreg[t].flags |= SLP_VREG_REMAT;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { b })->imm = 0;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { r })->imm = 1;
+        _slp_mir_add(&m, X86M_LOAD, 1, 1, (const uint32_t []) { t, b })->imm = 8;
+        _slp_mir_add(&m, X86M_MULX, 2, 2, (const uint32_t []) { h1, l1, r, t });
+        if (c == 2)
+            _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { y, t });
+        _slp_mir_add(&m, X86M_MULX, 2, 2, (const uint32_t []) { h2, l2, r, t });
+        _slp_mir_add(&m, SLP_MIR_RET, 0, 2, (const uint32_t []) { h1, (c == 2) ? y : h2 });
+
+        _slp_arena_reset(&a);
+        _slp_x86_fold(&m, &a);
+
+        for (ix = 0; ix < m.nr_ins; ix++)
+        {
+            const slp_mins_struct * u = m.ins + ix;
+
+            nr_load += (u->op == X86M_LOAD);
+            if (u->op == X86M_MULXM && u->imm == 8 && m.opnd[u->opnd + 3] == b)
+                nr_mulxm++;
+        }
+        if (fold ? (nr_load != 0 || nr_mulxm != 2) : (nr_load != 1 || nr_mulxm != 0))
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("loads folded into all uses, case %d\n", c);
+        }
+    }
+
     _slp_arena_clear(&a);
     _slp_mir_clear(&m);
 
