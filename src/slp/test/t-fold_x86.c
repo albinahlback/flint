@@ -489,6 +489,50 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         }
     }
 
+    /* a load into a fixed register: t = load b, 16; r = copy t (r = rdx);
+       h, l = mulx r, x; ret h: the copy becomes r = load b, 16, but not
+       when b is written in between (case 1) */
+    for (c = 0; c < 2; c++)
+    {
+        uint32_t b, x, t, r, h, l;
+        slong ix, nr_copy = 0;
+        const slp_mins_struct * u = NULL;
+
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        b = _slp_mir_vreg(&m, SLP_RC_GPR);
+        x = _slp_mir_vreg(&m, SLP_RC_GPR);
+        t = _slp_mir_vreg(&m, SLP_RC_GPR);
+        r = _slp_mir_vreg(&m, SLP_RC_GPR);
+        h = _slp_mir_vreg(&m, SLP_RC_GPR);
+        l = _slp_mir_vreg(&m, SLP_RC_GPR);
+        m.vreg[r].reg = X86_RDX;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { b })->imm = 0;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { x })->imm = 1;
+        _slp_mir_add(&m, X86M_LOAD, 1, 1, (const uint32_t []) { t, b })->imm = 16;
+        if (c == 1)
+            _slp_mir_add(&m, X86M_MOVI, 1, 0, (const uint32_t []) { b })->imm = 0;
+        _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { r, t });
+        _slp_mir_add(&m, X86M_MULX, 2, 2, (const uint32_t []) { h, l, r, x });
+        _slp_mir_add(&m, SLP_MIR_RET, 0, 1, (const uint32_t []) { h });
+
+        _slp_arena_reset(&a);
+        _slp_x86_fold(&m, &a);
+
+        for (ix = 0; ix < m.nr_ins; ix++)
+        {
+            nr_copy += (m.ins[ix].op == SLP_MIR_COPY);
+            if (m.ins[ix].op == X86M_LOAD)
+                u = m.ins + ix;
+        }
+        if (c == 0 ? (nr_copy != 0 || u == NULL || m.opnd[u->opnd] != r || u->imm != 16
+                    || m.opnd[u->opnd + 1] != b)
+                   : (nr_copy != 1 || u == NULL || m.opnd[u->opnd] != t))
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("load into a fixed register, case %d\n", c);
+        }
+    }
+
     _slp_arena_clear(&a);
     _slp_mir_clear(&m);
 

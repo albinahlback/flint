@@ -32,7 +32,11 @@
  * no label or branch up to the last, becomes each of them: so the limbs of
  * the first operand of a product take no registers, each mulx reading its
  * limb from memory, as FLINT's mpn_mul_8_8 has it.
-
+ *
+ * A load whose value has one use, a copy of it alone to a register fixed
+ * to one (as rdx for mulx), becomes that copy, a load into it, where the
+ * copy is (moving down as above): so the limb of a row goes into rdx with
+ * no copy, and the range of rdx grows by nothing.
  *
  * Before that, on Zen 4 with ADX, the adds with carry of a straight run
  * that also has a mulx are made adcx, where the flags they define are
@@ -437,6 +441,19 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
             continue;
         u = at[t];
         y = m->ins + u;
+        if (y->op == SLP_MIR_COPY && y->nr_def == 1
+                && m->vreg[m->opnd[y->opnd]].reg != SLP_NOREG
+                && m->vreg[m->opnd[y->opnd]].cls == SLP_RC_GPR
+                && _may_move(m, ix, u, b, x->imm))
+        {
+            y->op = X86M_LOAD;
+            y->imm = x->imm;
+            y->aux = x->aux;
+            m->opnd[y->opnd + 1] = b;
+            dead[ix] = 1;
+            any = 1;
+            continue;
+        }
         if (y->op < SLP_MIR_TARGET || (f = _slp_x86_folded(y->op)) == 0)
             continue;
         op = m->opnd + y->opnd + y->nr_def;
