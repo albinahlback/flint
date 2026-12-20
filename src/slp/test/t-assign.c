@@ -13,6 +13,7 @@
 #include "ulong_extras.h"
 #include "slp.h"
 #include "../jit.h"
+#include "../x86.h"
 
 /* Random arm64 code for register allocation: arguments (0 to 7 in pinned
  * registers, copied out), adds and xors of live values, loops (a label and a cbnz
@@ -302,6 +303,47 @@ TEST_FUNCTION_START(slp_assign, state)
         {
             _slp_mir_print(&m);
             TEST_FUNCTION_FAIL("constants: %wd slots, %wd movi\n", m.nr_slot, nr_movi);
+        }
+
+        _slp_arena_clear(&a);
+        _slp_mir_clear(&m);
+    }
+
+    /* a chain kept off a register pinned ahead of it: d = arg (in rdx);
+       h = copy d (d dying there); t = copy h; u = add t, 1 (tied); e = arg
+       (in rdx again, as e = movi 5); ret u + e: h, free of pins over its own range, wants
+       rdx, but the chain it starts would then be evicted at e */
+    {
+        slp_mir_struct m;
+        slp_arena_struct a;
+        uint32_t d, h, t, u, e, w;
+
+        _slp_mir_init(&m);
+        _slp_arena_init(&a);
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        d = _slp_mir_vreg(&m, SLP_RC_GPR);
+        h = _slp_mir_vreg(&m, SLP_RC_GPR);
+        t = _slp_mir_vreg(&m, SLP_RC_GPR);
+        u = _slp_mir_vreg(&m, SLP_RC_GPR);
+        e = _slp_mir_vreg(&m, SLP_RC_GPR);
+        w = _slp_mir_vreg(&m, SLP_RC_GPR);
+        m.vreg[d].reg = X86_RDX;
+        m.vreg[e].reg = X86_RDX;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, &d)->imm = 2;
+        _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { h, d });
+        _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { t, h });
+        _slp_mir_add(&m, X86M_ADDI, 1, 1, (const uint32_t []) { u, t })->imm = 1;
+        _slp_mir_add(&m, X86M_MOVI, 1, 0, &e)->imm = 5;
+        _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { w, u });
+        _slp_mir_add(&m, X86M_ADD, 1, 2, (const uint32_t []) { w, w, e });
+        _slp_mir_add(&m, SLP_MIR_RET, 0, 1, &w);
+
+        if (_slp_regalloc(&m, &a) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("chain: not allocated\n");
+        if (m.nr_slot != 0 || m.vreg[h].reg == X86_RDX)
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("chain: %wd slots\n", m.nr_slot);
         }
 
         _slp_arena_clear(&a);

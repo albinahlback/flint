@@ -24,7 +24,15 @@
  * certain register) are kept, and reserve their register on their range:
  * another value only takes a register if no pinned range of it starts in
  * its own, and that may leave none for it.  Such a value is marked
- * SLP_VREG_EVICT, to be spilled before trying again (see _slp_regalloc). */
+ * SLP_VREG_EVICT, to be spilled before trying again (see _slp_regalloc).
+ *
+ * A value that dies in a copy, or as the tied operand of a two-address op,
+ * goes on in the def there, which wants its register: so a register is
+ * first looked for that no pinned range takes up to where that chain ends,
+ * as one free only over the range of the value would leave the chain to
+ * be evicted where it meets one (as the high word of the last mulx of a
+ * row of a product, in rdx, freed by its multiplier, would, carried on as
+ * the top word of the row to where the next row loads rdx). */
 
 /* Whether vreg v is a def of x. */
 static int
@@ -143,13 +151,33 @@ _fixed_clash(_fixed_struct * F, const slp_mir_struct * m, unsigned r, slong v, s
     return 0;
 }
 
+/* Sets gend[v] to the end of the chain that v starts (see above). */
+static void
+_chain_ends(slong * gend, const slp_mir_struct * m, const slp_live_struct * L)
+{
+    slong ix, v;
+
+    for (v = 0; v < m->nr_vreg; v++)
+        gend[v] = L->end[v];
+    for (ix = m->nr_ins - 1; ix >= 0; ix--)
+    {
+        slp_mins_srcptr x = m->ins + ix;
+        const uint32_t * opnd = m->opnd + x->opnd;
+
+        if (x->nr_def >= 1 && x->nr_use >= 1 && L->end[opnd[x->nr_def]] == ix
+                && ((x->op == SLP_MIR_COPY && x->nr_def == 1)
+                    || (_slp_mop_info(m, x->op)->flags & SLP_MOP_TIED)))
+            gend[opnd[x->nr_def]] = FLINT_MAX(gend[opnd[x->nr_def]], gend[opnd[0]]);
+    }
+}
+
 int
 _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
 {
     const uint8_t * order;
     slong nr_order = _slp_regs(&order, m->arch);
     slong nr_vreg = m->nr_vreg, nr_evict = 0, nr_pinned = 0, ix, k, v;
-    slong * head, * next;
+    slong * head, * next, * gend;
     uint8_t * pinned;
     _fixed_struct F;
     uint64_t busy = 0;
@@ -160,6 +188,8 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
     next = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
     head = _slp_arena_alloc(a, FLINT_MAX(m->nr_ins, 1) * sizeof(slong));
     pinned = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1));
+    gend = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
+    _chain_ends(gend, m, L);
 
     /* the registers by where their ranges end */
     for (ix = 0; ix < m->nr_ins; ix++)
@@ -234,19 +264,35 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
             else if (x->op == SLP_MIR_COPY && m->vreg[use[k]].spill == SLP_NONE)
                 want = m->vreg[use[k]].reg;     /* no move, if free */
 
-            if (want != SLP_NOREG && !((busy >> want) & 1)
-                    && !_fixed_clash(&F, m, want, def[k], ix, L->end[def[k]]))
-                r->reg = (uint8_t) want;
-            else if (k == 0 && (info->flags & SLP_MOP_TIED))
-                j = nr_order;           /* (it can have no other) */
+            if (k == 0 && (info->flags & SLP_MOP_TIED))
+            {
+                /* (it can have no other) */
+                if (want != SLP_NOREG && !((busy >> want) & 1)
+                        && !_fixed_clash(&F, m, want, def[k], ix, L->end[def[k]]))
+                    r->reg = (uint8_t) want;
+            }
             else
             {
-                for (j = 0; j < nr_order; j++)
-                    if (!((busy >> order[j]) & 1)
-                            && !_fixed_clash(&F, m, order[j], def[k], ix, L->end[def[k]]))
-                        break;
-                if (j < nr_order)
-                    r->reg = order[j];
+                /* over the chain, then over its own range */
+                int pass;
+
+                for (pass = (gend[def[k]] == L->end[def[k]]); pass < 2 && r->reg == SLP_NOREG; pass++)
+                {
+                    slong e = pass ? L->end[def[k]] : gend[def[k]];
+
+                    if (want != SLP_NOREG && !((busy >> want) & 1)
+                            && !_fixed_clash(&F, m, want, def[k], ix, e))
+                        r->reg = (uint8_t) want;
+                    else
+                    {
+                        for (j = 0; j < nr_order; j++)
+                            if (!((busy >> order[j]) & 1)
+                                    && !_fixed_clash(&F, m, order[j], def[k], ix, e))
+                                break;
+                        if (j < nr_order)
+                            r->reg = order[j];
+                    }
+                }
             }
 
             if (r->reg == SLP_NOREG)
