@@ -751,6 +751,67 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_clear(p);
     }
 
+    /* the rows of a product, as in the first rows of a high product: row i
+       multiplies B[i] by A[2 - i], ..., A[3] (the high halves stored); A[3]
+       is in more products to come than B[0], but the next product shares
+       B[0]: isel keeps B[i] in rdx through row i, copying into rdx once a
+       row, not A[j] (copied for nearly each product) */
+    {
+        const slp_backend_struct * BE = _slp_backend(SLP_ARCH_X86_64);
+        slp_target_struct t;
+        slp_mir_struct m;
+        slp_arena_struct a;
+        slp_arr A, B, R;
+        slp_val av[4], bv[3];
+        slp_t p;
+        slong i, j, k = 0, ix, nr_rdx = 0;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 64, 64, 0);
+        R = slp_output(p, SLP_MAIN);
+        A = slp_input(p, SLP_MAIN);
+        B = slp_input(p, SLP_MAIN);
+        slp_arr_len(p, 0, slp_const_z64(p, 9));
+        slp_arr_len(p, 1, slp_const_z64(p, 4));
+        slp_arr_len(p, 2, slp_const_z64(p, 4));
+        for (j = 0; j < 4; j++)
+            av[j] = slp_load(p, A, slp_const_z64(p, j), 0);
+        for (i = 0; i < 3; i++)
+            bv[i] = slp_load(p, B, slp_const_z64(p, i), 0);
+        for (i = 0; i < 3; i++)
+            for (j = 2 - i; j < 4; j++)
+                slp_store(p, R, slp_const_z64(p, k++), 0, slp_mulhi(p, bv[i], av[j]));
+        slp_return(p, SLP_NONE);
+
+        slp_target_host(&t);
+        t.arch = SLP_ARCH_X86_64;
+        t.features = SLP_X86_ADX | SLP_X86_BMI2;
+        t.model = SLP_MODEL_GENERIC;
+        _slp_mir_init(&m);
+        _slp_arena_init(&a);
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        m.features = t.features;
+        m.model = t.model;
+        if (BE->isel(&m, p, &t, &a) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("rows of a product: no isel\n");
+        for (ix = 0; ix < m.nr_ins; ix++)
+        {
+            const slp_mins_struct * x = m.ins + ix;
+
+            if (x->op == SLP_MIR_COPY && x->nr_def == 1 && m.vreg[m.opnd[x->opnd]].reg == X86_RDX)
+                nr_rdx++;
+        }
+        if (nr_rdx != 3)
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("rows of a product: %wd copies into rdx\n", nr_rdx);
+        }
+
+        _slp_arena_clear(&a);
+        _slp_mir_clear(&m);
+        slp_clear(p);
+    }
+
     slp_compiler_clear(c);
     gr_ctx_clear(limb);
 

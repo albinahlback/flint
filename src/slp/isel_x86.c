@@ -638,6 +638,29 @@ _starts(x86_isel_struct * o)
     }
 }
 
+/* The number of products by mulx (MULFULL, MULHI) of p right after the
+ * instruction being selected, up to 16 and before any control op, that
+ * use v, up to the first that does not. */
+static slong
+_mul_run(const x86_isel_struct * o, slp_val v)
+{
+    slong ix, r = 0;
+
+    for (ix = o->ix + 1; ix < o->p->nr_ins && r < 16; ix++)
+    {
+        slp_ins_srcptr x = o->p->ins + ix;
+
+        if (x->op <= SLP_OP_FI)
+            break;
+        if (x->op != SLP_OP_MULFULL && x->op != SLP_OP_MULHI)
+            continue;
+        if (x->in[0] != v && x->in[1] != v)
+            break;
+        r++;
+    }
+    return r;
+}
+
 /* The full product of a and b of p, as (lo, hi), by mulx where there is
  * BMI2, else by mul. */
 static void
@@ -647,9 +670,19 @@ _mulfull(x86_isel_struct * o, uint32_t * lo, uint32_t * hi, slp_val a, slp_val b
 
     if (o->features & SLP_X86_BMI2)
     {
-        /* one in rdx: that already there, or else that used by more mulx
-           to come (which keep it there, as nothing else is put there) */
-        if (o->rdx_val != a && (o->rdx_val == b || o->nr_mul[b] > o->nr_mul[a]))
+        /* one in rdx: that already there, or else that used by more of the
+           mulx right after (as a row of a product: b[i] for b[i] a[j],
+           b[i] a[j + 1], ..., where a[j] is in more mulx to come, of the
+           rows after, but not the next), or else by more mulx to come
+           (which keep it there, as nothing else is put there) */
+        if (o->rdx_val != a && o->rdx_val != b)
+        {
+            slong ra_run = _mul_run(o, a), rb_run = _mul_run(o, b);
+
+            if (rb_run > ra_run || (rb_run == ra_run && o->nr_mul[b] > o->nr_mul[a]))
+                FLINT_SWAP(slp_val, a, b);
+        }
+        else if (o->rdx_val == b)
             FLINT_SWAP(slp_val, a, b);
         o->nr_mul[a]--;
         o->nr_mul[b] -= (b != a);
