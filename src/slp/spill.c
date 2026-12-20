@@ -54,7 +54,16 @@
  * makes it again, as its def did.  On x86-64 this keeps the zero that the
  * rows of a product share out of the stack.  But it keeps its cost, as
  * making it again takes an ALU (as a mov of an immediate), as reading a
- * spilled load from memory does not. */
+ * spilled load from memory does not.
+ *
+ * So, too, is a value made by one ALU op from registers alone (the hook
+ * remake), as add or lea, with no label or branch in its range, when its
+ * uses are live wherever it is used (see _remakes): each instruction using
+ * it makes it again into a temporary, which saves the store and the reload
+ * from memory.  This undoes common subexpressions (merged by
+ * _slp_simplify, which cannot see registers) where they would be spilled.
+ * Its uses are not kept from being spilled, as a base is: if one of them is
+ * spilled, after all, the value gets a slot. */
 
 /* At most this many slots (so that their offsets from sp stay in what
    loads and stores reach). */
@@ -94,6 +103,13 @@ static int
 _gpr(const slp_mir_struct * m, uint32_t v)
 {
     return m->vreg[v].cls == SLP_RC_GPR;
+}
+
+/* Whether the instruction x of m, making a value made again, is a load. */
+static int
+_loads(const slp_mir_struct * m, const slp_mins_struct * x)
+{
+    return x->op >= SLP_MIR_TARGET && (_slp_mop_info(m, x->op)->flags & SLP_MOP_LOAD);
 }
 
 /* The registers instruction ix needs, as above. */
@@ -207,6 +223,27 @@ _temp(slp_mir_ptr m, slong * start, slong * end, uint32_t v, slong s, slong e)
     return t;
 }
 
+/* Appends to m the instruction d (one def, at most 4 uses, its operands in
+ * opnd), which makes a value made again, with def t instead, and returns
+ * it. */
+static slp_mins_ptr
+_remade(slp_mir_ptr m, const slp_mins_struct * d, const uint32_t * opnd, uint32_t t)
+{
+    uint32_t o[1 + 4];
+    slp_mins_ptr y;
+    slong k;
+
+    FLINT_ASSERT(d->nr_def == 1 && d->nr_use <= 4);
+    o[0] = t;
+    for (k = 0; k < d->nr_use; k++)
+        o[1 + k] = opnd[d->opnd + 1 + k];
+    y = _slp_mir_add(m, d->op, 1, d->nr_use, o);
+    y->aux = d->aux;
+    y->imm = d->imm;
+    y->cc = d->cc;
+    return y;
+}
+
 /* Rewrites m for the spilled values, those with a slot and those made
  * again (by the instruction remat[v] of m, or -1, as above; remat may be
  * NULL), and sets L to the new live ranges. */
@@ -221,7 +258,7 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
     /* (at most a temporary an operand) */
     slong * start = _slp_arena_alloc(a, FLINT_MAX(nr_vreg + m->nr_opnd, 1) * sizeof(slong));
     slong * end = _slp_arena_alloc(a, FLINT_MAX(nr_vreg + m->nr_opnd, 1) * sizeof(slong));
-    uint32_t ops[2 * 256], two[2];
+    uint32_t ops[2 * 256];
     /* the new place of the def of a value copied from one made again */
     slong * moved = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
     /* the last such load from each base */
@@ -281,16 +318,11 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
                     {
                         const slp_mins_struct * d = ins + remat[o[nd + k]];
 
-                        two[0] = o[k];
-                        two[1] = opnd[d->opnd + d->nr_def];
-                        y = _slp_mir_add(m, d->op, 1, d->nr_use, two);
-                        y->aux = d->aux;
-                        y->imm = d->imm;
-                        y->cc = d->cc;
+                        y = _remade(m, d, opnd, o[k]);
                         if (L->start[o[k]] == ix)
                             moved[o[k]] = m->nr_ins - 1;
-                        if (d->nr_use != 0)
-                            late[two[1]] = m->nr_ins - 1;
+                        if (_loads(m, d))
+                            late[opnd[d->opnd + 1]] = m->nr_ins - 1;
                     }
                 continue;
             }
@@ -306,20 +338,20 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
                 if (remat != NULL && remat[v] >= 0)
                 {
                     const slp_mins_struct * d = ins + remat[v];
-                    uint32_t b = opnd[d->opnd + d->nr_def], t;
+                    uint32_t t;
 
                     for (j = 0; j < nu && (j == k || o[nd + j] != (uint32_t) v); j++)
                         ;
                     /* read from memory by the instruction itself, or loaded
                        (or made, a constant) into a temporary */
-                    if (d->nr_use != 0 && k == 1 && j == nu && op == x->op && x->op >= SLP_MIR_TARGET
+                    if (_loads(m, d) && k == 1 && j == nu && op == x->op && x->op >= SLP_MIR_TARGET
                             && B->folded != NULL && B->folded(x->op) != 0
                             && m->vreg[v].reg == SLP_NOREG)
                     {
                         op = B->folded(x->op);
                         imm = d->imm;
                         aux = d->aux;
-                        ops[nd + k] = b;
+                        ops[nd + k] = opnd[d->opnd + 1];
                         continue;
                     }
                     for (j = 0; j < k && o[nd + j] != (uint32_t) v; j++)
@@ -331,12 +363,7 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
                     }
                     t = _temp(m, start, end, v, m->nr_ins, -1);
                     m->vreg[t].reg = m->vreg[v].reg;
-                    two[0] = t;
-                    two[1] = b;
-                    y = _slp_mir_add(m, d->op, 1, d->nr_use, two);
-                    y->aux = d->aux;
-                    y->imm = d->imm;
-                    y->cc = d->cc;
+                    _remade(m, d, opnd, t);
                     ops[nd + k] = t;
                     continue;
                 }
@@ -452,8 +479,50 @@ _max_need(const slp_mir_struct * m, const slp_live_struct * L, slp_arena_ptr a)
     return max;
 }
 
+/* Whether the value v that instruction ix of m makes, by an op that the
+ * hook remake takes, may be made again where it is used: v and its uses
+ * are defined once (ndef), are not pinned, temporaries or (v) the zero
+ * register, and each use, but the zero register, is live where v is used:
+ * its range goes on past that of v, or ends with it at an instruction that
+ * is not a copy (which, of a value made again, makes it after itself).
+ *
+ * Labels and branches in the range of v do not matter (as they do for a
+ * load, whose base has its range extended): v and its uses are defined
+ * once, its uses before v, so wherever v is used, in or after a loop,
+ * they hold what they held when v was made. */
+static int
+_remakes(const slp_mir_struct * m, const slp_live_struct * L, const slong * ndef, slong ix)
+{
+    slp_mins_srcptr x = m->ins + ix;
+    const uint32_t * o = m->opnd + x->opnd;
+    uint32_t v = o[0];
+    slong k, e = L->end[v];
+
+    if (ndef[v] != 1 || L->start[v] != ix || e <= ix || !_gpr(m, v)
+            || m->vreg[v].reg != SLP_NOREG
+            || (m->vreg[v].flags & (SLP_VREG_TEMP | SLP_VREG_ZERO)))
+        return 0;
+
+    for (k = 0; k < x->nr_use; k++)
+    {
+        uint32_t u = o[1 + k];
+
+        if (!_gpr(m, u))
+            return 0;
+        if (m->vreg[u].flags & SLP_VREG_ZERO)
+            continue;
+        if (ndef[u] != 1 || m->vreg[u].reg != SLP_NOREG
+                || (m->vreg[u].flags & SLP_VREG_TEMP)
+                || L->start[u] < 0 || L->start[u] >= ix || L->end[u] < e
+                || (L->end[u] == e && m->ins[e].op == SLP_MIR_COPY))
+            return 0;
+    }
+
+    return 1;
+}
+
 /* Sets remat[v] to the instruction of m loading v, or making it as a
- * constant, if v may be made again (see above), else to -1, keep[b] for
+ * constant or by an ALU op (see _remakes), if v may be made again (see above), else to -1, keep[b] for
  * the base b of each load, extending its range in L to cover v, and
  * cost[v] for each load to its uses, by their weights w[] (those of their
  * instructions), halved. */
@@ -503,6 +572,12 @@ _remat(slong * remat, uint8_t * keep, double * cost, const slp_mir_struct * m,
                 remat[v] = ix;
             continue;
         }
+        if (B->remake != NULL && B->remake(x->op))
+        {
+            if (_remakes(m, L, ndef, ix))
+                remat[v] = ix;
+            continue;
+        }
         if (x->nr_use != 1)
             continue;
         b = o[1];
@@ -517,11 +592,12 @@ _remat(slong * remat, uint8_t * keep, double * cost, const slp_mir_struct * m,
         L->end[b] = FLINT_MAX(L->end[b], L->end[v]);
     }
 
-    /* (the costs of the uses alone of loads: a constant keeps its cost,
-       made again as it is by an op where it is used, as on x86-64 a mov of
-       an immediate, which takes an ALU where a load takes none) */
+    /* (the costs of the uses alone of loads: a constant, or a value made
+       by an ALU op, keeps its cost, made again as it is by an op where it is
+       used, as on x86-64 a mov of an immediate, which takes an ALU where a
+       load takes none) */
     for (v = 0; v < nr_vreg; v++)
-        if (remat[v] >= 0 && m->ins[remat[v]].nr_use != 0)
+        if (remat[v] >= 0 && _loads(m, m->ins + remat[v]))
             cost[v] = 0;
     for (ix = 0; ix < nr_ins; ix++)
     {
@@ -530,7 +606,7 @@ _remat(slong * remat, uint8_t * keep, double * cost, const slp_mir_struct * m,
         for (k = 0; k < x->nr_use; k++)
         {
             v = m->opnd[x->opnd + x->nr_def + k];
-            if (remat[v] >= 0 && m->ins[remat[v]].nr_use != 0)
+            if (remat[v] >= 0 && _loads(m, m->ins + remat[v]))
                 cost[v] += w[ix] / 2;
         }
     }
@@ -683,6 +759,17 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
                 if (S.spill[o[k]])
                     remat[o[x->nr_def + k]] = -1;
     }
+    /* (and for those made by an ALU op from a value spilled after all,
+       which is not in its register where they are used) */
+    for (v = 0; v < nr_vreg; v++)
+        if (S.spill[v] && remat[v] >= 0 && m->ins[remat[v]].nr_use != 0 && !_loads(m, m->ins + remat[v]))
+        {
+            slp_mins_srcptr x = m->ins + remat[v];
+
+            for (k = 0; k < x->nr_use; k++)
+                if (S.spill[m->opnd[x->opnd + 1 + k]])
+                    remat[v] = -1;
+        }
     for (v = 0; v < nr_vreg; v++)
     {
         if (!S.spill[v])

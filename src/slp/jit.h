@@ -245,6 +245,12 @@ typedef struct
        nothing else, so that _slp_spill may make it again where it is used
        rather than give it a slot (NULL if no op does). */
     int (* constant)(unsigned op);
+    /* Whether op makes its one def from its register uses (and imm, aux)
+       alone, in one ALU op, reading and writing nothing else (no flags, no
+       memory, no def tied to a use), so that _slp_spill may make it again
+       where it is used, while its uses are live, rather than give it a
+       slot (NULL if no op does). */
+    int (* remake)(unsigned op);
     void (* emit)(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a);
     size_t (* boxed)(slp_buf_ptr b, const slp_t p, size_t entry);
 }

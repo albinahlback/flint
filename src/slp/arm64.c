@@ -230,10 +230,29 @@ _constant(unsigned op)
     return op == A64M_MOVZ || op == A64M_MOVN || op == A64M_MOVI;
 }
 
+/* (not the multiplies and divides, which take longer than a reload) */
+static int
+_remake(unsigned op)
+{
+    switch (op)
+    {
+        case A64M_ADD: case A64M_SUB: case A64M_AND: case A64M_ORR: case A64M_EOR:
+        case A64M_BIC: case A64M_ORN: case A64M_EON:
+        case A64M_LSLV: case A64M_LSRV: case A64M_ASRV: case A64M_RORV:
+        case A64M_CLZ: case A64M_RBIT:
+        case A64M_ADDI: case A64M_SUBI: case A64M_ANDI: case A64M_ORRI: case A64M_EORI:
+        case A64M_LSLI: case A64M_LSRI: case A64M_ASRI: case A64M_EXTR:
+        case A64M_NEG: case A64M_MVN:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 const slp_backend_struct _slp_arm64_backend = {
     _slp_arm64_mop_info, A64M_END, _gpr, sizeof(_gpr), _reg_name, _cond_name,
     A64M_CSET, A64_NE, A64_HS, -1, _slp_arm64_no_flags, NULL, _test, _negate,
-    _carries, _wide, _enters, _slp_arm64_isel, NULL, NULL, NULL, _constant,
+    _carries, _wide, _enters, _slp_arm64_isel, NULL, NULL, NULL, _constant, _remake,
     _slp_arm64_emit, _slp_arm64_boxed
 };
 

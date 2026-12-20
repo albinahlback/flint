@@ -588,6 +588,68 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_randtest_spec_clear(spec);
     }
 
+    /* K values made by lea from two arguments (adds of, subtracts of
+       immediates), all live at once, used twice (as common subexpressions)
+       or in a loop between, with the arguments live to the end: those
+       spilled are made again where they are used rather than given slots */
+    for (k = 0; k < 6 * flint_test_multiplier(); k++)
+    {
+        slp_randtest_spec_t spec;
+        slp_val x0, x1, * v, t, three, five;
+        slp_t p;
+        slong j, K = 30 + n_randint(state, 100);
+        int loop = k & 1;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 8 * K + 32, 8 * K + 32, 8);
+        slp_randtest_spec_init(spec);
+        v = flint_malloc(K * sizeof(slp_val));
+        x0 = slp_scalar(p, SLP_MAIN);
+        x1 = slp_scalar(p, SLP_MAIN);
+        three = slp_const_main(p, (ulong []) { 3 });
+        five = slp_const_main(p, (ulong []) { 5 });
+        for (j = 0; j < K; j++)
+        {
+            slp_val c = slp_const_main(p, (ulong []) { 2 * j + 1 });
+
+            v[j] = (j % 2 == 0) ? slp_add(p, x0, c) : slp_sub(p, x1, c);
+        }
+
+        t = slp_mul(p, x0, x1);
+        if (loop)
+        {
+            slp_loop l = slp_loop_begin(p, slp_const_z64(p, 3), 1, 1, 1, &t);
+            slp_val u = slp_loop_carried(l, 0);
+
+            for (j = 0; j < K; j++)
+                u = slp_xor(p, slp_mul(p, u, three), v[j]);
+            slp_loop_end(p, l, &u, &t);
+        }
+        else
+        {
+            for (j = 0; j < K; j++)
+                t = slp_xor(p, slp_mul(p, t, three), v[j]);
+            for (j = K - 1; j >= 0; j--)
+                t = slp_add(p, slp_mul(p, t, five), v[j]);
+        }
+        t = slp_xor(p, t, slp_add(p, x0, slp_mul(p, x1, x1)));
+        slp_return(p, t);
+        _cx_spec(spec, p);
+
+        if (!_cx_check(c, p, spec, _cx_features(state, host), state, 4))
+            TEST_FUNCTION_FAIL("%wd values made again%s\n", K, loop ? " in a loop" : "");
+        if (c->mir.nr_slot != 0)
+        {
+            _slp_mir_print(&c->mir);
+            TEST_FUNCTION_FAIL("%wd values made again%s: %wd slots\n", K,
+                    loop ? " in a loop" : "", (slong) c->mir.nr_slot);
+        }
+
+        flint_free(v);
+        slp_clear(p);
+        slp_randtest_spec_clear(spec);
+    }
+
     /* loops through pointers that start at a variable element: R[x + i] =
        A[x + i] + 1 for i < n, then R[n + j] = A[n + j] ^ 5 for j < m (where
        the first loop's pointers, which end at x + n, must not be taken for

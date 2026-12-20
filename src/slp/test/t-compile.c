@@ -875,6 +875,69 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_clear(p);
     }
 
+    /* spilling: K values made by one ALU op each from two arguments (adds,
+       subtracts of, ands with immediates), all live at once, used twice
+       (as common subexpressions) or in a loop between, with the arguments
+       live to the end: those spilled are made again where they are used
+       rather than given slots */
+    for (iter = 0; iter < 8 * flint_test_multiplier(); iter++)
+    {
+        slp_t p;
+        slp_val x0, x1, n, * v, t, three, five;
+        ulong xv[2];
+        int64_t nn = 1 + n_randint(state, 4);
+        void * args[3];
+        slong k, K = 40 + n_randint(state, 100);
+        int loop = iter & 1;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 8 * K + 32, 8 * K + 32, 8);
+        v = flint_malloc(K * sizeof(slp_val));
+        x0 = slp_scalar(p, SLP_MAIN);
+        x1 = slp_scalar(p, SLP_MAIN);
+        n = slp_scalar(p, SLP_Z64);
+        three = slp_const_main(p, (ulong []) { 3 });
+        five = slp_const_main(p, (ulong []) { 5 });
+        for (k = 0; k < K; k++)
+        {
+            slp_val c = slp_const_main(p, (ulong []) { (k % 3 == 2) ? (UWORD(2) << (k % 61)) - 1 : 2 * k + 1 });
+
+            v[k] = (k % 3 == 0) ? slp_add(p, x0, c) : (k % 3 == 1) ? slp_sub(p, x1, c) : slp_and(p, x0, c);
+        }
+
+        t = slp_mul(p, x0, x1);
+        if (loop)
+        {
+            slp_loop l = slp_loop_begin(p, n, 1, 1, 1, &t);
+            slp_val u = slp_loop_carried(l, 0);
+
+            for (k = 0; k < K; k++)
+                u = slp_xor(p, slp_mul(p, u, three), v[k]);
+            slp_loop_end(p, l, &u, &t);
+        }
+        else
+        {
+            for (k = 0; k < K; k++)
+                t = slp_xor(p, slp_mul(p, t, three), v[k]);
+            for (k = K - 1; k >= 0; k--)
+                t = slp_add(p, slp_mul(p, t, five), v[k]);
+        }
+        t = slp_xor(p, t, slp_add(p, x0, slp_mul(p, x1, x1)));
+        slp_return(p, t);
+
+        xv[0] = n_randtest(state);
+        xv[1] = n_randtest(state);
+        args[0] = xv;
+        args[1] = xv + 1;
+        args[2] = &nn;
+        _compile_check_args(c, p, args, loop ? "values made again in a loop" : "values made again");
+        if (c->mir.nr_slot != 0)
+            TEST_FUNCTION_FAIL("values made again: %wd slots\n", c->mir.nr_slot);
+
+        flint_free(v);
+        slp_clear(p);
+    }
+
     /* many arguments, all live to the end, and each changing the result
        (t = 3t ^ v[k]): those from 8 on are loaded from
        above a frame of many slots, beyond what one load reaches; past the

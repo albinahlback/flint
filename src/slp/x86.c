@@ -316,11 +316,19 @@ _constant(unsigned op)
     return op == X86M_MOVI;
 }
 
+/* (the others are tied, or write the flags, as andn) */
+static int
+_remake(unsigned op)
+{
+    return op == X86M_LEA || op == X86M_LEAX || op == X86M_LEAS
+        || op == X86M_SHLX || op == X86M_SHRX || op == X86M_SARX;
+}
+
 const slp_backend_struct _slp_x86_backend = {
     _slp_x86_mop_info, X86M_END, _gpr, sizeof(_gpr), _reg_name, _cond_name,
     X86M_SETCC, X86_NE, X86_B, X86_O, _slp_x86_no_flags, _slp_x86_narrow, _test, _negate,
     _carries, _wide, _enters, _slp_x86_isel, _slp_x86_fold, _slp_x86_peep, _slp_x86_folded,
-    _constant, _slp_x86_emit, _slp_x86_boxed
+    _constant, _remake, _slp_x86_emit, _slp_x86_boxed
 };
 
 /* Emission ******************************************************************/
