@@ -81,14 +81,22 @@ _word_const(slp_srcptr p, slp_val v, int limb, uint64_t * w)
 }
 
 /* Whether ins of p, with operands s, neither fails nor is undefined on
- * any operands.  Over rings other than the limb ring, only MOVE and SEL
- * are counted, as gr may fail. */
+ * any operands.  Over rings other than the limb ring and float rings, only
+ * MOVE and SEL are counted, as gr may fail.  Over a float ring nothing
+ * fails, and only a negative 2^k count is undefined. */
 static int
-_safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb)
+_safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int flt)
 {
     uint8_t type = p->vals[s[0]].type;
     int word = (type != SLP_MAIN || limb);
     uint64_t w;
+
+    if (type == SLP_MAIN && flt)
+    {
+        if (ins->op != SLP_OP_MUL_2EXP && ins->op != SLP_OP_DIV_2EXP)
+            return 1;
+        return _word_const(p, s[1], limb, &w) && (int64_t) w >= 0;
+    }
 
     switch (ins->op)
     {
@@ -179,6 +187,7 @@ slong
 _slp_licm(slp_licm_ptr h, const slp_t p, slp_arena_ptr a)
 {
     int limb = (p->ctx->which_ring == GR_CTX_LIMB);
+    int flt = (_slp_ctx_float(p->ctx) != 0);
     uint32_t * aux, * last, * level, * loop;
     slp_licm_block * blk;
     slong ix, k, d = 0, nr_moved = 0, nr_loop = 0;
@@ -306,7 +315,7 @@ _slp_licm(slp_licm_ptr h, const slp_t p, slp_arena_ptr a)
                 if (t < d)
                 {
                     to = t;
-                    if (!_safe(p, ins, s, limb))
+                    if (!_safe(p, ins, s, limb, flt))
                         to = FLINT_MAX(to, blk[d].guard);
                     if (ins->op == SLP_OP_LOAD)
                         to = FLINT_MAX(to, _deepest(blk, d, last[s[1]], aux[ix]));

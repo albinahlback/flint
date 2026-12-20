@@ -15,6 +15,7 @@
 #include "ulong_extras.h"
 #include "fmpz.h"
 #include "gr.h"
+#include "dfloat.h"
 #include "slp.h"
 
 /* The programs being checked, printed on failure. */
@@ -58,15 +59,35 @@ _simplify_count(const slp_t p, slp_op_t op)
 static void
 _simplify_ctx(gr_ctx_t ctx, flint_rand_t state)
 {
-    switch (n_randint(state, 4))
+    switch (n_randint(state, 5))
     {
         case 0:
         case 1: gr_ctx_init_limb(ctx); break;
         case 2: gr_ctx_init_fmpz(ctx); break;
+        case 3: GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0)); break;
         default:
             gr_ctx_init_nmod(ctx, n_randint(state, 2)
                 ? n_randtest_prime(state, 0) : n_randtest_not_zero(state));
             break;
+    }
+}
+
+/* The two-operand op on a and b. */
+static slp_val
+_simplify_op2(slp_t p, slp_op_t op, slp_val a, slp_val b)
+{
+    switch (op)
+    {
+        case SLP_OP_ADD: return slp_add(p, a, b);
+        case SLP_OP_SUB: return slp_sub(p, a, b);
+        case SLP_OP_MUL: return slp_mul(p, a, b);
+        case SLP_OP_DIV: return slp_div(p, a, b);
+        case SLP_OP_MIN: return slp_min(p, a, b);
+        case SLP_OP_MAX: return slp_max(p, a, b);
+        case SLP_OP_EQ:  return slp_eq(p, a, b);
+        case SLP_OP_NE:  return slp_ne(p, a, b);
+        case SLP_OP_LT:  return slp_lt(p, a, b);
+        default:         return slp_le(p, a, b);
     }
 }
 
@@ -179,7 +200,7 @@ TEST_FUNCTION_START(slp_simplify, state)
         _simplify_dce(q2, q);
         slp_get_str(&s1, q);
         slp_get_str(&s2, q2);
-        if ((ctx->which_ring == GR_CTX_LIMB || gr_ctx_is_ordered_ring(ctx) == T_TRUE)
+        if ((ctx->which_ring == GR_CTX_LIMB || _slp_ctx_float(ctx) || gr_ctx_is_ordered_ring(ctx) == T_TRUE)
                 ? strcmp(s1, s2) != 0
                 : (q->nr_ins != q2->nr_ins || q->nr_vals != q2->nr_vals))
         {
@@ -779,6 +800,89 @@ TEST_FUNCTION_START(slp_simplify, state)
         }
 
         gr_ctx_clear(limb);
+    }
+
+    /* doubles: x op c, c op x and x op x keep their value for every x and
+       c among the special doubles, -0 and NaN included, whatever
+       identities simplify applies */
+    {
+        static const uint64_t e[16] = {
+            UINT64_C(0), UINT64_C(0x8000000000000000), UINT64_C(0x3ff0000000000000),
+            UINT64_C(0xbff0000000000000), UINT64_C(0x4000000000000000),
+            UINT64_C(0x3ff0000000000001), UINT64_C(0x7ff0000000000000),
+            UINT64_C(0xfff0000000000000), UINT64_C(0x7ff8000000000000),
+            UINT64_C(0xfff8000000000001), UINT64_C(0x0000000000000001),
+            UINT64_C(0x000fffffffffffff), UINT64_C(0x0010000000000000),
+            UINT64_C(0x7fefffffffffffff), UINT64_C(0x8010000000000000),
+            UINT64_C(0x4008000000000000) };
+        static const slp_op_t ops[10] = {
+            SLP_OP_ADD, SLP_OP_SUB, SLP_OP_MUL, SLP_OP_DIV, SLP_OP_MIN,
+            SLP_OP_MAX, SLP_OP_EQ, SLP_OP_NE, SLP_OP_LT, SLP_OP_LE };
+        static const int64_t counts[5] = { 0, 1, 1075, 2200, 5000 };
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_val x, c, r;
+        int i, j, k, order;
+
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+
+        /* order 0: x op c, 1: c op x, 2: x op x; then x * 2^k, x / 2^k */
+        for (i = 0; i < 10 + 2; i++)
+        for (order = 0; order < 3; order++)
+        for (j = 0; j < ((i < 10) ? 16 : 5); j++)
+        {
+            if (i >= 10 && order != 0)
+                continue;
+
+            slp_init(p, ctx);
+            slp_init(q, ctx);
+            slp_fit_length(p, 4, 8, 0);
+            x = slp_scalar(p, SLP_MAIN);
+
+            if (i < 10)
+            {
+                c = slp_const_main(p, e + j);
+                if (order == 0) r = _simplify_op2(p, ops[i], x, c);
+                else if (order == 1) r = _simplify_op2(p, ops[i], c, x);
+                else r = _simplify_op2(p, ops[i], x, x);
+            }
+            else
+            {
+                c = slp_const_z64(p, counts[j]);
+                r = (i == 10) ? slp_mul_2exp(p, x, c) : slp_div_2exp(p, x, c);
+            }
+            slp_return(p, r);
+
+            _simplify_p = p;
+            _simplify_q = q;
+            slp_simplify(q, p);
+            slp_dce(q, q);
+
+            for (k = 0; k < 16; k++)
+            {
+                uint64_t rp[2], rq[2], xv = e[k];
+                void * args[1] = { &xv };
+
+                if (slp_run(rp, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || slp_run(rq, q, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                    TEST_FUNCTION_FAIL("doubles: status\n");
+
+                if (!_slp_float_same(rp[0], rq[0]))
+                {
+                    _simplify_print();
+                    TEST_FUNCTION_FAIL("doubles: %s (order %d), x = %016llx: %016llx, simplified %016llx\n",
+                        slp_op_info[(i < 10) ? ops[i] : (i == 10) ? SLP_OP_MUL_2EXP : SLP_OP_DIV_2EXP].name,
+                        order, (unsigned long long) xv, (unsigned long long) rp[0],
+                        (unsigned long long) rq[0]);
+                }
+            }
+
+            _simplify_p = _simplify_q = NULL;
+            slp_clear(p);
+            slp_clear(q);
+        }
+
+        gr_ctx_clear(ctx);
     }
 
     TEST_FUNCTION_END(state);

@@ -97,7 +97,18 @@ slp_type_t;
  * Limbs are MAIN values over the limb ring (gr_ctx_init_limb).  Ops flagged
  * SLP_OP_LIMB in slp_op_info act on MAIN values only over the limb ring;
  * ops flagged SLP_OP_ORDERED (comparing unsigned over the limb ring) only
- * over the limb ring or an ordered ring. */
+ * over the limb ring or an ordered ring.
+ *
+ * Doubles are MAIN values over a float ring: dfloat with n = 1, real and
+ * not a ball (gr_ctx_init_dfloat(ctx, 1, 0)).  Over a float ring only ops
+ * flagged SLP_OP_FLOAT act on MAIN, and they follow IEEE 754 binary64 with
+ * rounding to nearest, not the gr methods of the ring: nothing fails, x / 0
+ * and INV of 0 are infinities, and a comparison with a NaN is false (NE
+ * true), with -0 = +0.  DIV is the rounded quotient, SQR is x * x, FMA
+ * rounds once, and MUL_2EXP and DIV_2EXP multiply by 2^k and 2^-k, rounding
+ * once (ldexp).  MIN and MAX are IEEE 754-2019 minimum and maximum: a NaN
+ * if either operand is one, and -0 < +0.  Which NaN a result is (sign and
+ * payload) is unspecified.  Values are stored as doubles, in arrays too. */
 typedef enum
 {
     SLP_OP_RETURN,          /* in: v1, v2 (SLP_NONE if absent) */
@@ -406,6 +417,21 @@ typedef const slp_opts_struct * slp_opts_srcptr;
 #define SLP_OP_LIMB     1   /* on MAIN, only over the limb ring */
 #define SLP_OP_ORDERED  2   /* on MAIN, only over the limb ring or an
                                ordered ring */
+#define SLP_OP_FLOAT    4   /* on MAIN, also over a float ring (others are
+                               not, whatever their other flags) */
+
+/* The width in bits of the floats of ctx if it is a float ring (see the
+ * semantics above), else 0. */
+int _slp_ctx_float(gr_ctx_t ctx);
+
+/* Whether the doubles with bits x and y are the same result: equal bits, or
+ * both NaN (whose sign and payload are unspecified). */
+SLP_INLINE int _slp_float_same(uint64_t x, uint64_t y)
+{
+    const uint64_t abs = UINT64_C(0x7fffffffffffffff), inf = UINT64_C(0x7ff0000000000000);
+
+    return x == y || ((x & abs) > inf && (y & abs) > inf);
+}
 
 /* types is the set (as SLP_TYPE_MASK bits) of types T the op may act on.
  * Operands fixed to CARRY or Z64 (carry-in, selector, index, trip count)
@@ -417,7 +443,7 @@ typedef struct
     uint8_t nr_in;
     uint8_t nr_out;
     uint8_t types;
-    uint8_t flags;          /* SLP_OP_LIMB, SLP_OP_ORDERED */
+    uint8_t flags;          /* SLP_OP_LIMB, SLP_OP_ORDERED, SLP_OP_FLOAT */
 }
 slp_op_info_struct;
 

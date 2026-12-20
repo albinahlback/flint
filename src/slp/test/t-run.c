@@ -9,8 +9,10 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <math.h>
 #include <setjmp.h>
 #include <stdarg.h>
+#include <string.h>
 #include "test_helpers.h"
 #include "longlong.h"
 #include "ulong_extras.h"
@@ -18,6 +20,7 @@
 #include "fmpz.h"
 #include "fmpz_vec.h"
 #include "gr.h"
+#include "dfloat.h"
 #include "slp.h"
 
 /* Catching flint_throw: while _run_expect_throw is set, a throw jumps back
@@ -394,6 +397,87 @@ _run_early_return(slp_t p, gr_ctx_t ctx)
     slp_store(p, r, slp_loop_index(l), 0, w);
     slp_loop_end(p, l, NULL, NULL);
     slp_return(p, n);
+}
+
+/* Doubles: the program r = op(x, y, z) (as many operands as op takes, a
+ * shift count k for the 2exp ops), and what IEEE 754 makes of it, written
+ * independently of the interpreter.  Each reference result is a single C
+ * operation, so contraction cannot fuse anything. */
+static void
+_run_float_prog(slp_t p, slp_op_t op)
+{
+    slp_val x, y, z, r;
+
+    slp_fit_length(p, 4, 8, 0);
+    x = slp_scalar(p, SLP_MAIN);
+    y = slp_scalar(p, (op == SLP_OP_MUL_2EXP || op == SLP_OP_DIV_2EXP) ? SLP_Z64 : SLP_MAIN);
+    z = slp_scalar(p, SLP_MAIN);
+    switch (op)
+    {
+        case SLP_OP_ADD:      r = slp_add(p, x, y); break;
+        case SLP_OP_SUB:      r = slp_sub(p, x, y); break;
+        case SLP_OP_MUL:      r = slp_mul(p, x, y); break;
+        case SLP_OP_DIV:      r = slp_div(p, x, y); break;
+        case SLP_OP_MIN:      r = slp_min(p, x, y); break;
+        case SLP_OP_MAX:      r = slp_max(p, x, y); break;
+        case SLP_OP_EQ:       r = slp_eq(p, x, y); break;
+        case SLP_OP_NE:       r = slp_ne(p, x, y); break;
+        case SLP_OP_LT:       r = slp_lt(p, x, y); break;
+        case SLP_OP_LE:       r = slp_le(p, x, y); break;
+        case SLP_OP_NEG:      r = slp_neg(p, x); break;
+        case SLP_OP_SQR:      r = slp_sqr(p, x); break;
+        case SLP_OP_INV:      r = slp_inv(p, x); break;
+        case SLP_OP_FMA:      r = slp_fma(p, x, y, z); break;
+        case SLP_OP_MUL_2EXP: r = slp_mul_2exp(p, x, y); break;
+        default:              r = slp_div_2exp(p, x, y); break;
+    }
+    slp_return(p, r);
+}
+
+static uint64_t
+_run_float_ref(slp_op_t op, uint64_t xb, uint64_t yb, uint64_t zb)
+{
+    double x, y, z, r;
+    int64_t k = (int64_t) yb;
+
+    memcpy(&x, &xb, sizeof(double));
+    memcpy(&y, &yb, sizeof(double));
+    memcpy(&z, &zb, sizeof(double));
+
+    /* counts of 2200 or more under- or overflow every nonzero double */
+    if (k > 2200)
+        k = 2200;
+
+    switch (op)
+    {
+        case SLP_OP_ADD: r = x + y; break;
+        case SLP_OP_SUB: r = x - y; break;
+        case SLP_OP_MUL: r = x * y; break;
+        case SLP_OP_DIV: r = x / y; break;
+        case SLP_OP_MIN:
+        case SLP_OP_MAX:
+            /* IEEE 754-2019 minimum and maximum */
+            if (isnan(x) || isnan(y))
+                r = NAN;
+            else if (x == 0 && y == 0)
+                r = ((signbit(x) != 0) == (op == SLP_OP_MIN)) ? x : y;
+            else
+                r = ((x < y) == (op == SLP_OP_MIN)) ? x : y;
+            break;
+        case SLP_OP_EQ:  return x == y;
+        case SLP_OP_NE:  return !(x == y);
+        case SLP_OP_LT:  return x < y;
+        case SLP_OP_LE:  return x <= y;
+        case SLP_OP_NEG: r = -x; break;
+        case SLP_OP_SQR: r = x * x; break;
+        case SLP_OP_INV: r = 1 / x; break;
+        case SLP_OP_FMA: r = fma(x, y, z); break;
+        case SLP_OP_MUL_2EXP: r = ldexp(x, (int) k); break;
+        default:              r = ldexp(x, (int) -k); break;
+    }
+
+    memcpy(&xb, &r, sizeof(double));
+    return xb;
 }
 
 TEST_FUNCTION_START(slp_run, state)
@@ -914,6 +998,208 @@ TEST_FUNCTION_START(slp_run, state)
         }
 
         slp_clear(p);
+    }
+
+    /* doubles follow IEEE 754, not the gr methods of dfloat */
+    {
+#define P0   UINT64_C(0)
+#define N0   UINT64_C(0x8000000000000000)
+#define ONE  UINT64_C(0x3ff0000000000000)
+#define TWO  UINT64_C(0x4000000000000000)
+#define INF  UINT64_C(0x7ff0000000000000)
+#define NINF UINT64_C(0xfff0000000000000)
+#define NAN_ UINT64_C(0x7ff8000000000000)
+        static const struct { slp_op_t op; uint64_t x, y, r; } c[] = {
+            { SLP_OP_MIN, P0, N0, N0 }, { SLP_OP_MIN, N0, P0, N0 },
+            { SLP_OP_MAX, N0, P0, P0 }, { SLP_OP_MAX, P0, N0, P0 },
+            { SLP_OP_MIN, NAN_, ONE, NAN_ }, { SLP_OP_MIN, ONE, NAN_, NAN_ },
+            { SLP_OP_MAX, NAN_, ONE, NAN_ }, { SLP_OP_MAX, ONE, NAN_, NAN_ },
+            { SLP_OP_MIN, ONE, TWO, ONE }, { SLP_OP_MAX, ONE, TWO, TWO },
+            { SLP_OP_DIV, ONE, P0, INF }, { SLP_OP_DIV, ONE, N0, NINF },
+            { SLP_OP_DIV, P0, P0, NAN_ }, { SLP_OP_INV, N0, 0, NINF },
+            { SLP_OP_EQ, NAN_, NAN_, 0 }, { SLP_OP_NE, NAN_, NAN_, 1 },
+            { SLP_OP_LT, NAN_, ONE, 0 }, { SLP_OP_LE, ONE, NAN_, 0 },
+            { SLP_OP_EQ, P0, N0, 1 }, { SLP_OP_LT, N0, P0, 0 },
+            { SLP_OP_LE, N0, P0, 1 }, { SLP_OP_ADD, P0, N0, P0 },
+            { SLP_OP_ADD, N0, N0, N0 }, { SLP_OP_SUB, P0, P0, P0 },
+            { SLP_OP_SUB, INF, INF, NAN_ }, { SLP_OP_MUL, P0, NINF, NAN_ },
+            { SLP_OP_MUL, N0, ONE, N0 }, { SLP_OP_NEG, P0, 0, N0 },
+            { SLP_OP_SQR, N0, 0, P0 } };
+        /* (x, k, x * 2^k or x / 2^k): one rounding, ties to even, and
+           counts past 2200 clamped */
+        static const struct { int down; uint64_t x; int64_t k; uint64_t r; } t[] = {
+            { 0, UINT64_C(1), 5000, INF }, { 0, UINT64_C(1), 1074, ONE },
+            { 1, ONE, 1074, UINT64_C(1) }, { 1, ONE, 1075, P0 },
+            { 1, UINT64_C(0x4008000000000000), 1075, UINT64_C(2) },
+            { 1, UINT64_C(0x4008000000000000), 1074, UINT64_C(3) },
+            { 1, NINF, 5000, NINF }, { 1, ONE, INT64_MAX, P0 },
+            { 0, N0, 3, N0 } };
+        gr_ctx_t ctx;
+        slp_val x, y, r;
+        uint64_t ret[2], xv, yv;
+        int64_t kv;
+        void * args[3];
+        slong k;
+
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+
+        for (k = 0; k < (slong) (sizeof(c) / sizeof(c[0])); k++)
+        {
+            slp_init(p, ctx);
+            slp_fit_length(p, 2, 4, 0);
+            x = slp_scalar(p, SLP_MAIN);
+            y = slp_scalar(p, SLP_MAIN);
+            switch (c[k].op)
+            {
+                case SLP_OP_MIN: r = slp_min(p, x, y); break;
+                case SLP_OP_MAX: r = slp_max(p, x, y); break;
+                case SLP_OP_DIV: r = slp_div(p, x, y); break;
+                case SLP_OP_INV: r = slp_inv(p, x); break;
+                case SLP_OP_EQ:  r = slp_eq(p, x, y); break;
+                case SLP_OP_NE:  r = slp_ne(p, x, y); break;
+                case SLP_OP_LT:  r = slp_lt(p, x, y); break;
+                case SLP_OP_LE:  r = slp_le(p, x, y); break;
+                case SLP_OP_ADD: r = slp_add(p, x, y); break;
+                case SLP_OP_SUB: r = slp_sub(p, x, y); break;
+                case SLP_OP_MUL: r = slp_mul(p, x, y); break;
+                case SLP_OP_NEG: r = slp_neg(p, x); break;
+                default:         r = slp_sqr(p, x); break;
+            }
+            slp_return(p, r);
+
+            xv = c[k].x;
+            yv = c[k].y;
+            args[0] = &xv;
+            args[1] = &yv;
+            if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                    || !_slp_float_same(ret[0], c[k].r))
+                TEST_FUNCTION_FAIL("doubles: case %wd (%s)\n", k, slp_op_info[c[k].op].name);
+            slp_clear(p);
+        }
+
+        for (k = 0; k < (slong) (sizeof(t) / sizeof(t[0])); k++)
+        {
+            slp_init(p, ctx);
+            slp_fit_length(p, 2, 4, 0);
+            x = slp_scalar(p, SLP_MAIN);
+            y = slp_scalar(p, SLP_Z64);
+            slp_return(p, t[k].down ? slp_div_2exp(p, x, y) : slp_mul_2exp(p, x, y));
+
+            xv = t[k].x;
+            kv = t[k].k;
+            args[0] = &xv;
+            args[1] = &kv;
+            if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS || ret[0] != t[k].r)
+                TEST_FUNCTION_FAIL("doubles: 2exp case %wd\n", k);
+            slp_clear(p);
+        }
+
+        /* arrays and constants: r[0] = fma(a[0], a[1], c), rounded once,
+           and r[1] = a[0] + c */
+        {
+            double av[2], rv[2], cv;
+            uint64_t a0 = UINT64_C(0x3ff0000000000001), cb = UINT64_C(0xbff0000000000002);
+            slp_arr in, out;
+            int64_t n = 2;
+            void * aa[3];
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 8, 16, 0);
+            in = slp_input(p, SLP_MAIN);
+            out = slp_output(p, SLP_MAIN);
+            x = slp_scalar(p, SLP_Z64);
+            slp_arr_len(p, in, x);
+            slp_arr_len(p, out, x);
+            memcpy(&cv, &cb, sizeof(cv));
+            y = slp_const_main(p, &cv);
+            r = slp_load(p, in, slp_const_z64(p, 0), 0);
+            slp_store(p, out, slp_const_z64(p, 0), 0,
+                      slp_fma(p, r, slp_load(p, in, slp_const_z64(p, 0), 1), y));
+            slp_store(p, out, slp_const_z64(p, 0), 1, slp_add(p, r, y));
+
+            memcpy(av, &a0, sizeof(double));
+            memcpy(av + 1, &a0, sizeof(double));
+            aa[0] = av;
+            aa[1] = rv;
+            aa[2] = &n;
+            if (slp_run(NULL, p, aa, SLP_RUN_DEBUG) != GR_SUCCESS)
+                TEST_FUNCTION_FAIL("doubles: arrays: status\n");
+            memcpy(&xv, rv, sizeof(double));
+            memcpy(&yv, rv + 1, sizeof(double));
+            /* (1 + 2^-52)^2 - (1 + 2^-51) = 2^-104; the sum is -2^-52 */
+            if (xv != UINT64_C(0x3970000000000000) || yv != UINT64_C(0xbcb0000000000000))
+                TEST_FUNCTION_FAIL("doubles: arrays: %016llx %016llx\n",
+                                   (unsigned long long) xv, (unsigned long long) yv);
+            slp_clear(p);
+        }
+
+        /* every op on every pair (FMA: triple) of special doubles, and the
+           2exp ops on every special double and count, against the reference */
+        {
+            static const uint64_t e[18] = {
+                UINT64_C(0), UINT64_C(0x8000000000000000), UINT64_C(0x3ff0000000000000),
+                UINT64_C(0xbff0000000000000), UINT64_C(0x4000000000000000),
+                UINT64_C(0x3ff0000000000001), UINT64_C(0xbff0000000000002),
+                UINT64_C(0x3fd5555555555555), UINT64_C(0x7ff0000000000000),
+                UINT64_C(0xfff0000000000000), UINT64_C(0x7ff8000000000000),
+                UINT64_C(0xfff8000000000001), UINT64_C(0x0000000000000001),
+                UINT64_C(0x000fffffffffffff), UINT64_C(0x0010000000000000),
+                UINT64_C(0x7fefffffffffffff), UINT64_C(0x8010000000000000),
+                UINT64_C(0xffefffffffffffff) };
+            static const int64_t counts[10] = {
+                0, 1, 52, 1022, 1074, 1075, 1076, 2200, 5000, INT64_MAX };
+            static const slp_op_t ops[16] = {
+                SLP_OP_ADD, SLP_OP_SUB, SLP_OP_MUL, SLP_OP_DIV, SLP_OP_MIN,
+                SLP_OP_MAX, SLP_OP_EQ, SLP_OP_NE, SLP_OP_LT, SLP_OP_LE,
+                SLP_OP_NEG, SLP_OP_SQR, SLP_OP_INV, SLP_OP_FMA,
+                SLP_OP_MUL_2EXP, SLP_OP_DIV_2EXP };
+            slong i, a, b, c, nr_in, nr_y, nr_z;
+            uint64_t zv, want;
+
+            /* the reference itself fuses: (1 + 2^-52)^2 - (1 + 2^-51) = 2^-104 */
+            if (_run_float_ref(SLP_OP_FMA, e[5], e[5], e[6]) != UINT64_C(0x3970000000000000))
+                TEST_FUNCTION_FAIL("doubles: the reference fma does not fuse\n");
+
+            for (i = 0; i < 16; i++)
+            {
+                nr_in = slp_op_info[ops[i]].nr_in;
+                nr_y = (nr_in < 2) ? 1 : (i >= 14) ? 10 : 18;
+                nr_z = (nr_in < 3) ? 1 : 18;
+
+                slp_init(p, ctx);
+                _run_float_prog(p, ops[i]);
+
+                for (a = 0; a < 18; a++)
+                for (b = 0; b < nr_y; b++)
+                for (c = 0; c < nr_z; c++)
+                {
+                    xv = e[a];
+                    yv = (i >= 14) ? (uint64_t) counts[b] : e[b];
+                    zv = e[c];
+                    args[0] = &xv;
+                    args[1] = &yv;
+                    args[2] = &zv;
+                    want = _run_float_ref(ops[i], xv, yv, zv);
+                    if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                            || !_slp_float_same(ret[0], want))
+                        TEST_FUNCTION_FAIL("doubles: %s(%016llx, %016llx, %016llx) = %016llx, expected %016llx\n",
+                            slp_op_info[ops[i]].name, (unsigned long long) xv,
+                            (unsigned long long) yv, (unsigned long long) zv,
+                            (unsigned long long) ret[0], (unsigned long long) want);
+                }
+
+                slp_clear(p);
+            }
+        }
+
+        gr_ctx_clear(ctx);
+#undef P0
+#undef N0
+#undef ONE
+#undef TWO
+#undef INF
+#undef NINF
+#undef NAN_
     }
 
     gr_ctx_clear(limb);

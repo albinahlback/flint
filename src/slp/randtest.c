@@ -20,8 +20,9 @@
  * of MAIN values.  Before an op that could be undefined or fail for its
  * operands, it guards them: Z64 operands are masked (AND) or shifted
  * (DIV_2EXP) into a smaller range, divisors are made nonzero (SEL or OR),
- * and so on.  Over the limb ring and finite rings, MAIN values need no
- * bounds.  For MAIN values over the limb ring and Z, lo holds facts
+ * and so on.  Over the limb ring, finite rings and float rings, MAIN values
+ * need no bounds; over a float ring nothing needs a guard but shift
+ * counts.  For MAIN values over the limb ring and Z, lo holds facts
  * (MAIN_NZ, MAIN_ODD) that spare guards.
  *
  * Besides ranges, it keeps one relation: lt[v] = s if 0 <= v < s, and
@@ -56,6 +57,7 @@
 #define RING_LIMB   0
 #define RING_Z      1
 #define RING_FINITE 2
+#define RING_FLOAT  3
 
 static int
 _ring(gr_ctx_t ctx)
@@ -64,6 +66,8 @@ _ring(gr_ctx_t ctx)
         return RING_LIMB;
     if (ctx->which_ring == GR_CTX_FMPZ)
         return RING_Z;
+    if (_slp_ctx_float(ctx))
+        return RING_FLOAT;
     if (gr_ctx_is_finite(ctx) == T_TRUE)
         return RING_FINITE;
 
@@ -84,6 +88,9 @@ _op_ok(slp_op_t op, int t, int ring, int field)
 
     if (t != SLP_MAIN || ring == RING_LIMB)
         return 1;
+
+    if (ring == RING_FLOAT)
+        return (info->flags & SLP_OP_FLOAT) != 0;
 
     if (info->flags & SLP_OP_LIMB)
         return 0;
@@ -325,7 +332,7 @@ _info(slp_gen * g, slp_val v, int64_t lo, int64_t hi)
        limb ring and Z */
     if (g->p->vals[v].type == SLP_MAIN && g->ring != RING_Z)
         hi = 0;
-    if (g->p->vals[v].type == SLP_MAIN && g->ring == RING_FINITE)
+    if (g->p->vals[v].type == SLP_MAIN && (g->ring == RING_FINITE || g->ring == RING_FLOAT))
         lo = 0;
 
     g->lo[v] = lo;
@@ -1069,6 +1076,13 @@ _gen_main(slp_gen * g, slp_op_t op)
                 b = _count(g, mb / 2, &K);
                 a = _main_fit(g, a, mb - K);
             }
+            else if (g->ring == RING_FLOAT)
+            {
+                /* past the clamp of 2200 too */
+                static const int64_t kmax[4] = { 7, 63, 1100, 4000 };
+
+                b = _count(g, kmax[_n_randint(g->state, 4)], &K);
+            }
             else
             {
                 b = _count(g, _n_randint(g->state, 2) ? 127 : 63, &K);
@@ -1104,7 +1118,8 @@ _gen_main(slp_gen * g, slp_op_t op)
         case SLP_OP_DIV:
         case SLP_OP_REM:
         case SLP_OP_DIVREM:
-            b = _main_nonzero(g, b, 0);
+            if (g->ring != RING_FLOAT)
+                b = _main_nonzero(g, b, 0);
             if (z && g->hi[a] + 1 > mb)
                 a = _main_fit(g, a, mb - 1);
             ba = g->hi[a];
@@ -1166,7 +1181,8 @@ _gen_main(slp_gen * g, slp_op_t op)
             break;
 
         case SLP_OP_INV:
-            a = _main_nonzero(g, a, g->ring == RING_LIMB);
+            if (g->ring != RING_FLOAT)
+                a = _main_nonzero(g, a, g->ring == RING_LIMB);
             _room(g);
             _res(g, slp_inv(p, a), 0, 0);
             break;

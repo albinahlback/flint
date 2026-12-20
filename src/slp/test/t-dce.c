@@ -15,6 +15,7 @@
 #include "ulong_extras.h"
 #include "fmpz.h"
 #include "gr.h"
+#include "dfloat.h"
 #include "slp.h"
 
 /* The programs being checked, printed on failure. */
@@ -64,11 +65,12 @@ _dce_find(const slp_t p, slp_op_t op)
 static void
 _dce_ctx(gr_ctx_t ctx, flint_rand_t state)
 {
-    switch (n_randint(state, 4))
+    switch (n_randint(state, 5))
     {
         case 0:
         case 1: gr_ctx_init_limb(ctx); break;
         case 2: gr_ctx_init_fmpz(ctx); break;
+        case 3: GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0)); break;
         default:
             gr_ctx_init_nmod(ctx, n_randint(state, 2)
                 ? n_randtest_prime(state, 0) : n_randtest_not_zero(state));

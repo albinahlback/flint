@@ -34,6 +34,7 @@ typedef struct
     slong depth;
     slong loop_depth;
     int limb;
+    int flt;                /* over a float ring */
     int ordered;
     int nr_ret;             /* number of values returned, or -1 */
     uint8_t ret_type[2];
@@ -138,6 +139,9 @@ _check_type(const slp_verifier * V, slp_op_t op, uint8_t t)
 
     if (!(SLP_TYPE_MASK(t) & info->types))
         return SLP_ERR_TYPE;
+
+    if (t == SLP_MAIN && V->flt)
+        return (info->flags & SLP_OP_FLOAT) ? SLP_SUCCESS : SLP_ERR_TYPE;
 
     if (t == SLP_MAIN && (info->flags & SLP_OP_LIMB) && !V->limb)
         return SLP_ERR_TYPE;
@@ -632,6 +636,7 @@ slp_verify(slong * where, const slp_t p)
     V.depth = 0;
     V.loop_depth = 0;
     V.limb = (p->ctx->which_ring == GR_CTX_LIMB);
+    V.flt = (_slp_ctx_float(p->ctx) != 0);
     V.ordered = (gr_ctx_is_ordered_ring(p->ctx) == T_TRUE);
     V.nr_ret = -1;
 

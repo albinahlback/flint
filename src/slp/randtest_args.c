@@ -13,6 +13,7 @@
 #include "fmpz.h"
 #include "gr.h"
 #include "slp.h"
+#include <string.h>
 
 /* Samplers ******************************************************************/
 
@@ -118,6 +119,40 @@ _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, int e
         }
 
         fmpz_randtest(f, state, bits);
+    }
+    else if (_slp_ctx_float(ctx))
+    {
+        static const uint64_t c[16] = {
+            UINT64_C(0),                        /* +0 */
+            UINT64_C(0x8000000000000000),       /* -0 */
+            UINT64_C(0x3ff0000000000000),       /* 1 */
+            UINT64_C(0xbff0000000000000),       /* -1 */
+            UINT64_C(0x3fe0000000000000),       /* 0.5 */
+            UINT64_C(0x4340000000000000),       /* 2^53 */
+            UINT64_C(0x3ff0000000000001),       /* 1 + 2^-52 */
+            UINT64_C(0x7ff0000000000000),       /* inf */
+            UINT64_C(0xfff0000000000000),       /* -inf */
+            UINT64_C(0x7ff8000000000000),       /* NaN */
+            UINT64_C(0x0000000000000001),       /* least subnormal */
+            UINT64_C(0x000fffffffffffff),       /* greatest subnormal */
+            UINT64_C(0x0010000000000000),       /* least normal */
+            UINT64_C(0x7fefffffffffffff),       /* greatest finite */
+            UINT64_C(0x8010000000000000),       /* -least normal */
+            UINT64_C(0xffefffffffffffff) };     /* -greatest finite */
+        uint64_t y;
+
+        if (use_edge)
+            y = c[n_randint(state, 16)];
+        else if (n_randint(state, 4))
+        {
+            /* a modest exponent, so that sums and products stay finite */
+            y = n_randtest(state) & UINT64_C(0x800fffffffffffff);
+            y |= (uint64_t) (1023 - 40 + n_randint(state, 81)) << 52;
+        }
+        else
+            y = n_randtest(state);
+
+        memcpy(x, &y, sizeof(y));
     }
     else
     {
@@ -339,6 +374,22 @@ slp_randtest_args_set(slp_randtest_args_t b, const slp_randtest_args_t a)
     }
 }
 
+/* Whether the MAIN values x and y are the same: over a float ring, with
+ * the same bits or both NaN (whose bits are unspecified), so that -0 and +0
+ * differ. */
+static int
+_main_same(gr_srcptr x, gr_srcptr y, gr_ctx_t ctx)
+{
+    uint64_t u, v;
+
+    if (!_slp_ctx_float(ctx))
+        return gr_equal(x, y, ctx) == T_TRUE;
+
+    memcpy(&u, x, sizeof(u));
+    memcpy(&v, y, sizeof(v));
+    return _slp_float_same(u, v);
+}
+
 int
 slp_randtest_args_equal(const slp_randtest_args_t a, const slp_randtest_args_t b)
 {
@@ -361,7 +412,7 @@ slp_randtest_args_equal(const slp_randtest_args_t a, const slp_randtest_args_t b
             int eq;
 
             if (a->type[k] == SLP_MAIN)
-                eq = (gr_equal(_entry(a, k, j), _entry(b, k, j), a->ctx) == T_TRUE);
+                eq = _main_same(_entry(a, k, j), _entry(b, k, j), a->ctx);
             else if (a->type[k] == SLP_Z64)
                 eq = (*(int64_t *) _entry(a, k, j) == *(int64_t *) _entry(b, k, j));
             else
@@ -413,15 +464,25 @@ slp_randtest_args_print(const slp_randtest_args_t a)
 
 /* Differential testing ******************************************************/
 
-/* The number of values p returns. */
+/* The number of values p returns; sets flt[k] if value k is a double. */
 static int
-_nr_ret(const slp_t p)
+_nr_ret(int * flt, const slp_t p)
 {
-    slong ix;
+    slong ix, k;
 
     for (ix = 0; ix < p->nr_ins; ix++)
-        if (p->ins[ix].op == SLP_OP_RETURN)
-            return (p->ins[ix].in[0] != SLP_NONE) + (p->ins[ix].in[1] != SLP_NONE);
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+
+        if (ins->op != SLP_OP_RETURN)
+            continue;
+
+        for (k = 0; k < 2; k++)
+            flt[k] = (ins->in[k] != SLP_NONE && p->vals[ins->in[k]].type == SLP_MAIN
+                        && _slp_ctx_float(p->ctx));
+
+        return (ins->in[0] != SLP_NONE) + (ins->in[1] != SLP_NONE);
+    }
 
     return 0;
 }
@@ -431,10 +492,10 @@ slp_randtest_equivalent(const slp_t p, const slp_t q,
         const slp_randtest_spec_t spec, flint_rand_t state, slong nr)
 {
     slp_randtest_args_t a, b;
-    int nr_ret = _nr_ret(p), ok = 1, k;
+    int flt[2], flt_q[2], nr_ret = _nr_ret(flt, p), ok = 1, k;
     slong i;
 
-    if (_nr_ret(q) != nr_ret)
+    if (_nr_ret(flt_q, q) != nr_ret)
         return 0;
 
     slp_randtest_args_init(a, p);
@@ -453,7 +514,7 @@ slp_randtest_equivalent(const slp_t p, const slp_t q,
           && slp_randtest_args_equal(a, b);
 
         for (k = 0; k < nr_ret && ok; k++)
-            ok = (ra[k] == rb[k]);
+            ok = flt[k] ? _slp_float_same(ra[k], rb[k]) : (ra[k] == rb[k]);
     }
 
     slp_randtest_args_clear(a);

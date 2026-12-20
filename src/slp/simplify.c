@@ -39,7 +39,13 @@
  * place, and so are merged with what is visible there.
  *
  * Constants are merged too, except MAIN constants of rings that are not the
- * limb ring.  Loops and ifs are copied as they are, with all their carried
+ * limb ring or a float ring (whose constants are merged by bits, so +0 and
+ * -0 stay apart).
+ *
+ * Over a float ring, only identities that hold for every double, -0 and
+ * NaN included, are applied: x + -0 = x, x - +0 = x, x * 1 = x, x / 1 = x,
+ * x * 2^0 = x, min and max of x and x, and x < x false (but not x + 0 = x,
+ * x * 0 = 0, x - x = 0 or x <= x).  Loops and ifs are copied as they are, with all their carried
  * values and results; what becomes unused is left to slp_dce. */
 
 /* An instruction, or a constant (op SLP_OP_COUNT, with its value in in[0]
@@ -87,6 +93,8 @@ typedef struct
     slp_ptr q;
     gr_ctx_struct * ctx;
     int limb;
+    int flt;                    /* over a float ring */
+    int word;                   /* MAIN values are held in words: limb or flt */
     slp_val * map;              /* value of p -> value of q */
     slp_cse_table ins;          /* instructions, scoped by blocks */
     slp_cse_table cst;          /* word constants of q */
@@ -204,8 +212,8 @@ _word_const(const slp_simplify_struct * o, slp_val v, uint64_t * w)
 
     if (info->type != SLP_MAIN)
         *w = o->q->cst64[info->aux];
-    else if (o->limb)
-        *w = ((const ulong *) o->q->cst)[info->aux];
+    else if (o->word)
+        memcpy(w, GR_ENTRY(o->q->cst, info->aux, o->ctx->sizeof_elem), sizeof(uint64_t));
     else
         return 0;
 
@@ -238,7 +246,8 @@ _const_word(slp_simplify_struct * o, uint8_t type, uint64_t w)
     else
     {
         q->vals[v].aux = q->nr_cst;
-        ((ulong *) q->cst)[q->nr_cst++] = w;
+        memcpy(GR_ENTRY(q->cst, q->nr_cst, o->ctx->sizeof_elem), &w, sizeof(uint64_t));
+        q->nr_cst++;
     }
 
     _insert(&o->cst, h, SLP_OP_COUNT, type, 2, key, v);
@@ -252,6 +261,9 @@ _const_small(slp_simplify_struct * o, uint8_t type, int one)
     gr_ptr x;
     slp_val v;
     int status;
+
+    if (type == SLP_MAIN && o->flt)
+        return _const_word(o, type, one ? UINT64_C(0x3ff0000000000000) : 0);
 
     if (type != SLP_MAIN || o->limb)
         return _const_word(o, type, one);
@@ -305,8 +317,13 @@ _val(slp_simplify_struct * o, uint32_t v)
 
     if (info->type != SLP_MAIN)
         o->map[v] = _const_word(o, info->type, p->cst64[info->aux]);
-    else if (o->limb)
-        o->map[v] = _const_word(o, SLP_MAIN, ((const ulong *) p->cst)[info->aux]);
+    else if (o->word)
+    {
+        uint64_t w;
+
+        memcpy(&w, GR_ENTRY(p->cst, info->aux, o->ctx->sizeof_elem), sizeof(uint64_t));
+        o->map[v] = _const_word(o, SLP_MAIN, w);
+    }
     else
         o->map[v] = slp_const_main(o->q, GR_ENTRY(p->cst, info->aux, o->ctx->sizeof_elem));
 
@@ -455,28 +472,72 @@ _fold(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * t)
     for (k = 0; k < nr_out; k++)
         type[nr_in + k] = p->vals[ins->out0 + k].type;
 
-    if (!o->limb)
+    if (!o->word)
         m = gr_heap_init_vec(2, o->ctx);
 
     for (k = 0; k < nr_out; k++)
-        out[k] = (type[nr_in + k] != SLP_MAIN || o->limb) ? (void *) (w + k) : GR_ENTRY(m, k, sz);
+        out[k] = (type[nr_in + k] != SLP_MAIN || o->word) ? (void *) (w + k) : GR_ENTRY(m, k, sz);
 
     status = _slp_eval(out, op, type, in, o->ctx);
 
     /* (making constants may move the constants of q) */
     for (k = 0; k < nr_out && status == GR_SUCCESS; k++)
     {
-        if (type[nr_in + k] != SLP_MAIN || o->limb)
+        if (type[nr_in + k] != SLP_MAIN || o->word)
             o->map[ins->out0 + k] = _const_word(o, type[nr_in + k], w[k]);
         else
             o->map[ins->out0 + k] = slp_const_main(q, GR_ENTRY(m, k, sz));
     }
 
-    if (!o->limb)
+    if (!o->word)
         gr_heap_clear_vec(m, 2, o->ctx);
 
     return status == GR_SUCCESS;
 }
+
+/* Whether v (of q) is the double with bits w. */
+static int
+_is_float(const slp_simplify_struct * o, slp_val v, uint64_t w)
+{
+    uint64_t x;
+
+    return _word_const(o, v, &x) && x == w;
+}
+
+#define FLOAT_ONE       UINT64_C(0x3ff0000000000000)
+#define FLOAT_NEG_ZERO  UINT64_C(0x8000000000000000)
+
+/* _identity over a float ring (see above), for ops whose first operand is
+ * MAIN. */
+static slp_val
+_identity_float(slp_simplify_struct * o, slp_op_t op, const uint32_t * t)
+{
+    slp_val a = t[0], b = t[1];
+
+    switch (op)
+    {
+        case SLP_OP_ADD:
+            return _is_float(o, b, FLOAT_NEG_ZERO) ? a : SLP_NONE;
+        case SLP_OP_SUB:
+            return _is_float(o, b, 0) ? a : SLP_NONE;
+        case SLP_OP_MUL:
+        case SLP_OP_DIV:
+            return _is_float(o, b, FLOAT_ONE) ? a : SLP_NONE;
+        case SLP_OP_MIN:
+        case SLP_OP_MAX:
+            return (a == b) ? a : SLP_NONE;
+        case SLP_OP_LT:
+            return (a == b) ? _const_word(o, SLP_CARRY, 0) : SLP_NONE;
+        case SLP_OP_MUL_2EXP:
+        case SLP_OP_DIV_2EXP:
+            return _is(o, b, 0) ? a : SLP_NONE;
+        default:
+            return SLP_NONE;
+    }
+}
+
+#undef FLOAT_ONE
+#undef FLOAT_NEG_ZERO
 
 /* A value equal to the output of the one-output op on operands t of q, by
  * an identity, or SLP_NONE. */
@@ -485,6 +546,9 @@ _identity(slp_simplify_struct * o, slp_op_t op, uint8_t type, const uint32_t * t
 {
     slp_val a = t[0], b = t[1];
     uint8_t ta = o->q->vals[a].type;
+
+    if (o->flt && ta == SLP_MAIN && op != SLP_OP_MOVE)
+        return _identity_float(o, op, t);
 
     switch (op)
     {
@@ -885,6 +949,8 @@ _slp_simplify(slp_t q, const slp_t p, slp_arena_ptr a)
     o.q = q;
     o.ctx = p->ctx;
     o.limb = (p->ctx->which_ring == GR_CTX_LIMB);
+    o.flt = (_slp_ctx_float(p->ctx) != 0);
+    o.word = o.limb || o.flt;
     o.map = _slp_arena_alloc(a, p->nr_vals * sizeof(slp_val));
     memset(o.map, 0xff, p->nr_vals * sizeof(slp_val));
 

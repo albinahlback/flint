@@ -15,6 +15,7 @@
 #include "ulong_extras.h"
 #include "fmpz.h"
 #include "gr.h"
+#include "dfloat.h"
 #include "slp.h"
 
 /* The program being run, printed if slp_run throws. */
@@ -60,11 +61,12 @@ _randtest_differ(slp_t p, gr_ctx_t ctx, int which, slong c)
 static void
 _randtest_ctx(gr_ctx_t ctx, flint_rand_t state)
 {
-    switch (n_randint(state, 4))
+    switch (n_randint(state, 5))
     {
         case 0:
         case 1: gr_ctx_init_limb(ctx); break;
         case 2: gr_ctx_init_fmpz(ctx); break;
+        case 3: GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0)); break;
         default:
             gr_ctx_init_nmod(ctx, n_randint(state, 2)
                 ? n_randtest_prime(state, 0) : n_randtest_not_zero(state));
@@ -220,6 +222,11 @@ TEST_FUNCTION_START(slp_randtest, state)
                     *(int64_t *) b->ptr[k] ^= 1;
                 else if (b->type[k] == SLP_CARRY)
                     *(int *) b->ptr[k] = !*(int *) b->ptr[k];
+                /* (x + 1 may be x for doubles; the top exponent bit is
+                   set in at most one of x and x with it flipped, so at
+                   most one is a NaN) */
+                else if (_slp_ctx_float(ctx))
+                    *(uint64_t *) b->ptr[k] ^= UINT64_C(1) << 62;
                 else
                     GR_MUST_SUCCEED(gr_add_ui(b->ptr[k], b->ptr[k], 1, ctx));
 

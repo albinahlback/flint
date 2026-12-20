@@ -9,6 +9,8 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <math.h>
+#include <string.h>
 #include "longlong.h"
 #include "ulong_extras.h"
 #include "gr.h"
@@ -21,8 +23,9 @@
  * is a single switch.
  *
  * Arithmetic has the class of its first operand: CLS_Z64, CLS_CARRY,
- * CLS_LIMB (MAIN over the limb ring) or CLS_MAIN.  LOAD and STORE have
- * CLS_Z64, CLS_LIMB or CLS_MAIN after the type of the array.  MOVE and SEL
+ * CLS_LIMB (MAIN over the limb ring), CLS_FLOAT (MAIN over a float ring)
+ * or CLS_MAIN.  LOAD and STORE have CLS_Z64, CLS_LIMB, CLS_FLOAT or
+ * CLS_MAIN after the type of the array.  MOVE and SEL
  * have CLS_WORD if the value is a word, else CLS_MAIN.
  *
  * LOOP_END, DO_END, ELSE and FI copy a list of values out of their block:
@@ -34,7 +37,7 @@
  * words, else CLS_MAIN, and a LOOP_BEGIN has CLS_WORD if its loop has
  * SEAMs.  Everything else has CLS_NONE. */
 
-enum { CLS_NONE, CLS_WORD, CLS_Z64, CLS_CARRY, CLS_LIMB, CLS_MAIN, CLS_SWAP };
+enum { CLS_NONE, CLS_WORD, CLS_Z64, CLS_CARRY, CLS_LIMB, CLS_FLOAT, CLS_MAIN, CLS_SWAP };
 
 #define CODE(cls, op) ((cls) * SLP_OP_COUNT + (op))
 
@@ -52,15 +55,16 @@ slp_dins_struct;
 
 STATIC_ASSERT((CLS_SWAP + 1) * SLP_OP_COUNT <= UINT16_MAX + 1);
 
-/* Z64 and CARRY values, and MAIN values over the limb ring, are stored as
- * words in w; other MAIN values in the gr vector m.  Both are indexed by
- * value. */
+/* Z64 and CARRY values, and MAIN values over the limb ring or a float ring
+ * (as the bits of the double), are stored as words in w; other MAIN values
+ * in the gr vector m.  Both are indexed by value. */
 typedef struct
 {
     slp_srcptr p;
     gr_ctx_struct * ctx;
     slong sz;
     int limb;
+    int flt;                /* over a float ring */
     uint64_t * w;
     gr_ptr m;
     void ** base;           /* per array: its first entry */
@@ -88,7 +92,7 @@ _fail(slong ix, const char * what)
 static int
 _is_word(const slp_runner * R, slp_val v)
 {
-    return R->p->vals[v].type != SLP_MAIN || R->limb;
+    return R->p->vals[v].type != SLP_MAIN || R->limb || R->flt;
 }
 
 static int
@@ -178,7 +182,7 @@ static int
 _cls(const slp_runner * R, slp_type_t t)
 {
     return (t == SLP_Z64) ? CLS_Z64 : (t == SLP_CARRY) ? CLS_CARRY
-         : R->limb ? CLS_LIMB : CLS_MAIN;
+         : R->limb ? CLS_LIMB : R->flt ? CLS_FLOAT : CLS_MAIN;
 }
 
 /* The class of a list of values src[k], k < len, copied out of the block
@@ -365,8 +369,8 @@ _load_entry(slp_runner * R, void * const * args, int debug)
                 W(v) = (*(const int *) args[ix] != 0);
                 break;
             default:
-                if (R->limb)
-                    W(v) = *(const ulong *) args[ix];
+                if (R->limb || R->flt)
+                    memcpy(&W(v), args[ix], sizeof(uint64_t));
                 else
                     status |= gr_set(M(v), args[ix], R->ctx);
         }
@@ -381,8 +385,8 @@ _load_entry(slp_runner * R, void * const * args, int debug)
 
         if (v->type != SLP_MAIN)
             W(ix) = p->cst64[v->aux];
-        else if (R->limb)
-            W(ix) = ((const ulong *) p->cst)[v->aux];
+        else if (R->limb || R->flt)
+            memcpy(&W(ix), GR_ENTRY(p->cst, v->aux, R->sz), sizeof(uint64_t));
         else
             status |= gr_set(M(ix), GR_ENTRY(p->cst, v->aux, R->sz), R->ctx);
     }
@@ -592,6 +596,76 @@ _op_limb(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, i
     }
 
     return GR_SUCCESS;
+}
+
+/* Floats ********************************************************************/
+
+/* Each op computes one rounded result from doubles held in memory, so no
+ * multiply and add can be contracted into an fma. */
+
+static double _dbl(uint64_t w) { double x; memcpy(&x, &w, sizeof(x)); return x; }
+static uint64_t _bits(double x) { uint64_t w; memcpy(&w, &x, sizeof(w)); return w; }
+
+/* IEEE 754-2019 minimum and maximum */
+static double
+_fmin(double a, double b)
+{
+    if (a != a || b != b) return a + b;
+    if (a != b) return (a < b) ? a : b;
+    return signbit(a) ? a : b;
+}
+
+static double
+_fmax(double a, double b)
+{
+    if (a != a || b != b) return a + b;
+    if (a != b) return (a > b) ? a : b;
+    return signbit(a) ? b : a;
+}
+
+/* 2^k for k >= 2200 overflows (or underflows, for 2^-k) every nonzero
+ * double, so larger counts are clamped there. */
+#define FLOAT_MAX_2EXP 2200
+
+#define FLOAT_OPS(X) \
+    X(ADD) X(SUB) X(NEG) X(MUL) X(SQR) X(FMA) X(MUL_2EXP) X(DIV_2EXP) X(MIN) \
+    X(MAX) X(EQ) X(NE) X(LT) X(LE) X(DIV) X(INV)
+
+FLINT_FORCE_INLINE void
+_op_float(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, int debug)
+{
+    slong nr_in = slp_op_info[op].nr_in;
+    double a = _dbl(W(s[0]));
+    double b = (nr_in >= 2) ? _dbl(W(s[1])) : 0;
+    double c = (nr_in >= 3) ? _dbl(W(s[2])) : 0;
+    int64_t k;
+
+    switch (op)
+    {
+        case SLP_OP_ADD: W(r) = _bits(a + b); break;
+        case SLP_OP_SUB: W(r) = _bits(a - b); break;
+        case SLP_OP_NEG: W(r) = _bits(-a); break;
+        case SLP_OP_MUL: W(r) = _bits(a * b); break;
+        case SLP_OP_SQR: W(r) = _bits(a * a); break;
+        case SLP_OP_FMA: W(r) = _bits(fma(a, b, c)); break;
+        case SLP_OP_MUL_2EXP:
+        case SLP_OP_DIV_2EXP:
+            k = (int64_t) W(s[1]);
+            CHECK(k >= 0, "negative shift count");
+            k = FLINT_MIN(k, FLOAT_MAX_2EXP);
+            W(r) = _bits(ldexp(a, (op == SLP_OP_MUL_2EXP) ? (int) k : -(int) k));
+            break;
+        case SLP_OP_MIN: W(r) = _bits(_fmin(a, b)); break;
+        case SLP_OP_MAX: W(r) = _bits(_fmax(a, b)); break;
+        case SLP_OP_EQ:  W(r) = (a == b); break;
+        case SLP_OP_NE:  W(r) = (a != b); break;
+        case SLP_OP_LT:  W(r) = (a < b); break;
+        case SLP_OP_LE:  W(r) = (a <= b); break;
+        case SLP_OP_DIV: W(r) = _bits(a / b); break;
+        case SLP_OP_INV: W(r) = _bits(1.0 / a); break;
+        default:
+            flint_throw(FLINT_ERROR, "slp_run: bad float op %d\n", (int) op);
+    }
 }
 
 /* Other MAIN values *********************************************************/
@@ -927,6 +1001,12 @@ _run(uint64_t * ret, slp_runner * R, int debug)
                 ix++;
                 break;
 
+            case CODE(CLS_FLOAT, SLP_OP_LOAD):
+                k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], debug);
+                memcpy(&W(r), (const double *) R->base[s[1]] + k, sizeof(double));
+                ix++;
+                break;
+
             case CODE(CLS_MAIN, SLP_OP_LOAD):
                 k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], debug);
                 TRY(gr_set(M(r), GR_ENTRY(R->base[s[1]], k, R->sz), R->ctx));
@@ -942,6 +1022,12 @@ _run(uint64_t * ret, slp_runner * R, int debug)
             case CODE(CLS_LIMB, SLP_OP_STORE):
                 k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], debug);
                 ((ulong *) R->base[s[2]])[k] = W(s[0]);
+                ix++;
+                break;
+
+            case CODE(CLS_FLOAT, SLP_OP_STORE):
+                k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], debug);
+                memcpy((double *) R->base[s[2]] + k, &W(s[0]), sizeof(double));
                 ix++;
                 break;
 
@@ -995,14 +1081,21 @@ _run(uint64_t * ret, slp_runner * R, int debug)
                 TRY(_op_limb(R, ix, SLP_OP_ ## o, s, r, debug)); \
                 ix++; \
                 break;
+#define FLOAT_CASE(o) \
+            case CODE(CLS_FLOAT, SLP_OP_ ## o): \
+                _op_float(R, ix, SLP_OP_ ## o, s, r, debug); \
+                ix++; \
+                break;
 
             Z64_OPS(Z64_CASE)
             CARRY_OPS(CARRY_CASE)
             LIMB_OPS(LIMB_CASE)
+            FLOAT_OPS(FLOAT_CASE)
 
 #undef Z64_CASE
 #undef CARRY_CASE
 #undef LIMB_CASE
+#undef FLOAT_CASE
 
             default:
                 if (d->code / SLP_OP_COUNT != CLS_MAIN || d->op < SLP_OP_ADD)
@@ -1049,12 +1142,13 @@ slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags)
     R.ctx = p->ctx;
     R.sz = p->ctx->sizeof_elem;
     R.limb = (p->ctx->which_ring == GR_CTX_LIMB);
+    R.flt = (_slp_ctx_float(p->ctx) != 0);
 
     for (ix = 0; ix < p->nr_ins; ix++)
         if (p->ins[ix].op == SLP_OP_LOOP_END || p->ins[ix].op == SLP_OP_DO_END)
             nr_tmp = FLINT_MAX(nr_tmp, p->ins[ix].nr_in);
 
-    if (!R.limb)
+    if (!R.limb && !R.flt)
         for (ix = 0; ix < p->nr_vals && nr_main == 0; ix++)
             nr_main = (p->vals[ix].type == SLP_MAIN);
 
@@ -1144,7 +1238,7 @@ _defined(slp_op_t op, int cls, const uint64_t * x)
     }
 
     /* the shift count is the only word */
-    if (cls == CLS_MAIN && (op == SLP_OP_MUL_2EXP || op == SLP_OP_DIV_2EXP))
+    if ((cls == CLS_MAIN || cls == CLS_FLOAT) && (op == SLP_OP_MUL_2EXP || op == SLP_OP_DIV_2EXP))
         return b >= 0;
 
     return 1;
@@ -1167,10 +1261,11 @@ _slp_eval(void * const * out, slp_op_t op, const uint8_t * type,
     R->ctx = ctx;
     R->sz = ctx->sizeof_elem;
     R->limb = (ctx->which_ring == GR_CTX_LIMB);
+    R->flt = (_slp_ctx_float(ctx) != 0);
     R->w = w;
     R->m = NULL;
 
-#define IS_WORD(t) ((t) != SLP_MAIN || R->limb)
+#define IS_WORD(t) ((t) != SLP_MAIN || R->limb || R->flt)
 
     for (k = 0; k < nr_in + nr_out; k++)
         nr_main |= !IS_WORD(type[k]);
@@ -1180,7 +1275,7 @@ _slp_eval(void * const * out, slp_op_t op, const uint8_t * type,
 
     for (k = 0; k < nr_in; k++)
     {
-        if (IS_WORD(type[k])) w[k] = *(const uint64_t *) in[k];
+        if (IS_WORD(type[k])) memcpy(w + k, in[k], sizeof(uint64_t));
         else status |= gr_set(M(k), in[k], ctx);
     }
 
@@ -1200,11 +1295,12 @@ _slp_eval(void * const * out, slp_op_t op, const uint8_t * type,
     else if (cls == CLS_Z64) _op_z64(R, 0, op, s, r, 0);
     else if (cls == CLS_CARRY) _op_carry(R, op, s, r);
     else if (cls == CLS_LIMB) status = _op_limb(R, 0, op, s, r, 0);
+    else if (cls == CLS_FLOAT) _op_float(R, 0, op, s, r, 0);
     else status = _op_main(R, 0, op, s, r, 0);
 
     for (k = 0; k < nr_out && status == GR_SUCCESS; k++)
     {
-        if (IS_WORD(type[nr_in + k])) *(uint64_t *) out[k] = w[r + k];
+        if (IS_WORD(type[nr_in + k])) memcpy(out[k], w + r + k, sizeof(uint64_t));
         else status = gr_set(out[k], M(r + k), ctx);
     }
 
