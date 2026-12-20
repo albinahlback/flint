@@ -36,7 +36,21 @@
  * the last instruction they need; nothing that writes flags moves.  The new
  * order is taken only if it leaves fewer registers live beyond those there
  * are (summed over the run) without more flags written while still
- * needed. */
+ * needed.
+ *
+ * Before that, in every straight run outside loops, crowded or not, each
+ * store goes up to just after the last instruction it needs (the last to
+ * write a register it reads, and the last access to its array, or to one
+ * not known, so that it is not reordered with another of the same array)
+ * if that lowers the most registers live at once over the run: so an
+ * output word is stored as soon as it is made where its register is then
+ * free for another value, which saves a callee-saved register or a spill
+ * (sqr 4 takes 5% (Zen 4) and 9% (Golden Cove) less latency, one push
+ * fewer; mul 12 and mul 16 4-8% less time, 16 and 24 spills and reloads
+ * fewer).  Where it frees nothing, the stores stay at the end: stored
+ * early between the adcx and adox of a row, they took sqrhi 4 11% and
+ * mulhi 8 6% longer on Zen 4.  Stores that also write a register
+ * (post-indexed) stay where they are. */
 
 #include "longlong.h"
 #include "jit.h"
@@ -795,6 +809,135 @@ _run(slp_mir_ptr m, slong top, slong n, const slong * last, slong k, const char 
     }
 }
 
+/* The most general registers live at once over the instructions x[0],
+ * ..., x[n - 1] of m, a run in some order ending before end, those with a
+ * last use at or after end live at its end (with live, 0 for every vreg on
+ * entry and on return, and vt, scratch of the operands of the run). */
+static slong
+_peak(const slp_mir_struct * m, const slp_mins_struct * x, slong n, slong end,
+        const slong * last, const char * gpr, char * live, uint32_t * vt)
+{
+    slong nr = 0, nr_vt = 0, peak, i, j;
+
+    for (i = 0; i < n; i++)
+        for (j = 0; j < x[i].nr_def + x[i].nr_use; j++)
+        {
+            uint32_t v = m->opnd[x[i].opnd + j];
+
+            if (gpr[v] && !live[v])
+            {
+                live[v] = 1 + (last[v] >= end);
+                nr += (live[v] == 2);
+                vt[nr_vt++] = v;
+            }
+        }
+    peak = nr;
+    for (i = n - 1; i >= 0; i--)
+    {
+        const uint32_t * op = m->opnd + x[i].opnd;
+
+        for (j = 0; j < x[i].nr_def; j++)
+            if (live[op[j]] == 2)
+            {
+                live[op[j]] = 1;
+                nr--;
+            }
+        for (j = x[i].nr_def; j < x[i].nr_def + x[i].nr_use; j++)
+            if (live[op[j]] == 1)
+            {
+                live[op[j]] = 2;
+                nr++;
+            }
+        peak = FLINT_MAX(peak, nr);
+    }
+    for (j = 0; j < nr_vt; j++)
+        live[vt[j]] = 0;
+    return peak;
+}
+
+/* Moves the stores of the straight run [top, end) of m up (see above), if
+ * that lowers the most general registers live at once over it (by last,
+ * the last use of each vreg, and gpr, with live and vt scratch as for
+ * _peak), with ldef and lmem scratch of the vregs and arrays (-1 on entry
+ * and on return: the last def of each, and the latest place an access of
+ * each goes to), anchor scratch of the run (where each store goes: after
+ * the instruction anchor, -2 if it stays) and tmp of the run. */
+static void
+_hoist_run(slp_mir_ptr m, const slp_backend_struct * B, slong top, slong end,
+        slong * ldef, slong * lmem, slong * anchor, slp_mins_struct * tmp,
+        const slong * last, const char * gpr, char * live, uint32_t * vt)
+{
+    slong ix, k, lunk = -1, lany = -1, nr = 0, nst = 0;
+
+    for (ix = top; ix < end; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        const uint32_t * op = m->opnd + x->opnd;
+        unsigned fl = (x->op >= SLP_MIR_TARGET) ? B->mop[x->op - SLP_MIR_TARGET].flags : 0;
+        slong arr = _slp_mins_arr(x), e = top - 1;
+
+        anchor[ix - top] = -2;
+        if ((fl & SLP_MOP_STORE) && x->nr_def == 0)
+        {
+            /* after the defs of its operands (never stores) and where the
+               accesses it may touch went (after a store moved up as after
+               its anchor, which puts it behind that store) */
+            for (k = 0; k < x->nr_use; k++)
+                e = FLINT_MAX(e, ldef[op[k]]);
+            e = FLINT_MAX(e, (arr >= 0) ? FLINT_MAX(lmem[arr], lunk) : lany);
+            anchor[ix - top] = e;
+            nst += (e != ix - 1);
+        }
+        for (k = 0; k < x->nr_def; k++)
+            ldef[op[k]] = ix;
+        if (fl & (SLP_MOP_LOAD | SLP_MOP_STORE))
+        {
+            /* (where it goes: the latest so far, as stores move up) */
+            slong at = (anchor[ix - top] != -2) ? anchor[ix - top] : ix;
+
+            lany = FLINT_MAX(lany, at);
+            if (arr >= 0)
+                lmem[arr] = FLINT_MAX(lmem[arr], at);
+            else
+                lunk = FLINT_MAX(lunk, at);
+        }
+    }
+
+    if (nst != 0)
+    {
+        /* the run again: the stores anchored before it first, then each
+           instruction staying, each followed by those anchored at it */
+        for (k = top; k < end; k++)
+            if (anchor[k - top] == top - 1)
+                tmp[nr++] = m->ins[k];
+        for (ix = top; ix < end; ix++)
+        {
+            if (anchor[ix - top] != -2)
+                continue;
+            tmp[nr++] = m->ins[ix];
+            for (k = ix + 1; k < end; k++)
+                if (anchor[k - top] == ix)
+                    tmp[nr++] = m->ins[k];
+        }
+        FLINT_ASSERT(nr == end - top);
+        if (_peak(m, tmp, nr, end, last, gpr, live, vt)
+                < _peak(m, m->ins + top, nr, end, last, gpr, live, vt))
+            for (ix = top; ix < end; ix++)
+                m->ins[ix] = tmp[ix - top];
+    }
+
+    for (ix = top; ix < end; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        slong arr = _slp_mins_arr(x);
+
+        for (k = 0; k < x->nr_def; k++)
+            ldef[m->opnd[x->opnd + k]] = -1;
+        if (arr >= 0)
+            lmem[arr] = -1;
+    }
+}
+
 void
 _slp_sched(slp_mir_ptr m, slp_arena_ptr a)
 {
@@ -836,8 +979,6 @@ _slp_sched(slp_mir_ptr m, slp_arena_ptr a)
         }
         if (c == SLP_MIR_LABEL)
             label[x->aux] = ix;
-        for (j = 0; j < x->nr_def + x->nr_use; j++)
-            last[m->opnd[x->opnd + j]] = ix;
     }
 
     /* the instructions in loops (from a label to a branch back to it) */
@@ -851,6 +992,49 @@ _slp_sched(slp_mir_ptr m, slp_arena_ptr a)
         }
     for (ix = 1; ix <= n; ix++)
         depth[ix] += depth[ix - 1];
+
+    /* the stores up, in each straight run outside loops (nothing moves
+       across the instructions ending runs, so that brk and depth stay
+       right) */
+    {
+        slong nr_arr = 0, nr_opnd = 0, * ldef, * lmem, * anchor;
+        slp_mins_struct * tmp;
+        uint32_t * vt;
+
+        for (ix = 0; ix < n; ix++)
+        {
+            const slp_mins_struct * x = m->ins + ix;
+
+            nr_arr = FLINT_MAX(nr_arr, _slp_mins_arr(x) + 1);
+            nr_opnd += x->nr_def + x->nr_use;
+            for (j = 0; j < x->nr_def + x->nr_use; j++)
+                last[m->opnd[x->opnd + j]] = ix;
+        }
+        vt = _slp_arena_alloc(a, FLINT_MAX(nr_opnd, 1) * sizeof(uint32_t));
+        ldef = _slp_arena_alloc(a, (FLINT_MAX(nv, 1) + nr_arr + n + 1) * sizeof(slong));
+        lmem = ldef + FLINT_MAX(nv, 1);
+        anchor = lmem + nr_arr;
+        tmp = _slp_arena_alloc(a, FLINT_MAX(n, 1) * sizeof(slp_mins_struct));
+        for (j = 0; j < nv; j++)
+            ldef[j] = -1;
+        for (j = 0; j < nr_arr; j++)
+            lmem[j] = -1;
+        for (top = 0; top < n; top = ix + 1)
+        {
+            for (ix = top; ix < n && depth[ix] == 0 && brk[ix] == 0; ix++)
+                ;
+            if (ix - top >= 2)
+                _hoist_run(m, B, top, ix, ldef, lmem, anchor, tmp, last, gpr, seen, vt);
+        }
+    }
+
+    for (ix = 0; ix < n; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        for (j = 0; j < x->nr_def + x->nr_use; j++)
+            last[m->opnd[x->opnd + j]] = ix;
+    }
 
     /* the runs of target ops (but branches) and copies outside loops, of
        at most SLP_SCHED_RUN instructions (so that the memory accesses

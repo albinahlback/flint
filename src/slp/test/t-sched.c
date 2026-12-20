@@ -209,6 +209,88 @@ TEST_FUNCTION_START(slp_sched, state)
         }
     }
 
+    /* stores up, where that lowers the registers live at once: c = b; w[i]
+       = A[i] for i < 6; R[i] = w[i]; then A[7] = w[0] (of the array of the
+       loads: after the last) and [u] = w[0], of an array not known (after
+       every access before it): each R[i] goes right after w[i] is made; and
+       with k = 1, then s = w[0] + ... + w[5], so that w[i] lives on anyway:
+       nothing moves */
+    for (k = 0; k < 2; k++)
+    {
+        uint32_t b, rb, ub, c, w[6], sm;
+        slong pos[16], i, nr0;
+
+        _slp_arena_reset(&a);
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        b = _slp_mir_vreg(&m, SLP_RC_GPR);
+        rb = _slp_mir_vreg(&m, SLP_RC_GPR);
+        ub = _slp_mir_vreg(&m, SLP_RC_GPR);
+        c = _slp_mir_vreg(&m, SLP_RC_GPR);
+        sm = _slp_mir_vreg(&m, SLP_RC_GPR);
+        for (i = 0; i < 6; i++)
+            w[i] = _slp_mir_vreg(&m, SLP_RC_GPR);
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { b })->imm = 0;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { rb })->imm = 1;
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { ub })->imm = 2;
+        top = m.nr_ins;
+        _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { c, b });
+        for (i = 0; i < 6; i++)
+        {
+            u = _slp_mir_add(&m, X86M_LOAD, 1, 1, (const uint32_t []) { w[i], c });
+            u->imm = 8 * i;
+            u->aux = 1;
+        }
+        for (i = 0; i < 6; i++)
+        {
+            u = _slp_mir_add(&m, X86M_STORE, 0, 2, (const uint32_t []) { w[i], rb });
+            u->imm = 8 * i;
+            u->aux = 2;
+        }
+        u = _slp_mir_add(&m, X86M_STORE, 0, 2, (const uint32_t []) { w[0], c });
+        u->imm = 56;
+        u->aux = 1;
+        _slp_mir_add(&m, X86M_STORE, 0, 2, (const uint32_t []) { w[0], ub })->aux = 0;
+        if (k == 1)
+        {
+            _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { sm, w[0] });
+            for (i = 1; i < 6; i++)
+                _slp_mir_add(&m, X86M_ADD, 1, 2, (const uint32_t []) { sm, sm, w[i] });
+            _slp_mir_add(&m, SLP_MIR_RET, 0, 1, (const uint32_t []) { sm });
+        }
+        nr0 = m.nr_ins;
+
+        _slp_sched(&m, &a);
+
+        if (m.nr_ins != nr0)
+            TEST_FUNCTION_FAIL("stores up: instructions lost\n");
+        /* pos[i]: of the load of A[i] (i < 6), of the store of R[i - 8]
+           (8 <= i < 14), of the store to A (14) and to [u] (15) */
+        for (i = 0; i < 16; i++)
+            pos[i] = -1;
+        for (i = top; i < m.nr_ins; i++)
+        {
+            const slp_mins_struct * x = m.ins + i;
+
+            if (x->op == X86M_LOAD)
+                pos[x->imm / 8] = i;
+            else if (x->op == X86M_STORE && x->aux == 2)
+                pos[8 + x->imm / 8] = i;
+            else if (x->op == X86M_STORE)
+                pos[(x->aux == 1) ? 14 : 15] = i;
+        }
+        for (i = 0; i < 6; i++)
+            if ((k == 0 && pos[8 + i] != pos[i] + 1) || (k == 1 && pos[8 + i] != top + 7 + i))
+            {
+                _slp_mir_print(&m);
+                TEST_FUNCTION_FAIL("stores up, case %wd: R[%wd] not where it should be\n", k, i);
+            }
+        if (pos[14] < pos[5] || pos[15] < pos[14] || pos[15] < pos[13])
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("stores up, case %wd: stores of A or [u] moved past an access\n", k);
+        }
+    }
+
     _slp_arena_clear(&a);
     _slp_mir_clear(&m);
 
