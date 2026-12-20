@@ -28,10 +28,17 @@
  * both forms).
  *
  * A load of a word of an input array (SLP_VREG_REMAT, which nothing
- * writes) from a base defined once, whose uses are all such operands, with
- * no label or branch up to the last, becomes each of them: so the limbs of
- * the first operand of a product take no registers, each mulx reading its
- * limb from memory, as FLINT's mpn_mul_8_8 has it.
+ * writes) from a base defined once, whose uses are all such operands, or
+ * copies of it alone to a register fixed to one (which become loads into
+ * it), with no label or branch up to the last, becomes each of them: so
+ * the limbs of the first operand of a product take no registers, each
+ * mulx reading its limb from memory, as FLINT's mpn_mul_8_8 has it; and in
+ * a square, where each limb is also the multiplier in rdx, rdx is loaded
+ * again for each row and its square, as FLINT's mpn_sqr_4 has it, rather
+ * than copied from a register holding the limb: a copy takes an issue
+ * slot as a load does, and the registers holding the limbs would be saved
+ * and restored (on Intel's Golden Cove, sqr 4 so issued 77 uops a call to
+ * FLINT's 68, and was 12% slower, bound by the 6 it issues a cycle).
  *
  * A load whose value has one use, a copy of it alone to a register fixed
  * to one (as rdx for mulx), becomes that copy, a load into it, where the
@@ -149,7 +156,8 @@ _may_move(const slp_mir_struct * m, slong ix, slong u, uint32_t b, int64_t imm)
 
 /* Whether the load at ix, of t = [b + imm], is of an input array, from a b
  * defined once, with each use of t the last register use of an op with a
- * memory form, which it then becomes, and no label or branch up to the
+ * memory form, which it then becomes, or a copy of t alone to a register
+ * fixed to one, which then loads it, and no label or branch up to the
  * last (at[t]).  With nr_def the defs of each vreg. */
 static int
 _fold_all(slp_mir_ptr m, slong ix, const slong * nr_def, const slong * at)
@@ -178,6 +186,18 @@ _fold_all(slp_mir_ptr m, slong ix, const slong * nr_def, const slong * at)
                 n += (op[k] == t);
             if (n == 0)
                 continue;
+            if (y->op == SLP_MIR_COPY && y->nr_def == 1 && n == 1
+                    && m->vreg[op[0]].reg != SLP_NOREG && m->vreg[op[0]].cls == SLP_RC_GPR)
+            {
+                if (pass == 1)
+                {
+                    y->op = X86M_LOAD;
+                    y->imm = x->imm;
+                    y->aux = x->aux;
+                    op[1] = b;
+                }
+                continue;
+            }
             if (pass == 0)
             {
                 if (n != 1 || y->op < SLP_MIR_TARGET || _slp_x86_folded(y->op) == 0
