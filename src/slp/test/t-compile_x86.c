@@ -683,6 +683,74 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_randtest_spec_clear(spec);
     }
 
+    /* a zero added to words used once, as the top words of the rows of a
+       product: r[j], cy = 0 + hi(A[j] B[j]) + cy, for j < 4, then return
+       cy; isel copies and writes the word, which dies there, not the zero,
+       which lives on: no copy reads the zero (which, as adcx has no form
+       with an immediate, would be a move per row) */
+    {
+        const slp_backend_struct * BE = _slp_backend(SLP_ARCH_X86_64);
+        slp_target_struct t;
+        slp_mir_struct m;
+        slp_arena_struct a;
+        slp_arr A, B, R;
+        slp_val cy, z;
+        slp_t p;
+        slong j, ix, d, nr_zcopy = 0, nr_adc = 0;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 64, 64, 0);
+        R = slp_output(p, SLP_MAIN);
+        A = slp_input(p, SLP_MAIN);
+        B = slp_input(p, SLP_MAIN);
+        for (j = 0; j < 3; j++)
+            slp_arr_len(p, j, slp_const_z64(p, 4));
+        cy = slp_scalar(p, SLP_CARRY);
+        z = slp_const_main(p, (ulong []) { 0 });
+        for (j = 0; j < 4; j++)
+        {
+            slp_val r, i = slp_const_z64(p, j);
+
+            slp_adc(p, &r, &cy, z, slp_mulhi(p, slp_load(p, A, i, 0), slp_load(p, B, i, 0)), cy);
+            slp_store(p, R, i, 0, r);
+        }
+        slp_return(p, cy);
+
+        slp_target_host(&t);
+        t.arch = SLP_ARCH_X86_64;
+        t.features = SLP_X86_ADX | SLP_X86_BMI2;
+        t.model = SLP_MODEL_GENERIC;
+        _slp_mir_init(&m);
+        _slp_arena_init(&a);
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        m.features = t.features;
+        m.model = t.model;
+        if (BE->isel(&m, p, &t, &a) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("zero added to words used once: no isel\n");
+        for (ix = 0; ix < m.nr_ins; ix++)
+        {
+            const slp_mins_struct * x = m.ins + ix;
+
+            nr_adc += (x->op == X86M_ADCS);
+            if (x->op != SLP_MIR_COPY || x->nr_def != 1)
+                continue;
+            for (d = 0; d < ix; d++)
+                if (m.ins[d].op == X86M_MOVI && m.ins[d].nr_def == 1
+                        && m.opnd[m.ins[d].opnd] == m.opnd[x->opnd + 1])
+                    nr_zcopy++;
+        }
+        if (nr_adc != 4 || nr_zcopy != 0)
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("zero added to words used once: %wd adc, %wd copies of the zero\n",
+                nr_adc, nr_zcopy);
+        }
+
+        _slp_arena_clear(&a);
+        _slp_mir_clear(&m);
+        slp_clear(p);
+    }
+
     slp_compiler_clear(c);
     gr_ctx_clear(limb);
 

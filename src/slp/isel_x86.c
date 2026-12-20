@@ -302,7 +302,10 @@ _copy(x86_isel_struct * o, uint32_t g, unsigned r)
 
 /* Whether, for a commutative op on v and w of p, w should be the operand
  * that is copied and written: if v is a load used only there, which
- * _slp_x86_fold may then take into the op, and w is not. */
+ * _slp_x86_fold may then take into the op, and w is not; or, neither being
+ * such a load, if w is used only there and v elsewhere too (as the zero
+ * that the rows of a product share), so that the copy of w, which then
+ * dies, may be the register of w itself. */
 static int
 _load_once(const x86_isel_struct * o, slp_val v)
 {
@@ -315,7 +318,9 @@ _load_once(const x86_isel_struct * o, slp_val v)
 static int
 _swap(const x86_isel_struct * o, slp_val v, slp_val w)
 {
-    return _load_once(o, v) && !_load_once(o, w);
+    if (_load_once(o, v) || _load_once(o, w))
+        return _load_once(o, v) && !_load_once(o, w);
+    return o->nr_use[w] == 1 && o->nr_use[v] > 1;
 }
 
 /* d = op a (tied), with a copied */
