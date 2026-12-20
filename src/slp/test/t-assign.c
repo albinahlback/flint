@@ -268,5 +268,45 @@ TEST_FUNCTION_START(slp_assign, state)
     if (nr_evicting < 10 * flint_test_multiplier())
         TEST_FUNCTION_FAIL("only %wd evicting\n", nr_evicting);
 
+    /* constants made again, not spilled: on x86-64, c[i] = movi i + 1 for
+       20 of them, all live at once, then s = c[0] + ... + c[19], ret s:
+       those spilled get no slot, each use making its constant again */
+    {
+        slp_mir_struct m;
+        slp_arena_struct a;
+        uint32_t c[20], s;
+        slong k, ix, nr_movi = 0, nr_slot_ops = 0;
+
+        _slp_mir_init(&m);
+        _slp_arena_init(&a);
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        for (k = 0; k < 20; k++)
+        {
+            c[k] = _slp_mir_vreg(&m, SLP_RC_GPR);
+            _slp_mir_add(&m, X86M_MOVI, 1, 0, c + k)->imm = k + 1;
+        }
+        s = _slp_mir_vreg(&m, SLP_RC_GPR);
+        _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { s, c[0] });
+        for (k = 1; k < 20; k++)
+            _slp_mir_add(&m, X86M_ADD, 1, 2, (const uint32_t []) { s, s, c[k] });
+        _slp_mir_add(&m, SLP_MIR_RET, 0, 1, &s);
+
+        if (_slp_regalloc(&m, &a) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("constants: not allocated\n");
+        for (ix = 0; ix < m.nr_ins; ix++)
+        {
+            nr_movi += (m.ins[ix].op == X86M_MOVI);
+            nr_slot_ops += (m.ins[ix].op == SLP_MIR_SPILL || m.ins[ix].op == SLP_MIR_RELOAD);
+        }
+        if (m.nr_slot != 0 || nr_slot_ops != 0 || nr_movi < 20)
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("constants: %wd slots, %wd movi\n", m.nr_slot, nr_movi);
+        }
+
+        _slp_arena_clear(&a);
+        _slp_mir_clear(&m);
+    }
+
     TEST_FUNCTION_END(state);
 }

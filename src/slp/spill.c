@@ -47,7 +47,14 @@
  * it is a load into the copy's def, after the copy (unless that def is
  * spilled, when it has a slot after all).  So its base is kept (never spilled, and live to
  * its end, if that is later, as it is defined once), and it costs only its
- * uses, at half the weight. */
+ * uses, at half the weight.
+ *
+ * So is a constant (an op that the hook constant takes, as movi), defined
+ * once, wherever it is: each instruction using it, and each copy of it,
+ * makes it again, as its def did.  On x86-64 this keeps the zero that the
+ * rows of a product share out of the stack.  But it keeps its cost, as
+ * making it again takes an ALU (as a mov of an immediate), as reading a
+ * spilled load from memory does not. */
 
 /* At most this many slots (so that their offsets from sp stay in what
    loads and stores reach). */
@@ -275,14 +282,15 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
                         const slp_mins_struct * d = ins + remat[o[nd + k]];
 
                         two[0] = o[k];
-                        two[1] = opnd[d->opnd + 1];
-                        y = _slp_mir_add(m, d->op, 1, 1, two);
+                        two[1] = opnd[d->opnd + d->nr_def];
+                        y = _slp_mir_add(m, d->op, 1, d->nr_use, two);
                         y->aux = d->aux;
                         y->imm = d->imm;
                         y->cc = d->cc;
                         if (L->start[o[k]] == ix)
                             moved[o[k]] = m->nr_ins - 1;
-                        late[two[1]] = m->nr_ins - 1;
+                        if (d->nr_use != 0)
+                            late[two[1]] = m->nr_ins - 1;
                     }
                 continue;
             }
@@ -298,13 +306,13 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
                 if (remat != NULL && remat[v] >= 0)
                 {
                     const slp_mins_struct * d = ins + remat[v];
-                    uint32_t b = opnd[d->opnd + 1], t;
+                    uint32_t b = opnd[d->opnd + d->nr_def], t;
 
                     for (j = 0; j < nu && (j == k || o[nd + j] != (uint32_t) v); j++)
                         ;
                     /* read from memory by the instruction itself, or loaded
-                       into a temporary */
-                    if (k == 1 && j == nu && op == x->op && x->op >= SLP_MIR_TARGET
+                       (or made, a constant) into a temporary */
+                    if (d->nr_use != 0 && k == 1 && j == nu && op == x->op && x->op >= SLP_MIR_TARGET
                             && B->folded != NULL && B->folded(x->op) != 0
                             && m->vreg[v].reg == SLP_NOREG)
                     {
@@ -325,7 +333,7 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
                     m->vreg[t].reg = m->vreg[v].reg;
                     two[0] = t;
                     two[1] = b;
-                    y = _slp_mir_add(m, d->op, 1, 1, two);
+                    y = _slp_mir_add(m, d->op, 1, d->nr_use, two);
                     y->aux = d->aux;
                     y->imm = d->imm;
                     y->cc = d->cc;
@@ -444,14 +452,16 @@ _max_need(const slp_mir_struct * m, const slp_live_struct * L, slp_arena_ptr a)
     return max;
 }
 
-/* Sets remat[v] to the instruction of m loading v, if v may be made again
- * (see above), else to -1, keep[b] for the base b of each, extending its
- * range in L to cover v, and cost[v] for each to its uses, by their
- * weights w[] (those of their instructions), halved. */
+/* Sets remat[v] to the instruction of m loading v, or making it as a
+ * constant, if v may be made again (see above), else to -1, keep[b] for
+ * the base b of each load, extending its range in L to cover v, and
+ * cost[v] for each load to its uses, by their weights w[] (those of their
+ * instructions), halved. */
 static void
 _remat(slong * remat, uint8_t * keep, double * cost, const slp_mir_struct * m,
         slp_live_ptr L, const double * w, slp_arena_ptr a)
 {
+    const slp_backend_struct * B = _slp_backend(m->arch);
     slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, ix, k, v;
     slong * ndef = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
     slong * ctl = _slp_arena_alloc(a, (nr_ins + 1) * sizeof(slong));
@@ -482,9 +492,19 @@ _remat(slong * remat, uint8_t * keep, double * cost, const slp_mir_struct * m,
         const uint32_t * o = m->opnd + x->opnd;
         uint32_t b;
 
-        if (x->nr_def != 1 || x->nr_use != 1 || x->op < SLP_MIR_TARGET)
+        if (x->nr_def != 1 || x->op < SLP_MIR_TARGET)
             continue;
         v = o[0];
+        if (x->nr_use == 0)
+        {
+            if (B->constant != NULL && B->constant(x->op) && ndef[v] == 1
+                    && L->start[v] == ix && L->end[v] > ix && _gpr(m, v)
+                    && !(m->vreg[v].flags & (SLP_VREG_TEMP | SLP_VREG_ZERO)))
+                remat[v] = ix;
+            continue;
+        }
+        if (x->nr_use != 1)
+            continue;
         b = o[1];
         if (!(m->vreg[v].flags & SLP_VREG_REMAT) || ndef[v] != 1
                 || L->start[v] != ix || L->end[v] <= ix || ndef[b] != 1
@@ -497,9 +517,11 @@ _remat(slong * remat, uint8_t * keep, double * cost, const slp_mir_struct * m,
         L->end[b] = FLINT_MAX(L->end[b], L->end[v]);
     }
 
-    /* (the costs of their uses alone) */
+    /* (the costs of the uses alone of loads: a constant keeps its cost,
+       made again as it is by an op where it is used, as on x86-64 a mov of
+       an immediate, which takes an ALU where a load takes none) */
     for (v = 0; v < nr_vreg; v++)
-        if (remat[v] >= 0)
+        if (remat[v] >= 0 && m->ins[remat[v]].nr_use != 0)
             cost[v] = 0;
     for (ix = 0; ix < nr_ins; ix++)
     {
@@ -508,7 +530,7 @@ _remat(slong * remat, uint8_t * keep, double * cost, const slp_mir_struct * m,
         for (k = 0; k < x->nr_use; k++)
         {
             v = m->opnd[x->opnd + x->nr_def + k];
-            if (remat[v] >= 0)
+            if (remat[v] >= 0 && m->ins[remat[v]].nr_use != 0)
                 cost[v] += w[ix] / 2;
         }
     }

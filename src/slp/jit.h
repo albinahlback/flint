@@ -241,6 +241,10 @@ typedef struct
        memory instead, at [base + imm], with base in its place, that op;
        else 0 (NULL if there is none), as _slp_x86_folded. */
     unsigned (* folded)(unsigned op);
+    /* Whether op, rd; imm, makes rd from its immediate alone and writes
+       nothing else, so that _slp_spill may make it again where it is used
+       rather than give it a slot (NULL if no op does). */
+    int (* constant)(unsigned op);
     void (* emit)(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a);
     size_t (* boxed)(slp_buf_ptr b, const slp_t p, size_t entry);
 }
