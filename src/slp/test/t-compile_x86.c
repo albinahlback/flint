@@ -36,6 +36,7 @@ _cx_target(slp_target_struct * t, slp_opts_struct * opts, uint64_t f)
     opts->target = t;
     opts->nr_bind = 0;
     opts->bind = NULL;
+    opts->fp = 0;
 }
 
 /* Sets spec to any values for the arguments of p, made by hand. */

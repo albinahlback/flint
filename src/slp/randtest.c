@@ -140,6 +140,7 @@ slp_randtest_opts_init(slp_randtest_opts_ptr o, gr_ctx_t ctx, int preset)
     o->max_bits = 256;
     o->locality = 600;
     o->edge = 200;
+    o->exact = 100;
 
     o->w_type[SLP_Z64] = 10;
     o->w_type[SLP_CARRY] = 4;
@@ -2336,6 +2337,11 @@ slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
     /* a program returning values must return on every path */
     if (!_gen_block(&g, o->nr_ins) && (g.nr_ret != 0 || _n_randint(state, 2)))
         _gen_return(&g);
+
+    /* (guards and index arithmetic too) */
+    for (k = 0; k < p->nr_ins; k++)
+        if (p->ins[k].op >= SLP_OP_MOVE && _chance(&g, o->exact))
+            p->ins[k].flags = SLP_INS_EXACT;
 
     for (t = 0; t < SLP_TYPE_COUNT; t++)
         if (g.own_pool[t])

@@ -44,6 +44,7 @@ slp_init(slp_t p, gr_ctx_t ctx)
     p->alloc_cst = 0;
 
     p->ctx = ctx;
+    p->ins_flags = 0;
 }
 
 /* Ids and offsets are uint32_t with SLP_NONE reserved, so counts are at most
@@ -136,6 +137,7 @@ _slp_reset(slp_t p, gr_ctx_t ctx)
     p->nr_cst64 = 0;
     p->nr_cst = 0;
     p->ctx = ctx;
+    p->ins_flags = 0;
 }
 
 void

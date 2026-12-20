@@ -45,6 +45,33 @@ _check_contains(const char * s, const char * part)
 
 TEST_FUNCTION_START(slp_write, state)
 {
+    /* exact instructions are marked */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_val x, y, r;
+        char * s;
+
+        gr_ctx_init_fmpz(ctx);
+        slp_init(p, ctx);
+        slp_fit_length(p, 4, 8, 0);
+        x = slp_scalar(p, SLP_Z64);
+        y = slp_scalar(p, SLP_Z64);
+        slp_exact_begin(p);
+        r = slp_add(p, x, y);
+        slp_exact_end(p);
+        slp_return(p, slp_sub(p, r, y));
+
+        if (slp_get_str(&s, p) != GR_SUCCESS)
+            TEST_FUNCTION_FAIL("exact: status\n");
+        if (_check_contains(s, "add! ") || strstr(s, "sub!") != NULL)
+            TEST_FUNCTION_FAIL("exact: %s\n", s);
+        flint_free(s);
+
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
     /* mpn_addmul_1; fmpz stands in for the limb ring, which the printer
        does not need */
     {

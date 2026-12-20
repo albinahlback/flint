@@ -219,6 +219,7 @@ _copy_ins(slp_unroll_struct * o, slong ix, slp_val index, slp_val i, int32_t del
     slp_fit_length(q, 1, ins->nr_out, (nr_slots > 4) ? nr_slots : 0);
     out = q->ins + q->nr_ins;
     out->op = ins->op;
+    out->flags = ins->flags;
     out->nr_in = ins->nr_in;
     out->nr_out = ins->nr_out;
 

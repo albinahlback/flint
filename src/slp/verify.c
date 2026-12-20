@@ -512,6 +512,10 @@ _verify_format(const uint32_t ** s, slp_srcptr p, slp_ins_srcptr ins)
     if (ins->op >= SLP_OP_COUNT)
         return SLP_ERR_FORMAT;
 
+    /* SLP_INS_EXACT only on ops MOVE to GET_Z64 */
+    if ((ins->flags & ~SLP_INS_EXACT) != 0 || (ins->flags != 0 && ins->op < SLP_OP_MOVE))
+        return SLP_ERR_FORMAT;
+
     info = slp_op_info + ins->op;
 
     switch (ins->op)

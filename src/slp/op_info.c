@@ -22,6 +22,9 @@
 #define F SLP_OP_FLOAT
 #define FO (SLP_OP_FLOAT | SLP_OP_FLOAT_ONLY)
 
+/* (ops are a byte of the record) */
+STATIC_ASSERT(SLP_OP_COUNT <= 256);
+
 const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
 {
     /*                        name           imm in out types      flags */

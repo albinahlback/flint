@@ -664,6 +664,7 @@ _emit(slp_simplify_struct * o, slp_op_t op, slp_ins_srcptr ins, const uint32_t *
 
     out = q->ins + q->nr_ins;
     out->op = op;
+    out->flags = (op >= SLP_OP_MOVE) ? ins->flags : 0;
     out->nr_in = ins->nr_in;
     out->nr_out = ins->nr_out;
     out->out0 = (ins->nr_out != 0) ? q->nr_vals : SLP_NONE;
@@ -696,6 +697,7 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     uint32_t t[4];
     unsigned c = 0;     /* bit k: t[k] is a constant */
     uint32_t h;
+    uint16_t key;
     slp_val v;
 
     FLINT_ASSERT(nr_in <= 4);
@@ -751,8 +753,11 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     if (c & 2)
         op = _reduce(o, op, t);
 
-    h = _hash(op, 0, nr_in, t);
-    v = _find(&o->ins, h, op, 0, nr_in, t);
+    /* the key is op and flags, so that an exact instruction and one that
+       may be relaxed are not merged */
+    key = (uint16_t) (op | (ins->flags << 8));
+    h = _hash(key, 0, nr_in, t);
+    v = _find(&o->ins, h, key, 0, nr_in, t);
     if (v != SLP_NONE)
     {
         for (k = 0; k < ins->nr_out; k++)
@@ -761,7 +766,7 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     }
 
     _emit(o, op, ins, s, t);
-    _insert(&o->ins, h, op, 0, nr_in, t, o->map[ins->out0]);
+    _insert(&o->ins, h, key, 0, nr_in, t, o->map[ins->out0]);
 }
 
 /* Blocks ********************************************************************/

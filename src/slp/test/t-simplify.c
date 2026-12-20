@@ -162,6 +162,7 @@ TEST_FUNCTION_START(slp_simplify, state)
         o.max_n = 1 + n_randint(state, 20);
         o.edge = n_randint(state, 1001);
         o.locality = n_randint(state, 1001);
+        o.exact = n_randint(state, 2) ? 1000 : n_randint(state, 1001);
 
         slp_init(p, ctx);
         slp_init(q, ctx);
@@ -197,6 +198,14 @@ TEST_FUNCTION_START(slp_simplify, state)
             _simplify_dce(q, q);
         if (k == 8)
             TEST_FUNCTION_FAIL("still moving after 8 rounds\n");
+
+        /* with every instruction exact, the passes keep them all so */
+        for (k = 0; k < q->nr_ins && o.exact == 1000; k++)
+            if (q->ins[k].op >= SLP_OP_MOVE && q->ins[k].flags != SLP_INS_EXACT)
+            {
+                _simplify_print();
+                TEST_FUNCTION_FAIL("instruction %wd is not exact\n", k);
+            }
         _simplify_dce(q2, q);
         slp_get_str(&s1, q);
         slp_get_str(&s2, q2);
@@ -800,6 +809,46 @@ TEST_FUNCTION_START(slp_simplify, state)
         }
 
         gr_ctx_clear(limb);
+    }
+
+    /* an exact instruction is merged with an exact one, not with one that
+       may be relaxed */
+    {
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_val x, y, a, b, c;
+        slong k, nr_add, nr_exact;
+
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+        slp_init(p, ctx);
+        slp_init(q, ctx);
+        slp_fit_length(p, 8, 16, 0);
+        x = slp_scalar(p, SLP_MAIN);
+        y = slp_scalar(p, SLP_MAIN);
+        a = slp_add(p, x, y);
+        slp_exact_begin(p);
+        b = slp_add(p, x, y);
+        c = slp_add(p, y, x);
+        slp_exact_end(p);
+        slp_return2(p, slp_sub(p, a, b), slp_sub(p, c, x));
+
+        _simplify_dce(q, p);
+        nr_add = nr_exact = 0;
+        for (k = 0; k < q->nr_ins; k++)
+        {
+            nr_add += (q->ins[k].op == SLP_OP_ADD);
+            nr_exact += (q->ins[k].flags == SLP_INS_EXACT);
+        }
+        if (nr_add != 2 || nr_exact != 1)
+        {
+            slp_print(p);
+            slp_print(q);
+            TEST_FUNCTION_FAIL("exact cse: %wd adds, %wd exact\n", nr_add, nr_exact);
+        }
+
+        slp_clear(q);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
     }
 
     /* doubles: x op c, c op x and x op x keep their value for every x and

@@ -625,6 +625,34 @@ TEST_FUNCTION_START(slp_verify, state)
         gr_ctx_clear(dd);
     }
 
+    /* SLP_INS_EXACT on ops MOVE to GET_Z64 only, and no other flag */
+    {
+        slp_val x, a;
+        slp_arr in;
+        int k;
+
+        for (k = 0; k < 4; k++)
+        {
+            slp_init(p, zz);
+            slp_fit_length(p, 4, 8, 0);
+            in = slp_input(p, SLP_Z64);
+            x = slp_scalar(p, SLP_Z64);
+            slp_arr_len(p, in, x);
+            slp_exact_begin(p);
+            a = slp_load(p, in, x, 0);
+            a = slp_add(p, a, x);
+            slp_exact_end(p);
+            slp_return(p, a);
+            if (k == 1) p->ins[0].flags = SLP_INS_EXACT;
+            if (k == 2) p->ins[1].flags = 2;
+            if (k == 3) p->ins[2].flags = SLP_INS_EXACT;
+            if (_check_verify(p, (k == 0) ? SLP_SUCCESS : SLP_ERR_FORMAT,
+                              (k == 0) ? -1 : (k == 3) ? 2 : k - 1, "exact flags"))
+                TEST_FUNCTION_FAIL("case %d\n", k);
+            slp_clear(p);
+        }
+    }
+
     /* the ops only for floats, over the limb ring and Z */
     {
         gr_ctx_struct * rings[2] = { limb, zz };

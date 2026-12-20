@@ -333,6 +333,7 @@ _copy_ins(slp_dce_out_struct * o, slp_srcptr p, slp_ins_srcptr ins, const uint32
     slp_fit_length(q, 1, ins->nr_out, (nr_slots > 4) ? nr_slots : 0);
     out = q->ins + q->nr_ins;
     out->op = ins->op;
+    out->flags = ins->flags;
     out->nr_in = ins->nr_in;
     out->nr_out = ins->nr_out;
 

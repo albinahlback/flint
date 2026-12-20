@@ -57,6 +57,17 @@ _ut_budget(flint_rand_t state)
 static slong _ut_seamed = 0;
 
 static slong
+_ut_nr_exact(const slp_t p)
+{
+    slong k, n = 0;
+
+    for (k = 0; k < p->nr_ins; k++)
+        n += (p->ins[k].flags == SLP_INS_EXACT);
+
+    return n;
+}
+
+static slong
 _ut_count(const slp_t p, slp_op_t op)
 {
     slong ix, n = 0;
@@ -430,6 +441,13 @@ TEST_FUNCTION_START(slp_unroll, state)
             {
                 _ut_print();
                 TEST_FUNCTION_FAIL("not equivalent\n");
+            }
+            /* the copies keep SLP_INS_EXACT (what unroll adds has not) */
+            if (_ut_nr_exact(q) < _ut_nr_exact(&c->work))
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("%wd exact instructions from %wd\n",
+                        _ut_nr_exact(q), _ut_nr_exact(&c->work));
             }
         }
 

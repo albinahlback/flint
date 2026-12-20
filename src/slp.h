@@ -183,10 +183,12 @@ slp_op_t;
 /* A 24-byte record.  The outputs are out0, ..., out0 + nr_out - 1.  If the
  * operand slots fit in in[], they are stored there; otherwise all of them
  * are stored contiguously in the program's ext array, starting at
- * ext[in[0]]. */
+ * ext[in[0]].  flags are 0 but for ops MOVE to GET_Z64, which may have
+ * SLP_INS_EXACT. */
 typedef struct
 {
-    uint16_t op;
+    uint8_t op;
+    uint8_t flags;
     uint8_t nr_in;
     uint8_t nr_out;
     uint32_t out0;
@@ -196,6 +198,14 @@ slp_ins_struct;
 
 typedef slp_ins_struct * slp_ins_ptr;
 typedef const slp_ins_struct * slp_ins_srcptr;
+
+/* The instruction is computed as written, whatever relaxations of
+ * floating-point semantics the compile options allow (see slp_opts_struct):
+ * nothing that would change its result, such as reassociating it or
+ * contracting it into an FMA, is done to it.  It is meant for error-free
+ * transforms (TwoSum, Dekker products) in multi-word float arithmetic.
+ * Without relaxations it changes nothing. */
+#define SLP_INS_EXACT   1
 
 #define SLP_NONE ((uint32_t) UINT32_MAX)
 
@@ -324,6 +334,9 @@ typedef struct
     slong alloc_cst;
 
     gr_ctx_struct * ctx;
+
+    uint8_t ins_flags;          /* flags of the instructions the builders
+                                   append (see slp_exact_begin) */
 }
 slp_struct;
 
@@ -407,11 +420,25 @@ slp_binding_struct;
 typedef slp_binding_struct * slp_binding_ptr;
 typedef const slp_binding_struct * slp_binding_srcptr;
 
+/* Relaxations of IEEE 754 semantics for doubles that the compiler may (but
+ * need not) apply, in slp_opts_struct.fp.  They are the one exception to
+ * options not changing what a program computes: with any of them, results
+ * may differ from those of slp_run, which is always strict.  Instructions
+ * with SLP_INS_EXACT are never relaxed. */
+#define SLP_FP_FINITE       1   /* assume no operand or result is a NaN or
+                                   an infinity */
+#define SLP_FP_NO_SIGNED_ZEROS 2 /* -0 and +0 may be taken for each other */
+#define SLP_FP_REASSOC      4   /* reassociate and distribute ADD, SUB and
+                                   MUL as if they were exact */
+#define SLP_FP_RECIP        8   /* x / y as x * (1 / y) */
+#define SLP_FP_CONTRACT     16  /* a * b + c as one FMA */
+
 typedef struct
 {
     slp_binding_srcptr bind;
     slong nr_bind;
     const slp_target_struct * target;   /* NULL for the host */
+    uint32_t fp;                        /* SLP_FP_*: 0 for strict IEEE */
 }
 slp_opts_struct;
 
@@ -843,6 +870,8 @@ typedef struct
                                    recent values instead of from all */
     uint16_t edge;              /* per mille of constants and inputs taken
                                    from a set of edge values */
+    uint16_t exact;             /* per mille of instructions MOVE to GET_Z64
+                                   with SLP_INS_EXACT */
 }
 slp_randtest_opts_struct;
 
@@ -955,6 +984,7 @@ void _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, 
     slp_val r = p->nr_vals;               \
                                           \
     ins->op = opcode;                     \
+    ins->flags = p->ins_flags;            \
     ins->nr_in = 1;                       \
     ins->nr_out = 1;                      \
     ins->out0 = r;                        \
@@ -973,6 +1003,7 @@ void _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, 
     slp_val r = p->nr_vals;               \
                                           \
     ins->op = opcode;                     \
+    ins->flags = p->ins_flags;            \
     ins->nr_in = 2;                       \
     ins->nr_out = 1;                      \
     ins->out0 = r;                        \
@@ -992,6 +1023,7 @@ void _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, 
     slp_val r = p->nr_vals;               \
                                           \
     ins->op = opcode;                     \
+    ins->flags = p->ins_flags;            \
     ins->nr_in = 3;                       \
     ins->nr_out = 1;                      \
     ins->out0 = r;                        \
@@ -1012,6 +1044,7 @@ void _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, 
     slp_val r = p->nr_vals;               \
                                           \
     ins->op = opcode;                     \
+    ins->flags = p->ins_flags;            \
     ins->nr_in = 2;                       \
     ins->nr_out = 2;                      \
     ins->out0 = r;                        \
@@ -1036,6 +1069,7 @@ void _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, 
     slp_val r = p->nr_vals;               \
                                           \
     ins->op = opcode;                     \
+    ins->flags = p->ins_flags;            \
     ins->nr_in = 3;                       \
     ins->nr_out = 2;                      \
     ins->out0 = r;                        \
@@ -1107,6 +1141,7 @@ slp_udivrem_2by1(slp_t p, slp_val * r0, slp_val * r1, slp_val hi, slp_val lo, sl
     slong k;
 
     ins->op = SLP_OP_UDIVREM_2BY1;
+    ins->flags = p->ins_flags;
     ins->nr_in = 4;
     ins->nr_out = 2;
     ins->out0 = r;
@@ -1141,6 +1176,7 @@ SLP_INLINE slp_val slp_load(slp_t p, slp_arr arr, slp_val i, int32_t off)
     slp_val r = p->nr_vals;
 
     ins->op = SLP_OP_LOAD;
+    ins->flags = 0;
     ins->nr_in = 1;
     ins->nr_out = 1;
     ins->out0 = r;
@@ -1162,6 +1198,7 @@ SLP_INLINE void slp_store(slp_t p, slp_arr arr, slp_val i, int32_t off, slp_val 
     slp_ins_ptr ins = p->ins + p->nr_ins;
 
     ins->op = SLP_OP_STORE;
+    ins->flags = 0;
     ins->nr_in = 2;
     ins->nr_out = 0;
     ins->out0 = SLP_NONE;
@@ -1179,6 +1216,7 @@ SLP_INLINE void slp_assume(slp_t p, slp_val c)
     slp_ins_ptr ins = p->ins + p->nr_ins;
 
     ins->op = SLP_OP_ASSUME;
+    ins->flags = 0;
     ins->nr_in = 1;
     ins->nr_out = 0;
     ins->out0 = SLP_NONE;
@@ -1187,11 +1225,17 @@ SLP_INLINE void slp_assume(slp_t p, slp_val c)
     p->nr_ins++;
 }
 
+/* The ops MOVE to GET_Z64 appended after slp_exact_begin(p) and before
+ * slp_exact_end(p) get SLP_INS_EXACT. */
+SLP_INLINE void slp_exact_begin(slp_t p) { p->ins_flags |= SLP_INS_EXACT; }
+SLP_INLINE void slp_exact_end(slp_t p) { p->ins_flags &= ~SLP_INS_EXACT; }
+
 SLP_INLINE void slp_return(slp_t p, slp_val a)
 {
     slp_ins_ptr ins = p->ins + p->nr_ins;
 
     ins->op = SLP_OP_RETURN;
+    ins->flags = 0;
     ins->nr_in = 2;
     ins->nr_out = 0;
     ins->out0 = SLP_NONE;
@@ -1206,6 +1250,7 @@ SLP_INLINE void slp_return2(slp_t p, slp_val a, slp_val b)
     slp_ins_ptr ins = p->ins + p->nr_ins;
 
     ins->op = SLP_OP_RETURN;
+    ins->flags = 0;
     ins->nr_in = 2;
     ins->nr_out = 0;
     ins->out0 = SLP_NONE;
@@ -1230,6 +1275,7 @@ slp_loop_begin(slp_t p, slp_val n, int32_t min, int32_t mult,
     slong k;
 
     ins->op = SLP_OP_LOOP_BEGIN;
+    ins->flags = 0;
     ins->nr_in = 1 + nr_carried;
     ins->nr_out = 1 + nr_carried;
     ins->out0 = r;
@@ -1276,6 +1322,7 @@ slp_loop_end(slp_t p, slp_loop l, const slp_val * next, slp_val * res)
     slong k;
 
     ins->op = SLP_OP_LOOP_END;
+    ins->flags = 0;
     ins->nr_in = nr_carried;
     ins->nr_out = nr_carried;
     ins->out0 = r;
@@ -1312,6 +1359,7 @@ slp_seam(slp_t p, slp_loop l, const slp_val * state, slp_val * res)
     slong k;
 
     ins->op = SLP_OP_SEAM;
+    ins->flags = 0;
     ins->nr_in = nr_carried;
     ins->nr_out = nr_carried;
     ins->out0 = r;
@@ -1354,6 +1402,7 @@ slp_do_begin(slp_t p, slong nr_carried, const slp_val * init)
     slong k;
 
     ins->op = SLP_OP_DO_BEGIN;
+    ins->flags = 0;
     ins->nr_in = nr_carried;
     ins->nr_out = nr_carried;
     ins->out0 = r;
@@ -1391,6 +1440,7 @@ slp_do_end(slp_t p, slp_do h, slp_val c, const slp_val * next, slp_val * res)
     slong k;
 
     ins->op = SLP_OP_DO_END;
+    ins->flags = 0;
     ins->nr_in = 1 + nr_carried;
     ins->nr_out = nr_carried;
     ins->out0 = r;
@@ -1431,6 +1481,7 @@ slp_if(slp_t p, slp_val c, slong nr_res)
     slp_cond h;
 
     ins->op = SLP_OP_IF;
+    ins->flags = 0;
     ins->nr_in = 1;
     ins->nr_out = 0;
     ins->out0 = SLP_NONE;
@@ -1453,6 +1504,7 @@ slp_else(slp_t p, slp_cond h, const slp_val * yield)
     slong k;
 
     ins->op = SLP_OP_ELSE;
+    ins->flags = 0;
     ins->nr_in = nr_res;
     ins->nr_out = 0;
     ins->out0 = SLP_NONE;
@@ -1476,6 +1528,7 @@ slp_fi(slp_t p, slp_cond h, const slp_val * yield, slp_val * res)
     slong k;
 
     ins->op = SLP_OP_FI;
+    ins->flags = 0;
     ins->nr_in = nr_res;
     ins->nr_out = nr_res;
     ins->out0 = r;

@@ -550,6 +550,8 @@ _write_ins(gr_stream_t out, slp_srcptr p, int width,
         default:
             status |= _write_outs(out, p, width, ins);
             status |= gr_stream_write(out, info->name);
+            if (ins->flags & SLP_INS_EXACT)
+                status |= gr_stream_write(out, "!");
             if (ins->nr_in != 0)
             {
                 status |= gr_stream_write(out, " ");
