@@ -214,6 +214,19 @@ _col_program(slp_t p, gr_ctx_t limb, flint_rand_t state, int * exact)
     fmpz_clear(cap);
 }
 
+/* Whether v is a constant 0 of p (a word or a carry). */
+static int
+_col_is_zero(slp_srcptr p, slp_val v)
+{
+    const slp_val_info_struct * info = p->vals + v;
+
+    if (info->kind != SLP_VAL_CONST)
+        return 0;
+    if (info->type != SLP_MAIN)
+        return p->cst64[info->aux] == 0;
+    return *(const ulong *) GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem) == 0;
+}
+
 /* The program p after the passes before _slp_columns, and then (into q)
  * after it: returns what it returns. */
 static slong
@@ -1211,6 +1224,63 @@ TEST_FUNCTION_START(slp_columns, state)
                 slp_clear(q);
                 slp_clear(p);
             }
+    }
+
+    /* full products, for a target of two carries: no carry of a row goes
+       into a word of its own, 0 + 0 + c, but into the high half of the
+       last product of the row (hi + 0 + c, + 0 + c'), and they are right */
+    {
+        slong n;
+
+        for (n = 2; n <= 8; n++)
+        {
+            slp_t p, q;
+            slong j, nr_zz = 0;
+
+            _col_product_kind(p, limb, n, 0);
+            slp_init(q, limb);
+            slp_compiler_optimize(c, p);
+            _slp_arena_reset(&a);
+            _slp_reset(&c->tmp, p->ctx);
+            if (_slp_unroll(&c->tmp, &c->work, 2, 4, 0, &a) != 0)
+                FLINT_SWAP(slp_struct, c->work, c->tmp);
+            _slp_arena_reset(&a);
+            if (_slp_columns(q, &c->work, 2, &a) == 0)
+                TEST_FUNCTION_FAIL("two carries, product of %wd: not rewritten\n", n);
+            for (j = 0; j < q->nr_ins; j++)
+            {
+                slp_ins_srcptr x = q->ins + j;
+
+                if (x->op == SLP_OP_ADC && _col_is_zero(q, x->in[0]) && _col_is_zero(q, x->in[1]))
+                    nr_zz++;
+            }
+            if (nr_zz != 0)
+            {
+                slp_print(q);
+                TEST_FUNCTION_FAIL("two carries, product of %wd: %wd sums 0 + 0 + c\n", n, nr_zz);
+            }
+            for (j = 0; j < 4; j++)
+            {
+                ulong x[8], y[8], r[16], s[16];
+                slong i;
+                void * args[3] = { x, y, r };
+
+                for (i = 0; i < 8; i++)
+                {
+                    x[i] = (j == 0) ? UWORD_MAX : n_randtest(state);
+                    y[i] = (j == 0) ? UWORD_MAX : n_randtest(state);
+                }
+                _col_product_ref(s, x, y, n, 0);
+                if (slp_run(NULL, q, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || memcmp(r, s, 2 * n * sizeof(ulong)) != 0)
+                {
+                    slp_print(q);
+                    TEST_FUNCTION_FAIL("two carries, product of %wd: wrong\n", n);
+                }
+            }
+            slp_clear(q);
+            slp_clear(p);
+        }
     }
 
     /* (enough of them rewritten) */

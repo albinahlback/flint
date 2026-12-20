@@ -1159,6 +1159,17 @@ _row_products(slp_col_struct * o, slp_col_rows * R, const slp_col_prod * P,
         hi_cy = R->cy;
     }
     R->cy = lo_cy;
+    if (R->acc[c + 1] < 0 && lo_cy >= 0 && hi_cy >= 0 && P[row[len - 1]].hi >= 0 && c + 1 <= R->m)
+    {
+        /* the column above the row empty: the carry of the low chain goes
+           into the last high half (at most B - 2, so that it carries
+           nothing), then that of the high chain, as hi + 0 + CF, + 0 + OF,
+           rather than into a word of its own, 0 + 0 + CF, + hi + OF */
+        _row_hi(o, R, P + row[len - 1], av);
+        R->cy = hi_cy;
+        _row_finish(o, R, c + 1);
+        return;
+    }
     _row_finish(o, R, c + 1);
     R->cy = hi_cy;
     _row_hi(o, R, P + row[len - 1], av);
