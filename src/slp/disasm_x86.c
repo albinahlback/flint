@@ -17,10 +17,10 @@
 /* A disassembler for the x86-64 instructions the encoder (x86.h) makes, in
  * the forms it makes them: 64-bit operands (32 bits for mov of an
  * immediate, movzx and loads of a dword, 8 for setcc), at most one legacy
- * prefix, a VEX (of two bytes or three), and rip-relative addresses for
- * lea alone.  The text is LLVM's in Intel syntax (as llvm-mc --disassemble
- * --output-asm-variant=1 prints it, with single spaces, without its
- * comments), so that the two can be compared.  Branch targets are offsets
+ * prefix, a VEX (of two bytes or three) or EVEX, and rip-relative
+ * addresses for lea alone.  The text is LLVM's in Intel syntax (as llvm-mc
+ * --disassemble --output-asm-variant=1 prints it, with single spaces,
+ * without its comments), so that the two can be compared.  Branch targets are offsets
  * from the end of the instruction. */
 
 static const char * _r64[16] = {
@@ -60,6 +60,8 @@ typedef struct
     unsigned mod, reg, rm;  /* reg and rm extended; rm the base if mod < 3 */
     int rip;                /* the address is rip-relative ... */
     int lea;                /* ... of a lea, which may have one */
+    int32_t n8;             /* the unit of an 8-bit displacement (8 for
+                               EVEX, else 1) */
     x86_mem m;
     char mem[64];           /* the memory operand, without its size */
 }
@@ -142,7 +144,7 @@ _modrm(_dis * d, unsigned rx, unsigned xx, unsigned bx)
     }
 
     if (d->mod == 1)
-        disp = _imm8(d);
+        disp = _imm8(d) * d->n8;
     else if (d->mod == 2 || base == X86_NOREG)
         disp = _imm32(d);
 
@@ -581,9 +583,11 @@ _map1(_dis * d, char * s, size_t n, unsigned op)
     }
 }
 
-static const char * _xmm[16] = {
+static const char * _xmm[32] = {
     "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
-    "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"
+    "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+    "xmm16", "xmm17", "xmm18", "xmm19", "xmm20", "xmm21", "xmm22", "xmm23",
+    "xmm24", "xmm25", "xmm26", "xmm27", "xmm28", "xmm29", "xmm30", "xmm31"
 };
 
 /* the predicates of vcmpsd, as LLVM names them */
@@ -689,8 +693,117 @@ _vex(_dis * d, char * s, size_t n, int two)
         _out(s, n, "vmovq %s, %s", _xmm[d->reg], _r64[d->rm]);
     else if (map == 1 && pp == 1 && w && op == 0x7e)
         _out(s, n, "vmovq %s, %s", _r64[d->rm], _xmm[d->reg]);
+    else if (map == 1 && pp == 0 && !w && (op == 0x92 || op == 0x93) && !mem)
+    {
+        if (op == 0x92 && d->reg < 8)
+            _out(s, n, "kmovw k%u, %s", d->reg, _r32[d->rm]);
+        else if (op == 0x93 && d->rm < 8)
+            _out(s, n, "kmovw %s, k%u", _r32[d->reg], d->rm);
+        else
+            return 0;
+    }
     else if (map == 1 && pp == 0 && !w && (op == 0x28 || op == 0x29))
         _out(s, n, "vmovaps %s, %s", _xmm[(op == 0x28) ? d->reg : d->rm], _xmm[(op == 0x28) ? d->rm : d->reg]);
+    else
+        return 0;
+
+    return 1;
+}
+
+/* Decodes an EVEX op, after 62, of the doubles (with L'L 0, and no
+ * broadcast, rounding or zeroing); returns 0 if it is not one.  Of them
+ * only vmovsd and vaddsd are under a mask (of registers), and vmovsd, the
+ * arithmetic ops and vfmadd231sd read or write memory. */
+static int
+_evex(_dis * d, char * s, size_t n)
+{
+    unsigned p0 = _byte(d), p1 = _byte(d), p2 = _byte(d), op = _byte(d);
+    unsigned map = p0 & 3, w = p1 >> 7, pp = p1 & 3, aaa = p2 & 7, imm;
+    unsigned rx = (~p0 >> 7) & 1, xx = (~p0 >> 6) & 1, bx = (~p0 >> 5) & 1, r4 = (~p0 >> 4) & 1;
+    unsigned vvvv = ((~p1 >> 3) & 15) | ((~p2 >> 3) & 1) << 4, reg, rm;
+    int mem, arith;
+    char b[80], k[8];
+
+    if (!d->ok || (p0 & 12) || map == 0 || !(p1 & 4) || (p2 & 0xf0))
+        return 0;
+
+    d->n8 = 8;
+    _modrm(d, rx, xx, bx);
+    mem = (d->mod != 3);
+    reg = d->reg | r4 << 4;
+    rm = mem ? 0 : (d->rm | xx << 4);
+    k[0] = 0;
+    if (aaa != 0)
+        snprintf(k, sizeof(k), " {k%u}", aaa);
+
+    arith = (map == 1 && pp == 3 && w && (op == 0x51
+                || (op >= 0x58 && op <= 0x5f && op != 0x5a && op != 0x5b)))
+         || (map == 2 && pp == 1 && w && op == 0xb9);
+    if ((mem && !arith && !(map == 1 && pp == 3 && w && (op == 0x10 || op == 0x11)))
+            || (aaa != 0 && !(map == 1 && pp == 3 && w && (op == 0x10 || op == 0x58) && !mem)))
+        return 0;
+
+    if (arith && map == 1 && op != 0x51)
+    {
+        static const char * name[8] = { "vaddsd", "vmulsd", "", "", "vsubsd", "vminsd", "vdivsd", "vmaxsd" };
+
+        _out(s, n, "%s %s%s, %s, %s", name[op - 0x58], _xmm[reg], k, _xmm[vvvv],
+                mem ? (snprintf(b, sizeof(b), "qword ptr %s", d->mem), b) : _xmm[rm]);
+    }
+    else if (arith)
+        _out(s, n, "%s %s, %s, %s", (map == 2) ? "vfmadd231sd" : "vsqrtsd", _xmm[reg], _xmm[vvvv],
+                mem ? (snprintf(b, sizeof(b), "qword ptr %s", d->mem), b) : _xmm[rm]);
+    else if (map == 1 && pp == 3 && w && (op == 0x10 || op == 0x11) && mem && vvvv == 0)
+    {
+        if (op == 0x10)
+            _out(s, n, "vmovsd %s, qword ptr %s", _xmm[reg], d->mem);
+        else
+            _out(s, n, "vmovsd qword ptr %s, %s", d->mem, _xmm[reg]);
+    }
+    else if (map == 1 && pp == 3 && w && op == 0x10 && !mem && aaa != 0)
+        _out(s, n, "vmovsd %s%s, %s, %s", _xmm[reg], k, _xmm[vvvv], _xmm[rm]);
+    else if (map == 1 && ((pp == 1 && w && (op == 0x54 || op == 0x56 || op == 0x57))
+                || (pp == 0 && !w && op == 0x57)))
+        _out(s, n, "%s %s, %s, %s", (op == 0x54) ? "vandpd" : (op == 0x56) ? "vorpd"
+                : pp ? "vxorpd" : "vxorps", _xmm[reg], _xmm[vvvv], _xmm[rm]);
+    else if (map == 1 && pp == 1 && w && op == 0x73 && (reg == 6 || reg == 2))
+    {
+        imm = _byte(d);
+        if (imm >= 64)
+            d->ok = 0;
+        _out(s, n, "%s %s, %s, %u", (reg == 6) ? "vpsllq" : "vpsrlq", _xmm[vvvv], _xmm[rm], imm);
+    }
+    else if (map == 1 && pp == 3 && w && op == 0xc2 && reg < 8)
+    {
+        imm = _byte(d);
+        if (imm >= 8)
+            d->ok = 0;
+        _out(s, n, "vcmp%ssd k%u, %s, %s", _vcmp[imm & 7], reg, _xmm[vvvv], _xmm[rm]);
+    }
+    else if (map == 1 && pp == 3 && w && op == 0x2a && rm < 16)
+        _out(s, n, "vcvtsi2sd %s, %s, %s", _xmm[reg], _xmm[vvvv], _r64[rm]);
+    else if (map == 2 && pp == 1 && w && op == 0x2d)
+        _out(s, n, "vscalefsd %s, %s, %s", _xmm[reg], _xmm[vvvv], _xmm[rm]);
+    else if (map == 3 && pp == 1 && !w && op == 0x25)
+    {
+        imm = _byte(d);
+        if (imm != 255)
+            d->ok = 0;
+        _out(s, n, "vpternlogd %s, %s, %s, %u", _xmm[reg], _xmm[vvvv], _xmm[rm], imm);
+    }
+    else if (vvvv != 0)
+        return 0;
+    /* (with vvvv 0) */
+    else if (map == 1 && pp == 3 && w && op == 0x2c && reg < 16)
+        _out(s, n, "vcvttsd2si %s, %s", _r64[reg], _xmm[rm]);
+    else if (map == 1 && pp == 1 && w && op == 0x2e)
+        _out(s, n, "vucomisd %s, %s", _xmm[reg], _xmm[rm]);
+    else if (map == 1 && pp == 1 && w && op == 0x6e && rm < 16)
+        _out(s, n, "vmovq %s, %s", _xmm[reg], _r64[rm]);
+    else if (map == 1 && pp == 1 && w && op == 0x7e && rm < 16)
+        _out(s, n, "vmovq %s, %s", _r64[rm], _xmm[reg]);
+    else if (map == 1 && pp == 0 && !w && op == 0x28)
+        _out(s, n, "vmovaps %s, %s", _xmm[reg], _xmm[rm]);
     else
         return 0;
 
@@ -712,6 +825,7 @@ _slp_x86_disasm(char * s, size_t n, const uint8_t * code, size_t len)
     d.rex = 0;
     d.mod = 3;
     d.rip = d.lea = 0;
+    d.n8 = 1;
 
     op = _byte(&d);
     if (op == 0x66 || op == 0xf3 || op == 0xf2)
@@ -728,6 +842,8 @@ _slp_x86_disasm(char * s, size_t n, const uint8_t * code, size_t len)
 
     if ((op == 0xc4 || op == 0xc5) && d.pp == 0 && d.rex == 0)
         found = _vex(&d, s, n, op == 0xc5);
+    else if (op == 0x62 && d.pp == 0 && d.rex == 0)
+        found = _evex(&d, s, n);
     else if (op == 0x0f)
         found = _map1(&d, s, n, _byte(&d));
     else

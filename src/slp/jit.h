@@ -197,6 +197,9 @@ typedef struct
     const uint8_t * fregs;              /* ... the floating-point ones (from
                                            SLP_FPR0), or NULL if none */
     slong nr_fregs;
+    slong nr_fregs_base;                /* ... of which the first are given
+                                           unless the features of m have */
+    uint64_t wide_fregs;                /* ... all of these (0 for all) */
     const char * const * reg_name;      /* of the registers, general and
                                            floating-point */
     const char * const * cond_name;     /* of the conditions */
@@ -481,9 +484,9 @@ int _slp_flags(slp_mir_ptr m, slp_arena_ptr a);
  * _slp_assign gives the registers. */
 
 /* The registers of class cls (SLP_RC_GPR or SLP_RC_FPR) that may be given
- * for arch, in the order they are tried (as its back end has them);
- * returns their number. */
-slong _slp_regs(const uint8_t ** order, slp_arch_t arch, int cls);
+ * for arch with the features, in the order they are tried (as its back end
+ * has them); returns their number. */
+slong _slp_regs(const uint8_t ** order, slp_arch_t arch, uint64_t features, int cls);
 
 /* Live ranges, in the order of the instructions: virtual register v is
  * live from start[v], its first def, to end[v], its last def or use, or the
@@ -747,6 +750,14 @@ typedef enum
     X86M_VLOADX,                            /* fd; rb, ri, imm */
     X86M_VSTORE,                            /* ; fs, rb, imm */
     X86M_VSTOREX,                           /* ; fs, rb, ri, imm */
+    /* with AVX-512 (SLP_X86_EVEX), using k1 */
+    X86M_VSCALEFSD,                         /* fd; fa, fb: fa 2^floor(fb) */
+    X86M_VCMPK,                             /* rd; fa, fb: 1 if predicate imm
+                                               holds, else 0 */
+    X86M_VSELK,                             /* fd; fd, fa, rc: fa if rc (0 or 1),
+                                               else fd */
+    X86M_VNANK,                             /* fd; fd, fa, fb: fa + fb (a NaN) if
+                                               they are unordered, else fd */
     X86M_END
 }
 x86_mop_t;
@@ -768,6 +779,11 @@ unsigned _slp_x86_arg_reg(slong k);
 
 /* At most this many arguments are compiled for x86-64. */
 #define SLP_X86_MAX_ARGS 4000
+
+/* The features of AVX-512 that the doubles use: xmm16 to xmm31, mask
+   registers, vscalefsd (F); EVEX vmovaps, vpsllq, vpternlogd (VL); EVEX
+   vandpd, vorpd, vxorpd, vxorps (DQ) */
+#define SLP_X86_EVEX (SLP_X86_AVX512F | SLP_X86_AVX512VL | SLP_X86_AVX512DQ)
 
 /* Appends to m, which must be empty, the machine code of p on virtual
  * registers, with arguments 0 to 5 in their registers, for the target t

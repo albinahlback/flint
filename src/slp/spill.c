@@ -716,7 +716,7 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     /* (most code spills nothing) */
     for (c = 0; c < 2; c++)
     {
-        nr_reg[c] = _slp_regs(&order, m->arch, cls[c]);
+        nr_reg[c] = _slp_regs(&order, m->arch, m->features, cls[c]);
         need[c] = _max_need(m, L, cls[c], a);
         if (need[c] != 0 && nr_reg[c] == 0)
             return SLP_ERR_UNSUPPORTED;

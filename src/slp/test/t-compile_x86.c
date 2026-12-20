@@ -313,8 +313,13 @@ TEST_FUNCTION_START(slp_compile_x86, state)
 
             if (status == SLP_SUCCESS)
             {
+                /* (where the code runs, with AVX-512 if the host has it) */
+                uint64_t f = _cx_features(state, host) | _CX_FP;
+
+                if (!_CX_RUNS && n_randint(state, 2))
+                    f |= SLP_X86_EVEX;
                 nr_compiled++;
-                if (!_cx_check(c, p, spec, _cx_features(state, host) | _CX_FP, state, 4))
+                if (!_cx_check(c, p, spec, f, state, 4))
                     TEST_FUNCTION_FAIL("random program over doubles, preset %d\n", preset);
             }
             else if (status != SLP_ERR_UNSUPPORTED)

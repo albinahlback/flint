@@ -780,7 +780,7 @@ _compile_doubles(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
     }
 
     /* more live doubles than registers: some spilled, and on arm64 d8 to
-       d15 used (and saved) */
+       d15 used (and saved), on x86-64 with AVX-512 xmm16 to xmm31 */
     {
         slp_t p;
         slp_arr a;
@@ -809,10 +809,12 @@ _compile_doubles(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
         slp_return2(p, s, t);
         _compile_check_many(c, T, p, args, 2, 1, "doubles: pressure");
         for (k = 0; k < c->mir.nr_vreg; k++)
-            nr_d8 += (c->mir.vreg[k].cls == SLP_RC_FPR && c->mir.vreg[k].reg >= SLP_FPR0 + 8
-                      && c->mir.vreg[k].reg < SLP_FPR0 + 16);
-        if (c->mir.nr_slot == 0 || (T->arch == SLP_ARCH_ARM64 && nr_d8 == 0))
-            flint_throw(FLINT_ERROR, "doubles: pressure: %wd slots, %wd in d8 to d15\n",
+            nr_d8 += (c->mir.vreg[k].cls == SLP_RC_FPR
+                      && c->mir.vreg[k].reg >= SLP_FPR0 + (T->arch == SLP_ARCH_ARM64 ? 8 : 16)
+                      && c->mir.vreg[k].reg < SLP_FPR0 + (T->arch == SLP_ARCH_ARM64 ? 16 : 32));
+        if (c->mir.nr_slot == 0 || ((T->arch == SLP_ARCH_ARM64
+                || (T->opts->target->features & SLP_X86_EVEX)) ? nr_d8 == 0 : nr_d8 != 0))
+            flint_throw(FLINT_ERROR, "doubles: pressure: %wd slots, %wd in d8 to d15 (xmm16 to xmm31)\n",
                     (slong) c->mir.nr_slot, nr_d8);
         slp_clear(p);
     }
@@ -2236,12 +2238,13 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_code_clear(f);
     }
 
-    /* the doubles, for arm64, and for x86-64 with AVX2 and FMA (run on a
-       host that has them) */
+    /* the doubles, for arm64, and for x86-64 with AVX2 and FMA, without
+       AVX-512 and with it (run on a host that has the features) */
     {
         _compile_tgt T;
         slp_target_struct t, host;
         slp_opts_struct opts = { NULL, 0, NULL };
+        int evex;
 
         T.opts = _compile_opts();
         T.arch = SLP_ARCH_ARM64;
@@ -2249,23 +2252,18 @@ TEST_FUNCTION_START(slp_compile, state)
         _compile_doubles(c, &T, state);
 
         slp_target_host(&host);
-        if (host.arch == SLP_ARCH_X86_64 && (host.features & _COMPILE_X86_FP) == _COMPILE_X86_FP)
-        {
-            T.opts = NULL;
-            T.runs = 1;
-        }
-        else
+        for (evex = 0; evex < 2; evex++)
         {
             t.arch = SLP_ARCH_X86_64;
-            t.features = _COMPILE_X86_FP;
+            t.features = _COMPILE_X86_FP | (evex ? SLP_X86_EVEX : 0);
             t.model = SLP_MODEL_GENERIC;
             t.vector_bits = 0;
             opts.target = &t;
             T.opts = &opts;
-            T.runs = 0;
+            T.arch = SLP_ARCH_X86_64;
+            T.runs = host.arch == SLP_ARCH_X86_64 && (host.features & t.features) == t.features;
+            _compile_doubles(c, &T, state);
         }
-        T.arch = SLP_ARCH_X86_64;
-        _compile_doubles(c, &T, state);
     }
     slp_compiler_clear(c);
 

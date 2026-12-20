@@ -142,6 +142,7 @@ typedef struct
     const slp_backend_struct * B;
     uint64_t features;
     int fl;                     /* MAIN values are doubles */
+    int evex;                   /* ... with AVX-512 (SLP_X86_EVEX) */
     uint32_t * map;             /* value of p -> virtual register */
     uint32_t * base;            /* array of p -> virtual register of its base */
     uint8_t * inv;              /* value of p in flags -> whether it is their negation */
@@ -1565,6 +1566,7 @@ _float(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     slp_op_t op = (slp_op_t) ins->op;
     slp_val r = ins->out0;
     uint32_t d, a, b, t, u, f;
+    uint64_t w;
     unsigned mop;
 
     switch (op)
@@ -1591,6 +1593,14 @@ _float(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             u = _vop(o, mop, b, a);
             if (op == SLP_OP_MIN)
                 d = _vop(o, X86M_VORPD, t, u);
+            else if (o->evex)
+            {
+                /* (with AVX-512, whose vcmpsd writes a mask: a + b, a NaN,
+                   where they are unordered) */
+                t = _vop(o, X86M_VANDPD, t, u);
+                d = _fpr(o);
+                _op(o, X86M_VNANK, 1, 3, OPS(d, t, a, b));
+            }
             else
             {
                 d = _vop(o, X86M_VANDPD, t, u);
@@ -1636,6 +1646,20 @@ _float(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_MUL_2EXP:
         case SLP_OP_DIV_2EXP:
+            if (o->evex && !_const(o, s[1], &w))
+            {
+                /* vscalefsd by the count as a double (or its negation),
+                   rounding once: a count too large for a double to hold
+                   exactly scales to inf or 0 as well */
+                a = _get(o, s[0]);
+                u = _get(o, s[1]);
+                if (op == SLP_OP_DIV_2EXP)
+                    u = _unary(o, X86M_NEG, u);
+                t = _fpr(o);
+                _op(o, X86M_VCVTSI2SD, 1, 1, OPS(t, u));
+                d = _vop(o, X86M_VSCALEFSD, a, t);
+                break;
+            }
             d = _scale(o, _get(o, s[0]), s[1], op == SLP_OP_DIV_2EXP);
             break;
 
@@ -1656,6 +1680,15 @@ _float(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                of vcmpsd, by vmovq and and */
             a = _get(o, s[0]);
             b = _get(o, s[1]);
+            if (o->evex)
+            {
+                /* (into k1, and its low bit by kmovw) */
+                d = _gpr(o);
+                _op(o, X86M_VCMPK, 1, 2, OPS(d, a, b))->imm
+                    = (op == SLP_OP_EQ) ? X86_CMP_EQ_OQ : X86_CMP_NEQ_UQ;
+                _set(o, r, d);
+                return SLP_SUCCESS;
+            }
             t = _fpr(o);
             _op(o, X86M_VCMPSD, 1, 2, OPS(t, a, b))->imm
                 = (op == SLP_OP_EQ) ? X86_CMP_EQ_OQ : X86_CMP_NEQ_UQ;
@@ -2109,6 +2142,17 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         {
             int cc;
 
+            if (_isf(o, s[1]) && o->evex)
+            {
+                /* by vmovsd under a mask made from the CARRY in a GPR, on
+                   a copy of the value if not */
+                a = _get(o, s[1]);
+                b = _copy(o, _get(o, s[2]), SLP_NOREG);
+                d = _fpr(o);
+                _op(o, X86M_VSELK, 1, 3, OPS(d, b, a, _get(o, s[0])));
+                o->map[r] = d;
+                return SLP_SUCCESS;
+            }
             if (_isf(o, s[1]))
             {
                 /* by cmov of the bits (the moves leave the flags alone) */
@@ -2405,6 +2449,7 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
     o.fl = (_slp_ctx_float(p->ctx) == 64)
         && (o.features & (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA))
                       == (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA);
+    o.evex = o.fl && (o.features & SLP_X86_EVEX) == SLP_X86_EVEX;
     if (p->ctx->which_ring != GR_CTX_LIMB && !o.fl)
         for (k = 0; k < p->nr_vals; k++)
             if (p->vals[k].type == SLP_MAIN)

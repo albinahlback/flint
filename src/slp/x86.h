@@ -61,6 +61,7 @@ x86_cond_t;
 
 #define X86_BYTE        (UINT32_C(1) << 13)     /* rm is a byte register */
 #define X86_VEX         (UINT32_C(1) << 14)     /* VEX-encoded, with L = 0 */
+#define X86_EVEX        (UINT32_C(1) << 15)     /* EVEX-encoded only, with L'L = 0 */
 #define X86_EXT(n)      ((uint32_t) (n) << 16)  /* the reg field of ModRM */
 
 #define _X86_OPC(op)    ((op) & 0xff)
@@ -191,6 +192,20 @@ x86_cond_t;
 #define X86_VPSLLQ  (X86_OP(1, 1, 0x73, 0) | X86_VEX | X86_EXT(6))
 #define X86_VPSRLQ  (X86_OP(1, 1, 0x73, 0) | X86_VEX | X86_EXT(2))
 
+/* AVX-512 (F), in x86_evex and x86_evex_m: as the
+   above, with xmm0 to xmm31 and the mask register aaa (0 for none) */
+#define X86_VSCALEFSD (X86_OP(1, 2, 0x2d, 1) | X86_EVEX)  /* reg = vvvv 2^floor(rm) */
+#define X86_VPTERNLOGD (X86_OP(1, 3, 0x25, 0) | X86_EVEX) /* with an imm8: the truth
+                                                             table (255: all ones) */
+#define X86_VMOVSD_RR (X86_OP(3, 1, 0x10, 1) | X86_EVEX)  /* reg = rm (low), vvvv
+                                                             (high): under a mask */
+#define X86_VCMPSD_K (X86_OP(3, 1, 0xc2, 1) | X86_EVEX)   /* with an imm8: as vcmpsd,
+                                                             into bit 0 of k reg */
+/* mask registers, in x86_vex (VEX, L = 0): reg the k register or GPR (32
+   bits) written, rm the other */
+#define X86_KMOVW_KR (X86_OP(0, 1, 0x92, 0) | X86_VEX)
+#define X86_KMOVW_RK (X86_OP(0, 1, 0x93, 0) | X86_VEX)
+
 /* predicates of vcmpsd */
 #define X86_CMP_EQ_OQ   0
 #define X86_CMP_UNORD_Q 3
@@ -266,9 +281,11 @@ _x86_head(uint8_t * s, uint32_t op, unsigned reg, unsigned index, unsigned base,
     return n;
 }
 
-/* ModRM, SIB and displacement for reg and the memory operand m. */
+/* ModRM, SIB and displacement for reg and the memory operand m, with an
+ * 8-bit displacement in units of N bytes (1, or for EVEX, the size of the
+ * operand). */
 static inline unsigned
-_x86_modmem(uint8_t * s, unsigned reg, const x86_mem * m)
+_x86_modmem_n(uint8_t * s, unsigned reg, const x86_mem * m, int32_t N)
 {
     unsigned n = 0, base = m->base & 7, mod;
     int sib = (m->index != X86_NOREG || m->base == X86_NOREG || base == X86_RSP);
@@ -278,7 +295,7 @@ _x86_modmem(uint8_t * s, unsigned reg, const x86_mem * m)
     else if (m->disp == 0 && base != X86_RBP)
         mod = 0;
     else
-        mod = _x86_fits8(m->disp) ? 1 : 2;
+        mod = (m->disp % N == 0 && _x86_fits8(m->disp / N)) ? 1 : 2;
 
     s[n++] = mod << 6 | (reg & 7) << 3 | (sib ? 4 : base);
     if (sib)
@@ -286,11 +303,17 @@ _x86_modmem(uint8_t * s, unsigned reg, const x86_mem * m)
                 | ((m->base == X86_NOREG) ? 5 : base);
 
     if (mod == 1)
-        s[n++] = (uint8_t) m->disp;
+        s[n++] = (uint8_t) (m->disp / N);
     else if (mod == 2 || m->base == X86_NOREG)
         n += _x86_put32(s + n, (uint32_t) m->disp);
 
     return n;
+}
+
+static inline unsigned
+_x86_modmem(uint8_t * s, unsigned reg, const x86_mem * m)
+{
+    return _x86_modmem_n(s, reg, m, 1);
 }
 
 /* Formats *******************************************************************/
@@ -494,6 +517,113 @@ x86_vmovaps(uint8_t * s, unsigned d, unsigned a)
     if (a >= 8 && d < 8)
         return x86_vex(s, X86_VMOVAPS + 1, a, 0, d);
     return x86_vex(s, X86_VMOVAPS, d, 0, a);
+}
+
+/* The EVEX op of a VEX op of the doubles above: W 1 but for those of
+ * singles (pp 0: vxorps, vmovaps), as for doubles and 64-bit GPRs.  (Not
+ * of vpcmpeqd or vcmpsd, whose EVEX forms write a mask register.) */
+static inline uint32_t
+x86_evex_of(uint32_t op)
+{
+    if (op & X86_EVEX)
+        return op;
+    FLINT_ASSERT((op & X86_VEX) && _X86_OPC(op) != 0x76 && _X86_OPC(op) != 0xc2);
+    return (op & ~(X86_VEX | X86_OP(0, 0, 0, 1))) | X86_EVEX | X86_OP(0, 0, 0, _X86_PP(op) != 0);
+}
+
+/* The EVEX prefix of op, for reg, vvvv (0 to 31), the high bits x of the
+ * index (or of rm, a register) and b of the base (or rm), and the mask
+ * register aaa. */
+static inline unsigned
+_x86_evex_head(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned x, unsigned b,
+        unsigned aaa)
+{
+    FLINT_ASSERT((op & X86_EVEX) && _X86_MAP(op) != 0 && reg < 32 && vvvv < 32 && aaa < 8);
+    s[0] = 0x62;
+    s[1] = (uint8_t) ((~reg & 8) << 4 | (~x & 1) << 6 | (~b & 1) << 5 | (~reg & 16) | _X86_MAP(op));
+    s[2] = (uint8_t) (_X86_W(op) << 7 | (~vvvv & 15) << 3 | 4 | _X86_PP(op));
+    s[3] = (uint8_t) ((~vvvv & 16) >> 1 | aaa);
+    s[4] = _X86_OPC(op);
+    return 5;
+}
+
+/* EVEX op reg, vvvv, rm (registers: xmm, or a GPR or k where op takes
+ * one), under the mask aaa. */
+static inline unsigned
+x86_evex(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned rm, unsigned aaa)
+{
+    unsigned n;
+
+    FLINT_ASSERT(rm < 32);
+    n = _x86_evex_head(s, x86_evex_of(op), reg, vvvv, rm >> 4, rm >> 3, aaa);
+    s[n++] = 0xc0 | (reg & 7) << 3 | (rm & 7);
+    return n;
+}
+
+/* EVEX op reg, vvvv, [m], of an operand of 8 bytes. */
+static inline unsigned
+x86_evex_m(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, x86_mem m)
+{
+    unsigned index = (m.index == X86_NOREG) ? 0 : m.index;
+    unsigned base = (m.base == X86_NOREG) ? 0 : m.base;
+    unsigned n = _x86_evex_head(s, x86_evex_of(op), reg, vvvv, index >> 3, base >> 3, 0);
+
+    return n + _x86_modmem_n(s + n, reg, &m, 8);
+}
+
+/* op reg, vvvv, rm of doubles: by VEX if it has one and all are below 16
+ * (as LLVM makes it), else by EVEX. */
+static inline unsigned
+x86_vx(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned rm)
+{
+    if (!(op & X86_EVEX) && reg < 16 && vvvv < 16 && rm < 16)
+        return x86_vex(s, op, reg, vvvv, rm);
+    return x86_evex(s, op, reg, vvvv, rm, 0);
+}
+
+static inline unsigned
+x86_vx_m(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, x86_mem m)
+{
+    if (!(op & X86_EVEX) && reg < 16 && vvvv < 16)
+        return x86_vex_m(s, op, reg, vvvv, m);
+    return x86_evex_m(s, op, reg, vvvv, m);
+}
+
+/* x86_vx with an imm8 */
+static inline unsigned
+x86_vx_i8(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned rm, unsigned imm)
+{
+    unsigned n = x86_vx(s, op, reg, vvvv, rm);
+
+    FLINT_ASSERT(imm < 256);
+    s[n++] = (uint8_t) imm;
+    return n;
+}
+
+/* x86_vex_shift, of xmm0 to xmm31 */
+static inline unsigned
+x86_vx_shift(uint8_t * s, uint32_t op, unsigned d, unsigned a, unsigned imm)
+{
+    FLINT_ASSERT(imm < 64);
+    return x86_vx_i8(s, op, _X86_REG(op), d, a, imm);
+}
+
+/* vmovaps d, a, of xmm0 to xmm31 */
+static inline unsigned
+x86_vmovaps_x(uint8_t * s, unsigned d, unsigned a)
+{
+    if (d < 16 && a < 16)
+        return x86_vmovaps(s, d, a);
+    return x86_evex(s, X86_VMOVAPS, d, 0, a, 0);
+}
+
+/* all ones in xmm d: vpcmpeqd d, d, d, or for d from 16 on, vpternlogd */
+static inline unsigned
+x86_vones(uint8_t * s, unsigned d)
+{
+    if (d < 16)
+        return x86_vex(s, X86_VPCMPEQD, d, d, d);
+    return x86_vx_i8(s, X86_VPTERNLOGD, d, d, d, 255);
 }
 
 /* Instructions **************************************************************/

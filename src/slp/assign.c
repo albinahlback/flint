@@ -176,8 +176,8 @@ int
 _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
 {
     const uint8_t * gorder, * forder;
-    slong nr_gorder = _slp_regs(&gorder, m->arch, SLP_RC_GPR);
-    slong nr_forder = _slp_regs(&forder, m->arch, SLP_RC_FPR);
+    slong nr_gorder = _slp_regs(&gorder, m->arch, m->features, SLP_RC_GPR);
+    slong nr_forder = _slp_regs(&forder, m->arch, m->features, SLP_RC_FPR);
     slong nr_vreg = m->nr_vreg, nr_evict = 0, nr_pinned = 0, ix, k, v;
     slong * head, * next, * gend;
     uint8_t * pinned;
