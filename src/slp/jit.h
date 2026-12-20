@@ -728,6 +728,25 @@ typedef enum
                                                the flags), for the stubs at aux */
     X86M_JMPR,                              /* ; rs: to the address rs, which is
                                                a stub at label aux or after */
+    /* doubles, in xmm registers (fd, fa, fb), by scalar AVX and FMA */
+    X86M_VADDSD, X86M_VSUBSD, X86M_VMULSD,  /* fd; fa, fb */
+    X86M_VDIVSD, X86M_VMINSD, X86M_VMAXSD,  /* (fb if unordered or both 0) */
+    X86M_VANDPD, X86M_VORPD, X86M_VXORPD,   /* fd; fa, fb: of the bits */
+    X86M_VSQRTSD,                           /* fd; fa */
+    X86M_VFMADD,                            /* fd; fd, fa, fb: fd + fa fb, rounded
+                                               once (vfmadd231sd) */
+    X86M_VCMPSD,                            /* fd; fa, fb: all ones if predicate
+                                               imm holds, else 0 */
+    X86M_VUCOMISD,                          /* f; fa, fb: as cmp for unsigned
+                                               words, or ZF, PF, CF if unordered */
+    X86M_VCVTSI2SD,                         /* fd; rs: to nearest */
+    X86M_VCVTTSD2SI,                        /* rd; fa: toward 0 */
+    X86M_VMOVQ_XR, X86M_VMOVQ_RX,           /* fd; rs and rd; fa: the bits */
+    X86M_VZERO, X86M_VSIGN, X86M_VNOSIGN,   /* fd: +0, the sign bit, all but it */
+    X86M_VLOAD,                             /* fd; rb, imm: fd = [rb + imm] */
+    X86M_VLOADX,                            /* fd; rb, ri, imm */
+    X86M_VSTORE,                            /* ; fs, rb, imm */
+    X86M_VSTOREX,                           /* ; fs, rb, ri, imm */
     X86M_END
 }
 x86_mop_t;

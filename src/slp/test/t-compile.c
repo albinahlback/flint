@@ -454,23 +454,58 @@ static const uint64_t _compile_dbl[] = {
 
 #define _COMPILE_NR_DBL ((slong) (sizeof(_compile_dbl) / sizeof(_compile_dbl[0])))
 
-/* Compiles p, and runs it on each of the n sets of nr_args arguments at
- * args, checking it against slp_run. */
+/* A target the doubles are compiled for: with opts, for arch, its code run
+ * if runs. */
+typedef struct
+{
+    slp_opts_srcptr opts;
+    slp_arch_t arch;
+    int runs;
+}
+_compile_tgt;
+
+/* The features of x86-64 that doubles need */
+#define _COMPILE_X86_FP (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA)
+
+/* Whether every instruction of the x86-64 code of c is one the
+ * disassembler reads. */
+static int
+_compile_x86_readable(const slp_compiler_t c)
+{
+    size_t at = 0;
+    char s[128];
+
+    while (at < c->code.len)
+    {
+        at += _slp_x86_disasm(s, sizeof(s), c->code.data + at, c->code.len - at);
+        if (s[0] == '.')
+            return 0;
+    }
+    return 1;
+}
+
+/* Compiles p for T, and where it runs, runs it on each of the n sets of
+ * nr_args arguments at args, checking it against slp_run. */
 static void
-_compile_check_many(slp_compiler_t c, const slp_t p, void * const * args, slong nr_args,
-        slong n, const char * what)
+_compile_check_many(slp_compiler_t c, const _compile_tgt * T, const slp_t p,
+        void * const * args, slong nr_args, slong n, const char * what)
 {
     slp_code_t f;
     slong k;
 
     slp_code_init(f);
-    if (slp_compile(f, c, p, _compile_opts()) != SLP_SUCCESS)
+    if (slp_compile(f, c, p, T->opts) != SLP_SUCCESS)
     {
         slp_print(p);
         flint_throw(FLINT_ERROR, "%s: not compiled\n", what);
     }
+    if (T->arch == SLP_ARCH_X86_64 && !_compile_x86_readable(c))
+    {
+        _slp_code_print(c->code.data, c->code.len, T->arch);
+        flint_throw(FLINT_ERROR, "%s: code the disassembler does not read\n", what);
+    }
 
-    for (k = 0; k < n && _COMPILE_RUNS; k++)
+    for (k = 0; k < n && T->runs; k++)
     {
         uint64_t ra[2] = { 0, 0 }, rb[2] = { 0, 0 };
 
@@ -483,7 +518,7 @@ _compile_check_many(slp_compiler_t c, const slp_t p, void * const * args, slong 
 
             slp_print(p);
             flint_printf("\n");
-            _slp_code_print(c->code.data, c->code.len, SLP_ARCH_ARM64);
+            _slp_code_print(c->code.data, c->code.len, T->arch);
             for (j = 0; j < nr_args; j++)
                 flint_printf("argument %wd: %016wx\n", j, *(const ulong *) args[k * nr_args + j]);
             flint_throw(FLINT_ERROR, "%s: returned %wx, %wx, expected %wx, %wx\n", what,
@@ -495,7 +530,7 @@ _compile_check_many(slp_compiler_t c, const slp_t p, void * const * args, slong 
 }
 
 static void
-_compile_doubles(slp_compiler_t c, flint_rand_t state)
+_compile_doubles(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
 {
     gr_ctx_t ctx;
     slong nd = _COMPILE_NR_DBL, it;
@@ -554,7 +589,7 @@ _compile_doubles(slp_compiler_t c, flint_rand_t state)
                         args[3 * n + 2] = (void *) (_compile_dbl + k);
                         n++;
                     }
-            _compile_check_many(c, p, args, 3, n, "doubles: special values");
+            _compile_check_many(c, T, p, args, 3, n, "doubles: special values");
             slp_clear(p);
         }
 
@@ -574,7 +609,7 @@ _compile_doubles(slp_compiler_t c, flint_rand_t state)
         y = slp_scalar(p, SLP_MAIN);
         z = slp_scalar(p, SLP_MAIN);
         slp_return(p, slp_fma(p, x, y, z));
-        _compile_check_many(c, p, args, 3, 1, "doubles: fma");
+        _compile_check_many(c, T, p, args, 3, 1, "doubles: fma");
         {
             uint64_t r[2];
 
@@ -600,7 +635,7 @@ _compile_doubles(slp_compiler_t c, flint_rand_t state)
         slp_return(p, slp_get_z64(p, slp_scalar(p, SLP_MAIN)));
         for (k = 0; k < 11; k++)
             args[k] = (void *) (d + k);
-        _compile_check_many(c, p, args, 1, 11, "doubles: get_z64");
+        _compile_check_many(c, T, p, args, 1, 11, "doubles: get_z64");
         slp_clear(p);
 
         slp_init(p, ctx);
@@ -608,7 +643,7 @@ _compile_doubles(slp_compiler_t c, flint_rand_t state)
         slp_return(p, slp_set_z64(p, slp_scalar(p, SLP_Z64)));
         for (k = 0; k < 8; k++)
             args[k] = (void *) (z + k);
-        _compile_check_many(c, p, args, 1, 8, "doubles: set_z64");
+        _compile_check_many(c, T, p, args, 1, 8, "doubles: set_z64");
         slp_clear(p);
     }
 
@@ -643,7 +678,7 @@ _compile_doubles(slp_compiler_t c, flint_rand_t state)
             x = slp_scalar(p, SLP_MAIN);
             e = slp_scalar(p, SLP_Z64);
             slp_return(p, div ? slp_div_2exp(p, x, e) : slp_mul_2exp(p, x, e));
-            _compile_check_many(c, p, args, 2, n, "doubles: 2exp");
+            _compile_check_many(c, T, p, args, 2, n, "doubles: 2exp");
             slp_clear(p);
         }
 
@@ -660,15 +695,15 @@ _compile_doubles(slp_compiler_t c, flint_rand_t state)
                 e = slp_const_z64(p, ks[k]);
                 slp_return(p, div ? slp_div_2exp(p, x, e) : slp_mul_2exp(p, x, e));
                 /* (the count argument is not read) */
-                _compile_check_many(c, p, args + 2 * k, 2 * nk, nd + 4, "doubles: 2exp by a constant");
+                _compile_check_many(c, T, p, args + 2 * k, 2 * nk, nd + 4, "doubles: 2exp by a constant");
                 slp_clear(p);
             }
 
         flint_free(args);
     }
 
-    /* returned doubles moved to d0, d1 in every way, and mixed with a word
-       (returned in x0, x1) */
+    /* returned doubles moved to d0, d1 (xmm0, xmm1) in every way, and
+       mixed with a word (returned in x0, x1; rax and xmm0) */
     {
         int i, j;
         double x[3] = { 1.25, -2.5, 3.75 };
@@ -688,7 +723,7 @@ _compile_doubles(slp_compiler_t c, flint_rand_t state)
                 v[2] = slp_scalar(p, SLP_MAIN);
                 v[3] = slp_scalar(p, SLP_Z64);
                 slp_return2(p, v[i], v[j]);
-                _compile_check_many(c, p, args, 4, 1, "doubles: returns");
+                _compile_check_many(c, T, p, args, 4, 1, "doubles: returns");
                 slp_clear(p);
             }
     }
@@ -740,12 +775,12 @@ _compile_doubles(slp_compiler_t c, flint_rand_t state)
         if (sz == SLP_NONE)
             sz = slp_const_z64(p, 3);
         slp_return2(p, sd, sz);
-        _compile_check_many(c, p, args, n, 1, "doubles: arguments");
+        _compile_check_many(c, T, p, args, n, 1, "doubles: arguments");
         slp_clear(p);
     }
 
-    /* more live doubles than registers: some spilled, and d8 to d15 used
-       (and saved) */
+    /* more live doubles than registers: some spilled, and on arm64 d8 to
+       d15 used (and saved) */
     {
         slp_t p;
         slp_arr a;
@@ -772,11 +807,11 @@ _compile_doubles(slp_compiler_t c, flint_rand_t state)
         for (k = n - 2; k >= 0; k--)
             t = slp_sub(p, slp_mul(p, t, v[k]), v[(k + 7) % n]);
         slp_return2(p, s, t);
-        _compile_check_many(c, p, args, 2, 1, "doubles: pressure");
+        _compile_check_many(c, T, p, args, 2, 1, "doubles: pressure");
         for (k = 0; k < c->mir.nr_vreg; k++)
             nr_d8 += (c->mir.vreg[k].cls == SLP_RC_FPR && c->mir.vreg[k].reg >= SLP_FPR0 + 8
                       && c->mir.vreg[k].reg < SLP_FPR0 + 16);
-        if (c->mir.nr_slot == 0 || nr_d8 == 0)
+        if (c->mir.nr_slot == 0 || (T->arch == SLP_ARCH_ARM64 && nr_d8 == 0))
             flint_throw(FLINT_ERROR, "doubles: pressure: %wd slots, %wd in d8 to d15\n",
                     (slong) c->mir.nr_slot, nr_d8);
         slp_clear(p);
@@ -2201,7 +2236,37 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_code_clear(f);
     }
 
-    _compile_doubles(c, state);
+    /* the doubles, for arm64, and for x86-64 with AVX2 and FMA (run on a
+       host that has them) */
+    {
+        _compile_tgt T;
+        slp_target_struct t, host;
+        slp_opts_struct opts = { NULL, 0, NULL };
+
+        T.opts = _compile_opts();
+        T.arch = SLP_ARCH_ARM64;
+        T.runs = _COMPILE_RUNS;
+        _compile_doubles(c, &T, state);
+
+        slp_target_host(&host);
+        if (host.arch == SLP_ARCH_X86_64 && (host.features & _COMPILE_X86_FP) == _COMPILE_X86_FP)
+        {
+            T.opts = NULL;
+            T.runs = 1;
+        }
+        else
+        {
+            t.arch = SLP_ARCH_X86_64;
+            t.features = _COMPILE_X86_FP;
+            t.model = SLP_MODEL_GENERIC;
+            t.vector_bits = 0;
+            opts.target = &t;
+            T.opts = &opts;
+            T.runs = 0;
+        }
+        T.arch = SLP_ARCH_X86_64;
+        _compile_doubles(c, &T, state);
+    }
     slp_compiler_clear(c);
 
     gr_ctx_clear(limb);

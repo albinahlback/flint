@@ -194,6 +194,55 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 7, { 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00 }, "nop dword ptr [rax]" },
     { 8, { 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 }, "nop dword ptr [rax + rax]" },
     { 9, { 0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 }, "nop word ptr [rax + rax]" },
+    /* scalar doubles (AVX, FMA) */
+    { 4, { 0xc5, 0xf3, 0x58, 0xc2 }, "vaddsd xmm0, xmm1, xmm2" },
+    { 4, { 0xc5, 0xb3, 0x59, 0xdc }, "vmulsd xmm3, xmm9, xmm4" },
+    { 4, { 0xc5, 0x53, 0x5c, 0xd6 }, "vsubsd xmm10, xmm5, xmm6" },
+    { 5, { 0xc4, 0xc1, 0x3b, 0x5d, 0xfd }, "vminsd xmm7, xmm8, xmm13" },
+    { 5, { 0xc4, 0x41, 0x0b, 0x5e, 0xfc }, "vdivsd xmm15, xmm14, xmm12" },
+    { 5, { 0xc4, 0xc1, 0x6b, 0x5f, 0xd3 }, "vmaxsd xmm2, xmm2, xmm11" },
+    { 4, { 0xc5, 0xe9, 0x54, 0xcb }, "vandpd xmm1, xmm2, xmm3" },
+    { 5, { 0xc4, 0x41, 0x29, 0x56, 0xcb }, "vorpd xmm9, xmm10, xmm11" },
+    { 4, { 0xc5, 0x99, 0x57, 0xe5 }, "vxorpd xmm4, xmm12, xmm5" },
+    { 4, { 0xc5, 0xc8, 0x57, 0xf6 }, "vxorps xmm6, xmm6, xmm6" },
+    { 5, { 0xc4, 0x41, 0x39, 0x76, 0xc0 }, "vpcmpeqd xmm8, xmm8, xmm8" },
+    { 5, { 0xc4, 0xe2, 0xf1, 0xb9, 0xc2 }, "vfmadd231sd xmm0, xmm1, xmm2" },
+    { 5, { 0xc4, 0x42, 0x99, 0xb9, 0xce }, "vfmadd231sd xmm9, xmm12, xmm14" },
+    { 4, { 0xc5, 0xe3, 0x51, 0xdb }, "vsqrtsd xmm3, xmm3, xmm3" },
+    { 5, { 0xc4, 0x41, 0x23, 0x51, 0xdb }, "vsqrtsd xmm11, xmm11, xmm11" },
+    { 5, { 0xc4, 0xe1, 0xfb, 0x2a, 0xc7 }, "vcvtsi2sd xmm0, xmm0, rdi" },
+    { 5, { 0xc4, 0x41, 0x9b, 0x2a, 0xe1 }, "vcvtsi2sd xmm12, xmm12, r9" },
+    { 5, { 0xc4, 0xe1, 0xfb, 0x2c, 0xc1 }, "vcvttsd2si rax, xmm1" },
+    { 5, { 0xc4, 0x41, 0xfb, 0x2c, 0xd1 }, "vcvttsd2si r10, xmm9" },
+    { 4, { 0xc5, 0xf9, 0x2e, 0xd3 }, "vucomisd xmm2, xmm3" },
+    { 5, { 0xc4, 0x41, 0x79, 0x2e, 0xd5 }, "vucomisd xmm10, xmm13" },
+    { 5, { 0xc4, 0xe1, 0xf9, 0x6e, 0xc1 }, "vmovq xmm0, rcx" },
+    { 5, { 0xc4, 0x41, 0xf9, 0x6e, 0xf4 }, "vmovq xmm14, r12" },
+    { 5, { 0xc4, 0xe1, 0xf9, 0x7e, 0xea }, "vmovq rdx, xmm5" },
+    { 5, { 0xc4, 0x41, 0xf9, 0x7e, 0xdf }, "vmovq r15, xmm11" },
+    { 4, { 0xc5, 0xf8, 0x28, 0xca }, "vmovaps xmm1, xmm2" },
+    { 4, { 0xc5, 0x78, 0x28, 0xcb }, "vmovaps xmm9, xmm3" },
+    { 4, { 0xc5, 0x78, 0x29, 0xe4 }, "vmovaps xmm4, xmm12" },
+    { 5, { 0xc4, 0x41, 0x78, 0x28, 0xd7 }, "vmovaps xmm10, xmm15" },
+    { 5, { 0xc5, 0xeb, 0xc2, 0xcb, 0x00 }, "vcmpeqsd xmm1, xmm2, xmm3" },
+    { 6, { 0xc4, 0x41, 0x33, 0xc2, 0xc4, 0x03 }, "vcmpunordsd xmm8, xmm9, xmm12" },
+    { 5, { 0xc5, 0xfb, 0xc2, 0xc5, 0x04 }, "vcmpneqsd xmm0, xmm0, xmm5" },
+    { 5, { 0xc5, 0xe1, 0x73, 0xf3, 0x3f }, "vpsllq xmm3, xmm3, 63" },
+    { 6, { 0xc4, 0xc1, 0x21, 0x73, 0xd5, 0x01 }, "vpsrlq xmm11, xmm13, 1" },
+    { 4, { 0xc5, 0xfb, 0x10, 0x07 }, "vmovsd xmm0, qword ptr [rdi]" },
+    { 4, { 0xc5, 0xfb, 0x11, 0x07 }, "vmovsd qword ptr [rdi], xmm0" },
+    { 6, { 0xc5, 0x7b, 0x10, 0x4c, 0x24, 0x10 }, "vmovsd xmm9, qword ptr [rsp + 16]" },
+    { 6, { 0xc5, 0x7b, 0x11, 0x4c, 0x24, 0x10 }, "vmovsd qword ptr [rsp + 16], xmm9" },
+    { 7, { 0xc4, 0xc1, 0x7b, 0x10, 0x5c, 0x24, 0xf8 }, "vmovsd xmm3, qword ptr [r12 - 8]" },
+    { 7, { 0xc4, 0xc1, 0x7b, 0x11, 0x5c, 0x24, 0xf8 }, "vmovsd qword ptr [r12 - 8], xmm3" },
+    { 6, { 0xc5, 0x7b, 0x10, 0x6c, 0xc8, 0x18 }, "vmovsd xmm13, qword ptr [rax + 8*rcx + 24]" },
+    { 6, { 0xc5, 0x7b, 0x11, 0x6c, 0xc8, 0x18 }, "vmovsd qword ptr [rax + 8*rcx + 24], xmm13" },
+    { 6, { 0xc4, 0xa1, 0x7b, 0x10, 0x14, 0xde }, "vmovsd xmm2, qword ptr [rsi + 8*r11]" },
+    { 6, { 0xc4, 0xa1, 0x7b, 0x11, 0x14, 0xde }, "vmovsd qword ptr [rsi + 8*r11], xmm2" },
+    { 9, { 0xc4, 0xc1, 0x7b, 0x10, 0xbd, 0x00, 0x04, 0x00, 0x00 }, "vmovsd xmm7, qword ptr [r13 + 1024]" },
+    { 9, { 0xc4, 0xc1, 0x7b, 0x11, 0xbd, 0x00, 0x04, 0x00, 0x00 }, "vmovsd qword ptr [r13 + 1024], xmm7" },
+    { 5, { 0xc5, 0xeb, 0x58, 0x4f, 0x08 }, "vaddsd xmm1, xmm2, qword ptr [rdi + 8]" },
+    { 5, { 0xc4, 0x41, 0x23, 0x59, 0x11 }, "vmulsd xmm10, xmm11, qword ptr [r9]" },
 };
 
 static void
@@ -541,6 +590,102 @@ _x86_encode(uint8_t * out, unsigned * len)
             s = out + X86_MAX_LEN * n;
             len[n++] = x86_nop_n(s, k);
         }
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VADDSD, 0, 1, 2);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VMULSD, 3, 9, 4);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VSUBSD, 10, 5, 6);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VMINSD, 7, 8, 13);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VDIVSD, 15, 14, 12);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VMAXSD, 2, 2, 11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VANDPD, 1, 2, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VORPD, 9, 10, 11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VXORPD, 4, 12, 5);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VXORPS, 6, 6, 6);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VPCMPEQD, 8, 8, 8);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VFMADD231SD, 0, 1, 2);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VFMADD231SD, 9, 12, 14);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VSQRTSD, 3, 3, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VSQRTSD, 11, 11, 11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VCVTSI2SD, 0, 0, X86_RDI);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VCVTSI2SD, 12, 12, X86_R9);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VCVTTSD2SI, X86_RAX, 0, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VCVTTSD2SI, X86_R10, 0, 9);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VUCOMISD, 2, 0, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VUCOMISD, 10, 0, 13);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VMOVQ_XR, 0, 0, X86_RCX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VMOVQ_XR, 14, 0, X86_R12);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VMOVQ_RX, 5, 0, X86_RDX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VMOVQ_RX, 11, 0, X86_R15);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vmovaps(s, 1, 2);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vmovaps(s, 9, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vmovaps(s, 4, 12);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vmovaps(s, 10, 15);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_rri8(s, X86_VCMPSD, 1, 2, 3, X86_CMP_EQ_OQ);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_rri8(s, X86_VCMPSD, 8, 9, 12, X86_CMP_UNORD_Q);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_rri8(s, X86_VCMPSD, 0, 0, 5, X86_CMP_NEQ_UQ);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_shift(s, X86_VPSLLQ, 3, 3, 63);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_shift(s, X86_VPSRLQ, 11, 13, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VMOVSD_XM, 0, 0, x86_addr(X86_RDI, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VMOVSD_MX, 0, 0, x86_addr(X86_RDI, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VMOVSD_XM, 9, 0, x86_addr(X86_RSP, X86_NOREG, 0, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VMOVSD_MX, 9, 0, x86_addr(X86_RSP, X86_NOREG, 0, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VMOVSD_XM, 3, 0, x86_addr(X86_R12, X86_NOREG, 0, -8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VMOVSD_MX, 3, 0, x86_addr(X86_R12, X86_NOREG, 0, -8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VMOVSD_XM, 13, 0, x86_addr(X86_RAX, X86_RCX, 3, 24));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VMOVSD_MX, 13, 0, x86_addr(X86_RAX, X86_RCX, 3, 24));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VMOVSD_XM, 2, 0, x86_addr(X86_RSI, X86_R11, 3, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VMOVSD_MX, 2, 0, x86_addr(X86_RSI, X86_R11, 3, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VMOVSD_XM, 7, 0, x86_addr(X86_R13, X86_NOREG, 0, 1024));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VMOVSD_MX, 7, 0, x86_addr(X86_R13, X86_NOREG, 0, 1024));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VADDSD, 1, 2, x86_addr(X86_RDI, X86_NOREG, 0, 8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VMULSD, 10, 11, x86_addr(X86_R9, X86_NOREG, 0, 0));
 }
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))
@@ -549,7 +694,8 @@ _x86_encode(uint8_t * out, unsigned * len)
  * other operand sizes, other forms of what it makes (longer immediates
  * but for imul, a shift by 1 with an imm8, xchg rax), ops outside the subset (rcl, bts,
  * shlx from memory), rip-relative addresses but of lea, riz addresses, ah, extra prefixes,
- * and a few LLVM rejects (lea of a register, bad VEX fields). */
+ * and a few LLVM rejects (lea of a register, bad VEX fields); and of the
+ * doubles, other widths, memory forms and fields. */
 static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 2, { 0x01, 0xd8 } },
     { 2, { 0x8b, 0xc1 } },                          /* mov eax, ecx */
@@ -596,6 +742,22 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 3, { 0x48, 0x8d, 0xc0 } },
     { 2, { 0x48, 0xc3 } },
     { 2, { 0x41, 0x90 } },
+    { 4, { 0xc5, 0xf7, 0x58, 0xc2 } },            /* L 1 */
+    { 4, { 0xc5, 0xf8, 0x54, 0xcb } },            /* vandps */
+    { 4, { 0xc5, 0xe9, 0x54, 0x0b } },            /* vandpd from memory */
+    { 4, { 0xc5, 0xfb, 0x10, 0xc1 } },            /* vmovsd of registers */
+    { 4, { 0xc5, 0xf3, 0x10, 0x07 } },            /* (vvvv) */
+    { 5, { 0xc4, 0xe1, 0x7b, 0x2c, 0xc1 } },      /* vcvttsd2si eax */
+    { 4, { 0xc5, 0xf9, 0x2e, 0x13 } },            /* vucomisd from memory */
+    { 5, { 0xc5, 0xeb, 0xc2, 0xcb, 0x08 } },      /* vcmpeq_uqsd */
+    { 5, { 0xc5, 0xe1, 0x73, 0xe3, 0x3f } },      /* (reg 4) */
+    { 5, { 0xc5, 0xe1, 0x73, 0xf3, 0x40 } },      /* shift by 64 */
+    { 5, { 0xc4, 0xe2, 0x71, 0xb9, 0xc2 } },      /* vfmadd231ss */
+    { 4, { 0xc5, 0xf9, 0x6e, 0xc1 } },            /* vmovd */
+    { 5, { 0xc4, 0xe1, 0xf9, 0x6e, 0x01 } },      /* vmovq from memory */
+    { 5, { 0xc4, 0xe1, 0xf8, 0x28, 0xca } },      /* (W 1) */
+    { 5, { 0xc4, 0xa1, 0x7b, 0x58, 0xc2 } },      /* (X with a register) */
+    { 8, { 0xc5, 0xfb, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00 } },/* vmovsd [rip] */
 };
 
 TEST_FUNCTION_START(slp_x86, state)

@@ -56,7 +56,23 @@ enum
     F_MULXM,                    /* rd, rd2; rdx, rb, imm */
     F_LEARIP,                   /* rd; aux */
     F_STRIDE,                   /* rd; rs, aux, imm */
-    F_JMPR                      /* ; rs */
+    F_JMPR,                     /* ; rs */
+    /* doubles: fd, fa, fb are xmm registers */
+    F_VRRR,                     /* fd; fa, fb: op fd, fa, fb */
+    F_VSQRT,                    /* fd; fa: op fd, fa, fa */
+    F_VFMA,                     /* fd; fd, fa, fb: op fd, fa, fb */
+    F_VCMP,                     /* fd; fa, fb, imm */
+    F_VUCOM,                    /* f; fa, fb */
+    F_VCVTSI,                   /* fd; rs: vxorps fd, fd, fd; op fd, fd, rs */
+    F_VCVTSD,                   /* rd; fa */
+    F_VMOVXR,                   /* fd; rs */
+    F_VMOVRX,                   /* rd; fa */
+    F_VZERO,                    /* fd: vxorps fd, fd, fd */
+    F_VMASK,                    /* fd: vpcmpeqd fd, fd, fd; op fd, fd, imm */
+    F_VLOAD,                    /* fd; rb, imm */
+    F_VLOADX,                   /* fd; rb, ri, imm */
+    F_VSTORE,                   /* ; fs, rb, imm */
+    F_VSTOREX                   /* ; fs, rb, ri, imm */
 };
 
 #define LD SLP_MOP_LOAD
@@ -160,6 +176,30 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "learip", 0,        F_LEARIP, 1, 0, 0 },
     { "stride", 0,        F_STRIDE, 1, 1, CL },
     { "jmpr",  0,         F_JMPR,  0, 1, BR | SLP_MOP_JUMP },
+    { "vaddsd", X86_VADDSD, F_VRRR, 1, 2, 0 },
+    { "vsubsd", X86_VSUBSD, F_VRRR, 1, 2, 0 },
+    { "vmulsd", X86_VMULSD, F_VRRR, 1, 2, 0 },
+    { "vdivsd", X86_VDIVSD, F_VRRR, 1, 2, 0 },
+    { "vminsd", X86_VMINSD, F_VRRR, 1, 2, 0 },
+    { "vmaxsd", X86_VMAXSD, F_VRRR, 1, 2, 0 },
+    { "vandpd", X86_VANDPD, F_VRRR, 1, 2, 0 },
+    { "vorpd",  X86_VORPD,  F_VRRR, 1, 2, 0 },
+    { "vxorpd", X86_VXORPD, F_VRRR, 1, 2, 0 },
+    { "vsqrtsd", X86_VSQRTSD, F_VSQRT, 1, 1, 0 },
+    { "vfmadd", X86_VFMADD231SD, F_VFMA, 1, 3, TI },
+    { "vcmpsd", X86_VCMPSD, F_VCMP, 1, 2, 0 },
+    { "vucomisd", X86_VUCOMISD, F_VUCOM, 1, 2, FL },
+    { "vcvtsi2sd", X86_VCVTSI2SD, F_VCVTSI, 1, 1, 0 },
+    { "vcvttsd2si", X86_VCVTTSD2SI, F_VCVTSD, 1, 1, 0 },
+    { "vmovqxr", X86_VMOVQ_XR, F_VMOVXR, 1, 1, 0 },
+    { "vmovqrx", X86_VMOVQ_RX, F_VMOVRX, 1, 1, 0 },
+    { "vzero",  X86_VXORPS, F_VZERO, 1, 0, 0 },
+    { "vsign",  X86_VPSLLQ, F_VMASK, 1, 0, 0 },
+    { "vnosign", X86_VPSRLQ, F_VMASK, 1, 0, 0 },
+    { "vload",  X86_VMOVSD_XM, F_VLOAD, 1, 1, LD },
+    { "vloadx", X86_VMOVSD_XM, F_VLOADX, 1, 2, LD | SLP_MOP_INDEXED },
+    { "vstore", X86_VMOVSD_MX, F_VSTORE, 0, 2, ST },
+    { "vstorex", X86_VMOVSD_MX, F_VSTOREX, 0, 3, ST | SLP_MOP_INDEXED },
 };
 
 #undef LD
@@ -223,9 +263,22 @@ static const uint8_t _gpr[] = {
     X86_RBX, X86_RBP, X86_R12, X86_R13, X86_R14, X86_R15
 };
 
-static const char * const _reg_name[16] = {
+/* xmm0 to xmm13 (xmm14 and xmm15 are for copies through slots), from
+   those of arguments and results up, as none is saved by the callee */
+static const uint8_t _fpr[] = {
+    SLP_FPR0 + 0, SLP_FPR0 + 1, SLP_FPR0 + 2, SLP_FPR0 + 3, SLP_FPR0 + 4,
+    SLP_FPR0 + 5, SLP_FPR0 + 6, SLP_FPR0 + 7, SLP_FPR0 + 8, SLP_FPR0 + 9,
+    SLP_FPR0 + 10, SLP_FPR0 + 11, SLP_FPR0 + 12, SLP_FPR0 + 13
+};
+
+static const char * const _reg_name[64] = {
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
-    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+    "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+    "xmm16", "xmm17", "xmm18", "xmm19", "xmm20", "xmm21", "xmm22", "xmm23",
+    "xmm24", "xmm25", "xmm26", "xmm27", "xmm28", "xmm29", "xmm30", "xmm31"
 };
 
 static const char * const _cond_name[16] = {
@@ -313,7 +366,7 @@ _enters(const slp_target_struct * t)
 static int
 _constant(unsigned op)
 {
-    return op == X86M_MOVI;
+    return op == X86M_MOVI || op == X86M_VZERO || op == X86M_VSIGN || op == X86M_VNOSIGN;
 }
 
 /* (the others are tied, or write the flags, as andn) */
@@ -325,7 +378,7 @@ _remake(unsigned op)
 }
 
 const slp_backend_struct _slp_x86_backend = {
-    _slp_x86_mop_info, X86M_END, _gpr, sizeof(_gpr), NULL, 0, _reg_name, _cond_name,
+    _slp_x86_mop_info, X86M_END, _gpr, sizeof(_gpr), _fpr, sizeof(_fpr), _reg_name, _cond_name,
     X86M_SETCC, X86_NE, X86_B, X86_O, _slp_x86_no_flags, _slp_x86_narrow, _test, _negate,
     _carries, _wide, _enters, _slp_x86_isel, _slp_x86_fold, _slp_x86_peep, _slp_x86_folded,
     _constant, _remake, _slp_x86_emit, _slp_x86_boxed
@@ -349,6 +402,8 @@ typedef struct
     int nr_save;
     unsigned frame;             /* bytes of the slots, below the saved
                                    registers */
+    int vex;                    /* xmm registers are moved by VEX (AVX)
+                                   ops, as the program has doubles */
 }
 x86_emit_struct;
 
@@ -363,7 +418,8 @@ _slot(const x86_emit_struct * e, slong k)
     return x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) (8 * k));
 }
 
-/* The register of operand k of x, a GPR or flags. */
+/* The register of operand k of x: a GPR, flags, or an xmm register (its
+ * number, from 0). */
 static unsigned
 _reg(const x86_emit_struct * e, slp_mins_srcptr x, slong k)
 {
@@ -371,7 +427,15 @@ _reg(const x86_emit_struct * e, slp_mins_srcptr x, slong k)
 
     FLINT_ASSERT(v->reg != SLP_NOREG);
     FLINT_ASSERT(v->cls != SLP_RC_GPR || (v->reg < 16 && v->reg != X86_RSP));
-    return v->reg;
+    FLINT_ASSERT(v->cls != SLP_RC_FPR || (v->reg >= SLP_FPR0 && v->reg < SLP_FPR0 + 16));
+    return (v->cls == SLP_RC_FPR) ? v->reg - SLP_FPR0 : v->reg;
+}
+
+/* Whether operand k of x is an xmm register. */
+static int
+_is_x(const x86_emit_struct * e, slp_mins_srcptr x, slong k)
+{
+    return e->m->vreg[e->m->opnd[x->opnd + k]].cls == SLP_RC_FPR;
 }
 
 static void
@@ -392,6 +456,43 @@ static void
 _mov(slp_buf_ptr b, unsigned d, unsigned s)
 {
     b->len += x86_rr(AT(b), X86_MOV, s, d);
+}
+
+/* xmm d = xmm s */
+static void
+_movx(slp_buf_ptr b, unsigned d, unsigned s)
+{
+    b->len += x86_vmovaps(AT(b), d, s);
+}
+
+/* Moves the returned doubles, in xmm r0 and r1 (or -1), to xmm0 and
+ * xmm1. */
+static void
+_ret_movesx(slp_buf_ptr b, int r0, int r1)
+{
+    if (r1 < 0)
+    {
+        if (r0 > 0)
+            _movx(b, 0, r0);
+    }
+    else if (r0 == 1 && r1 == 0)
+    {
+        _movx(b, _XMM_CYCLE, 0);
+        _movx(b, 0, 1);
+        _movx(b, 1, _XMM_CYCLE);
+    }
+    else if (r1 == 0)
+    {
+        _movx(b, 1, 0);
+        _movx(b, 0, r0);
+    }
+    else
+    {
+        if (r0 != 0)
+            _movx(b, 0, r0);
+        if (r1 != 1)
+            _movx(b, 1, r1);
+    }
 }
 
 /* Moves the returned words, in r0 and r1 (or -1), to rax and rdx. */
@@ -437,9 +538,10 @@ _parallel_copy(slp_buf_ptr b, uint32_t * dst, uint32_t * src, slong n)
     }
 }
 
-/* A location of a copy: a register below 16, xmm15 (for breaking cycles)
- * as _LOC_C, or slot k as 32 + k. */
-#define _LOC_C 16
+/* A location of a copy: a GPR below 16, xmm register k as SLP_FPR0 + k
+ * (xmm15, for breaking cycles, as _LOC_C), or slot k as _LOC_S + k. */
+#define _LOC_C (SLP_FPR0 + _XMM_CYCLE)
+#define _LOC_S 64
 
 static uint32_t
 _loc(const x86_emit_struct * e, slp_mins_srcptr x, slong k)
@@ -447,8 +549,32 @@ _loc(const x86_emit_struct * e, slp_mins_srcptr x, slong k)
     const slp_vreg_struct * v = e->m->vreg + e->m->opnd[x->opnd + k];
 
     if (v->spill != SLP_NONE)
-        return 32 + v->spill;
-    return _reg(e, x, k);
+        return _LOC_S + v->spill;
+    (void) _reg(e, x, k);
+    return v->reg;
+}
+
+/* xmm x = [m], or [m] = xmm x (VEX ops if e->vex) */
+static void
+_ldx(const x86_emit_struct * e, unsigned x, x86_mem m)
+{
+    slp_buf_ptr b = e->b;
+
+    if (e->vex)
+        b->len += x86_vex_m(AT(b), X86_VMOVSD_XM, x, 0, m);
+    else
+        b->len += x86_rm(AT(b), X86_MOVQ_XM, x, m);
+}
+
+static void
+_stx(const x86_emit_struct * e, unsigned x, x86_mem m)
+{
+    slp_buf_ptr b = e->b;
+
+    if (e->vex)
+        b->len += x86_vex_m(AT(b), X86_VMOVSD_MX, x, 0, m);
+    else
+        b->len += x86_rm(AT(b), X86_MOVQ_MX, x, m);
 }
 
 /* d = s, for locations; from slot to slot through xmm14 */
@@ -458,32 +584,39 @@ _move(const x86_emit_struct * e, uint32_t d, uint32_t s)
     slp_buf_ptr b = e->b;
 
     FLINT_ASSERT(d != s);
-    if (d < _LOC_C)
+    if (d < SLP_FPR0)
     {
-        if (s < _LOC_C)
+        if (s < SLP_FPR0)
             _mov(b, d, s);
-        else if (s == _LOC_C)
-            b->len += x86_rr(AT(b), X86_MOVQ_RX, _XMM_CYCLE, d);
+        else if (s < _LOC_S)
+            b->len += e->vex ? x86_vex(AT(b), X86_VMOVQ_RX, s - SLP_FPR0, 0, d)
+                             : x86_rr(AT(b), X86_MOVQ_RX, s - SLP_FPR0, d);
         else
-            b->len += x86_rm(AT(b), X86_LOAD, d, _slot(e, s - 32));
+            b->len += x86_rm(AT(b), X86_LOAD, d, _slot(e, s - _LOC_S));
     }
-    else if (d == _LOC_C)
+    else if (d < _LOC_S)
     {
-        if (s < _LOC_C)
-            b->len += x86_rr(AT(b), X86_MOVQ_XR, _XMM_CYCLE, s);
+        if (s < SLP_FPR0)
+            b->len += e->vex ? x86_vex(AT(b), X86_VMOVQ_XR, d - SLP_FPR0, 0, s)
+                             : x86_rr(AT(b), X86_MOVQ_XR, d - SLP_FPR0, s);
+        else if (s < _LOC_S)
+        {
+            FLINT_ASSERT(e->vex);
+            _movx(b, d - SLP_FPR0, s - SLP_FPR0);
+        }
         else
-            b->len += x86_rm(AT(b), X86_MOVQ_XM, _XMM_CYCLE, _slot(e, s - 32));
+            _ldx(e, d - SLP_FPR0, _slot(e, s - _LOC_S));
     }
     else
     {
-        if (s < _LOC_C)
-            b->len += x86_rm(AT(b), X86_MOV, s, _slot(e, d - 32));
-        else if (s == _LOC_C)
-            b->len += x86_rm(AT(b), X86_MOVQ_MX, _XMM_CYCLE, _slot(e, d - 32));
+        if (s < SLP_FPR0)
+            b->len += x86_rm(AT(b), X86_MOV, s, _slot(e, d - _LOC_S));
+        else if (s < _LOC_S)
+            _stx(e, s - SLP_FPR0, _slot(e, d - _LOC_S));
         else
         {
-            b->len += x86_rm(AT(b), X86_MOVQ_XM, _XMM_MOVE, _slot(e, s - 32));
-            b->len += x86_rm(AT(b), X86_MOVQ_MX, _XMM_MOVE, _slot(e, d - 32));
+            _ldx(e, _XMM_MOVE, _slot(e, s - _LOC_S));
+            _stx(e, _XMM_MOVE, _slot(e, d - _LOC_S));
         }
     }
 }
@@ -500,21 +633,22 @@ _is_flags(const x86_emit_struct * e, slp_mins_srcptr x, slong k)
     return f;
 }
 
-/* Whether an operand of x is in a slot. */
+/* Whether an operand of x is in a slot, or an xmm register (which xchg
+ * does not swap). */
 static int
 _has_slot(const x86_emit_struct * e, slp_mins_srcptr x)
 {
     slong k;
 
     for (k = 0; k < x->nr_def + x->nr_use; k++)
-        if (e->m->vreg[e->m->opnd[x->opnd + k]].spill != SLP_NONE)
+        if (e->m->vreg[e->m->opnd[x->opnd + k]].spill != SLP_NONE || _is_x(e, x, k))
             return 1;
     return 0;
 }
 
-/* A parallel copy whose operands may be in slots.  As _parallel_copy, but
- * a cycle is broken by saving the location of one move in xmm15, and
- * reading it from there; xmm15 is free again once that cycle is done,
+/* A parallel copy whose operands may be in slots or xmm registers.  As
+ * _parallel_copy, but a cycle is broken by saving the location of one
+ * move in xmm15, and reading it from there; xmm15 is free again once that cycle is done,
  * before any other is broken. */
 static void
 _copy_mem(const x86_emit_struct * e, slp_mins_srcptr x)
@@ -649,6 +783,10 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
 
     e.b = b;
     e.m = m;
+    e.vex = 0;
+    for (k = 0; k < m->nr_vreg; k++)
+        if (m->vreg[k].cls == SLP_RC_FPR)
+            e.vex = 1;
 
     /* the callee-saved registers to save */
     for (k = 0; k < m->nr_vreg; k++)
@@ -686,21 +824,41 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         switch (x->op)
         {
             case SLP_MIR_ARG:
-                /* arguments from 6 on were passed on the stack, above the
-                   return address */
+                /* in register _args[imm] if imm < 6, in xmm imm - 32 if
+                   that is from 0 to 7, else in word imm - 64 of those
+                   passed on the stack, above the return address */
                 if (x->imm < 6)
-                    FLINT_ASSERT(_reg(&e, x, 0) == _args[x->imm]);
+                    FLINT_ASSERT(!_is_x(&e, x, 0) && _reg(&e, x, 0) == _args[x->imm]);
+                else if (x->imm < 64)
+                    FLINT_ASSERT(_is_x(&e, x, 0) && _reg(&e, x, 0) == x->imm - SLP_FPR0);
                 else
-                    b->len += x86_rm(AT(b), X86_LOAD, _reg(&e, x, 0),
-                            x86_addr(X86_RSP, X86_NOREG, 0,
-                                (int32_t) (e.frame + 8 * e.nr_save + 8 + 8 * (x->imm - 6))));
+                {
+                    x86_mem at = x86_addr(X86_RSP, X86_NOREG, 0,
+                            (int32_t) (e.frame + 8 * e.nr_save + 8 + 8 * (x->imm - 64)));
+
+                    if (_is_x(&e, x, 0))
+                        _ldx(&e, _reg(&e, x, 0), at);
+                    else
+                        b->len += x86_rm(AT(b), X86_LOAD, _reg(&e, x, 0), at);
+                }
                 continue;
             case SLP_MIR_RET:
+            {
+                /* (words to rax and rdx, doubles to xmm0 and xmm1, each
+                   in order) */
+                int r[2] = { -1, -1 }, f[2] = { -1, -1 }, nr = 0, nf = 0;
+
                 FLINT_ASSERT(x->nr_use <= 2);
-                _ret_moves(b, (x->nr_use >= 1) ? (int) _reg(&e, x, 0) : -1,
-                              (x->nr_use >= 2) ? (int) _reg(&e, x, 1) : -1);
+                for (k = 0; k < x->nr_use; k++)
+                    if (_is_x(&e, x, k))
+                        f[nf++] = (int) _reg(&e, x, k);
+                    else
+                        r[nr++] = (int) _reg(&e, x, k);
+                _ret_moves(b, r[0], r[1]);
+                _ret_movesx(b, f[0], f[1]);
                 _epilogue(&e);
                 continue;
+            }
             case SLP_MIR_LABEL:
                 /* (the last stub of the entry of a loop) */
                 if (stride_u != 0 && x->aux == stride_l + stride_u - 1)
@@ -711,10 +869,16 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 label[x->aux] = b->len;
                 continue;
             case SLP_MIR_SPILL:
-                b->len += x86_rm(AT(b), X86_MOV, _reg(&e, x, 0), _slot(&e, x->imm));
+                if (_is_x(&e, x, 0))
+                    _stx(&e, _reg(&e, x, 0), _slot(&e, x->imm));
+                else
+                    b->len += x86_rm(AT(b), X86_MOV, _reg(&e, x, 0), _slot(&e, x->imm));
                 continue;
             case SLP_MIR_RELOAD:
-                b->len += x86_rm(AT(b), X86_LOAD, _reg(&e, x, 0), _slot(&e, x->imm));
+                if (_is_x(&e, x, 0))
+                    _ldx(&e, _reg(&e, x, 0), _slot(&e, x->imm));
+                else
+                    b->len += x86_rm(AT(b), X86_LOAD, _reg(&e, x, 0), _slot(&e, x->imm));
                 continue;
             case SLP_MIR_COPY:
                 if (_has_slot(&e, x))
@@ -855,6 +1019,38 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 stride_u = x->imm;
                 break;
             case F_JMPR:  b->len += x86_jmp_r(s, U(0)); break;
+            case F_VRRR:  b->len += x86_vex(s, info->base, D(0), U(0), U(1)); break;
+            case F_VSQRT: b->len += x86_vex(s, info->base, D(0), U(0), U(0)); break;
+            case F_VFMA:  b->len += x86_vex(s, info->base, D(0), U(1), U(2)); break;
+            case F_VCMP:
+                b->len += x86_vex_rri8(s, info->base, D(0), U(0), U(1), (unsigned) x->imm);
+                break;
+            case F_VUCOM: b->len += x86_vex(s, info->base, U(0), 0, U(1)); break;
+            case F_VCVTSI:
+                b->len += x86_vex(s, X86_VXORPS, D(0), D(0), D(0));
+                b->len += x86_vex(AT(b), info->base, D(0), D(0), U(0));
+                break;
+            case F_VCVTSD: b->len += x86_vex(s, info->base, D(0), 0, U(0)); break;
+            case F_VMOVXR: b->len += x86_vex(s, info->base, D(0), 0, U(0)); break;
+            case F_VMOVRX: b->len += x86_vex(s, info->base, U(0), 0, D(0)); break;
+            case F_VZERO: b->len += x86_vex(s, info->base, D(0), D(0), D(0)); break;
+            case F_VMASK:
+                b->len += x86_vex(s, X86_VPCMPEQD, D(0), D(0), D(0));
+                b->len += x86_vex_shift(AT(b), info->base, D(0), D(0),
+                        (x->op == X86M_VSIGN) ? 63 : 1);
+                break;
+            case F_VLOAD:
+                b->len += x86_vex_m(s, info->base, D(0), 0, x86_addr(U(0), X86_NOREG, 0, IMM32));
+                break;
+            case F_VLOADX:
+                b->len += x86_vex_m(s, info->base, D(0), 0, x86_addr(U(0), U(1), 3, IMM32));
+                break;
+            case F_VSTORE:
+                b->len += x86_vex_m(s, info->base, U(0), 0, x86_addr(U(1), X86_NOREG, 0, IMM32));
+                break;
+            case F_VSTOREX:
+                b->len += x86_vex_m(s, info->base, U(0), 0, x86_addr(U(1), U(2), 3, IMM32));
+                break;
             case F_JMP:
             case F_JCC:
             case F_JRCX:
@@ -889,34 +1085,61 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
 
 /* The boxed entry ***********************************************************/
 
-/* The number of words p returns: those of its RETURN instructions, which
- * all have the same. */
+/* The number of values p returns: those of its RETURN instructions,
+ * which all have the same; fl[k] is set if value k of them is a
+ * double. */
 static int
-_nr_ret(const slp_t p)
+_nr_ret(const slp_t p, int * fl)
 {
+    int fp = (_slp_ctx_float(p->ctx) == 64), n = 0, k;
     slong ix;
 
+    fl[0] = fl[1] = 0;
     for (ix = 0; ix < p->nr_ins; ix++)
         if (p->ins[ix].op == SLP_OP_RETURN)
-            return (p->ins[ix].in[0] != SLP_NONE) + (p->ins[ix].in[1] != SLP_NONE);
+        {
+            for (k = 0; k < 2; k++)
+                if (p->ins[ix].in[k] != SLP_NONE)
+                    fl[n++] = fp && p->vals[p->ins[ix].in[k]].type == SLP_MAIN;
+            return n;
+        }
 
     return 0;
 }
 
 /* boxed(ret, args): keeps ret and args in rbx and r12, puts the arguments
- * where the native entry takes them (from 6 on in an area at rsp, aligned
- * to 16 at the call), calls it, and stores what it returns at ret.  A
- * CARRY argument is an int, taken as 1 if not 0, as by slp_run. */
+ * where the native entry takes them (as SysV: the first six words in rdi,
+ * rsi, rdx, rcx, r8 and r9, the first eight doubles in xmm0 to xmm7, and
+ * the others in an area at rsp, aligned to 16 at the call, a word each in
+ * order), calls it, and stores what it returns at ret (words from rax and
+ * rdx, doubles from xmm0 and xmm1, each in order).  A CARRY argument is an
+ * int, taken as 1 if not 0, as by slp_run. */
 size_t
 _slp_x86_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
 {
-    slong k, n = p->nr_args;
-    /* (after the return address and two pushes, rsp is 8 mod 16) */
-    int32_t stack = 8 * (int32_t) FLINT_MAX(n - 6, 0);
-    int nr_ret = _nr_ret(p);
+    slong k, n = p->nr_args, nx = 0, nd = 0, nst = 0;
+    int32_t stack;
+    int fl[2], nr_ret = _nr_ret(p, fl), fp = (_slp_ctx_float(p->ctx) == 64);
+    int32_t * loc = flint_malloc(FLINT_MAX(n, 1) * sizeof(int32_t));
     size_t start;
 
     FLINT_ASSERT(n <= SLP_X86_MAX_ARGS);
+
+    /* (loc: a GPR below 16, xmm k as SLP_FPR0 + k, stack word k as 64 + k) */
+    for (k = 0; k < n; k++)
+    {
+        int isf = fp && !p->args[k].is_array && p->vals[p->args[k].idx].type == SLP_MAIN;
+
+        if (isf && nd < 8)
+            loc[k] = SLP_FPR0 + (int32_t) nd++;
+        else if (!isf && nx < 6)
+            loc[k] = _args[nx++];
+        else
+            loc[k] = 64 + (int32_t) nst++;
+    }
+
+    /* (after the return address and two pushes, rsp is 8 mod 16) */
+    stack = 8 * (int32_t) nst;
     if (stack % 16 == 0)
         stack += 8;
 
@@ -934,8 +1157,9 @@ _slp_x86_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
     for (k = n - 1; k >= 0; k--)
     {
         slp_arg_srcptr g = p->args + k;
-        unsigned r = (k < 6) ? _args[k] : X86_RAX;
+        unsigned r = (loc[k] < 16) ? (unsigned) loc[k] : X86_RAX;
         x86_mem at = x86_addr(X86_R12, X86_NOREG, 0, (int32_t) (8 * k));
+        x86_mem v = x86_addr(X86_R10, X86_NOREG, 0, 0);
 
         if (g->is_array)
             b->len += x86_rm(AT(b), X86_LOAD, r, at);
@@ -944,28 +1168,36 @@ _slp_x86_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
             b->len += x86_rm(AT(b), X86_LOAD, X86_R10, at);
             if (p->vals[g->idx].type == SLP_CARRY)
             {
-                b->len += x86_rm(AT(b), X86_LOAD32, X86_R10, x86_addr(X86_R10, X86_NOREG, 0, 0));
+                b->len += x86_rm(AT(b), X86_LOAD32, X86_R10, v);
                 b->len += x86_rr(AT(b), X86_XOR, r, r);
                 b->len += x86_rr(AT(b), X86_TEST, X86_R10, X86_R10);
                 b->len += x86_setcc(AT(b), X86_NE, r);
             }
+            else if (loc[k] >= SLP_FPR0 && loc[k] < 64)
+                b->len += x86_vex_m(AT(b), X86_VMOVSD_XM, loc[k] - SLP_FPR0, 0, v);
             else
-                b->len += x86_rm(AT(b), X86_LOAD, r, x86_addr(X86_R10, X86_NOREG, 0, 0));
+                b->len += x86_rm(AT(b), X86_LOAD, r, v);
         }
 
-        if (k >= 6)
+        if (loc[k] >= 64)
             b->len += x86_rm(AT(b), X86_MOV, X86_RAX,
-                    x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) (8 * (k - 6))));
+                    x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) (8 * (loc[k] - 64))));
     }
+    flint_free(loc);
 
     b->len += x86_call(AT(b), 0);
     _slp_set32(b, b->len - 4, (uint32_t) ((int64_t) entry - (int64_t) b->len));
 
     b->len += x86_ri(AT(b), X86_ADDI, X86_RSP, stack);
-    if (nr_ret >= 1)
-        b->len += x86_rm(AT(b), X86_MOV, X86_RAX, x86_addr(X86_RBX, X86_NOREG, 0, 0));
-    if (nr_ret == 2)
-        b->len += x86_rm(AT(b), X86_MOV, X86_RDX, x86_addr(X86_RBX, X86_NOREG, 0, 8));
+    for (k = nx = nd = 0; k < nr_ret; k++)
+    {
+        x86_mem at = x86_addr(X86_RBX, X86_NOREG, 0, (int32_t) (8 * k));
+
+        if (fl[k])
+            b->len += x86_vex_m(AT(b), X86_VMOVSD_MX, (unsigned) nd++, 0, at);
+        else
+            b->len += x86_rm(AT(b), X86_MOV, (nx++ == 0) ? X86_RAX : X86_RDX, at);
+    }
 
     b->len += x86_pop(AT(b), X86_R12);
     b->len += x86_pop(AT(b), X86_RBX);

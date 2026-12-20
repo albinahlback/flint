@@ -160,6 +160,42 @@ x86_cond_t;
 #define X86_ANDN    (X86_OP(0, 2, 0xf2, 1) | X86_VEX)     /* BMI1: reg = ~vvvv & rm */
 #define X86_RORX    (X86_OP(3, 3, 0xf0, 1) | X86_VEX)     /* BMI2: with an imm8, x86_vex_i8 */
 
+/* Scalar doubles (AVX, FMA), in x86_vex and x86_vex_m: op reg, vvvv, rm,
+   with reg = vvvv op rm in the low double (and the high one of vvvv) */
+#define X86_VADDSD  (X86_OP(3, 1, 0x58, 0) | X86_VEX)
+#define X86_VMULSD  (X86_OP(3, 1, 0x59, 0) | X86_VEX)
+#define X86_VSUBSD  (X86_OP(3, 1, 0x5c, 0) | X86_VEX)
+#define X86_VMINSD  (X86_OP(3, 1, 0x5d, 0) | X86_VEX)     /* rm if unordered or both 0 */
+#define X86_VDIVSD  (X86_OP(3, 1, 0x5e, 0) | X86_VEX)
+#define X86_VMAXSD  (X86_OP(3, 1, 0x5f, 0) | X86_VEX)     /* rm if unordered or both 0 */
+#define X86_VSQRTSD (X86_OP(3, 1, 0x51, 0) | X86_VEX)     /* of rm */
+#define X86_VANDPD  (X86_OP(1, 1, 0x54, 0) | X86_VEX)     /* bitwise, both doubles */
+#define X86_VORPD   (X86_OP(1, 1, 0x56, 0) | X86_VEX)
+#define X86_VXORPD  (X86_OP(1, 1, 0x57, 0) | X86_VEX)
+#define X86_VXORPS  (X86_OP(0, 1, 0x57, 0) | X86_VEX)     /* (the zero idiom) */
+#define X86_VPCMPEQD (X86_OP(1, 1, 0x76, 0) | X86_VEX)    /* (with itself: all ones) */
+#define X86_VFMADD231SD (X86_OP(1, 2, 0xb9, 1) | X86_VEX) /* reg = reg + vvvv rm, rounded once */
+#define X86_VCVTSI2SD (X86_OP(3, 1, 0x2a, 1) | X86_VEX)   /* reg = rm (a GPR), to nearest */
+#define X86_VMOVSD_XM (X86_OP(3, 1, 0x10, 0) | X86_VEX)   /* reg = [m], vvvv 0 */
+#define X86_VMOVSD_MX (X86_OP(3, 1, 0x11, 0) | X86_VEX)   /* [m] = reg, vvvv 0 */
+/* with vvvv 0 and rm a register: */
+#define X86_VCVTTSD2SI (X86_OP(3, 1, 0x2c, 1) | X86_VEX)  /* reg (a GPR) = rm, toward 0 */
+#define X86_VUCOMISD (X86_OP(1, 1, 0x2e, 0) | X86_VEX)    /* flags: ZF, PF, CF = 1 if
+                                                             unordered; reg < rm CF, = ZF */
+#define X86_VMOVQ_XR (X86_OP(1, 1, 0x6e, 1) | X86_VEX)    /* xmm reg = rm (a GPR) */
+#define X86_VMOVQ_RX (X86_OP(1, 1, 0x7e, 1) | X86_VEX)    /* rm (a GPR) = xmm reg */
+#define X86_VMOVAPS (X86_OP(0, 1, 0x28, 0) | X86_VEX)     /* in x86_vmovaps */
+/* with an imm8: vcmpsd reg, vvvv, rm, predicate (x86_vex_rri8); shifts of
+   both words of rm into vvvv (x86_vex_shift) */
+#define X86_VCMPSD  (X86_OP(3, 1, 0xc2, 0) | X86_VEX)
+#define X86_VPSLLQ  (X86_OP(1, 1, 0x73, 0) | X86_VEX | X86_EXT(6))
+#define X86_VPSRLQ  (X86_OP(1, 1, 0x73, 0) | X86_VEX | X86_EXT(2))
+
+/* predicates of vcmpsd */
+#define X86_CMP_EQ_OQ   0
+#define X86_CMP_UNORD_Q 3
+#define X86_CMP_NEQ_UQ  4
+
 /* A memory operand [base + 2^scale index + disp]; base and index may be
  * X86_NOREG, index may not be rsp. */
 typedef struct
@@ -359,12 +395,33 @@ x86_imul_ri(uint8_t * s, unsigned reg, unsigned rm, int32_t imm)
     return n + _x86_put32(s + n, (uint32_t) imm);
 }
 
+/* The two-byte VEX of op, if it has one with the high bits of index and
+ * base 0 (as LLVM takes it), with reg and vvvv; else 0. */
+static inline unsigned
+_x86_vex2(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned index, unsigned base)
+{
+    if (_X86_MAP(op) != 1 || _X86_W(op) || (index & 8) || (base & 8))
+        return 0;
+    s[0] = 0xc5;
+    s[1] = (uint8_t) ((~reg & 8) << 4 | (~vvvv & 15) << 3 | _X86_PP(op));
+    s[2] = _X86_OPC(op);
+    return 3;
+}
+
 /* VEX op reg, vvvv, rm (all registers). */
 static inline unsigned
 x86_vex(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned rm)
 {
+    unsigned n;
+
     FLINT_ASSERT((op & X86_VEX) && reg < 16 && vvvv < 16 && rm < 16);
     FLINT_ASSERT(_X86_MAP(op) != 0);
+
+    if ((n = _x86_vex2(s, op, reg, vvvv, 0, rm)) != 0)
+    {
+        s[n++] = 0xc0 | (reg & 7) << 3 | (rm & 7);
+        return n;
+    }
 
     s[0] = 0xc4;
     s[1] = (uint8_t) ((~reg & 8) << 4 | 1 << 6 | (~rm & 8) << 2 | _X86_MAP(op));
@@ -380,9 +437,13 @@ x86_vex_m(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, x86_mem m)
 {
     unsigned index = (m.index == X86_NOREG) ? 0 : m.index;
     unsigned base = (m.base == X86_NOREG) ? 0 : m.base;
+    unsigned n;
 
     FLINT_ASSERT((op & X86_VEX) && reg < 16 && vvvv < 16);
     FLINT_ASSERT(_X86_MAP(op) != 0);
+
+    if ((n = _x86_vex2(s, op, reg, vvvv, index, base)) != 0)
+        return n + _x86_modmem(s + n, reg, &m);
 
     s[0] = 0xc4;
     s[1] = (uint8_t) ((~reg & 8) << 4 | (~index & 8) << 3 | (~base & 8) << 2 | _X86_MAP(op));
@@ -400,6 +461,39 @@ x86_vex_i8(uint8_t * s, uint32_t op, unsigned reg, unsigned rm, unsigned imm)
     FLINT_ASSERT(imm < 64);
     s[n++] = (uint8_t) imm;
     return n;
+}
+
+/* VEX op reg, vvvv, rm, imm8 (vcmpsd). */
+static inline unsigned
+x86_vex_rri8(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned rm, unsigned imm)
+{
+    unsigned n = x86_vex(s, op, reg, vvvv, rm);
+
+    FLINT_ASSERT(imm < 256);
+    s[n++] = (uint8_t) imm;
+    return n;
+}
+
+/* vpsllq or vpsrlq d, a, imm: both words of the xmm register a shifted
+ * into d (in vvvv). */
+static inline unsigned
+x86_vex_shift(uint8_t * s, uint32_t op, unsigned d, unsigned a, unsigned imm)
+{
+    unsigned n = x86_vex(s, op, _X86_REG(op), d, a);
+
+    FLINT_ASSERT(imm < 64);
+    s[n++] = (uint8_t) imm;
+    return n;
+}
+
+/* vmovaps d, a (xmm registers): from the store form where that has a
+ * shorter VEX, as LLVM makes it. */
+static inline unsigned
+x86_vmovaps(uint8_t * s, unsigned d, unsigned a)
+{
+    if (a >= 8 && d < 8)
+        return x86_vex(s, X86_VMOVAPS + 1, a, 0, d);
+    return x86_vex(s, X86_VMOVAPS, d, 0, a);
 }
 
 /* Instructions **************************************************************/

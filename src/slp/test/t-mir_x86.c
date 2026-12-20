@@ -96,7 +96,7 @@ _xargs(slp_mir_ptr m, uint32_t * x)
     {
         uint32_t v = (k < 6) ? _xp(m, _slp_x86_arg_reg(k)) : _xg(m);
 
-        _xop(m, SLP_MIR_ARG, 1, 0, OPS(v))->imm = k;
+        _xop(m, SLP_MIR_ARG, 1, 0, OPS(v))->imm = (k < 6) ? k : 64 + (k - 6);
         if (k < 6)
         {
             o[6 + k] = v;
@@ -854,7 +854,7 @@ _xcopy_case(slp_mir_ptr m, flint_rand_t state, int slots, unsigned * dst, unsign
     for (k = 0; k < 8; k++)
     {
         arg[k] = _xp(m, (k < 6) ? _slp_x86_arg_reg(k) : (k == 6) ? X86_R14 : X86_R15);
-        _xop(m, SLP_MIR_ARG, 1, 0, OPS(arg[k]))->imm = k;
+        _xop(m, SLP_MIR_ARG, 1, 0, OPS(arg[k]))->imm = (k < 6) ? k : 64 + (k - 6);
     }
 
     /* x1, ..., x7 to locations 0 to 6 */
@@ -960,7 +960,7 @@ TEST_FUNCTION_START(slp_mir_x86, state)
 
         _xop(&m, SLP_MIR_ARG, 1, 0, OPS(x0))->imm = 0;
         _xop(&m, SLP_MIR_ARG, 1, 0, OPS(x1))->imm = 1;
-        _xop(&m, SLP_MIR_ARG, 1, 0, OPS(x6))->imm = 6;
+        _xop(&m, SLP_MIR_ARG, 1, 0, OPS(x6))->imm = 64;
         _xop(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = l0;
         fl = _xf(&m);
         _xop(&m, X86M_CMP, 1, 2, OPS(fl, x0, x1));

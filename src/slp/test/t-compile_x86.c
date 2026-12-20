@@ -12,6 +12,7 @@
 #include "test_helpers.h"
 #include "ulong_extras.h"
 #include "gr.h"
+#include "dfloat.h"
 #include "slp.h"
 #include "../jit.h"
 
@@ -24,6 +25,9 @@
 typedef void (* _cx_boxed_fn)(uint64_t *, void * const *);
 
 #define _CX_ALL (SLP_X86_POPCNT | SLP_X86_LZCNT | SLP_X86_BMI1 | SLP_X86_BMI2 | SLP_X86_ADX)
+
+/* the features doubles need */
+#define _CX_FP (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA)
 
 /* The target to compile for: x86-64 with the features f. */
 static void
@@ -89,6 +93,30 @@ _cx_readable(const slp_compiler_t c)
     return 1;
 }
 
+/* Whether the words ra and rb that p returns are the same: doubles as
+ * _slp_float_same (any NaN the same), others as words. */
+static int
+_cx_ret_same(const slp_t p, const uint64_t * ra, const uint64_t * rb)
+{
+    slong ix, k;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_RETURN)
+        {
+            for (k = 0; k < 2; k++)
+            {
+                slp_val v = p->ins[ix].in[k];
+
+                if (v != SLP_NONE && p->vals[v].type == SLP_MAIN && _slp_ctx_float(p->ctx)
+                        ? !_slp_float_same(ra[k], rb[k]) : ra[k] != rb[k])
+                    return 0;
+            }
+            return 1;
+        }
+
+    return ra[0] == rb[0] && ra[1] == rb[1];
+}
+
 /* Whether the code of f does what slp_run does with p on nr sets of
  * arguments for spec. */
 static int
@@ -113,7 +141,7 @@ _cx_agrees(const slp_code_t f, const slp_t p, const slp_randtest_spec_t spec,
             flint_throw(FLINT_ERROR, "slp_run failed\n");
         ((_cx_boxed_fn) f->boxed)(rb, b->ptr);
 
-        ok = slp_randtest_args_equal(a, b) && ra[0] == rb[0] && ra[1] == rb[1];
+        ok = slp_randtest_args_equal(a, b) && _cx_ret_same(p, ra, rb);
         if (!ok)
         {
             flint_printf("arguments:\n");
@@ -246,6 +274,64 @@ TEST_FUNCTION_START(slp_compile_x86, state)
 
     if (nr_compiled < 280 * flint_test_multiplier())
         TEST_FUNCTION_FAIL("only %wd programs compiled\n", nr_compiled);
+
+    /* random programs of every preset over doubles, with AVX2 and FMA
+       (where the code runs, if the host has them) */
+    if (!_CX_RUNS || (host->features & _CX_FP) == _CX_FP)
+    {
+        gr_ctx_t dbl;
+
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
+        nr_compiled = 0;
+        for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
+        {
+            int preset = (int) n_randint(state, SLP_RAND_MIXED + 1);
+            slp_randtest_opts_struct o;
+            slp_randtest_spec_t spec;
+            slp_target_struct t;
+            slp_opts_struct opts;
+            slp_code_t f;
+            slp_t p;
+            int status;
+
+            slp_randtest_opts_init(&o, dbl, preset);
+            o.nr_ins = 1 + n_randint(state, n_randint(state, 8) ? 80 : 400);
+            o.nr_ret = (int) n_randint(state, 4) - 1;
+            o.nr_scalars = n_randint(state, 12);
+            o.edge = n_randint(state, 1001);
+            o.locality = n_randint(state, 1001);
+            o.w_op[SLP_OP_UDIVREM_2BY1] = 0;
+
+            slp_init(p, dbl);
+            slp_randtest_spec_init(spec);
+            slp_randtest(p, spec, state, &o);
+
+            _cx_target(&t, &opts, _CX_FP);
+            slp_code_init(f);
+            status = slp_compile(f, c, p, &opts);
+            slp_code_clear(f);
+
+            if (status == SLP_SUCCESS)
+            {
+                nr_compiled++;
+                if (!_cx_check(c, p, spec, _cx_features(state, host) | _CX_FP, state, 4))
+                    TEST_FUNCTION_FAIL("random program over doubles, preset %d\n", preset);
+            }
+            else if (status != SLP_ERR_UNSUPPORTED)
+            {
+                slp_print(p);
+                TEST_FUNCTION_FAIL("status %d, preset %d, over doubles\n", status, preset);
+            }
+
+            slp_clear(p);
+            slp_randtest_spec_clear(spec);
+        }
+
+        if (nr_compiled < 250 * flint_test_multiplier())
+            TEST_FUNCTION_FAIL("only %wd programs over doubles compiled\n", nr_compiled);
+
+        gr_ctx_clear(dbl);
+    }
 
     /* each op on few values (so constants, flags and pinned registers
        meet), with many arguments (from 6 on on the stack) */
