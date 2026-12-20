@@ -42,8 +42,11 @@ TEST_FUNCTION_START(slp_op_info, state)
         if (info->flags != 0 && !(info->types & SLP_TYPE_MASK(SLP_MAIN)))
             TEST_FUNCTION_FAIL("%s has flags but does not act on main\n", info->name);
 
-        if ((info->flags & ~(SLP_OP_LIMB | SLP_OP_ORDERED | SLP_OP_FLOAT)) != 0)
+        if ((info->flags & ~(SLP_OP_LIMB | SLP_OP_ORDERED | SLP_OP_FLOAT | SLP_OP_FLOAT_ONLY)) != 0)
             TEST_FUNCTION_FAIL("%s has an unknown flag\n", info->name);
+
+        if ((info->flags & SLP_OP_FLOAT_ONLY) && !(info->flags & SLP_OP_FLOAT))
+            TEST_FUNCTION_FAIL("%s is only for floats but not for them\n", info->name);
 
         if (!var_in && info->nr_in + info->nr_imm > 4)
             TEST_FUNCTION_FAIL("%s does not fit in a record\n", info->name);

@@ -83,7 +83,8 @@ _word_const(slp_srcptr p, slp_val v, int limb, uint64_t * w)
 /* Whether ins of p, with operands s, neither fails nor is undefined on
  * any operands.  Over rings other than the limb ring and float rings, only
  * MOVE and SEL are counted, as gr may fail.  Over a float ring nothing
- * fails, and only a negative 2^k count is undefined. */
+ * fails, and only a negative 2^k count and GET_Z64 out of range are
+ * undefined. */
 static int
 _safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int flt)
 {
@@ -91,8 +92,13 @@ _safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int flt)
     int word = (type != SLP_MAIN || limb);
     uint64_t w;
 
+    if (flt && ins->op == SLP_OP_SET_Z64)
+        return 1;
+
     if (type == SLP_MAIN && flt)
     {
+        if (ins->op == SLP_OP_GET_Z64)
+            return 0;
         if (ins->op != SLP_OP_MUL_2EXP && ins->op != SLP_OP_DIV_2EXP)
             return 1;
         return _word_const(p, s[1], limb, &w) && (int64_t) w >= 0;

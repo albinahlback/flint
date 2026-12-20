@@ -427,6 +427,8 @@ _run_float_prog(slp_t p, slp_op_t op)
         case SLP_OP_NEG:      r = slp_neg(p, x); break;
         case SLP_OP_SQR:      r = slp_sqr(p, x); break;
         case SLP_OP_INV:      r = slp_inv(p, x); break;
+        case SLP_OP_ABS:      r = slp_abs(p, x); break;
+        case SLP_OP_SQRT:     r = slp_sqrt(p, x); break;
         case SLP_OP_FMA:      r = slp_fma(p, x, y, z); break;
         case SLP_OP_MUL_2EXP: r = slp_mul_2exp(p, x, y); break;
         default:              r = slp_div_2exp(p, x, y); break;
@@ -471,6 +473,8 @@ _run_float_ref(slp_op_t op, uint64_t xb, uint64_t yb, uint64_t zb)
         case SLP_OP_NEG: r = -x; break;
         case SLP_OP_SQR: r = x * x; break;
         case SLP_OP_INV: r = 1 / x; break;
+        case SLP_OP_ABS: r = fabs(x); break;
+        case SLP_OP_SQRT: r = sqrt(x); break;
         case SLP_OP_FMA: r = fma(x, y, z); break;
         case SLP_OP_MUL_2EXP: r = ldexp(x, (int) k); break;
         default:              r = ldexp(x, (int) -k); break;
@@ -1148,22 +1152,24 @@ TEST_FUNCTION_START(slp_run, state)
                 UINT64_C(0xffefffffffffffff) };
             static const int64_t counts[10] = {
                 0, 1, 52, 1022, 1074, 1075, 1076, 2200, 5000, INT64_MAX };
-            static const slp_op_t ops[16] = {
+            static const slp_op_t ops[18] = {
                 SLP_OP_ADD, SLP_OP_SUB, SLP_OP_MUL, SLP_OP_DIV, SLP_OP_MIN,
                 SLP_OP_MAX, SLP_OP_EQ, SLP_OP_NE, SLP_OP_LT, SLP_OP_LE,
-                SLP_OP_NEG, SLP_OP_SQR, SLP_OP_INV, SLP_OP_FMA,
-                SLP_OP_MUL_2EXP, SLP_OP_DIV_2EXP };
+                SLP_OP_NEG, SLP_OP_SQR, SLP_OP_INV, SLP_OP_ABS, SLP_OP_SQRT,
+                SLP_OP_FMA, SLP_OP_MUL_2EXP, SLP_OP_DIV_2EXP };
             slong i, a, b, c, nr_in, nr_y, nr_z;
+            int cnt;
             uint64_t zv, want;
 
             /* the reference itself fuses: (1 + 2^-52)^2 - (1 + 2^-51) = 2^-104 */
             if (_run_float_ref(SLP_OP_FMA, e[5], e[5], e[6]) != UINT64_C(0x3970000000000000))
                 TEST_FUNCTION_FAIL("doubles: the reference fma does not fuse\n");
 
-            for (i = 0; i < 16; i++)
+            for (i = 0; i < 18; i++)
             {
+                cnt = (ops[i] == SLP_OP_MUL_2EXP || ops[i] == SLP_OP_DIV_2EXP);
                 nr_in = slp_op_info[ops[i]].nr_in;
-                nr_y = (nr_in < 2) ? 1 : (i >= 14) ? 10 : 18;
+                nr_y = (nr_in < 2) ? 1 : cnt ? 10 : 18;
                 nr_z = (nr_in < 3) ? 1 : 18;
 
                 slp_init(p, ctx);
@@ -1174,7 +1180,7 @@ TEST_FUNCTION_START(slp_run, state)
                 for (c = 0; c < nr_z; c++)
                 {
                     xv = e[a];
-                    yv = (i >= 14) ? (uint64_t) counts[b] : e[b];
+                    yv = cnt ? (uint64_t) counts[b] : e[b];
                     zv = e[c];
                     args[0] = &xv;
                     args[1] = &yv;
@@ -1190,6 +1196,65 @@ TEST_FUNCTION_START(slp_run, state)
 
                 slp_clear(p);
             }
+        }
+
+        /* conversions: GET_Z64 rounds toward zero, and is undefined (throws
+           in debug mode) out of [-2^63, 2^63) and on a NaN; SET_Z64 rounds
+           to nearest, ties to even */
+        {
+            static const struct { uint64_t x; int64_t r; } g[10] = {
+                { P0, 0 }, { N0, 0 }, { UINT64_C(0x4004000000000000), 2 },
+                { UINT64_C(0xc004000000000000), -2 },
+                { UINT64_C(0x3fefffffffffffff), 0 }, { UINT64_C(1), 0 },
+                { UINT64_C(0xbff0000000000000), -1 },
+                { UINT64_C(0x4340000000000001), INT64_C(9007199254740994) },
+                { UINT64_C(0x43dfffffffffffff), INT64_C(9223372036854774784) },
+                { UINT64_C(0xc3e0000000000000), INT64_MIN } };
+            static const uint64_t bad[5] = {
+                UINT64_C(0x43e0000000000000), UINT64_C(0xc3e0000000000001),
+                INF, NINF, NAN_ };
+            static const struct { int64_t x; uint64_t r; } st[8] = {
+                { 0, P0 }, { 1, ONE }, { -1, UINT64_C(0xbff0000000000000) },
+                { INT64_C(9007199254740993), UINT64_C(0x4340000000000000) },
+                { INT64_C(9007199254740995), UINT64_C(0x4340000000000002) },
+                { -INT64_C(9007199254740993), UINT64_C(0xc340000000000000) },
+                { INT64_MAX, UINT64_C(0x43e0000000000000) },
+                { INT64_MIN, UINT64_C(0xc3e0000000000000) } };
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 2, 4, 0);
+            slp_return(p, slp_get_z64(p, slp_scalar(p, SLP_MAIN)));
+            for (k = 0; k < 10; k++)
+            {
+                xv = g[k].x;
+                args[0] = &xv;
+                if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || (int64_t) ret[0] != g[k].r)
+                    TEST_FUNCTION_FAIL("doubles: get_z64(%016llx) = %wd, expected %wd\n",
+                        (unsigned long long) xv, (slong) ret[0], (slong) g[k].r);
+            }
+            for (k = 0; k < 5; k++)
+            {
+                xv = bad[k];
+                args[0] = &xv;
+                if (!_run_throws(p, args))
+                    TEST_FUNCTION_FAIL("doubles: get_z64(%016llx) does not throw\n",
+                        (unsigned long long) xv);
+            }
+            slp_clear(p);
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 2, 4, 0);
+            slp_return(p, slp_set_z64(p, slp_scalar(p, SLP_Z64)));
+            for (k = 0; k < 8; k++)
+            {
+                kv = st[k].x;
+                args[0] = &kv;
+                if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS || ret[0] != st[k].r)
+                    TEST_FUNCTION_FAIL("doubles: set_z64(%wd) = %016llx\n",
+                        (slong) kv, (unsigned long long) ret[0]);
+            }
+            slp_clear(p);
         }
 
         gr_ctx_clear(ctx);

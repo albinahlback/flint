@@ -143,6 +143,9 @@ _check_type(const slp_verifier * V, slp_op_t op, uint8_t t)
     if (t == SLP_MAIN && V->flt)
         return (info->flags & SLP_OP_FLOAT) ? SLP_SUCCESS : SLP_ERR_TYPE;
 
+    if (t == SLP_MAIN && (info->flags & SLP_OP_FLOAT_ONLY))
+        return SLP_ERR_TYPE;
+
     if (t == SLP_MAIN && (info->flags & SLP_OP_LIMB) && !V->limb)
         return SLP_ERR_TYPE;
 
@@ -454,6 +457,18 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
                 return SLP_ERR_TYPE;
             TRY(_check_type(V, op, t[0]));
             res[0] = t[0];
+            return SLP_SUCCESS;
+
+        case SLP_OP_SET_Z64:
+            if (t[0] != SLP_Z64)
+                return SLP_ERR_TYPE;
+            TRY(_check_type(V, op, SLP_MAIN));
+            res[0] = SLP_MAIN;
+            return SLP_SUCCESS;
+
+        case SLP_OP_GET_Z64:
+            TRY(_check_type(V, op, t[0]));
+            res[0] = SLP_Z64;
             return SLP_SUCCESS;
 
         case SLP_OP_ADC:

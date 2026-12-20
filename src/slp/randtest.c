@@ -9,6 +9,7 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <math.h>
 #include <string.h>
 #include "ulong_extras.h"
 #include "fmpz.h"
@@ -84,6 +85,9 @@ _op_ok(slp_op_t op, int t, int ring, int field)
         return 0;
 
     if (!(SLP_TYPE_MASK(t) & info->types))
+        return 0;
+
+    if (t == SLP_MAIN && ring != RING_FLOAT && (info->flags & SLP_OP_FLOAT_ONLY))
         return 0;
 
     if (t != SLP_MAIN || ring == RING_LIMB)
@@ -478,6 +482,16 @@ _main_const_ui(slp_gen * g, ulong c)
     GR_TMP_CLEAR(x, g->ctx);
 
     _info(g, v, _facts(c), (g->ring == RING_Z) ? FLINT_BIT_COUNT(c) : 0);
+    return v;
+}
+
+/* Over a float ring: the constant x. */
+static slp_val
+_float_const(slp_gen * g, double x)
+{
+    slp_val v = slp_const_main(g->p, &x);
+
+    _info(g, v, 0, 0);
     return v;
 }
 
@@ -974,7 +988,7 @@ _gen_main(slp_gen * g, slp_op_t op)
     int64_t K, ba, bb;
     ulong dc;
 
-    a = _pick(g, SLP_MAIN);
+    a = _pick(g, (op == SLP_OP_SET_Z64) ? SLP_Z64 : SLP_MAIN);
     b = (slp_op_info[op].nr_in >= 2 && op != SLP_OP_MUL_2EXP && op != SLP_OP_DIV_2EXP)
         ? _pick(g, SLP_MAIN) : SLP_NONE;
 
@@ -989,6 +1003,34 @@ _gen_main(slp_gen * g, slp_op_t op)
             c = _pick(g, SLP_CARRY);
             _room(g);
             _res(g, slp_sel(p, c, a, b), g->lo[a] & g->lo[b], FLINT_MAX(g->hi[a], g->hi[b]));
+            break;
+
+        case SLP_OP_ABS:
+        case SLP_OP_SQRT:
+        case SLP_OP_SET_Z64:
+            _room(g);
+            if (op == SLP_OP_ABS) r = slp_abs(p, a);
+            else if (op == SLP_OP_SQRT) r = slp_sqrt(p, a);
+            else r = slp_set_z64(p, a);
+            _res(g, r, 0, 0);
+            break;
+
+        case SLP_OP_GET_Z64:
+            /* of a with -2^K < a < 2^K, else (NaN too) of 0 */
+            K = _n_randint(g->state, 64);
+            d = _float_const(g, ldexp(1.0, (int) K));
+            e = _float_const(g, -ldexp(1.0, (int) K));
+            _room(g);
+            c = _res(g, slp_lt(p, e, a), 0, 1);
+            _room(g);
+            r = _res(g, slp_lt(p, a, d), 0, 1);
+            _room(g);
+            c = _res(g, slp_and(p, c, r), 0, 1);
+            _room(g);
+            a = _res(g, slp_sel(p, c, a, _float_const(g, 0.0)), 0, 0);
+            _room(g);
+            ba = (K == 63) ? INT64_MAX : (INT64_C(1) << K) - 1;
+            _res(g, slp_get_z64(p, a), -ba, ba);
             break;
 
         case SLP_OP_NEG:

@@ -333,6 +333,9 @@ _decode(slp_runner * R, int64_t * stack)
             case SLP_OP_SEL:
                 cls = _is_word(R, ins->out0) ? CLS_WORD : CLS_MAIN;
                 break;
+            case SLP_OP_SET_Z64:
+                cls = _cls(R, SLP_MAIN);
+                break;
             default:
                 cls = _cls(R, (slp_type_t) p->vals[s[0]].type);
         }
@@ -629,7 +632,12 @@ _fmax(double a, double b)
 
 #define FLOAT_OPS(X) \
     X(ADD) X(SUB) X(NEG) X(MUL) X(SQR) X(FMA) X(MUL_2EXP) X(DIV_2EXP) X(MIN) \
-    X(MAX) X(EQ) X(NE) X(LT) X(LE) X(DIV) X(INV)
+    X(MAX) X(EQ) X(NE) X(LT) X(LE) X(DIV) X(INV) X(ABS) X(SQRT) X(SET_Z64) \
+    X(GET_Z64)
+
+/* Whether GET_Z64 is defined on a: it rounds toward zero into
+ * [-2^63, 2^63), with no NaN.  (-2^63 - 1 is no double.) */
+static int _float_z64_ok(double a) { return a >= -0x1p63 && a < 0x1p63; }
 
 FLINT_FORCE_INLINE void
 _op_float(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, int debug)
@@ -663,6 +671,14 @@ _op_float(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, 
         case SLP_OP_LE:  W(r) = (a <= b); break;
         case SLP_OP_DIV: W(r) = _bits(a / b); break;
         case SLP_OP_INV: W(r) = _bits(1.0 / a); break;
+        case SLP_OP_ABS: W(r) = W(s[0]) & ~(UINT64_C(1) << 63); break;
+        case SLP_OP_SQRT: W(r) = _bits(sqrt(a)); break;
+        case SLP_OP_SET_Z64: W(r) = _bits((double) (int64_t) W(s[0])); break;
+        case SLP_OP_GET_Z64:
+            CHECK(_float_z64_ok(a), "double not in the range of Z64");
+            /* (a C conversion out of range is undefined) */
+            W(r) = _float_z64_ok(a) ? (uint64_t) (int64_t) a : UINT64_C(1) << 63;
+            break;
         default:
             flint_throw(FLINT_ERROR, "slp_run: bad float op %d\n", (int) op);
     }
@@ -1241,6 +1257,9 @@ _defined(slp_op_t op, int cls, const uint64_t * x)
     if ((cls == CLS_MAIN || cls == CLS_FLOAT) && (op == SLP_OP_MUL_2EXP || op == SLP_OP_DIV_2EXP))
         return b >= 0;
 
+    if (cls == CLS_FLOAT && op == SLP_OP_GET_Z64)
+        return _float_z64_ok(_dbl(x[0]));
+
     return 1;
 }
 
@@ -1281,6 +1300,8 @@ _slp_eval(void * const * out, slp_op_t op, const uint8_t * type,
 
     if (op == SLP_OP_MOVE || op == SLP_OP_SEL)
         cls = IS_WORD(type[nr_in]) ? CLS_WORD : CLS_MAIN;
+    else if (op == SLP_OP_SET_Z64)
+        cls = _cls(R, SLP_MAIN);
     else
         cls = _cls(R, (slp_type_t) type[0]);
 

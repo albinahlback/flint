@@ -107,8 +107,13 @@ slp_type_t;
  * true), with -0 = +0.  DIV is the rounded quotient, SQR is x * x, FMA
  * rounds once, and MUL_2EXP and DIV_2EXP multiply by 2^k and 2^-k, rounding
  * once (ldexp).  MIN and MAX are IEEE 754-2019 minimum and maximum: a NaN
- * if either operand is one, and -0 < +0.  Which NaN a result is (sign and
- * payload) is unspecified.  Values are stored as doubles, in arrays too. */
+ * if either operand is one, and -0 < +0.  ABS clears the sign, and SQRT is
+ * the rounded square root (of -0, -0; of x < 0, a NaN).  SET_Z64 rounds a
+ * Z64 to the nearest double, and GET_Z64 rounds a double toward zero to a
+ * Z64: undefined for a NaN or a result outside [-2^63, 2^63).  Which NaN a
+ * result is (sign and payload) is unspecified.  Values are stored as
+ * doubles, in arrays too.  Ops flagged SLP_OP_FLOAT_ONLY act on MAIN only
+ * over a float ring. */
 typedef enum
 {
     SLP_OP_RETURN,          /* in: v1, v2 (SLP_NONE if absent) */
@@ -164,6 +169,10 @@ typedef enum
     SLP_OP_DIVREM_PREINV,   /* (a, b, binv) -> (q, r) */
     SLP_OP_UDIVREM_2BY1,    /* (hi, lo, d, dinv) -> (q, r) */
     SLP_OP_INV,             /* (a) -> a^-1 */
+    SLP_OP_ABS,             /* (a) -> |a| */
+    SLP_OP_SQRT,            /* (a) -> square root of a */
+    SLP_OP_SET_Z64,         /* (Z64 a) -> a as MAIN */
+    SLP_OP_GET_Z64,         /* (a) -> Z64: a rounded toward zero */
 
     SLP_OP_COUNT
 }
@@ -419,6 +428,7 @@ typedef const slp_opts_struct * slp_opts_srcptr;
                                ordered ring */
 #define SLP_OP_FLOAT    4   /* on MAIN, also over a float ring (others are
                                not, whatever their other flags) */
+#define SLP_OP_FLOAT_ONLY 8 /* on MAIN, only over a float ring */
 
 /* The width in bits of the floats of ctx if it is a float ring (see the
  * semantics above), else 0. */
@@ -443,7 +453,8 @@ typedef struct
     uint8_t nr_in;
     uint8_t nr_out;
     uint8_t types;
-    uint8_t flags;          /* SLP_OP_LIMB, SLP_OP_ORDERED, SLP_OP_FLOAT */
+    uint8_t flags;          /* SLP_OP_LIMB, SLP_OP_ORDERED, SLP_OP_FLOAT,
+                               SLP_OP_FLOAT_ONLY */
 }
 slp_op_info_struct;
 
@@ -566,7 +577,7 @@ int slp_verify(slong * where, const slp_t p);
  * instruction. */
 int slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags);
 
-/* Evaluates op (MOVE to INV) as slp_run does.  type gives the types of its
+/* Evaluates op (MOVE to GET_Z64) as slp_run does.  type gives the types of its
  * operands, then of its outputs.  in[k] points to operand k, and out[k] to
  * where output k is written: a uint64_t for Z64 (as two's complement),
  * CARRY (0 or 1) and limbs, else an initialised element of ctx.  Returns
@@ -809,7 +820,7 @@ int slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr o
 #define SLP_RAND_MIXED      4
 
 /* Weights are relative; a weight of 0 disables.  w_op weights the
- * instructions MOVE to INV, and the constructs LOAD, STORE, LOOP_BEGIN (a
+ * instructions MOVE to GET_Z64, and the constructs LOAD, STORE, LOOP_BEGIN (a
  * for loop), DO_BEGIN (a do loop), IF (an if), ELSE (an if with an else
  * arm) and RETURN (an early return).  w_type weights the type of the first
  * operand.  Ops that may fail or whose results may grow without bound over
@@ -895,8 +906,8 @@ void slp_randtest_spec_clear(slp_randtest_spec_t spec);
  * arguments it may be given.  Whatever arguments satisfy spec, the program
  * has no undefined behaviour and no MAIN operation fails: the generator
  * inserts guards (masks, selects) where needed.  The ring must be the limb
- * ring, Z or finite.  p and spec keep their allocations, and are grown to
- * the bounds below at most once. */
+ * ring, Z, finite or a float ring.  p and spec keep their allocations, and
+ * are grown to the bounds below at most once. */
 void slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
         slp_randtest_opts_srcptr o);
 
@@ -1051,6 +1062,10 @@ SLP_INLINE slp_val slp_sqr (slp_t p, slp_val a) { SLP_OP1(SLP_OP_SQR,  p->vals[a
 SLP_INLINE slp_val slp_not (slp_t p, slp_val a) { SLP_OP1(SLP_OP_NOT,  p->vals[a].type); }
 SLP_INLINE slp_val slp_clz (slp_t p, slp_val a) { SLP_OP1(SLP_OP_CLZ,  p->vals[a].type); }
 SLP_INLINE slp_val slp_inv (slp_t p, slp_val a) { SLP_OP1(SLP_OP_INV,  p->vals[a].type); }
+SLP_INLINE slp_val slp_abs (slp_t p, slp_val a) { SLP_OP1(SLP_OP_ABS,  p->vals[a].type); }
+SLP_INLINE slp_val slp_sqrt(slp_t p, slp_val a) { SLP_OP1(SLP_OP_SQRT, p->vals[a].type); }
+SLP_INLINE slp_val slp_set_z64(slp_t p, slp_val a) { SLP_OP1(SLP_OP_SET_Z64, SLP_MAIN); }
+SLP_INLINE slp_val slp_get_z64(slp_t p, slp_val a) { SLP_OP1(SLP_OP_GET_Z64, SLP_Z64); }
 
 SLP_INLINE slp_val slp_add  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_ADD,   p->vals[a].type); }
 SLP_INLINE slp_val slp_sub  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_SUB,   p->vals[a].type); }
