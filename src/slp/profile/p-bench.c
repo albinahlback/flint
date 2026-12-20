@@ -21,10 +21,20 @@
  * per call (fixed sizes): after spinning a while (the system may have
  * moved this thread to a slow core while it waited for a compiler), the
  * best of several runs of many calls, the versions taking turns; the calls
- * are independent but for what they store and load.  Cycles are
- * calibrated by a chain of dependent adds.  Then the time to compile: the
- * JIT's in microseconds, each C compiler's (the whole process) in
- * milliseconds.
+ * are independent but for what they store and load, so that this is their
+ * throughput.  Each function is called with its own arguments alone (a
+ * reference with n after them), all in registers: called with more, as
+ * eight, the two beyond six would be pushed and popped around each call,
+ * which for the kernels of a few limbs costs, and moves, more than the
+ * differences between versions.  For the fixed sizes, the latency of the
+ * JIT's code and the reference's too: each call made to wait for the one
+ * before, its first input limb made to depend (with its value unchanged)
+ * on the last word of its output, so that it includes forwarding that
+ * word from the store to the load, a few cycles.  Cycles are calibrated by
+ * a chain of dependent adds of a register to itself (adds of an immediate
+ * may be folded, as Intel's Golden Cove does, and seem faster than a
+ * cycle).  Then the time to compile: the JIT's in microseconds, each C
+ * compiler's (the whole process) in milliseconds.
  *
  * The C compilers are taken from SLP_BENCH_CC, as "label=command;...",
  * by default "clang=clang;gcc=gcc"; they get -O3 and the host's CPU.
@@ -66,12 +76,58 @@
 /* The returned words, as slp_c_ret, in registers on arm64 and x86-64. */
 typedef struct { uint64_t r0, r1; } bench_ret;
 
-/* Every function is called as one with eight integer arguments: on arm64
- * and x86-64 the arguments go in the same registers whatever their
- * number, and those beyond its own are ignored.  (Not C, but what both
- * ABIs do.) */
-typedef bench_ret (* fn8_t)(uint64_t, uint64_t, uint64_t, uint64_t,
-                            uint64_t, uint64_t, uint64_t, uint64_t);
+/* A function to call, and the number k of words it takes: a kernel's
+ * arguments, as words, and a reference's, n after them.  It is called as
+ * one with k integer arguments returning two words, those of its own being
+ * in the same registers on arm64 and x86-64 whatever its prototype, and a
+ * return of its own ignored.  (Not C, but what both ABIs do.) */
+typedef struct
+{
+    void * f;
+    int k;
+}
+bench_fn;
+
+typedef uint64_t w64;
+typedef bench_ret (* fn0_t)(void);
+typedef bench_ret (* fn1_t)(w64);
+typedef bench_ret (* fn2_t)(w64, w64);
+typedef bench_ret (* fn3_t)(w64, w64, w64);
+typedef bench_ret (* fn4_t)(w64, w64, w64, w64);
+typedef bench_ret (* fn5_t)(w64, w64, w64, w64, w64);
+typedef bench_ret (* fn6_t)(w64, w64, w64, w64, w64, w64);
+typedef bench_ret (* fn7_t)(w64, w64, w64, w64, w64, w64, w64);
+
+/* The cases of a switch on F->k: BODY(g, (args)) with g the function as
+ * one of F->k arguments, w the words. */
+#define BENCH_ARITIES(F, w, BODY) \
+    case 0: { fn0_t g = (fn0_t) (F)->f; BODY(g, ()); } break; \
+    case 1: { fn1_t g = (fn1_t) (F)->f; BODY(g, (w[0])); } break; \
+    case 2: { fn2_t g = (fn2_t) (F)->f; BODY(g, (w[0], w[1])); } break; \
+    case 3: { fn3_t g = (fn3_t) (F)->f; BODY(g, (w[0], w[1], w[2])); } break; \
+    case 4: { fn4_t g = (fn4_t) (F)->f; BODY(g, (w[0], w[1], w[2], w[3])); } break; \
+    case 5: { fn5_t g = (fn5_t) (F)->f; BODY(g, (w[0], w[1], w[2], w[3], w[4])); } break; \
+    case 6: { fn6_t g = (fn6_t) (F)->f; BODY(g, (w[0], w[1], w[2], w[3], w[4], w[5])); } break; \
+    default: { fn7_t g = (fn7_t) (F)->f; BODY(g, (w[0], w[1], w[2], w[3], w[4], w[5], w[6])); } break;
+
+/* x, with no change of value, as a value the CPU cannot know: x & z, with
+ * z a zero it does not see (so that a word made to depend on x waits for
+ * it, as and with an immediate zero, or x - x, might not). */
+static uint64_t _bench_zero = 0;
+
+static inline uint64_t
+_opaque_zero(uint64_t x)
+{
+    uint64_t z = *(volatile uint64_t *) &_bench_zero;
+#if defined(__x86_64__)
+    __asm__ volatile("and %1, %0" : "+r" (x) : "r" (z) : "cc");
+#elif defined(__aarch64__)
+    __asm__ volatile("and %0, %0, %1" : "+r" (x) : "r" (z));
+#else
+    x &= z;
+#endif
+    return x;
+}
 
 static double
 _now(void)
@@ -84,8 +140,8 @@ _now(void)
 
 static void _warm_up(double ms);
 
-/* Cycles per nanosecond, by a chain of dependent adds (one cycle each), or
- * 0 off arm64 and x86-64. */
+/* Cycles per nanosecond, by a chain of dependent adds of a register to
+ * itself (one cycle each), or 0 off arm64 and x86-64. */
 static double
 _ghz(void)
 {
@@ -96,21 +152,21 @@ _ghz(void)
     _warm_up(200);
     for (r = 0; r < 5; r++)
     {
-        uint64_t x = 0, n = 10000000;
+        uint64_t x = 1, n = 10000000;
         double t0 = _now(), t;
 
 #if defined(__aarch64__)
         __asm__ volatile(
             "1:\n"
-            "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
-            "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
+            "add %0, %0, %0\n add %0, %0, %0\n add %0, %0, %0\n add %0, %0, %0\n"
+            "add %0, %0, %0\n add %0, %0, %0\n add %0, %0, %0\n add %0, %0, %0\n"
             "subs %1, %1, #1\n"
             "b.ne 1b\n" : "+r" (x), "+r" (n) : : "cc");
 #else
         __asm__ volatile(
             "1:\n"
-            "add $1, %0\n add $1, %0\n add $1, %0\n add $1, %0\n"
-            "add $1, %0\n add $1, %0\n add $1, %0\n add $1, %0\n"
+            "add %0, %0\n add %0, %0\n add %0, %0\n add %0, %0\n"
+            "add %0, %0\n add %0, %0\n add %0, %0\n add %0, %0\n"
             "sub $1, %1\n"
             "jnz 1b\n" : "+r" (x), "+r" (n) : : "cc");
 #endif
@@ -981,13 +1037,70 @@ _result_equal(const bench_result * a, const bench_result * b)
 }
 
 static void
-_call(fn8_t f, const bench_args * A, uint64_t * ret)
+_call(const bench_fn * F, const bench_args * A, uint64_t * ret)
 {
     const uint64_t * w = A->word;
-    bench_ret r = f(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    bench_ret r = { 0, 0 };
 
+#define BENCH_ONCE(g, args) r = g args;
+    switch (F->k)
+    {
+        BENCH_ARITIES(F, w, BENCH_ONCE)
+    }
+#undef BENCH_ONCE
     ret[0] = r.r0;
     ret[1] = r.r1;
+}
+
+/* reps calls of F, independent. */
+static void
+_run(const bench_fn * F, const uint64_t * w, slong reps)
+{
+    slong i;
+
+#define BENCH_LOOP(g, args) for (i = 0; i < reps; i++) g args;
+    switch (F->k)
+    {
+        BENCH_ARITIES(F, w, BENCH_LOOP)
+    }
+#undef BENCH_LOOP
+}
+
+/* reps calls of F, each waiting for the one before: *dst, an input limb,
+ * made to depend on *src, the last word of an output (see above). */
+static void
+_run_chained(const bench_fn * F, const uint64_t * w, slong reps, uint64_t * dst, const uint64_t * src)
+{
+    uint64_t keep = *dst;
+    slong i;
+
+#define BENCH_CHAIN(g, args) for (i = 0; i < reps; i++) { g args; *dst = keep + _opaque_zero(*(volatile const uint64_t *) src); }
+    switch (F->k)
+    {
+        BENCH_ARITIES(F, w, BENCH_CHAIN)
+    }
+#undef BENCH_CHAIN
+    *dst = keep;
+}
+
+/* The words of A through which calls are chained for their latency: the
+ * first limb of its first input array, the last of its first output, or
+ * 0 if it has none such. */
+static int
+_chain_words(uint64_t ** dst, const uint64_t ** src, const bench_args * A)
+{
+    slong k;
+
+    *dst = NULL;
+    *src = NULL;
+    for (k = 0; k < A->nr; k++)
+    {
+        if (*dst == NULL && A->spec[k].kind == ARG_IN && A->len[k] > 0)
+            *dst = A->arr[k];
+        if (*src == NULL && (A->spec[k].kind == ARG_OUT || A->spec[k].kind == ARG_INOUT) && A->len[k] > 0)
+            *src = A->arr[k] + A->len[k] - 1;
+    }
+    return *dst != NULL && *src != NULL;
 }
 
 /* Spins for about ms milliseconds, for the system to give this thread a
@@ -1008,15 +1121,19 @@ _warm_up(double ms)
     }
 }
 
-/* t[i] = the nanoseconds a call to f[i] takes: after warming up, the best
- * of 9 runs of reps calls (about 2 ms a run), the functions taking turns so
- * that changes of clock hit all alike. */
+/* t[i] = the nanoseconds a call to f[i] takes, and, if lat is not NULL
+ * (and A has words to chain them by), lat[i] = those of a call waiting for
+ * the one before (else -1): after warming up, the best of 9 runs of reps
+ * calls (about 2 ms a run), the functions taking turns so that changes of
+ * clock hit all alike. */
 static void
-_time_all(double * t, fn8_t * f, int nf, bench_args * A)
+_time_all(double * t, double * lat, const bench_fn * f, int nf, bench_args * A)
 {
     const uint64_t * w = A->word;
-    slong reps[8], r, i;
-    int j;
+    const uint64_t * src;
+    uint64_t * dst;
+    slong reps[8], r;
+    int j, chain = (lat != NULL) && _chain_words(&dst, &src, A);
 
     _warm_up(200);
 
@@ -1027,13 +1144,14 @@ _time_all(double * t, fn8_t * f, int nf, bench_args * A)
         {
             double t0 = _now();
 
-            for (i = 0; i < reps[j]; i++)
-                f[j](w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+            _run(f + j, w, reps[j]);
             if (_now() - t0 > 2e6 || reps[j] > (WORD(1) << 30))
                 break;
             reps[j] *= 2;
         }
         t[j] = 1e300;
+        if (lat != NULL)
+            lat[j] = chain ? 1e300 : -1;
     }
 
     for (r = 0; r < 9; r++)
@@ -1041,9 +1159,14 @@ _time_all(double * t, fn8_t * f, int nf, bench_args * A)
         {
             double t0 = _now();
 
-            for (i = 0; i < reps[j]; i++)
-                f[j](w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+            _run(f + j, w, reps[j]);
             t[j] = FLINT_MIN(t[j], (_now() - t0) / (double) reps[j]);
+            if (chain)
+            {
+                t0 = _now();
+                _run_chained(f + j, w, reps[j], dst, src);
+                lat[j] = FLINT_MIN(lat[j], (_now() - t0) / (double) reps[j]);
+            }
         }
 }
 
@@ -1070,12 +1193,13 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
         flint_printf("cycles per limb (loops, by n) or per call (fixed sizes), at %.2f GHz;\n", ghz);
     else
         flint_printf("nanoseconds per limb (loops, by n) or per call (fixed sizes);\n");
+    flint_printf("lat: the latency of a call of a fixed size (one waiting for the one before)\n");
     flint_printf("compile times: the JIT's in us, the C compilers' (whole process) in ms\n\n");
 
     flint_printf("%-9s %5s %9s", "kernel", "n", "jit");
     for (j = 0; j < nr_cc; j++)
         flint_printf(" %9s", cc[j].label);
-    flint_printf(" %9s  %-14s %9s", "ref", "", "jit us");
+    flint_printf(" %9s  %-19s %9s %9s %9s", "ref", "", "jit lat", "ref lat", "jit us");
     for (j = 0; j < nr_cc; j++)
         flint_printf(" %6s ms", cc[j].label);
     flint_printf("\n");
@@ -1105,11 +1229,11 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             bench_result want, got;
             uint64_t ret[2];
             void * lib[MAX_CC];
-            fn8_t fn[MAX_CC];
+            bench_fn fn[MAX_CC], jit;
             double tcc[MAX_CC], tjit, scale = K->fixed ? 1.0 : (double) n;
             char src[512], so[512];
             FILE * out;
-            fn8_t ref = (K->ref != NULL) ? (fn8_t) K->ref(n) : NULL;
+            bench_fn ref = { (K->ref != NULL) ? K->ref(n) : NULL, K->nr_args + 1 };
             slong r;
 
             K->build(p, ctx, n);
@@ -1137,7 +1261,9 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
                 tjit = (_now() - t0) / 100 / 1e3;
             }
             _args_reset(&A);
-            _call((fn8_t) f->entry, &A, ret);
+            jit.f = f->entry;
+            jit.k = K->nr_args;
+            _call(&jit, &A, ret);
             _result(&got, &A, ret, K->nr_ret);
             if (!_result_equal(&want, &got))
             {
@@ -1157,13 +1283,14 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
                 snprintf(so, sizeof(so), "%s/%s_%ld_%s.so", dir, K->name, (long) n, cc[j].label);
                 tcc[j] = _cc(cc + j, src, so);
                 lib[j] = NULL;
-                fn[j] = NULL;
+                fn[j].f = NULL;
+                fn[j].k = K->nr_args;
                 if (tcc[j] < 0 || (lib[j] = dlopen(so, RTLD_NOW | RTLD_LOCAL)) == NULL
-                        || (fn[j] = (fn8_t) dlsym(lib[j], "kernel")) == NULL)
+                        || (fn[j].f = dlsym(lib[j], "kernel")) == NULL)
                     continue;
 
                 _args_reset(&A);
-                _call(fn[j], &A, ret);
+                _call(fn + j, &A, ret);
                 _result(&got, &A, ret, K->nr_ret);
                 if (!_result_equal(&want, &got))
                 {
@@ -1174,12 +1301,12 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             }
 
             /* the reference: the arrays, and its words that mean the same */
-            if (ref != NULL)
+            if (ref.f != NULL)
             {
                 bench_result w2;
 
                 _args_reset(&A);
-                _call(ref, &A, ret);
+                _call(&ref, &A, ret);
                 _result(&got, &A, ret, K->ref_ret);
                 w2 = want;
                 w2.len = want.len - K->nr_ret + K->ref_ret;
@@ -1194,35 +1321,46 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
 
             /* the times: the JIT, the compilers', the reference */
             {
-                fn8_t all[2 + MAX_CC];
-                double t[2 + MAX_CC];
+                bench_fn all[2 + MAX_CC];
+                double t[2 + MAX_CC], lat[2 + MAX_CC];
                 int nf = 0, at[MAX_CC];
 
-                all[nf++] = (fn8_t) f->entry;
+                all[nf++] = jit;
                 for (j = 0; j < nr_cc; j++)
-                    if (fn[j] != NULL)
+                    if (fn[j].f != NULL)
                     {
                         at[j] = nf;
                         all[nf++] = fn[j];
                     }
-                if (ref != NULL)
+                if (ref.f != NULL)
                     all[nf++] = ref;
 
                 _args_reset(&A);
-                _time_all(t, all, nf, &A);
+                _time_all(t, lat, all, nf, &A);
+                if (!K->fixed)
+                    for (j = 0; j < nf; j++)
+                        lat[j] = -1;
 
                 flint_printf("%-9s %5wd %9.2f", K->name, n, t[0] * unit / scale);
                 for (j = 0; j < nr_cc; j++)
                 {
-                    if (fn[j] != NULL)
+                    if (fn[j].f != NULL)
                         flint_printf(" %9.2f", t[at[j]] * unit / scale);
                     else
                         flint_printf(" %9s", "-");
                 }
-                if (ref != NULL)
-                    flint_printf(" %9.2f  %-14s", t[nf - 1] * unit / scale, K->ref_name);
+                if (ref.f != NULL)
+                    flint_printf(" %9.2f  %-19s", t[nf - 1] * unit / scale, K->ref_name);
                 else
-                    flint_printf(" %9s  %-14s", "-", "");
+                    flint_printf(" %9s  %-19s", "-", "");
+                if (lat[0] >= 0)
+                    flint_printf(" %9.2f", lat[0] * unit);
+                else
+                    flint_printf(" %9s", "-");
+                if (ref.f != NULL && lat[nf - 1] >= 0)
+                    flint_printf(" %9.2f", lat[nf - 1] * unit);
+                else
+                    flint_printf(" %9s", "-");
             }
             flint_printf(" %9.1f", tjit);
             for (j = 0; j < nr_cc; j++)
