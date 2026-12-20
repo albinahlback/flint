@@ -335,6 +335,42 @@ static const struct { uint32_t w; const char * s; } _disasm_golden[] = {
         { UINT32_C(0x9ac80bfa), "udiv x26, xzr, x8" },
         { UINT32_C(0x9bdc7e97), "umulh x23, x20, x28" },
         { UINT32_C(0x9bdf7c42), "umulh x2, x2, xzr" },
+        { UINT32_C(0x1e622820), "fadd d0, d1, d2" },
+        { UINT32_C(0x1e653883), "fsub d3, d4, d5" },
+        { UINT32_C(0x1e6808e6), "fmul d6, d7, d8" },
+        { UINT32_C(0x1e6b1949), "fdiv d9, d10, d11" },
+        { UINT32_C(0x1e6e49ac), "fmax d12, d13, d14" },
+        { UINT32_C(0x1e715a0f), "fmin d15, d16, d17" },
+        { UINT32_C(0x1f545672), "fmadd d18, d19, d20, d21" },
+        { UINT32_C(0x1e6142f6), "fneg d22, d23" },
+        { UINT32_C(0x1e60c338), "fabs d24, d25" },
+        { UINT32_C(0x1e61c37a), "fsqrt d26, d27" },
+        { UINT32_C(0x1e6043bc), "fmov d28, d29" },
+        { UINT32_C(0x1e7f23c0), "fcmp d30, d31" },
+        { UINT32_C(0x1e624c20), "fcsel d0, d1, d2, mi" },
+        { UINT32_C(0x9e620083), "scvtf d3, x4" },
+        { UINT32_C(0x9e7800c5), "fcvtzs x5, d6" },
+        { UINT32_C(0x1e6e1007), "fmov d7, #1.00000000" },
+        { UINT32_C(0x1e781008), "fmov d8, #-0.12500000" },
+        { UINT32_C(0x2f00e409), "movi d9, #0000000000000000" },
+        { UINT32_C(0xfd40056a), "ldr d10, [x11, #8]" },
+        { UINT32_C(0xfc5f81ac), "ldur d12, [x13, #-8]" },
+        { UINT32_C(0xfc7079ee), "ldr d14, [x15, x16, lsl #3]" },
+        { UINT32_C(0xfd000a51), "str d17, [x18, #16]" },
+        { UINT32_C(0xfc1f0293), "stur d19, [x20, #-16]" },
+        { UINT32_C(0xfc377ad5), "str d21, [x22, x23, lsl #3]" },
+        { UINT32_C(0x6d416758), "ldp d24, d25, [x26, #16]" },
+        { UINT32_C(0x6d3f73bb), "stp d27, d28, [x29, #-16]" },
+        { UINT32_C(0xfc4087dd), "ldr d29, [x30], #8" },
+        { UINT32_C(0xfc1f841e), "str d30, [x0], #-8" },
+        { UINT32_C(0x6cc10861), "ldp d1, d2, [x3], #16" },
+        { UINT32_C(0x6cbf14c4), "stp d4, d5, [x6], #-16" },
+        { UINT32_C(0x6d0127e8), "stp d8, d9, [sp, #16]" },
+        { UINT32_C(0x6d422fea), "ldp d10, d11, [sp, #32]" },
+        { UINT32_C(0x9e670020), "fmov d0, x1" },
+        { UINT32_C(0x9e660062), "fmov x2, d3" },
+        { UINT32_C(0x1e7f1000), "fmov d0, #-1.50000000" },
+        { UINT32_C(0x1e601000), "fmov d0, #2.00000000" },
 };
 
 /* A random bitmask immediate. */
@@ -380,7 +416,7 @@ TEST_FUNCTION_START(slp_disasm, state)
         unsigned d = n_randint(state, 32), a = n_randint(state, 32), b = n_randint(state, 32);
         unsigned c = n_randint(state, 32), k = n_randint(state, 64);
         int64_t off = (int64_t) n_randint(state, 1 << 20) - (1 << 19);
-        uint32_t w[32];
+        uint32_t w[48];
         slong j, nw = 0;
 
         w[nw++] = a64_rrrs(rrrs[n_randint(state, 11)], d, a, b, (a64_shift_t) n_randint(state, 3), k);
@@ -407,6 +443,23 @@ TEST_FUNCTION_START(slp_disasm, state)
         w[nw++] = a64_tb(n_randint(state, 2) ? A64_TBZ : A64_TBNZ, d, k, 4 * (off >> 7));
         w[nw++] = a64_br(n_randint(state, 2) ? A64_BR : n_randint(state, 2) ? A64_BLR : A64_RET, a);
         w[nw++] = A64_NOP;
+        {
+            static const uint32_t f2[] = { A64_FADD, A64_FSUB, A64_FMUL, A64_FDIV, A64_FMAX, A64_FMIN };
+            static const uint32_t f1[] = { A64_FMOV, A64_FABS, A64_FNEG, A64_FSQRT, A64_SCVTF, A64_FCVTZS };
+            static const uint32_t fm[] = { A64_LDURD, A64_STURD, A64_LDRD_POST, A64_STRD_POST };
+            static const uint32_t fp[] = { A64_LDPD, A64_STPD, A64_LDPD_POST, A64_STPD_POST };
+
+            w[nw++] = a64_rrr(f2[n_randint(state, 6)], d, a, b);
+            w[nw++] = a64_rr(f1[n_randint(state, 6)], d, a);
+            w[nw++] = a64_rrrr(A64_FMADD, d, a, b, k % 32);
+            w[nw++] = a64_rrr(A64_FCMP, 0, a, b);
+            w[nw++] = a64_csel(A64_FCSEL, d, a, b, (a64_cond_t) n_randint(state, 15));
+            w[nw++] = a64_fmov_imm(d, (int) n_randint(state, 256));
+            w[nw++] = A64_MOVI0 | d;
+            w[nw++] = a64_ldst_unscaled(fm[n_randint(state, 4)], d, a, (int) n_randint(state, 512) - 256);
+            w[nw++] = a64_ldst_reg(n_randint(state, 2) ? A64_LDRDR : A64_STRDR, d, a, b, n_randint(state, 2));
+            w[nw++] = a64_ldst_pair(fp[n_randint(state, 4)], d, b, a, 8 * ((int) n_randint(state, 128) - 64));
+        }
 
         for (j = 0; j < nw; j++)
             if (_slp_arm64_disasm(s, sizeof(s), w[j]) != 1)
@@ -436,13 +489,11 @@ TEST_FUNCTION_START(slp_disasm, state)
         static const uint32_t bad[] = {
             UINT32_C(0x1a1d0005),   /* adc w5, w0, w29 */
             UINT32_C(0x1e270020),   /* fmov s0, w1 */
-            UINT32_C(0x1e604020),   /* fmov d0, d1 */
             UINT32_C(0x9eaf0020),   /* fmov v0.d[1], x1 */
             UINT32_C(0x9eae0041),   /* fmov x1, v2.d[1] */
             UINT32_C(0x1e260083),   /* fmov w3, s4 */
             UINT32_C(0x3dc00400),   /* ldr q0, [x0, #16] */
             UINT32_C(0xbd400443),   /* ldr s3, [x2, #4] */
-            UINT32_C(0xfc5f8000),   /* ldur d0, [x0, #-8] */
             UINT32_C(0xbd000be5),   /* str s5, [sp, #8] */
             UINT32_C(0x3a1e0105),   /* adcs w5, w8, w30 */
             UINT32_C(0x11763138),   /* add w24, w9, #3468, lsl #12 */

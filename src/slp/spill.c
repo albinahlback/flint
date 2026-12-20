@@ -63,7 +63,10 @@
  * from memory.  This undoes common subexpressions (merged by
  * _slp_simplify, which cannot see registers) where they would be spilled.
  * Its uses are not kept from being spilled, as a base is: if one of them is
- * spilled, after all, the value gets a slot. */
+ * spilled, after all, the value gets a slot.
+ *
+ * The classes of registers (general and floating-point) are spilled one
+ * after the other, each by its own count; the code is rewritten once. */
 
 /* At most this many slots (so that their offsets from sp stay in what
    loads and stores reach). */
@@ -84,6 +87,7 @@ typedef struct
     uint8_t * isdef;            /* a def there */
     uint8_t * isuse;            /* a use there */
     uint8_t * keep;             /* the base of a value made again: never spilled */
+    int cls;                    /* the class being spilled */
 }
 _spill_struct;
 
@@ -103,6 +107,13 @@ static int
 _gpr(const slp_mir_struct * m, uint32_t v)
 {
     return m->vreg[v].cls == SLP_RC_GPR;
+}
+
+/* Whether v is of a class that registers are given for (not the flags). */
+static int
+_alloc(const slp_mir_struct * m, uint32_t v)
+{
+    return m->vreg[v].cls != SLP_RC_FLAGS;
 }
 
 /* Whether the instruction x of m, making a value made again, is a load. */
@@ -128,7 +139,7 @@ _need(const _spill_struct * S, slong ix, const slong * dying, slong nr_dying)
     {
         uint32_t v = def[k];
 
-        if (!_gpr(m, v))
+        if (m->vreg[v].cls != S->cls)
             continue;
         if (S->spill[v] ? !copy : (S->L->start[v] == ix))
         {
@@ -146,7 +157,7 @@ _need(const _spill_struct * S, slong ix, const slong * dying, slong nr_dying)
             uint32_t v = use[k];
             slong j;
 
-            if (!_gpr(m, v) || !S->spill[v])
+            if (m->vreg[v].cls != S->cls || !S->spill[v])
                 continue;
             for (j = 0; j < k && use[j] != v; j++)
                 ;
@@ -192,7 +203,7 @@ _victim(const _spill_struct * S, slong ix, const double * cost)
         {
             /* a new def of a copy */
             v = m->opnd[x->opnd + (i - S->nr_act)];
-            if (!_gpr(m, v) || S->spill[v] || S->L->start[v] != ix)
+            if (m->vreg[v].cls != S->cls || S->spill[v] || S->L->start[v] != ix)
                 continue;
         }
 
@@ -214,7 +225,7 @@ _victim(const _spill_struct * S, slong ix, const double * cost)
 static uint32_t
 _temp(slp_mir_ptr m, slong * start, slong * end, uint32_t v, slong s, slong e)
 {
-    uint32_t t = _slp_mir_vreg(m, SLP_RC_GPR);
+    uint32_t t = _slp_mir_vreg(m, m->vreg[v].cls);
 
     m->vreg[t].flags = SLP_VREG_TEMP;
     m->vreg[t].pref = m->vreg[v].pref;
@@ -435,10 +446,10 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
     L->end = end;
 }
 
-/* The most registers an instruction of m needs, as above, by L, with no
- * value spilled but operands of copies (in slots). */
+/* The most registers of class cls an instruction of m needs, as above, by
+ * L, with no value spilled but operands of copies (in slots). */
 static slong
-_max_need(const slp_mir_struct * m, const slp_live_struct * L, slp_arena_ptr a)
+_max_need(const slp_mir_struct * m, const slp_live_struct * L, int cls, slp_arena_ptr a)
 {
     slong n = m->nr_ins + 1, ix, j, v, live = 0, max = 0;
     slong * born = _slp_arena_alloc(a, n * sizeof(slong));       /* start = ix */
@@ -449,7 +460,7 @@ _max_need(const slp_mir_struct * m, const slp_live_struct * L, slp_arena_ptr a)
     memset(stays, 0, n * sizeof(slong));
     memset(ends, 0, n * sizeof(slong));
     for (v = 0; v < m->nr_vreg; v++)
-        if (L->start[v] >= 0 && m->vreg[v].cls == SLP_RC_GPR)
+        if (L->start[v] >= 0 && m->vreg[v].cls == cls)
         {
             born[L->start[v]]++;
             if (L->end[v] > L->start[v])
@@ -467,7 +478,7 @@ _max_need(const slp_mir_struct * m, const slp_live_struct * L, slp_arena_ptr a)
 
         /* (those defined here keep their registers) */
         for (j = 0; j < x->nr_def; j++)
-            if (m->vreg[o[j]].cls == SLP_RC_GPR && L->start[o[j]] >= 0
+            if (m->vreg[o[j]].cls == cls && L->start[o[j]] >= 0
                     && L->start[o[j]] < ix && L->end[o[j]] == ix)
                 dying--;
 
@@ -498,7 +509,7 @@ _remakes(const slp_mir_struct * m, const slp_live_struct * L, const slong * ndef
     uint32_t v = o[0];
     slong k, e = L->end[v];
 
-    if (ndef[v] != 1 || L->start[v] != ix || e <= ix || !_gpr(m, v)
+    if (ndef[v] != 1 || L->start[v] != ix || e <= ix || !_alloc(m, v)
             || m->vreg[v].reg != SLP_NOREG
             || (m->vreg[v].flags & (SLP_VREG_TEMP | SLP_VREG_ZERO)))
         return 0;
@@ -507,7 +518,7 @@ _remakes(const slp_mir_struct * m, const slp_live_struct * L, const slong * ndef
     {
         uint32_t u = o[1 + k];
 
-        if (!_gpr(m, u))
+        if (m->vreg[u].cls != m->vreg[v].cls)
             return 0;
         if (m->vreg[u].flags & SLP_VREG_ZERO)
             continue;
@@ -567,7 +578,7 @@ _remat(slong * remat, uint8_t * keep, double * cost, const slp_mir_struct * m,
         if (x->nr_use == 0)
         {
             if (B->constant != NULL && B->constant(x->op) && ndef[v] == 1
-                    && L->start[v] == ix && L->end[v] > ix && _gpr(m, v)
+                    && L->start[v] == ix && L->end[v] > ix && _alloc(m, v)
                     && !(m->vreg[v].flags & (SLP_VREG_TEMP | SLP_VREG_ZERO)))
                 remat[v] = ix;
             continue;
@@ -612,21 +623,105 @@ _remat(slong * remat, uint8_t * keep, double * cost, const slp_mir_struct * m,
     }
 }
 
+/* Chooses the values of class S->cls to spill (setting S->spill), so that
+ * no instruction needs more than nr_reg registers of it; returns their
+ * number, or -1 if an instruction needs too many by itself. */
+static slong
+_choose(_spill_struct * S, slong nr_reg, const double * cost, slong * head, slong * next,
+        slong * dying)
+{
+    slp_mir_ptr m = S->m;
+    slp_live_ptr L = S->L;
+    slong nr_ins = m->nr_ins, nr_spill = 0, ix, k, v;
+
+    S->nr_act = 0;
+    for (v = 0; v < m->nr_vreg; v++)
+    {
+        S->pos[v] = -1;
+        S->opix[v] = -1;
+    }
+    for (ix = 0; ix < nr_ins; ix++)
+        head[ix] = -1;
+    for (v = 0; v < m->nr_vreg; v++)
+        if (L->start[v] >= 0 && m->vreg[v].cls == S->cls)
+        {
+            next[v] = head[L->end[v]];
+            head[L->end[v]] = v;
+        }
+
+    for (ix = 0; ix < nr_ins; ix++)
+    {
+        slp_mins_srcptr x = m->ins + ix;
+        const uint32_t * o = m->opnd + x->opnd;
+        slong nr_dying = 0;
+
+        for (k = 0; k < x->nr_def + x->nr_use; k++)
+        {
+            v = o[k];
+            if (S->opix[v] != ix)
+            {
+                S->opix[v] = ix;
+                S->isdef[v] = S->isuse[v] = 0;
+            }
+            if (k < x->nr_def)
+                S->isdef[v] = 1;
+            else
+                S->isuse[v] = 1;
+        }
+        for (v = head[ix]; v >= 0; v = next[v])
+            dying[nr_dying++] = v;
+
+        while (_need(S, ix, dying, nr_dying) > nr_reg)
+        {
+            v = _victim(S, ix, cost);
+            if (v < 0)
+                return -1;
+
+            S->spill[v] = 1;
+            nr_spill++;
+            if (S->pos[v] >= 0)
+                _act_remove(S, v);
+        }
+
+        /* A for the next instruction */
+        for (k = 0; k < nr_dying; k++)
+            if (S->pos[dying[k]] >= 0)
+                _act_remove(S, dying[k]);
+        for (k = 0; k < x->nr_def; k++)
+        {
+            v = o[k];
+            if (m->vreg[v].cls == S->cls && !S->spill[v] && L->start[v] == ix
+                    && L->end[v] > ix && S->pos[v] < 0)
+            {
+                S->pos[v] = S->nr_act;
+                S->act[S->nr_act++] = v;
+            }
+        }
+    }
+
+    return nr_spill;
+}
+
 int
 _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
 {
+    static const int cls[2] = { SLP_RC_GPR, SLP_RC_FPR };
     const uint8_t * order;
-    slong nr_reg = _slp_regs(&order, m->arch);
-    slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, nr_spill = 0, nr_slot = 0, ix, k, v;
+    slong nr_reg[2], need[2];
+    slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, nr_spill = 0, nr_slot = 0, ix, k, v, c;
     _spill_struct S;
     slong * head, * next, * label, * depth, * dying, * remat;
     double * cost, * w;
 
-    if (nr_reg == 0)
-        return SLP_ERR_UNSUPPORTED;
-
     /* (most code spills nothing) */
-    if (_max_need(m, L, a) <= nr_reg)
+    for (c = 0; c < 2; c++)
+    {
+        nr_reg[c] = _slp_regs(&order, m->arch, cls[c]);
+        need[c] = _max_need(m, L, cls[c], a);
+        if (need[c] != 0 && nr_reg[c] == 0)
+            return SLP_ERR_UNSUPPORTED;
+    }
+    if (need[0] <= nr_reg[0] && need[1] <= nr_reg[1])
         return SLP_SUCCESS;
 
     S.m = m;
@@ -639,7 +734,6 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     S.isuse = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1));
     S.keep = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1));
     memset(S.keep, 0, FLINT_MAX(nr_vreg, 1));
-    S.nr_act = 0;
     remat = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
     w = _slp_arena_alloc(a, FLINT_MAX(nr_ins, 1) * sizeof(double));
     cost = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(double));
@@ -652,8 +746,6 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     for (v = 0; v < nr_vreg; v++)
     {
         S.spill[v] = 0;
-        S.pos[v] = -1;
-        S.opix[v] = -1;
         cost[v] = 0;
     }
 
@@ -677,71 +769,28 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     for (ix = 1; ix <= nr_ins; ix++)
         depth[ix] += depth[ix - 1];
 
-    /* the costs, and the values by where their ranges end */
+    /* the costs */
     for (ix = 0; ix < nr_ins; ix++)
     {
         slp_mins_srcptr x = m->ins + ix;
 
         w[ix] = _weight[FLINT_MIN(depth[ix], (slong) (sizeof(_weight) / sizeof(_weight[0])) - 1)];
-        head[ix] = -1;
         for (k = 0; k < x->nr_def + x->nr_use; k++)
             cost[m->opnd[x->opnd + k]] += w[ix];
     }
     _remat(remat, S.keep, cost, m, L, w, a);
-    for (v = 0; v < nr_vreg; v++)
-        if (L->start[v] >= 0 && _gpr(m, v))
-        {
-            next[v] = head[L->end[v]];
-            head[L->end[v]] = v;
-        }
 
-    for (ix = 0; ix < nr_ins; ix++)
+    for (c = 0; c < 2; c++)
     {
-        slp_mins_srcptr x = m->ins + ix;
-        const uint32_t * o = m->opnd + x->opnd;
-        slong nr_dying = 0;
+        slong n;
 
-        for (k = 0; k < x->nr_def + x->nr_use; k++)
-        {
-            v = o[k];
-            if (S.opix[v] != ix)
-            {
-                S.opix[v] = ix;
-                S.isdef[v] = S.isuse[v] = 0;
-            }
-            if (k < x->nr_def)
-                S.isdef[v] = 1;
-            else
-                S.isuse[v] = 1;
-        }
-        for (v = head[ix]; v >= 0; v = next[v])
-            dying[nr_dying++] = v;
-
-        while (_need(&S, ix, dying, nr_dying) > nr_reg)
-        {
-            v = _victim(&S, ix, cost);
-            if (v < 0)
-                return SLP_ERR_UNSUPPORTED;
-
-            S.spill[v] = 1;
-            nr_spill++;
-            if (S.pos[v] >= 0)
-                _act_remove(&S, v);
-        }
-
-        /* A for the next instruction */
-        for (k = 0; k < nr_dying; k++)
-            if (S.pos[dying[k]] >= 0)
-                _act_remove(&S, dying[k]);
-        for (k = 0; k < x->nr_def; k++)
-        {
-            v = o[k];
-            if (_gpr(m, v) && !S.spill[v] && L->start[v] == ix && L->end[v] > ix && S.pos[v] < 0)
-            {
-                S.pos[v] = S.nr_act;
-                S.act[S.nr_act++] = v;
-            }
-        }
+        if (need[c] <= nr_reg[c])
+            continue;
+        S.cls = cls[c];
+        n = _choose(&S, nr_reg[c], cost, head, next, dying);
+        if (n < 0)
+            return SLP_ERR_UNSUPPORTED;
+        nr_spill += n;
     }
 
     if (nr_spill == 0)
@@ -784,7 +833,8 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
 
     _rewrite(m, L, remat, a);
 
-    FLINT_ASSERT(_max_need(m, L, a) <= nr_reg);
+    FLINT_ASSERT(_max_need(m, L, SLP_RC_GPR, a) <= nr_reg[0]);
+    FLINT_ASSERT(_max_need(m, L, SLP_RC_FPR, a) <= nr_reg[1]);
 
     return SLP_SUCCESS;
 }

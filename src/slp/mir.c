@@ -50,12 +50,17 @@ _slp_mop_info(const slp_mir_struct * m, unsigned op)
 }
 
 slong
-_slp_regs(const uint8_t ** order, slp_arch_t arch)
+_slp_regs(const uint8_t ** order, slp_arch_t arch, int cls)
 {
     const slp_backend_struct * B = _slp_backend(arch);
 
-    *order = (B != NULL) ? B->regs : NULL;
-    return (B != NULL) ? B->nr_regs : 0;
+    if (B == NULL)
+    {
+        *order = NULL;
+        return 0;
+    }
+    *order = (cls == SLP_RC_FPR) ? B->fregs : B->regs;
+    return (cls == SLP_RC_FPR) ? B->nr_fregs : B->nr_regs;
 }
 
 void

@@ -312,7 +312,7 @@ _slp_dag(slp_dag_struct * D, const slp_mir_struct * m, slong top, slong n, slp_a
         {
             unsigned r = m->vreg[op[j]].reg;
 
-            if (m->vreg[op[j]].cls != SLP_RC_GPR || r == SLP_NOREG
+            if (m->vreg[op[j]].cls == SLP_RC_FLAGS || r == SLP_NOREG
                     || (m->vreg[op[j]].flags & SLP_VREG_ZERO))
                 continue;
             FLINT_ASSERT(r < 64);

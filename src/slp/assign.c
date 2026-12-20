@@ -51,8 +51,9 @@ _defines(const slp_mir_struct * m, slp_mins_srcptr x, slong v)
  * and cur[r] is the first of them not before the instruction being
  * assigned. */
 
-/* (general registers are numbered below 32 on every target) */
-#define NR_REGS 32
+/* (general registers are numbered below 32 on every target, and
+   floating-point ones from SLP_FPR0 = 32 below 64) */
+#define NR_REGS 64
 
 typedef struct
 {
@@ -174,15 +175,16 @@ _chain_ends(slong * gend, const slp_mir_struct * m, const slp_live_struct * L)
 int
 _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
 {
-    const uint8_t * order;
-    slong nr_order = _slp_regs(&order, m->arch);
+    const uint8_t * gorder, * forder;
+    slong nr_gorder = _slp_regs(&gorder, m->arch, SLP_RC_GPR);
+    slong nr_forder = _slp_regs(&forder, m->arch, SLP_RC_FPR);
     slong nr_vreg = m->nr_vreg, nr_evict = 0, nr_pinned = 0, ix, k, v;
     slong * head, * next, * gend;
     uint8_t * pinned;
     _fixed_struct F;
     uint64_t busy = 0;
 
-    if (nr_order == 0)
+    if (nr_gorder == 0)
         return SLP_ERR_UNSUPPORTED;
 
     next = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
@@ -197,8 +199,10 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
     for (v = 0; v < nr_vreg; v++)
     {
         pinned[v] = 0;
-        if (L->start[v] >= 0 && m->vreg[v].cls == SLP_RC_GPR)
+        if (L->start[v] >= 0 && m->vreg[v].cls != SLP_RC_FLAGS)
         {
+            if (m->vreg[v].cls == SLP_RC_FPR && nr_forder == 0)
+                return SLP_ERR_UNSUPPORTED;
             next[v] = head[L->end[v]];
             head[L->end[v]] = v;
             if (m->vreg[v].reg != SLP_NOREG && !(m->vreg[v].flags & SLP_VREG_ZERO))
@@ -225,6 +229,8 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
         for (k = 0; k < x->nr_def; k++)
         {
             slp_vreg_struct * r = m->vreg + def[k];
+            const uint8_t * order = (r->cls == SLP_RC_FPR) ? forder : gorder;
+            slong nr_order = (r->cls == SLP_RC_FPR) ? nr_forder : nr_gorder;
             unsigned want;
             slong j;
 
@@ -320,7 +326,7 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
 
     /* (to try again from the start) */
     for (v = 0; v < nr_vreg; v++)
-        if (!pinned[v] && m->vreg[v].cls == SLP_RC_GPR && L->start[v] >= 0)
+        if (!pinned[v] && m->vreg[v].cls != SLP_RC_FLAGS && L->start[v] >= 0)
             m->vreg[v].reg = SLP_NOREG;
 
     return SLP_ASSIGN_EVICT;

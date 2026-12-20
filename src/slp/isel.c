@@ -336,8 +336,8 @@ _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * in, const uint32_t
         uint32_t vk = v[k];
         int read = 0;
 
-        if (vk == SLP_NONE || vk == c[k] || m->vreg[c[k]].cls != SLP_RC_GPR
-                || m->vreg[vk].cls != SLP_RC_GPR || (m->vreg[vk].flags & SLP_VREG_ZERO))
+        if (vk == SLP_NONE || vk == c[k] || m->vreg[c[k]].cls == SLP_RC_FLAGS
+                || m->vreg[vk].cls != m->vreg[c[k]].cls || (m->vreg[vk].flags & SLP_VREG_ZERO))
             continue;
         for (j = 0; j < nr; j++)
             if (v[j] != SLP_NONE && ((j != k && v[j] == vk) || v[j] == c[k]))

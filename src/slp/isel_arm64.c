@@ -99,6 +99,7 @@ typedef struct
     slong nr_ends;
     slp_ptr_scan_struct scan;   /* for finding the pointers of loops */
     slong run;                  /* where the straight run being made began */
+    int fl;                     /* MAIN is doubles, in FPRs */
 }
 a64_isel_struct;
 
@@ -108,6 +109,26 @@ static uint32_t
 _gpr(a64_isel_struct * o)
 {
     return _slp_mir_vreg(o->m, SLP_RC_GPR);
+}
+
+static uint32_t
+_fpr(a64_isel_struct * o)
+{
+    return _slp_mir_vreg(o->m, SLP_RC_FPR);
+}
+
+/* Whether v of p is a double. */
+static int
+_isf(const a64_isel_struct * o, slp_val v)
+{
+    return o->fl && o->p->vals[v].type == SLP_MAIN;
+}
+
+/* A new register for v of p (not for flags). */
+static uint32_t
+_new(a64_isel_struct * o, slp_val v)
+{
+    return _isf(o, v) ? _fpr(o) : _gpr(o);
 }
 
 /* New flags, that are condition cc (or SLP_NOCC). */
@@ -193,6 +214,31 @@ _make(a64_isel_struct * o, uint64_t w)
     return r;
 }
 
+/* An FPR made equal to the double with bits w: +0 by movi, those of
+ * the 8-bit form by fmov, others through a GPR. */
+static uint32_t
+_makef(a64_isel_struct * o, uint64_t w)
+{
+    uint32_t r = _fpr(o);
+    int k = a64_fp_imm8(w);
+
+    if (w == 0)
+        _op(o, A64M_FZERO, 1, 0, OPS(r));
+    else if (k >= 0)
+        _op(o, A64M_FMOVI, 1, 0, OPS(r))->imm = k;
+    else
+        _op(o, A64M_FMOVDX, 1, 1, OPS(r, _make(o, w)));
+    return r;
+}
+
+/* The bits of the double 2^k, for -1022 <= k <= 1023. */
+static uint64_t
+_pow2(int k)
+{
+    FLINT_ASSERT(k >= -1022 && k <= 1023);
+    return (uint64_t) (1023 + k) << 52;
+}
+
 /* Whether v of p is in flags. */
 static int
 _in_flags(const a64_isel_struct * o, slp_val v)
@@ -216,7 +262,7 @@ _get(a64_isel_struct * o, slp_val v)
     uint64_t w;
 
     if (_const(o, v, &w))
-        return _make(o, w);
+        return _isf(o, v) ? _makef(o, w) : _make(o, w);
 
     FLINT_ASSERT(o->map[v] != SLP_NONE);
     if (_in_flags(o, v))
@@ -243,15 +289,28 @@ _zr(a64_isel_struct * o)
     return o->zero;
 }
 
-/* The register of v of p, or xzr if v is 0 (as for _zr). */
+/* The register of v of p, or xzr if v is 0 (as for _zr; not a double). */
 static uint32_t
 _getz(a64_isel_struct * o, slp_val v)
 {
     uint64_t w;
 
+    FLINT_ASSERT(!_isf(o, v));
     if (!_const(o, v, &w) || w != 0)
         return _get(o, v);
     return _zr(o);
+}
+
+/* A register with the word of v of p for a store: a constant (also a
+ * double) in a GPR, xzr for 0. */
+static uint32_t
+_get_word(a64_isel_struct * o, slp_val v)
+{
+    uint64_t w;
+
+    if (!_const(o, v, &w))
+        return _get(o, v);
+    return (w == 0) ? _zr(o) : _make(o, w);
 }
 
 /* New flags whose condition cc (A64_HS, A64_LO, A64_NE or A64_EQ) is the
@@ -390,7 +449,7 @@ _copy(a64_isel_struct * o, const uint32_t * dst, const slp_val * src, slong n,
     for (k = 0; k < n; k++)
     {
         opnd[k] = dst[k];
-        if (o->m->vreg[dst[k]].cls == SLP_RC_GPR)
+        if (o->m->vreg[dst[k]].cls != SLP_RC_FLAGS)
         {
             slong i;
 
@@ -457,15 +516,15 @@ _slots(slp_srcptr p, slp_ins_srcptr ins)
     return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
 }
 
-/* n new registers */
+/* New registers for the n values s of p */
 static uint32_t *
-_gprs(a64_isel_struct * o, slong n)
+_regs(a64_isel_struct * o, const slp_val * s, slong n)
 {
     uint32_t * r = _slp_arena_alloc(o->a, FLINT_MAX(n, 1) * sizeof(uint32_t));
     slong k;
 
     for (k = 0; k < n; k++)
-        r[k] = _gpr(o);
+        r[k] = _new(o, s[k]);
     return r;
 }
 
@@ -514,13 +573,193 @@ _carried(a64_isel_struct * o, a64_block_struct * B, slp_val r, slong nr)
             B->flags = 1;
         }
         else
-            c[k] = _gpr(o);
+            c[k] = _new(o, r + 1 + k);
     return c;
 }
 
 static int _pointers(a64_isel_struct * o, slong ix);
 static void _pair(a64_isel_struct * o, slong top);
 static void _step(a64_isel_struct * o, slong top);
+
+/* Doubles *******************************************************************/
+
+/* r = y 2^k or y 2^-k (for div), for a Z64 count k >= 0 of p, rounded
+ * once, as musl's scalbn: y is multiplied by powers of two that are
+ * normal numbers, all exactly but the last.  Up, by 2^1023 at most twice
+ * and then 2^min(k, 1023) (enough as 2^2098 overflows every double but
+ * 0); down, by 2^-969 at most twice, while k > 1022, and then 2^-min(k,
+ * 1022).  The rounding of the last steps is the only one: an earlier one
+ * rounds only a value below 2^-1022, which the steps left take below
+ * 2^-1076, to 0 (as the exact result).  With no branches, the factors are
+ * chosen by csel and fcsel. */
+static uint32_t
+_scale(a64_isel_struct * o, uint32_t y, slp_val n, int div)
+{
+    uint32_t k, t, u, f, g, c;
+    uint64_t w;
+    int step;
+
+    if (_const(o, n, &w))
+    {
+        /* (the same steps, with constant factors) */
+        int64_t e = (int64_t) FLINT_MIN(w, 2200);
+
+        for (step = 0; step < 2; step++)
+            if (div ? (e > 1022) : (e > 1023))
+            {
+                t = _fpr(o);
+                _op(o, A64M_FMUL, 1, 2, OPS(t, y, _makef(o, _pow2(div ? -969 : 1023))));
+                y = t;
+                e -= div ? 969 : 1023;
+            }
+        e = FLINT_MIN(e, div ? 1022 : 1023);
+        if (e == 0)
+            return y;
+        t = _fpr(o);
+        _op(o, A64M_FMUL, 1, 2, OPS(t, y, _makef(o, _pow2(div ? (int) -e : (int) e))));
+        return t;
+    }
+
+    k = _get(o, n);
+    c = _make(o, (uint64_t) 1023 << 52);
+
+    if (!div)
+    {
+        uint32_t lim = _make(o, 1023);
+
+        for (step = 0; step < 3; step++)
+        {
+            /* a = min(k, 1023); y = y 2^a; k = k - a */
+            f = _flags(o, SLP_NOCC);
+            _op(o, A64M_CMPI, 1, 1, OPS(f, k))->imm = 1023;
+            t = _gpr(o);
+            _op(o, A64M_CSEL, 1, 3, OPS(t, k, lim, f))->cc = A64_LS;
+            u = _gpr(o);
+            _op(o, A64M_ADD, 1, 2, OPS(u, c, t))->imm = (A64_LSL << 8) | 52;
+            g = _fpr(o);
+            _op(o, A64M_FMOVDX, 1, 1, OPS(g, u));
+            u = _fpr(o);
+            _op(o, A64M_FMUL, 1, 2, OPS(u, y, g));
+            y = u;
+            if (step < 2)
+            {
+                u = _gpr(o);
+                _op(o, A64M_SUB, 1, 2, OPS(u, k, t));
+                k = u;
+            }
+        }
+        return y;
+    }
+    else
+    {
+        uint32_t one = _makef(o, _pow2(0)), small = _makef(o, _pow2(-969));
+        uint32_t lim = _make(o, 1022);
+
+        for (step = 0; step < 2; step++)
+        {
+            /* if k > 1022: y = y 2^-969, k = k - 969 */
+            f = _flags(o, SLP_NOCC);
+            _op(o, A64M_CMPI, 1, 1, OPS(f, k))->imm = 1022;
+            g = _fpr(o);
+            _op(o, A64M_FCSEL, 1, 3, OPS(g, small, one, f))->cc = A64_HI;
+            u = _fpr(o);
+            _op(o, A64M_FMUL, 1, 2, OPS(u, y, g));
+            y = u;
+            t = _gpr(o);
+            _op(o, A64M_SUBI, 1, 1, OPS(t, k))->imm = 969;
+            u = _gpr(o);
+            _op(o, A64M_CSEL, 1, 3, OPS(u, t, k, f))->cc = A64_HI;
+            k = u;
+        }
+
+        /* y 2^-min(k, 1022) */
+        f = _flags(o, SLP_NOCC);
+        _op(o, A64M_CMPI, 1, 1, OPS(f, k))->imm = 1022;
+        t = _gpr(o);
+        _op(o, A64M_CSEL, 1, 3, OPS(t, k, lim, f))->cc = A64_LS;
+        u = _gpr(o);
+        _op(o, A64M_SUB, 1, 2, OPS(u, c, t))->imm = (A64_LSL << 8) | 52;
+        g = _fpr(o);
+        _op(o, A64M_FMOVDX, 1, 1, OPS(g, u));
+        u = _fpr(o);
+        _op(o, A64M_FMUL, 1, 2, OPS(u, y, g));
+        return u;
+    }
+}
+
+/* An arithmetic instruction ins of p (operands s) on doubles. */
+static int
+_float(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+{
+    slp_op_t op = (slp_op_t) ins->op;
+    slp_val r = ins->out0;
+    uint32_t d = _fpr(o), a, b, f;
+    unsigned mop;
+
+    switch (op)
+    {
+        case SLP_OP_ADD: mop = A64M_FADD; goto rrr;
+        case SLP_OP_SUB: mop = A64M_FSUB; goto rrr;
+        case SLP_OP_MUL: mop = A64M_FMUL; goto rrr;
+        case SLP_OP_DIV: mop = A64M_FDIV; goto rrr;
+        case SLP_OP_MIN: mop = A64M_FMIN; goto rrr;
+        case SLP_OP_MAX: mop = A64M_FMAX; goto rrr;
+        rrr:
+            a = _get(o, s[0]);
+            b = _get(o, s[1]);
+            _op(o, mop, 1, 2, OPS(d, a, b));
+            break;
+
+        case SLP_OP_SQR:
+            a = _get(o, s[0]);
+            _op(o, A64M_FMUL, 1, 2, OPS(d, a, a));
+            break;
+
+        case SLP_OP_INV:
+            a = _get(o, s[0]);
+            _op(o, A64M_FDIV, 1, 2, OPS(d, _makef(o, _pow2(0)), a));
+            break;
+
+        case SLP_OP_NEG: mop = A64M_FNEG; goto rr;
+        case SLP_OP_ABS: mop = A64M_FABS; goto rr;
+        case SLP_OP_SQRT: mop = A64M_FSQRT; goto rr;
+        rr:
+            _op(o, mop, 1, 1, OPS(d, _get(o, s[0])));
+            break;
+
+        case SLP_OP_FMA:
+            /* (fmadd d, n, m, a is a + n m) */
+            a = _get(o, s[0]);
+            b = _get(o, s[1]);
+            _op(o, A64M_FMADD, 1, 3, OPS(d, a, b, _get(o, s[2])));
+            break;
+
+        case SLP_OP_MUL_2EXP:
+        case SLP_OP_DIV_2EXP:
+            d = _scale(o, _get(o, s[0]), s[1], op == SLP_OP_DIV_2EXP);
+            break;
+
+        case SLP_OP_EQ:
+        case SLP_OP_NE:
+        case SLP_OP_LT:
+        case SLP_OP_LE:
+            /* fcmp leaves NZCV 0011 for unordered, where only NE holds;
+               less is N, equal Z, greater C */
+            a = _get(o, s[0]);
+            b = _get(o, s[1]);
+            f = _flags(o, (op == SLP_OP_EQ) ? A64_EQ : (op == SLP_OP_NE) ? A64_NE
+                          : (op == SLP_OP_LT) ? A64_MI : A64_LS);
+            _op(o, A64M_FCMP, 1, 2, OPS(f, a, b));
+            _set(o, r, f);
+            return SLP_SUCCESS;
+
+        default:
+            return SLP_ERR_UNSUPPORTED;
+    }
+
+    o->map[r] = d;
+    return SLP_SUCCESS;
+}
 
 /* Instructions **************************************************************/
 
@@ -691,7 +930,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_DO_BEGIN:
         {
             slong k, nr = ins->nr_in;
-            uint32_t * c = _gprs(o, nr);
+            uint32_t * c = _regs(o, s, nr);
             a64_block_struct * B = o->block + o->depth++;
 
             _copy(o, c, s, nr, SLP_NONE, SLP_NONE);
@@ -754,7 +993,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         {
             a64_block_struct * B = o->block + o->depth - 1;
 
-            B->res = _gprs(o, ins->nr_in);
+            B->res = _regs(o, s, ins->nr_in);
             B->has_else = 1;
             _copy(o, B->res, s, ins->nr_in, SLP_NONE, SLP_NONE);
             _op(o, A64M_B, 0, 0, NULL)->aux = B->fi;
@@ -782,15 +1021,27 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_RETURN:
         {
+            /* in x0 and x1, or d0 and d1 if all are doubles (and doubles
+               as their bits, if not) */
             uint32_t v[2];
-            slong k, n = 0;
+            slong k, n = 0, nf = 0;
 
+            for (k = 0; k < 2; k++)
+                nf += (s[k] != SLP_NONE && _isf(o, s[k]));
             for (k = 0; k < 2; k++)
                 if (s[k] != SLP_NONE)
                 {
-                    v[n] = _get(o, s[k]);
+                    int to_f = (nf != 0 && nf == (s[1 - k] != SLP_NONE) + 1);
+
+                    if (_isf(o, s[k]) && !to_f)
+                    {
+                        v[n] = _gpr(o);
+                        _op(o, A64M_FMOVXD, 1, 1, OPS(v[n], _get(o, s[k])));
+                    }
+                    else
+                        v[n] = _get(o, s[k]);
                     if (o->m->vreg[v[n]].pref == SLP_NOREG && o->m->vreg[v[n]].reg == SLP_NOREG)
-                        o->m->vreg[v[n]].pref = (uint8_t) n;
+                        o->m->vreg[v[n]].pref = (uint8_t) (n + (to_f ? SLP_FPR0 : 0));
                     n++;
                 }
             _op(o, SLP_MIR_RET, 0, n, v);
@@ -823,7 +1074,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
             if (load)
             {
-                d = _gpr(o);
+                d = _new(o, r);
                 if (k == SLP_NONE)
                 {
                     x = _op(o, A64M_LDR, 1, 1, OPS(d, base));
@@ -837,7 +1088,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             }
             else
             {
-                a = _getz(o, s[0]);
+                a = _get_word(o, s[0]);
                 if (k == SLP_NONE)
                 {
                     x = _op(o, A64M_STR, 0, 2, OPS(a, base));
@@ -849,6 +1100,18 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             x->aux = 1 + s[load ? 1 : 2];
             return SLP_SUCCESS;
         }
+
+        case SLP_OP_SET_Z64:
+            d = _fpr(o);
+            _op(o, A64M_SCVTF, 1, 1, OPS(d, _get(o, s[0])));
+            o->map[r] = d;
+            return SLP_SUCCESS;
+
+        case SLP_OP_GET_Z64:
+            d = _gpr(o);
+            _op(o, A64M_FCVTZS, 1, 1, OPS(d, _get(o, s[0])));
+            o->map[r] = d;
+            return SLP_SUCCESS;
 
         case SLP_OP_MOVE:
             if (_in_flags(o, s[0]))
@@ -864,6 +1127,17 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         {
             a64_cond_t cc;
 
+            if (_isf(o, s[1]))
+            {
+                f = _cond(o, s[0], &cc);
+                a = _get(o, s[1]);
+                b = _get(o, s[2]);
+                d = _fpr(o);
+                _op(o, A64M_FCSEL, 1, 3, OPS(d, a, b, f))->cc = cc;
+                o->map[r] = d;
+                return SLP_SUCCESS;
+            }
+
             /* (the csets and constants of a and b leave the flags alone) */
             f = _cond(o, s[0], &cc);
             a = _getz(o, s[1]);
@@ -876,6 +1150,8 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_ADD:
         case SLP_OP_SUB:
+            if (o->fl && type == SLP_MAIN)
+                return _float(o, ins, s);
             if (_const(o, s[1], &w) && _addsub_imm((int64_t) w))
             {
                 int64_t c = (op == SLP_OP_ADD) ? (int64_t) w : -(int64_t) w;
@@ -891,6 +1167,8 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_NEG:
         case SLP_OP_NOT:
         case SLP_OP_CLZ:
+            if (o->fl && type == SLP_MAIN)
+                return _float(o, ins, s);
             if (op == SLP_OP_NOT && carry && _in_flags(o, s[0]))
             {
                 o->map[r] = o->map[s[0]];
@@ -910,6 +1188,8 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_MULLO:
         case SLP_OP_MULHI:
         case SLP_OP_SQR:
+            if (o->fl && type == SLP_MAIN)
+                return _float(o, ins, s);
             d = _gpr(o);
             a = _getz(o, s[0]);
             b = (op == SLP_OP_SQR) ? a : _getz(o, s[1]);
@@ -929,6 +1209,8 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             return SLP_SUCCESS;
 
         case SLP_OP_FMA:
+            if (o->fl && type == SLP_MAIN)
+                return _float(o, ins, s);
             d = _gpr(o);
             _op(o, A64M_MADD, 1, 3, OPS(d, _getz(o, s[0]), _getz(o, s[1]), _getz(o, s[2])));
             o->map[r] = d;
@@ -936,6 +1218,8 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_MUL_2EXP:
         case SLP_OP_DIV_2EXP:
+            if (o->fl && type == SLP_MAIN)
+                return _float(o, ins, s);
             o->map[r] = _shift(o, s[0], s[1], op == SLP_OP_DIV_2EXP, !z64);
             return SLP_SUCCESS;
 
@@ -954,6 +1238,8 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_MIN:
         case SLP_OP_MAX:
+            if (o->fl && type == SLP_MAIN)
+                return _float(o, ins, s);
             a = _getz(o, s[0]);
             b = _getz(o, s[1]);
             f = _flags(o, SLP_NOCC);
@@ -968,6 +1254,8 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_NE:
         case SLP_OP_LT:
         case SLP_OP_LE:
+            if (o->fl && type == SLP_MAIN)
+                return _float(o, ins, s);
             _set(o, r, _cmp(o, s[0], s[1], (op == SLP_OP_EQ) ? A64_EQ : (op == SLP_OP_NE) ? A64_NE
                 : (op == SLP_OP_LT) ? (z64 ? A64_LT : A64_LO) : (z64 ? A64_LE : A64_LS)));
             return SLP_SUCCESS;
@@ -1010,6 +1298,8 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_REM:
         case SLP_OP_DIVREM:
         case SLP_OP_DIVREM_PREINV:
+            if (o->fl && type == SLP_MAIN)
+                return _float(o, ins, s);
             a = _get(o, s[0]);
             b = _get(o, s[1]);
             d = _gpr(o);
@@ -1030,6 +1320,13 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 o->map[r + 1] = e;
             }
             return SLP_SUCCESS;
+
+        case SLP_OP_INV:
+        case SLP_OP_ABS:
+        case SLP_OP_SQRT:
+            if (o->fl && type == SLP_MAIN)
+                return _float(o, ins, s);
+            return SLP_ERR_UNSUPPORTED;
 
         default:
             /* UDIVREM_2BY1 and INV, for now */
@@ -1136,7 +1433,8 @@ _pair(a64_isel_struct * o, slong top)
             int ok = 1;
 
             if (gone[j] || y->op != x->op || m->opnd[y->opnd + 1] != b
-                    || (y->imm != x->imm + 8 && y->imm != x->imm - 8))
+                    || (y->imm != x->imm + 8 && y->imm != x->imm - 8)
+                    || m->vreg[m->opnd[x->opnd]].cls != m->vreg[m->opnd[y->opnd]].cls)
                 continue;
             lo = FLINT_MIN(x->imm, y->imm);
             if (lo < -512 || lo > 504 || (lo & 7) != 0)
@@ -1333,8 +1631,9 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_a
     if (p->nr_args > SLP_A64_MAX_ARGS)
         return SLP_ERR_UNSUPPORTED;
 
-    /* MAIN values must be limbs */
-    if (p->ctx->which_ring != GR_CTX_LIMB)
+    /* MAIN values must be limbs or doubles */
+    o.fl = (_slp_ctx_float(p->ctx) == 64);
+    if (p->ctx->which_ring != GR_CTX_LIMB && !o.fl)
         for (k = 0; k < p->nr_vals; k++)
             if (p->vals[k].type == SLP_MAIN)
                 return SLP_ERR_UNSUPPORTED;
@@ -1366,35 +1665,61 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_a
             o.cin[ins->in[2]] = (ins->op == SLP_OP_ADC) ? 1 : 2;
     }
 
-    /* the arguments, 0 to 7 in x0 to x7, which are pinned only up to a
-       parallel copy out of them (which costs nothing where they can stay) */
+    /* the arguments, as AAPCS64 passes them: the first eight words in x0
+       to x7, the first eight doubles in d0 to d7, the others on the stack,
+       a word each in order (a double taken to a GPR, and moved).  Those in
+       registers are pinned only up to a parallel copy out of them (which
+       costs nothing where they can stay), and are taken first, before a
+       register is given to one from the stack. */
     {
-        uint32_t ops[16];
-        slong nr_pin = 0, j;
+        uint32_t ops[32];
+        slong nr_pin = 0, nx = 0, nd = 0, nst = 0, j;
+        char * st = _slp_arena_alloc(a, FLINT_MAX(p->nr_args, 1));
+        int pass;
 
-        for (k = 0; k < p->nr_args; k++)
-        {
-            uint32_t v = _gpr(&o), w = v;
-
-            if (k < 8)
+        for (pass = 0; pass < 2; pass++)
+            for (k = 0; k < p->nr_args; k++)
             {
-                m->vreg[v].reg = (uint8_t) k;
-                w = _gpr(&o);
-                ops[nr_pin] = w;
-                ops[8 + nr_pin++] = v;
-            }
-            _op(&o, SLP_MIR_ARG, 1, 0, OPS(v))->imm = k;
+                int isf = !p->args[k].is_array && _isf(&o, p->args[k].idx);
+                slong * n = isf ? &nd : &nx;
+                uint32_t v, w;
 
-            if (p->args[k].is_array)
-                o.base[p->args[k].idx] = w;
-            else
-                o.map[p->args[k].idx] = w;
-        }
+                if (pass == 0)
+                {
+                    st[k] = (*n >= 8);
+                    if (st[k])
+                        continue;
+                    v = isf ? _fpr(&o) : _gpr(&o);
+                    m->vreg[v].reg = (uint8_t) (*n + (isf ? SLP_FPR0 : 0));
+                    w = isf ? _fpr(&o) : _gpr(&o);
+                    ops[nr_pin] = w;
+                    ops[16 + nr_pin++] = v;
+                    _op(&o, SLP_MIR_ARG, 1, 0, OPS(v))->imm = m->vreg[v].reg;
+                    (*n)++;
+                }
+                else
+                {
+                    if (!st[k])
+                        continue;
+                    v = w = _gpr(&o);
+                    _op(&o, SLP_MIR_ARG, 1, 0, OPS(v))->imm = 64 + nst++;
+                    if (isf)
+                    {
+                        w = _fpr(&o);
+                        _op(&o, A64M_FMOVDX, 1, 1, OPS(w, v));
+                    }
+                }
+
+                if (p->args[k].is_array)
+                    o.base[p->args[k].idx] = w;
+                else
+                    o.map[p->args[k].idx] = w;
+            }
 
         if (nr_pin != 0)
         {
             for (j = 0; j < nr_pin; j++)
-                ops[nr_pin + j] = ops[8 + j];
+                ops[nr_pin + j] = ops[16 + j];
             _op(&o, SLP_MIR_COPY, nr_pin, nr_pin, ops);
         }
     }

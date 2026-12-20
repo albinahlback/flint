@@ -28,7 +28,7 @@ static void
 _assign_code(slp_mir_ptr m, flint_rand_t state, slong nr, slong live, uint8_t * pin)
 {
     const uint8_t * order;
-    slong nr_order = _slp_regs(&order, SLP_ARCH_ARM64);
+    slong nr_order = _slp_regs(&order, SLP_ARCH_ARM64, SLP_RC_GPR);
     uint32_t pool[256], loop_label = 0, loop_cnt = 0;
     slong nr_pool = 0, k, nr_args = 1 + n_randint(state, 10);
     int in_loop = 0;

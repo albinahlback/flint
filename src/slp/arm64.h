@@ -131,6 +131,38 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_STRD    UINT32_C(0xfd000000)
 #define A64_FMOV_DX UINT32_C(0x9e670000)   /* fmov dd, xn */
 #define A64_FMOV_XD UINT32_C(0x9e660000)   /* fmov xd, dn */
+#define A64_LDURD   UINT32_C(0xfc400000)   /* [rn + imm9] */
+#define A64_STURD   UINT32_C(0xfc000000)
+#define A64_LDRDR   UINT32_C(0xfc606800)   /* [rn + rm], or [rn + 8 rm] */
+#define A64_STRDR   UINT32_C(0xfc206800)
+#define A64_LDPD    UINT32_C(0x6d400000)   /* [rn + 8 imm7] */
+#define A64_STPD    UINT32_C(0x6d000000)
+#define A64_LDPD_POST UINT32_C(0x6cc00000) /* [rn], then rn += 8 imm7 */
+#define A64_STPD_POST UINT32_C(0x6c800000)
+#define A64_LDRD_POST UINT32_C(0xfc400400) /* [rn], then rn += imm9 */
+#define A64_STRD_POST UINT32_C(0xfc000400)
+
+/* double-precision arithmetic on SIMD&FP registers: with a64_rrr (dd; dn,
+   dm), a64_rrrr (fmadd: dd = da + dn dm), a64_rr (dd; dn, and the
+   conversions xd; dn and dd; xn), a64_csel (fcsel) and a64_rrr into 0
+   (fcmp dn, dm) */
+#define A64_FADD    UINT32_C(0x1e602800)
+#define A64_FSUB    UINT32_C(0x1e603800)
+#define A64_FMUL    UINT32_C(0x1e600800)
+#define A64_FDIV    UINT32_C(0x1e601800)
+#define A64_FMAX    UINT32_C(0x1e604800)   /* NaN if either is, -0 < +0 */
+#define A64_FMIN    UINT32_C(0x1e605800)
+#define A64_FMADD   UINT32_C(0x1f400000)   /* da + dn dm, rounded once */
+#define A64_FMOV    UINT32_C(0x1e604000)   /* fmov dd, dn */
+#define A64_FABS    UINT32_C(0x1e60c000)
+#define A64_FNEG    UINT32_C(0x1e614000)
+#define A64_FSQRT   UINT32_C(0x1e61c000)
+#define A64_FCMP    UINT32_C(0x1e602000)
+#define A64_FCSEL   UINT32_C(0x1e600c00)   /* c ? dn : dm */
+#define A64_SCVTF   UINT32_C(0x9e620000)   /* dd = xn, rounded to nearest */
+#define A64_FCVTZS  UINT32_C(0x9e780000)   /* xd = dn, rounded toward zero */
+#define A64_FMOVI   UINT32_C(0x1e601000)   /* fmov dd, #imm8 */
+#define A64_MOVI0   UINT32_C(0x2f00e400)   /* movi dd, #0 */
 
 /* branches */
 #define A64_B       UINT32_C(0x14000000)
@@ -365,6 +397,25 @@ a64_ldst_pair(uint32_t op, unsigned rt, unsigned rt2, unsigned rn, int off)
 {
     FLINT_ASSERT(off % 8 == 0 && off >= -512 && off < 512);
     return a64_rr(op, rt, rn) | a64_reg(rt2) << 10 | ((uint32_t) ((uint64_t) (int64_t) off >> 3) & 0x7f) << 15;
+}
+
+/* The imm8 of fmov dd, #imm8 that makes the double with bits x, or -1 if
+ * there is none: x = +-(16 + m) / 16 2^e with 0 <= m < 16, -3 <= e <= 4. */
+static inline int
+a64_fp_imm8(uint64_t x)
+{
+    unsigned e = (x >> 52) & 0x7ff;
+
+    if ((x & UINT64_C(0xffffffffffff)) != 0 || ((e >> 2) != 0x100 && (e >> 2) != 0xff))
+        return -1;
+    return (int) ((x >> 63) << 7 | ((e >> 8) & 1) << 6 | (e & 3) << 4 | ((x >> 48) & 15));
+}
+
+static inline uint32_t
+a64_fmov_imm(unsigned rd, int imm8)
+{
+    FLINT_ASSERT(imm8 >= 0 && imm8 < 256);
+    return A64_FMOVI | (uint32_t) imm8 << 13 | a64_reg(rd);
 }
 
 /* Branches, with the offset from the branch in bytes. */

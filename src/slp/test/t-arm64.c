@@ -87,6 +87,38 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0xd63f0220, "blr x17" },
     { 0xd65f03c0, "ret" },
     { 0xd503201f, "nop" },
+    { 0x1e622820, "fadd d0, d1, d2" },
+    { 0x1e653883, "fsub d3, d4, d5" },
+    { 0x1e6808e6, "fmul d6, d7, d8" },
+    { 0x1e6b1949, "fdiv d9, d10, d11" },
+    { 0x1e6e49ac, "fmax d12, d13, d14" },
+    { 0x1e715a0f, "fmin d15, d16, d17" },
+    { 0x1f545672, "fmadd d18, d19, d20, d21" },
+    { 0x1e6142f6, "fneg d22, d23" },
+    { 0x1e60c338, "fabs d24, d25" },
+    { 0x1e61c37a, "fsqrt d26, d27" },
+    { 0x1e6043bc, "fmov d28, d29" },
+    { 0x1e7f23c0, "fcmp d30, d31" },
+    { 0x1e624c20, "fcsel d0, d1, d2, mi" },
+    { 0x9e620083, "scvtf d3, x4" },
+    { 0x9e7800c5, "fcvtzs x5, d6" },
+    { 0x1e6e1007, "fmov d7, #1.0" },
+    { 0x1e781008, "fmov d8, #-0.125" },
+    { 0x2f00e409, "movi d9, #0" },
+    { 0xfd40056a, "ldr d10, [x11, #8]" },
+    { 0xfc5f81ac, "ldur d12, [x13, #-8]" },
+    { 0xfc7079ee, "ldr d14, [x15, x16, lsl #3]" },
+    { 0xfd000a51, "str d17, [x18, #16]" },
+    { 0xfc1f0293, "stur d19, [x20, #-16]" },
+    { 0xfc377ad5, "str d21, [x22, x23, lsl #3]" },
+    { 0x6d416758, "ldp d24, d25, [x26, #16]" },
+    { 0x6d3f73bb, "stp d27, d28, [x29, #-16]" },
+    { 0xfc4087dd, "ldr d29, [x30], #8" },
+    { 0xfc1f841e, "str d30, [x0], #-8" },
+    { 0x6cc10861, "ldp d1, d2, [x3], #16" },
+    { 0x6cbf14c4, "stp d4, d5, [x6], #-16" },
+    { 0x9e670020, "fmov d0, x1" },
+    { 0x9e660062, "fmov x2, d3" },
 };
 
 static void
@@ -164,6 +196,38 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_br(A64_BLR, 17);
     w[n++] = a64_ret();
     w[n++] = A64_NOP;
+    w[n++] = a64_rrr(A64_FADD, 0, 1, 2);
+    w[n++] = a64_rrr(A64_FSUB, 3, 4, 5);
+    w[n++] = a64_rrr(A64_FMUL, 6, 7, 8);
+    w[n++] = a64_rrr(A64_FDIV, 9, 10, 11);
+    w[n++] = a64_rrr(A64_FMAX, 12, 13, 14);
+    w[n++] = a64_rrr(A64_FMIN, 15, 16, 17);
+    w[n++] = a64_rrrr(A64_FMADD, 18, 19, 20, 21);
+    w[n++] = a64_rr(A64_FNEG, 22, 23);
+    w[n++] = a64_rr(A64_FABS, 24, 25);
+    w[n++] = a64_rr(A64_FSQRT, 26, 27);
+    w[n++] = a64_rr(A64_FMOV, 28, 29);
+    w[n++] = a64_rrr(A64_FCMP, 0, 30, 31);
+    w[n++] = a64_csel(A64_FCSEL, 0, 1, 2, A64_MI);
+    w[n++] = a64_rr(A64_SCVTF, 3, 4);
+    w[n++] = a64_rr(A64_FCVTZS, 5, 6);
+    w[n++] = a64_fmov_imm(7, a64_fp_imm8(UINT64_C(0x3ff0000000000000)));
+    w[n++] = a64_fmov_imm(8, a64_fp_imm8(UINT64_C(0xbfc0000000000000)));
+    w[n++] = A64_MOVI0 | 9;
+    w[n++] = a64_ldst(A64_LDRD, 10, 11, 8);
+    w[n++] = a64_ldst_unscaled(A64_LDURD, 12, 13, -8);
+    w[n++] = a64_ldst_reg(A64_LDRDR, 14, 15, 16, 1);
+    w[n++] = a64_ldst(A64_STRD, 17, 18, 16);
+    w[n++] = a64_ldst_unscaled(A64_STURD, 19, 20, -16);
+    w[n++] = a64_ldst_reg(A64_STRDR, 21, 22, 23, 1);
+    w[n++] = a64_ldst_pair(A64_LDPD, 24, 25, 26, 16);
+    w[n++] = a64_ldst_pair(A64_STPD, 27, 28, 29, -16);
+    w[n++] = a64_ldst_post(A64_LDRD_POST, 29, 30, 8);
+    w[n++] = a64_ldst_post(A64_STRD_POST, 30, 0, -8);
+    w[n++] = a64_ldst_pair(A64_LDPD_POST, 1, 2, 3, 16);
+    w[n++] = a64_ldst_pair(A64_STPD_POST, 4, 5, 6, -16);
+    w[n++] = a64_rr(A64_FMOV_DX, 0, 1);
+    w[n++] = a64_rr(A64_FMOV_XD, 2, 3);
 }
 
 /* The value of the bitmask immediate with fields f = N:immr:imms, as the
@@ -231,6 +295,28 @@ TEST_FUNCTION_START(slp_arm64, state)
         if (w[i] != _a64_golden[i].ref)
             TEST_FUNCTION_FAIL("%s: %08x, expected %08x\n", _a64_golden[i].as,
                     (unsigned) w[i], (unsigned) _a64_golden[i].ref);
+
+    /* the fmov immediates: each imm8 is found again from its double (as
+       VFPExpandImm makes it), and doubles of no imm8 are rejected */
+    {
+        int k;
+
+        for (k = 0; k < 256; k++)
+        {
+            unsigned b = (k >> 6) & 1;
+            uint64_t e = ((uint64_t) (b ^ 1) << 10) | (b ? UINT64_C(0xff) << 2 : 0) | ((k >> 4) & 3);
+            uint64_t x = ((uint64_t) (k >> 7) << 63) | e << 52 | (uint64_t) (k & 15) << 48;
+
+            if (a64_fp_imm8(x) != k)
+                TEST_FUNCTION_FAIL("fmov imm8 %d: %d\n", k, a64_fp_imm8(x));
+        }
+        if (a64_fp_imm8(0) != -1 || a64_fp_imm8(UINT64_C(0x3ff0000000000001)) != -1
+                || a64_fp_imm8(UINT64_C(0x3ff8000000000000) + (UINT64_C(1) << 47)) != -1
+                || a64_fp_imm8(UINT64_C(0x4040000000000000)) != -1          /* 32 */
+                || a64_fp_imm8(UINT64_C(0x3fb0000000000000)) != -1          /* 1/16 */
+                || a64_fp_imm8(UINT64_C(0x7ff0000000000000)) != -1)
+            TEST_FUNCTION_FAIL("fmov imm8 of no immediate\n");
+    }
 
     /* the condition codes and their negations */
     if (A64_INVERT(A64_EQ) != A64_NE || A64_INVERT(A64_HS) != A64_LO

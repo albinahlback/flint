@@ -804,7 +804,9 @@ slong _slp_columns(slp_t q, const slp_t p, int carries, slp_arena_ptr a);
 
 /* Machine code in memory of its own, which is executable but never writable
  * at the same time.  entry follows the platform calling convention, with
- * the arguments of the program in order; boxed is called as
+ * the arguments of the program in order (a double as a double, the others
+ * as words), returning one value as its type and two as a struct of
+ * them; boxed is called as
  * boxed(ret, args), with ret and args as for slp_run.  Both are NULL until
  * code is set. */
 typedef struct

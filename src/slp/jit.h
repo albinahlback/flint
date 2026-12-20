@@ -83,9 +83,13 @@ _slp_set32(slp_buf_ptr b, size_t off, uint32_t x)
 
 /* Machine IR ****************************************************************/
 
-/* Register classes. */
+/* Register classes.  The registers of SLP_RC_FPR (floating point) are
+   numbered from SLP_FPR0, those of SLP_RC_GPR below 32. */
 #define SLP_RC_GPR      0
 #define SLP_RC_FLAGS    1
+#define SLP_RC_FPR      2
+
+#define SLP_FPR0        32
 
 #define SLP_NOREG       UINT8_C(0xff)
 
@@ -116,7 +120,8 @@ _slp_set32(slp_buf_ptr b, size_t off, uint32_t x)
 /* Pseudo ops, for every target; the ops of a target follow. */
 typedef enum
 {
-    SLP_MIR_ARG,                /* def: argument imm of the program */
+    SLP_MIR_ARG,                /* def: an argument, where imm says (as
+                                   the target numbers them) */
     SLP_MIR_RET,                /* use: the returned words (0, 1 or 2) */
     SLP_MIR_LABEL,              /* label aux */
     SLP_MIR_COPY,               /* def k = use k, for all k at once; an
@@ -189,7 +194,11 @@ typedef struct
     const uint8_t * regs;               /* the general registers that may be
                                            given, in the order they are tried */
     slong nr_regs;
-    const char * const * reg_name;      /* of the general registers */
+    const uint8_t * fregs;              /* ... the floating-point ones (from
+                                           SLP_FPR0), or NULL if none */
+    slong nr_fregs;
+    const char * const * reg_name;      /* of the registers, general and
+                                           floating-point */
     const char * const * cond_name;     /* of the conditions */
     unsigned home;                      /* the op rd; f, cc: rd = 1 if the
                                            condition cc of the flags f holds,
@@ -471,9 +480,10 @@ int _slp_flags(slp_mir_ptr m, slp_arena_ptr a);
  * _slp_spill puts values in stack slots until the registers suffice, and
  * _slp_assign gives the registers. */
 
-/* The registers that may be given for arch, in the order they are tried
- * (as its back end has them); returns their number. */
-slong _slp_regs(const uint8_t ** order, slp_arch_t arch);
+/* The registers of class cls (SLP_RC_GPR or SLP_RC_FPR) that may be given
+ * for arch, in the order they are tried (as its back end has them);
+ * returns their number. */
+slong _slp_regs(const uint8_t ** order, slp_arch_t arch, int cls);
 
 /* Live ranges, in the order of the instructions: virtual register v is
  * live from start[v], its first def, to end[v], its last def or use, or the
@@ -491,7 +501,7 @@ slp_live_struct;
 
 typedef slp_live_struct * slp_live_ptr;
 
-/* Sets L to the live ranges of the GPRs of m (and the flags), with arrays
+/* Sets L to the live ranges of the virtual registers of m, with arrays
  * from a. */
 void _slp_live(slp_live_ptr L, const slp_mir_struct * m, slp_arena_ptr a);
 
@@ -537,7 +547,10 @@ int _slp_regalloc(slp_mir_ptr m, slp_arena_ptr a);
 /* arm64 *********************************************************************/
 
 /* The ops, with their operands as defs; uses.  A flags operand f is a
- * virtual register of class SLP_RC_FLAGS, for NZCV.  imm holds immediates:
+ * virtual register of class SLP_RC_FLAGS, for NZCV.  The loads and stores
+ * (with their pairs and post-index forms) move the register of their
+ * data, rt (and rt2), which is a general or a floating-point one, the
+ * same for both of a pair.  imm holds immediates:
  * an offset in bytes, a shift as (kind << 8 | amount), a count, a 16-bit
  * value with (hw << 16), or a bitmask immediate, as the format says. */
 typedef enum
@@ -588,6 +601,19 @@ typedef enum
     A64M_STRPOST,                           /* rn; rn, rt, imm */
     A64M_LDPPOST,                           /* rn, rt, rt2; rn, imm */
     A64M_STPPOST,                           /* rn; rn, rt, rt2, imm */
+    /* doubles, in floating-point registers (dd, dn, ...) */
+    A64M_FADD, A64M_FSUB, A64M_FMUL, A64M_FDIV, /* dd; dn, dm */
+    A64M_FMAX, A64M_FMIN,                   /* dd; dn, dm (IEEE 754-2019) */
+    A64M_FMADD,                             /* dd; dn, dm, da: da + dn dm */
+    A64M_FMOV, A64M_FABS, A64M_FNEG, A64M_FSQRT,    /* dd; dn */
+    A64M_SCVTF,                             /* dd; xn */
+    A64M_FCVTZS,                            /* xd; dn */
+    A64M_FMOVDX,                            /* dd; xn: the bits */
+    A64M_FMOVXD,                            /* xd; dn: the bits */
+    A64M_FCMP,                              /* f; dn, dm */
+    A64M_FCSEL,                             /* dd; dn, dm, f, cc */
+    A64M_FMOVI,                             /* dd; imm the imm8 of fmov */
+    A64M_FZERO,                             /* dd: +0 (movi) */
     A64M_END
 }
 a64_mop_t;

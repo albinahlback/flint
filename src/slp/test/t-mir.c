@@ -733,7 +733,8 @@ TEST_FUNCTION_START(slp_mir, state)
         for (k = 0; k < 10; k++)
         {
             r[k] = _mir_gpr(&m, (k < 8) ? k : 19 + (k - 8));
-            _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(r[k]))->imm = k;
+            /* (from 8 on, at stack word k - 8) */
+            _mir_op(&m, SLP_MIR_ARG, 1, 0, OPS(r[k]))->imm = (k < 8) ? k : 64 + (k - 8);
         }
         w = _mir_gpr(&m, 30);
         _mir_op(&m, A64M_ADD, 1, 2, OPS(w, r[8], r[9]));
