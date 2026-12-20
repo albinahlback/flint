@@ -1138,6 +1138,51 @@ TEST_FUNCTION_START(slp_mir_x86, state)
 #endif
     }
 
+    /* zeros: made by xor where no flags are live, in the first block,
+       else by mov: z1 = 0 (xor); f = clc; z2 = 0 (mov: f live); e, g =
+       adcx d, z2, f; z3 = 0 (xor: f, g dead); label; z4 = 0 (mov) */
+    {
+        static const char * want[] = { "xor", "clc", "mov", "adcx", "xor", "mov" };
+        slp_buf_struct b = { NULL, 0, 0 };
+        uint32_t d, z1, z2, z3, z4, fl, g, e;
+        size_t at;
+        slong k;
+        char s[128];
+
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        d = _xp(&m, X86_RDI);
+        e = _xp(&m, X86_RDI);
+        z1 = _xp(&m, X86_RAX);
+        z2 = _xp(&m, X86_RCX);
+        z3 = _xp(&m, X86_RDX);
+        z4 = _xp(&m, X86_RSI);
+        fl = _xf(&m);
+        g = _xf(&m);
+        _xop(&m, SLP_MIR_ARG, 1, 0, OPS(d))->imm = 0;
+        _xop(&m, X86M_MOVI, 1, 0, OPS(z1))->imm = 0;
+        _xop(&m, X86M_CLC, 1, 0, OPS(fl));
+        _xop(&m, X86M_MOVI, 1, 0, OPS(z2))->imm = 0;
+        _xop(&m, X86M_ADCX, 2, 3, OPS(e, g, d, z2, fl));
+        _xop(&m, X86M_MOVI, 1, 0, OPS(z3))->imm = 0;
+        _xop(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = _slp_mir_label(&m);
+        _xop(&m, X86M_MOVI, 1, 0, OPS(z4))->imm = 0;
+
+        _slp_arena_reset(&a);
+        _slp_x86_emit(&b, &m, &a);
+        for (at = 0, k = 0; at < b.len; k++)
+        {
+            at += _slp_x86_disasm(s, sizeof(s), b.data + at, b.len - at);
+            if (k >= 6 || strncmp(s, want[k], strlen(want[k])) != 0)
+            {
+                _slp_code_print(b.data, b.len, SLP_ARCH_X86_64);
+                TEST_FUNCTION_FAIL("zeros: instruction %wd is %s\n", k, s);
+            }
+        }
+        if (k != 6)
+            TEST_FUNCTION_FAIL("zeros: %wd instructions\n", k);
+        flint_free(b.data);
+    }
+
     slp_code_clear(f);
     slp_clear(p);
     slp_clear(q);

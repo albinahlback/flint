@@ -45,7 +45,19 @@
  * copy is (moving down as above): so the limb of a row goes into rdx with
  * no copy, and the range of rdx grows by nothing.
  *
- * Before that, on Zen 4 with ADX, the adds with carry of a straight run
+ * Last, the zeros z = movi 0 that need a register (all but those used
+ * once as the last register use of an op with an immediate form, which
+ * _slp_x86_peep folds, and those of a test) are made one where their block
+ * has two or more: the first stays, and the uses of the others read it.
+ * So the scheduler sees the register the zero holds from there on (made
+ * one after it, the zeros of a block took a register it did not count:
+ * mul 8 spilled once its stores moved up).  It stays where it was used
+ * first rather than going to the start of the block, where no flags are
+ * live and it would be made by xor: a zero made at the entry, by xor or
+ * by mov, took mulhi 4 5% longer on Zen 4 and on Golden Cove.  (Where no
+ * flags are live, the emitter makes it by xor r, r anyway.)
+ *
+ * Before all that, on Zen 4 with ADX, the adds with carry of a straight run
  * that also has a mulx are made adcx, where the flags they define are
  * only read as the carry: there adc is slower than adcx (mpn_mul_1 takes
  * 1.8 cycles a limb with adc, 1.57 with adcx, as GMP has it), while
@@ -68,7 +80,8 @@
  *
  * The zeros z = movi 0 left (where an immediate does not do, as where the
  * flags are live, in the top limb of a row of a product: t = 0; t = adcx
- * t, t, CF; t = adox t, hi, OF) share the first of their block: each use
+ * t, t, CF; t = adox t, hi, OF; those _slp_flags made, and those of
+ * blocks with one) share the first of their block: each use
  * of a later one reads that, and copies it to where it is written.  On
  * Zen 4 the copy takes no ALU, as a mov of an immediate does: in
  * mpn_mul_8_8 the 7 of them cost about 7 cycles of 74. */
@@ -426,6 +439,87 @@ _compact(slp_mir_ptr m, const char * dead)
     m->nr_ins = k;
 }
 
+/* The zeros z = movi 0 of m (of a vreg defined only there, not fixed to a
+ * register) that need a register, all but those used once as the last
+ * register use of an op with an immediate form or used by a test, made one
+ * where their block (from a label) has two or more: the first stays, the
+ * others are removed and their uses read it. */
+static void
+_block_zero(slp_mir_ptr m, slp_arena_ptr a)
+{
+    slong ix, top, end, j, n = m->nr_ins, nr = 0;
+    slong * nr_use, * at, * nr_def, * def;
+    char * dead;
+    uint32_t * ren = NULL;
+    slp_mins_struct * ins = NULL;
+
+    _count(m, a, &nr_use, &at, &nr_def, &def, &dead);
+
+    for (top = 0; top < n; top = end)
+    {
+        slong first = -1, nz = 0;
+
+        for (end = top + 1; end < n && m->ins[end].op != SLP_MIR_LABEL; end++)
+            ;
+        for (ix = top; ix < end; ix++)
+        {
+            const slp_mins_struct * x = m->ins + ix, * y;
+            uint32_t t;
+
+            if (x->op != X86M_MOVI || x->imm != 0)
+                continue;
+            t = m->opnd[x->opnd];
+            if (nr_def[t] != 1 || nr_use[t] == 0 || m->vreg[t].reg != SLP_NOREG)
+                continue;
+            y = m->ins + at[t];
+            if (y->op == X86M_TEST || (nr_use[t] == 1 && y->op >= SLP_MIR_TARGET
+                    && _immediate(y->op) != 0 && y->nr_use >= 2
+                    && m->opnd[y->opnd + y->nr_def + 1] == t))
+                continue;
+            dead[ix] = 1;
+            if (first < 0)
+                first = ix;
+            nz++;
+        }
+
+        if (nz < 2)
+        {
+            if (first >= 0)
+                dead[first] = 0;
+            if (ins != NULL)
+                for (ix = top; ix < end; ix++)
+                    ins[nr++] = m->ins[ix];
+            continue;
+        }
+
+        if (ins == NULL)
+        {
+            ins = _slp_arena_alloc(a, n * sizeof(slp_mins_struct));
+            ren = _slp_arena_alloc(a, m->nr_vreg * sizeof(uint32_t));
+            for (j = 0; j < m->nr_vreg; j++)
+                ren[j] = (uint32_t) j;
+            for (j = 0; j < top; j++)
+                ins[nr++] = m->ins[j];
+        }
+        for (ix = top; ix < end; ix++)
+            if (dead[ix] && ix != first)
+                ren[m->opnd[m->ins[ix].opnd]] = m->opnd[m->ins[first].opnd];
+        for (ix = top; ix < end; ix++)
+            if (!dead[ix] || ix == first)
+                ins[nr++] = m->ins[ix];
+    }
+
+    if (ins == NULL)
+        return;
+    for (ix = 0; ix < nr; ix++)
+    {
+        m->ins[ix] = ins[ix];
+        for (j = m->ins[ix].nr_def; j < m->ins[ix].nr_def + m->ins[ix].nr_use; j++)
+            m->opnd[m->ins[ix].opnd + j] = ren[m->opnd[m->ins[ix].opnd + j]];
+    }
+    m->nr_ins = nr;
+}
+
 void
 _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
 {
@@ -490,6 +584,8 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
 
     if (any)
         _compact(m, dead);
+
+    _block_zero(m, a);
 }
 
 void

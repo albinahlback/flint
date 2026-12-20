@@ -573,6 +573,61 @@ _pad_stubs(slp_buf_ptr b, size_t * label, uint32_t L, slong u, size_t at,
     _slp_set32(b, at - 4, (uint32_t) -(int32_t) S);
 }
 
+/* calm[ix]: 1 if instruction ix of m is in its first block (before any
+ * label or branch) and no value in the flags is live across it (from the
+ * first def of a vreg of flags to its last use), else 0: there a zero is
+ * made by xor r, r, which the core renames (on Zen 4 and Golden Cove taking
+ * no ALU, as mov r, 0 does) and is shorter, rather than mov r, 0. */
+static char *
+_calm(const slp_mir_struct * m, slp_arena_ptr a)
+{
+    slong n = m->nr_ins, ix, j, live = 0;
+    slong * end = _slp_arena_alloc(a, FLINT_MAX(m->nr_vreg, 1) * sizeof(slong));
+    slong * dies = _slp_arena_alloc(a, (n + 1) * sizeof(slong));
+    char * calm = _slp_arena_alloc(a, FLINT_MAX(n, 1)), * seen;
+
+    seen = _slp_arena_alloc(a, FLINT_MAX(m->nr_vreg, 1));
+    dies[n] = 0;
+    for (j = 0; j < m->nr_vreg; j++)
+    {
+        end[j] = -1;
+        seen[j] = 0;
+    }
+    for (ix = 0; ix < n; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        calm[ix] = 0;
+        dies[ix] = 0;
+        for (j = x->nr_def; j < x->nr_def + x->nr_use; j++)
+            end[m->opnd[x->opnd + j]] = ix;
+    }
+
+    for (ix = 0; ix < n; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        if (x->op == SLP_MIR_LABEL || (x->op >= SLP_MIR_TARGET
+                && (_slp_mop_info(m, x->op)->flags & SLP_MOP_BRANCH)))
+            break;
+        live -= dies[ix];
+        calm[ix] = (live == 0);
+        for (j = 0; j < x->nr_def; j++)
+        {
+            uint32_t v = m->opnd[x->opnd + j];
+
+            if (m->vreg[v].cls == SLP_RC_FLAGS && !seen[v] && end[v] > ix)
+            {
+                /* (live up to its last use, after which it dies) */
+                seen[v] = 1;
+                live++;
+                dies[end[v] + 1]++;
+            }
+        }
+    }
+    return calm;
+}
+
 void
 _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
 {
@@ -580,6 +635,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
     size_t * label, * fix_at, stride_at = 0;
     slong * fix_ins, nr_fix = 0, ix, k, stride_u = 0;
     uint32_t used = 0, stride_l = 0;
+    char * calm;
 
     FLINT_ASSERT(m->arch == SLP_ARCH_X86_64);
 
@@ -596,6 +652,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             e.save[e.nr_save++] = _saved[k];
     e.frame = 8 * (unsigned) m->nr_slot;
 
+    calm = _calm(m, a);
     label = _slp_arena_alloc(a, FLINT_MAX(m->nr_label, 1) * sizeof(size_t));
     fix_at = _slp_arena_alloc(a, FLINT_MAX(m->nr_ins, 1) * sizeof(size_t));
     fix_ins = _slp_arena_alloc(a, FLINT_MAX(m->nr_ins, 1) * sizeof(slong));
@@ -735,7 +792,12 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 break;
             case F_SHX:   b->len += x86_vex(s, info->base, D(0), U(1), U(0)); break;
             case F_ANDN:  b->len += x86_vex(s, info->base, D(0), U(0), U(1)); break;
-            case F_MOVI:  b->len += x86_mov_ri(s, D(0), (uint64_t) x->imm); break;
+            case F_MOVI:
+                if (x->imm == 0 && calm[ix])
+                    b->len += x86_rr(s, X86_OP(0, 0, 0x31, 0), D(0), D(0));
+                else
+                    b->len += x86_mov_ri(s, D(0), (uint64_t) x->imm);
+                break;
             case F_LEA:
                 b->len += x86_rm(s, info->base, D(0), x86_addr(U(0), X86_NOREG, 0, IMM32));
                 break;

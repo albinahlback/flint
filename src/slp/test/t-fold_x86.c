@@ -439,6 +439,59 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         }
     }
 
+    /* zeros of a block made one, before scheduling: d = arg; f = clc; t =
+       movi 0; k, f2 = adcs d, t, f; z1 = movi 0; e, g = adcx k, z1, f2; z2
+       = movi 0; h, w = adcx e, z2, g; ret h: z1 stays, z2 goes, h reading
+       z1, and t (used once, by an op with an immediate form) stays; not
+       over a label (case 1) */
+    for (c = 0; c < 2; c++)
+    {
+        uint32_t d, f, t, k, f2, z1, z2, e, g, h, w;
+        slong ix, nr_movi = 0;
+        const slp_mins_struct * u;
+        int shared = (c == 0);
+
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        d = _slp_mir_vreg(&m, SLP_RC_GPR);
+        f = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        t = _slp_mir_vreg(&m, SLP_RC_GPR);
+        k = _slp_mir_vreg(&m, SLP_RC_GPR);
+        f2 = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        z1 = _slp_mir_vreg(&m, SLP_RC_GPR);
+        z2 = _slp_mir_vreg(&m, SLP_RC_GPR);
+        e = _slp_mir_vreg(&m, SLP_RC_GPR);
+        g = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        h = _slp_mir_vreg(&m, SLP_RC_GPR);
+        w = _slp_mir_vreg(&m, SLP_RC_FLAGS);
+        _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { d })->imm = 0;
+        _slp_mir_add(&m, X86M_CLC, 1, 0, (const uint32_t []) { f });
+        _slp_mir_add(&m, X86M_MOVI, 1, 0, (const uint32_t []) { t })->imm = 0;
+        _slp_mir_add(&m, X86M_ADCS, 2, 3, (const uint32_t []) { k, f2, d, t, f });
+        _slp_mir_add(&m, X86M_MOVI, 1, 0, (const uint32_t []) { z1 })->imm = 0;
+        _slp_mir_add(&m, X86M_ADCX, 2, 3, (const uint32_t []) { e, g, k, z1, f2 });
+        if (c == 1)
+            _slp_mir_add(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = _slp_mir_label(&m);
+        _slp_mir_add(&m, X86M_MOVI, 1, 0, (const uint32_t []) { z2 })->imm = 0;
+        _slp_mir_add(&m, X86M_ADCX, 2, 3, (const uint32_t []) { h, w, e, z2, g });
+        _slp_mir_add(&m, SLP_MIR_RET, 0, 1, (const uint32_t []) { h });
+
+        _slp_arena_reset(&a);
+        _slp_x86_fold(&m, &a);
+        u = m.ins + m.nr_ins - 2;
+
+        for (ix = 0; ix < m.nr_ins; ix++)
+            nr_movi += (m.ins[ix].op == X86M_MOVI);
+        if (u->op != X86M_ADCX || nr_movi != (shared ? 2 : 3)
+                || m.opnd[u->opnd + u->nr_def + 1] != (shared ? z1 : z2)
+                || (shared && (m.ins[4].op != X86M_MOVI || m.opnd[m.ins[4].opnd] != z1
+                        || m.ins[2].op != X86M_MOVI || m.opnd[m.ins[2].opnd] != t))
+                || (!shared && m.ins[1].op != X86M_CLC))
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("zero of a block, case %d\n", c);
+        }
+    }
+
     /* loads of an input array folded into all their uses: t = load b, 8
        (of an input array), then h1, l1 = mulx r, t; h2, l2 = mulx r, t;
        ret h1, h2 (r = rdx, an argument): both become mulxm b, 8, but not if
