@@ -40,6 +40,7 @@
 #include "t-fq_nmod.c"
 #include "t-fq_special.c"
 #include "t-fq_zech.c"
+#include "t-ffloat.c"
 #include "t-fraction.c"
 #include "t-poly_quotient.c"
 #include "t-limb.c"
@@ -99,6 +100,7 @@ test_struct tests[] =
     TEST_FUNCTION(gr_fq_nmod),
     TEST_FUNCTION(gr_fq_special),
     TEST_FUNCTION(gr_fq_zech),
+    TEST_FUNCTION(gr_ffloat),
     TEST_FUNCTION(gr_fraction),
     TEST_FUNCTION(gr_poly_quotient),
     TEST_FUNCTION(gr_limb),

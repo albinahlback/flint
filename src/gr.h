@@ -769,6 +769,7 @@ typedef enum
     GR_CTX_DECFLOAT, GR_CTX_DECBALL, GR_CTX_DECCFLOAT, GR_CTX_DECCBALL,
     GR_CTX_DFLOAT, GR_CTX_DFLOAT_BALL,
     GR_CTX_DFLOAT_COMPLEX, GR_CTX_DFLOAT_COMPLEX_BALL,
+    GR_CTX_FFLOAT,
     GR_CTX_MPF,
     GR_CTX_GR_POLY_QUOTIENT,
     GR_CTX_FMPZ_POLY, GR_CTX_FMPQ_POLY, GR_CTX_GR_POLY,
@@ -1656,6 +1657,7 @@ int gr_ctx_init_nmod8(gr_ctx_t ctx, ulong n);
 int gr_ctx_init_nmod32(gr_ctx_t ctx, ulong n);
 
 void gr_ctx_init_limb(gr_ctx_t ctx);
+void gr_ctx_init_ffloat(gr_ctx_t ctx);
 
 int gr_ctx_init_mpn_mod(gr_ctx_t ctx, const fmpz_t n);
 

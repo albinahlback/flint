@@ -42,7 +42,7 @@ with variables of the concrete type: an element of
 | $\overline{\mathbb{Q}} \cap \mathbb{R}$, $\overline{\mathbb{Q}}$ | `gr_ctx_init_real_qqbar`, `gr_ctx_init_complex_qqbar` | yes | |
 | $\mathbb{R}$, $\mathbb{C}$ | `gr_ctx_init_real_ca`, `gr_ctx_init_complex_ca` | yes | some predicates undecidable |
 | $\mathbb{R}$, $\mathbb{C}$ (balls) | `gr_ctx_init_real_arb`, `gr_ctx_init_complex_acb` | no | rigorous enclosures |
-| floating point | `gr_ctx_init_real_float_arf`, `gr_ctx_init_complex_float_acf`, `nfloat_ctx_init`, `gr_ctx_init_dfloat`, `gr_ctx_init_mpf` | no | not rings |
+| floating point | `gr_ctx_init_real_float_arf`, `gr_ctx_init_complex_float_acf`, `nfloat_ctx_init`, `gr_ctx_init_dfloat`, `gr_ctx_init_ffloat`, `gr_ctx_init_mpf` | no | not rings |
 | $R[x]$, $R[x_1, \ldots, x_n]$ | `gr_ctx_init_gr_poly`, `gr_ctx_init_gr_mpoly`, ... | as $R$ | |
 | $R[[x]]$, $R[x]/(x^n)$ | `gr_series_ctx_init`, `gr_series_mod_ctx_init` | no, yes | |
 | $R[x]/(m)$ | `gr_ctx_init_gr_poly_quotient` | as $R$ | |
@@ -304,6 +304,20 @@ void gr_ctx_init_complex_float_acf(gr_ctx_t ctx, slong prec)
 Initialise `ctx` to binary floating-point numbers with elements of type
 `arf_struct`, respectively complex floating-point numbers of type
 `acf_struct`, with precision `prec` bits.
+:::
+
+::: function
+void gr_ctx_init_ffloat(gr_ctx_t ctx)
+
+Initialises `ctx` to IEEE 754 single-precision floating-point numbers
+with elements of type `float`, the counterpart of plain doubles in
+[`dfloat`](dfloat) with $n = 1$. Results are rounded to nearest once
+(conversions from integers too), overflow gives an infinity, and
+infinities and NaN are elements. As for `dfloat`, `gr_div` and `gr_inv`
+fail with `GR_DOMAIN` for a zero divisor and `gr_sqrt` for a negative
+argument. Only basic arithmetic, comparisons and conversions are
+implemented; the context exists mainly to give single precision to
+`slp`.
 :::
 
 ::: function
