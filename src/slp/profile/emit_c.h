@@ -24,13 +24,21 @@
  * slp_run (a CARRY argument an int, taken as 1 if not 0).
  *
  * Each value is a C variable of its type (int64_t for Z64, uint64_t for
- * limbs and carries, carries being 0 or 1), declared at the top.  Loops
+ * limbs and carries, carries being 0 or 1, double or float for floats),
+ * declared at the top.  Loops
  * become do-while loops (with a test first if they may run no times),
  * updating their carried values at once at the end; ifs become ifs.  Carry
  * chains use __builtin_addcll and __builtin_subcll (clang, and GCC from 14
  * on), products of two limbs unsigned __int128.  Z64 arithmetic is C's,
- * with its undefined overflow as in slp.  Only programs over the limb ring
- * (or without MAIN values) are supported. */
+ * with its undefined overflow as in slp.  Floats are C's, as slp_run's
+ * (IEEE, rounding each op once: compile with -ffp-contract=off, as GCC
+ * contracts across statements by default), but for the ops of slp's own
+ * (min and max, which give a NaN if either is one and take -0 < +0;
+ * get_z64 out of range; counts of 2^k from 2200 on), and returned as
+ * their bits.  Programs over the limb ring, doubles (dfloat of one
+ * double) or floats (ffloat) are supported, or without MAIN values.  The
+ * relaxations of instructions (SLP_FP_*) are not printed: those are for
+ * the C compiler's options to allow. */
 
 #ifndef SLP_PROFILE_EMIT_C_H
 #define SLP_PROFILE_EMIT_C_H
@@ -45,6 +53,8 @@ slp_emit_c_prelude(FILE * out)
 {
     fprintf(out,
         "#include <stdint.h>\n"
+        "#include <string.h>\n"
+        "#include <math.h>\n"
         "\n"
         "typedef struct { uint64_t r0, r1; } slp_c_ret;\n"
         "\n"
@@ -58,7 +68,31 @@ slp_emit_c_prelude(FILE * out)
         "    for (k = 0; k < 5; k++)\n"
         "        x *= 2 - a * x;\n"
         "    return x;\n"
-        "}\n");
+        "}\n"
+        "\n"
+        "/* floats: by their bits, and the ops of slp's own */\n"
+        "static inline double slp_c_d(uint64_t w) { double x; memcpy(&x, &w, 8); return x; }\n"
+        "static inline float slp_c_f(uint64_t w) { uint32_t u = (uint32_t) w; float x; memcpy(&x, &u, 4); return x; }\n"
+        "static inline uint64_t slp_c_bd(double x) { uint64_t w; memcpy(&w, &x, 8); return w; }\n"
+        "static inline uint64_t slp_c_bf(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }\n"
+        "static inline double slp_c_mind(double a, double b)\n"
+        "{ if (a != a || b != b) return a + b; if (a != b) return a < b ? a : b; return signbit(a) ? a : b; }\n"
+        "static inline double slp_c_maxd(double a, double b)\n"
+        "{ if (a != a || b != b) return a + b; if (a != b) return a > b ? a : b; return signbit(a) ? b : a; }\n"
+        "static inline float slp_c_minf(float a, float b)\n"
+        "{ if (a != a || b != b) return a + b; if (a != b) return a < b ? a : b; return signbit(a) ? a : b; }\n"
+        "static inline float slp_c_maxf(float a, float b)\n"
+        "{ if (a != a || b != b) return a + b; if (a != b) return a > b ? a : b; return signbit(a) ? b : a; }\n"
+        "static inline int slp_c_2exp(int64_t k) { return (int) (k < 2200 ? k : 2200); }\n"
+        "static inline int64_t slp_c_getd(double a)\n"
+        "{ return (a >= -0x1p63 && a < 0x1p63) ? (int64_t) a : INT64_MIN; }\n");
+}
+
+/* The C type of floats of p's MAIN values (0 if they are not floats). */
+static int
+_c_flt(const slp_struct * p)
+{
+    return _slp_ctx_float(p->ctx);
 }
 
 static const uint32_t *
@@ -68,8 +102,10 @@ _c_slots(const slp_struct * p, slp_ins_srcptr ins)
 }
 
 static const char *
-_c_type(int type)
+_c_type(const slp_struct * p, int type)
 {
+    if (type == SLP_MAIN && _c_flt(p) != 0)
+        return (_c_flt(p) == 64) ? "double" : "float";
     return (type == SLP_Z64) ? "int64_t" : "uint64_t";
 }
 
@@ -96,7 +132,7 @@ _c_parallel(FILE * out, const slp_struct * p, int depth, slp_val v, const uint32
     for (k = 0; k < n; k++)
     {
         _c_indent(out, depth + 1);
-        fprintf(out, "%s t%ld = v%u;\n", _c_type(p->vals[v + k].type), (long) k, (unsigned) w[k]);
+        fprintf(out, "%s t%ld = v%u;\n", _c_type(p, p->vals[v + k].type), (long) k, (unsigned) w[k]);
     }
     for (k = 0; k < n; k++)
     {
@@ -105,6 +141,41 @@ _c_parallel(FILE * out, const slp_struct * p, int depth, slp_val v, const uint32
     }
     _c_indent(out, depth);
     fputs("}\n", out);
+}
+
+/* The expression of a one-value op on floats (flt bits: 64 or 32), or 0.
+ * a, b and c name the inputs. */
+static int
+_c_expr_flt(char * s, size_t n, slp_op_t op, int flt, const char * a, const char * b, const char * c)
+{
+    const char * f = (flt == 64) ? "" : "f", * one = (flt == 64) ? "1.0" : "1.0f";
+
+    switch (op)
+    {
+        case SLP_OP_ADD: snprintf(s, n, "%s + %s", a, b); break;
+        case SLP_OP_SUB: snprintf(s, n, "%s - %s", a, b); break;
+        case SLP_OP_NEG: snprintf(s, n, "-%s", a); break;
+        case SLP_OP_MUL: snprintf(s, n, "%s * %s", a, b); break;
+        case SLP_OP_SQR: snprintf(s, n, "%s * %s", a, a); break;
+        case SLP_OP_DIV: snprintf(s, n, "%s / %s", a, b); break;
+        case SLP_OP_INV: snprintf(s, n, "%s / %s", one, a); break;
+        case SLP_OP_FMA: snprintf(s, n, "fma%s(%s, %s, %s)", f, a, b, c); break;
+        case SLP_OP_SQRT: snprintf(s, n, "sqrt%s(%s)", f, a); break;
+        case SLP_OP_ABS: snprintf(s, n, "fabs%s(%s)", f, a); break;
+        case SLP_OP_MIN: snprintf(s, n, "slp_c_min%s(%s, %s)", (flt == 64) ? "d" : "f", a, b); break;
+        case SLP_OP_MAX: snprintf(s, n, "slp_c_max%s(%s, %s)", (flt == 64) ? "d" : "f", a, b); break;
+        case SLP_OP_MUL_2EXP: snprintf(s, n, "ldexp%s(%s, slp_c_2exp(%s))", f, a, b); break;
+        case SLP_OP_DIV_2EXP: snprintf(s, n, "ldexp%s(%s, -slp_c_2exp(%s))", f, a, b); break;
+        case SLP_OP_EQ: snprintf(s, n, "(uint64_t) (%s == %s)", a, b); break;
+        case SLP_OP_NE: snprintf(s, n, "(uint64_t) (%s != %s)", a, b); break;
+        case SLP_OP_LT: snprintf(s, n, "(uint64_t) (%s < %s)", a, b); break;
+        case SLP_OP_LE: snprintf(s, n, "(uint64_t) (%s <= %s)", a, b); break;
+        case SLP_OP_SET_Z64: snprintf(s, n, "(%s) %s", (flt == 64) ? "double" : "float", a); break;
+        case SLP_OP_GET_Z64: snprintf(s, n, "slp_c_getd(%s)", a); break;
+        default:
+            return 0;
+    }
+    return 1;
 }
 
 /* The expression of a one-value op, or NULL.  a, b and c name the inputs. */
@@ -158,7 +229,7 @@ _c_expr(char * s, size_t n, slp_op_t op, int type, const char * a, const char * 
 }
 
 /* Prints p as the C function name (and name_boxed).  Returns 0, or -1 if p
- * has MAIN values over another ring than the limbs. */
+ * has MAIN values over another ring than the limbs, doubles or floats. */
 static int
 slp_emit_c(FILE * out, const slp_struct * p, const char * name)
 {
@@ -168,7 +239,7 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
 
     for (k = 0; k < p->nr_vals; k++)
         has_main |= (p->vals[k].type == SLP_MAIN);
-    if (has_main && p->ctx->which_ring != GR_CTX_LIMB)
+    if (has_main && p->ctx->which_ring != GR_CTX_LIMB && _c_flt(p) == 0)
         return -1;
 
     /* the FI of each IF */
@@ -186,9 +257,9 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
         if (k > 0)
             fputs(", ", out);
         if (a->is_array)
-            fprintf(out, "%s * A%u", _c_type(p->arrs[a->idx].type), (unsigned) a->idx);
+            fprintf(out, "%s * A%u", _c_type(p, p->arrs[a->idx].type), (unsigned) a->idx);
         else
-            fprintf(out, "%s v%u", _c_type(p->vals[a->idx].type), (unsigned) a->idx);
+            fprintf(out, "%s v%u", _c_type(p, p->vals[a->idx].type), (unsigned) a->idx);
     }
     if (p->nr_args == 0)
         fputs("void", out);
@@ -200,13 +271,19 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
         const slp_val_info_struct * v = p->vals + k;
 
         if (v->kind == SLP_VAL_INS)
-            fprintf(out, "    %s v%ld;\n", _c_type(v->type), (long) k);
+            fprintf(out, "    %s v%ld;\n", _c_type(p, v->type), (long) k);
         else if (v->kind == SLP_VAL_CONST)
         {
-            uint64_t w = (v->type == SLP_MAIN) ? ((const ulong *) p->cst)[v->aux] : p->cst64[v->aux];
+            uint64_t w = (v->type == SLP_MAIN)
+                ? _slp_word_get(GR_ENTRY(p->cst, v->aux, p->ctx->sizeof_elem), p->ctx->sizeof_elem)
+                : p->cst64[v->aux];
 
-            fprintf(out, "    const %s v%ld = (%s) UINT64_C(0x%llx);\n", _c_type(v->type), (long) k,
-                    _c_type(v->type), (unsigned long long) w);
+            if (v->type == SLP_MAIN && _c_flt(p) != 0)
+                fprintf(out, "    const %s v%ld = slp_c_%s(UINT64_C(0x%llx));\n", _c_type(p, v->type),
+                        (long) k, (_c_flt(p) == 64) ? "d" : "f", (unsigned long long) w);
+            else
+                fprintf(out, "    const %s v%ld = (%s) UINT64_C(0x%llx);\n", _c_type(p, v->type), (long) k,
+                        _c_type(p, v->type), (unsigned long long) w);
         }
     }
     for (ix = 0; ix < p->nr_ins; ix++)
@@ -234,6 +311,8 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
                 {
                     if (s[k] == SLP_NONE)
                         fputs("0", out);
+                    else if (p->vals[s[k]].type == SLP_MAIN && _c_flt(p) != 0)
+                        fprintf(out, "slp_c_b%s(v%u)", (_c_flt(p) == 64) ? "d" : "f", (unsigned) s[k]);
                     else
                         fprintf(out, "(uint64_t) v%u", (unsigned) s[k]);
                     fputs(k == 0 ? ", " : " };\n", out);
@@ -407,7 +486,16 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
                 snprintf(a, sizeof(a), "v%u", (unsigned) s[0]);
                 snprintf(b, sizeof(b), "v%u", (unsigned) ((nin >= 2) ? s[1] : 0));
                 snprintf(c, sizeof(c), "v%u", (unsigned) ((nin >= 3) ? s[2] : 0));
-                if (!_c_expr(e, sizeof(e), op, type, a, b, c))
+                if (_c_flt(p) != 0 && (type == SLP_MAIN || op == SLP_OP_SET_Z64)
+                        && op != SLP_OP_MULLO && op != SLP_OP_MULHI)
+                {
+                    if (!_c_expr_flt(e, sizeof(e), op, _c_flt(p), a, b, c))
+                    {
+                        flint_free(fi);
+                        return -1;
+                    }
+                }
+                else if (!_c_expr(e, sizeof(e), op, type, a, b, c))
                 {
                     flint_free(fi);
                     return -1;
@@ -431,11 +519,11 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
         if (k > 0)
             fputs(", ", out);
         if (a->is_array)
-            fprintf(out, "(%s *) args[%ld]", _c_type(p->arrs[a->idx].type), (long) k);
+            fprintf(out, "(%s *) args[%ld]", _c_type(p, p->arrs[a->idx].type), (long) k);
         else if (p->vals[a->idx].type == SLP_CARRY)
             fprintf(out, "(uint64_t) (*(const int *) args[%ld] != 0)", (long) k);
         else
-            fprintf(out, "*(const %s *) args[%ld]", _c_type(p->vals[a->idx].type), (long) k);
+            fprintf(out, "*(const %s *) args[%ld]", _c_type(p, p->vals[a->idx].type), (long) k);
     }
     fputs(");\n", out);
     fputs("    if (ret != 0) { ret[0] = r.r0; ret[1] = r.r1; }\n}\n", out);

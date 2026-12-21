@@ -64,7 +64,7 @@ where marked published:
 | 64x64 multiplies | 3/cy, any mix of mul/umulh (measured); lat 3 (published) | mulx ~1/cy (measured 1.1 ticks), mul 0.9, imul 0.8 | 1/cy (published) |
 | carry ops | flag-setting adds ~4/cy (measured); one carry flag | adc lat 1 | adc/adcx/adox on ports 0 and 6 only (measured) |
 | integer ops | ~6/cy in all (measured) | 6-wide dispatch | issue 6 uops/cy (measured) |
-| FP FMA | 4/cy, lat 4 (published, Firestorm) | 2/cy, lat 4 (published) | 2/cy, lat 4 (published) |
+| FP FMA | 4/cy (published); lat: fadd 2, fmul 3, fma 3 (measured) | 2/cy on 2 pipes, fadd on 2 others (published); lat: fadd 3, fmul 3, fma 4 (measured) | 2/cy, lat 4 (published) |
 | loads / stores | 3 / 2 per cy (published, Firestorm) | 3 / 2 per cy (published) | 3 / 2 per cy (published) |
 
 On M4 a limb product (mul + umulh) costs at least 2/3 cy, and a kernel's
@@ -139,14 +139,14 @@ finance, graphics, machine learning.
 
 | Kernel | Where it is used | Reference | Bound's dominant term | Status |
 |---|---|---|---|---|
-| dot, axpy, scaled nrm2, gemv | BLAS 1/2 | OpenBLAS, BLIS | FMA throughput (scalar) or memory | now (scalar); needs SIMD |
+| dot, axpy, scaled nrm2, gemv | BLAS 1/2 | OpenBLAS, BLIS | FMA throughput (scalar) or memory | dot in p-bench; needs SIMD |
 | GEMM micro-kernel (mr x nr block of FMAs) | BLAS 3, ML | BLIS/OpenBLAS asm micro-kernels | FMA throughput | now (scalar); needs SIMD |
-| polynomial evaluation: Horner vs Estrin, degree 6..20 | libm kernels (CORE-MATH, SLEEF, musl) | clang/gcc of the same C | strict: d FMA latencies; relaxed: ~log2 d of them | now |
+| polynomial evaluation: Horner vs Estrin, degree 6..20 | libm kernels (CORE-MATH, SLEEF, musl) | clang/gcc of the same C | strict: d FMA latencies; relaxed: ~log2 d of them | in p-bench (degree 15) |
 | exp, log, sin/cos in full: range reduction, table, polynomial | libm | CORE-MATH, glibc | ~a few FMA latencies + table load | needs double <-> bits casts and round to nearest/floor |
-| TwoSum, FastTwoSum, TwoProd (FMA); Kahan and Neumaier sums; Sum2, Dot2 (Ogita–Rump–Oishi); compensated Horner | accurate numerics; a test of the exact bit, since -ffast-math breaks them | the same C under clang/gcc -O3 | flops; recurrence of the running sum | now |
-| double-double and quad-double add/mul/div/sqrt, dd dot and Horner | high-precision numerics | QD, CAMPARY | flops per operation | now |
-| orient2d/3d, incircle, insphere (filter, then exact expansions) | CGAL, Delaunay meshing | Shewchuk's predicates.c | flops of the filter | now (IF for the exact stage) |
-| complex FFT codelets of 4..64 points (straight-line) | FFTW, signal processing | FFTW's genfft scalar codelets compiled by clang/gcc; FFTW's SIMD codelets | genfft's operation counts | now (scalar) |
+| TwoSum, FastTwoSum, TwoProd (FMA); Kahan and Neumaier sums; Sum2, Dot2 (Ogita–Rump–Oishi); compensated Horner | accurate numerics; a test of the exact bit, since -ffast-math breaks them | the same C under clang/gcc -O3 | flops; recurrence of the running sum | Dot2, compensated Horner in p-bench |
+| double-double and quad-double add/mul/div/sqrt, dd dot and Horner | high-precision numerics | QD, CAMPARY | flops per operation | dd mul in p-bench |
+| orient2d/3d, incircle, insphere (filter, then exact expansions) | CGAL, Delaunay meshing | Shewchuk's predicates.c | flops of the filter | orient2d's filter in p-bench (IF for the exact stage) |
+| complex FFT codelets of 4..64 points (straight-line) | FFTW, signal processing | FFTW's genfft scalar codelets compiled by clang/gcc; FFTW's SIMD codelets | genfft's operation counts | radix-2 8 and 16 points in p-bench (genfft's split radix to add) |
 | stencils (2D 5-point, 3D 7-point), FIR filters | PDE solvers, DSP | the same C | FMAs or memory | now (scalar) |
 | biquad IIR, Goertzel | DSP | the same C | recurrence: 2 FMA latencies per sample | now |
 | N-body forces (1/sqrt r^2), with relaxed approximate reciprocal sqrt | astrophysics, molecular dynamics | the same C | sqrt/div throughput | now (strict); needs an approximate rsqrt op relaxed |
@@ -236,15 +236,63 @@ with the kernels each one opens up:
 - **arm64 UDIVREM_2BY1, INV of limbs**: divrem_1 and n_invmod as single
   ops.
 
+## Float kernels in p-bench
+
+As built (p-bench.c), each per element of its output (dot: of its
+inputs; fft: per call), d for doubles and s for floats, _r with every
+SLP_FP_* relaxation (and the C compilers' matching options):
+
+| Kernel | Ops per element (FP) | Bound, scalar (M4; Zen 4) | Bound with SIMD (M4 2 doubles; Zen 4 8) |
+|---|---|---|---|
+| ddot, sdot: left-to-right sum of products | 1 mul, 1 add | recurrence: 1 fadd lat, 2; 3 | the same (strict order) |
+| ddot_r, sdot_r | 1 FMA | tput 0.25; 0.5 | tput 0.13; 0.06 (doubles) |
+| dhorner: degree 15, mul then add | 15 mul, 15 add | tput 7.5; 7.5 | 3.75; 0.94 |
+| dhorner_r (contracted) | 15 FMA | tput 3.75; 7.5 | 1.9; 0.94 |
+| destrin_r, sestrin_r (contracted) | 15 FMA, 3 squares | tput 4.5; 9 | 2.25 (floats 1.1); 1.1 (floats 0.56) |
+| destrin: degree 15 | 15 mul + 3 squares, 15 add | tput 8.25; 9 | 4.1; 1.1 |
+| dot2 (Ogita–Rump–Oishi) | 1 mul, 1 FMA, 8 add/sub | tput 2.5; 4 (adds on 2 pipes); recurrence 1 fadd lat | the same (strict order) |
+| comphorn: degree 15, compensated | per coefficient 1 mul, 2 FMA, 7 add/sub: 150 | tput 37.5; 52.5 | 19; 6.6 |
+| ddmul: double-double product (sloppy) | 1 mul, 3 FMA, 3 add/sub; 4 loads, 2 stores | tput 1.75; 2 | 0.9; 0.25 |
+| dfft, sfft: radix 2, 8 and 16 points | 16 points as built: 40 mul, 148 add/sub, 7 neg; by genfft's n1_16: 24 mul, 144 add | per call, by genfft: tput 42; 72 (adds on 2 pipes) | pairs (re, im): 21; 9 to 18 |
+| orient2d: Shewchuk's filter, then det or 0 | 5 sub, 3 mul, 1 add, 3 abs, 1 cmp, 1 sel | tput ~3.5; ~3.5 | 1.75; 0.44 |
+
+The resource bounds count FP ops only, over 4 pipes on M4; on Zen 4,
+FMA and mul go over 2 pipes and add over 2 others.  On M4, independent
+calls of a loop kernel overlap in the out-of-order window, so a
+reduction's time per element in the first columns of p-bench can fall
+below its recurrence bound.  Its "lat" columns (each call waiting for
+the one before) give the time of a single call.
+
+What they showed first (2026-12-21; M4, cycles per element at n = 256):
+
+- **Constants are rebuilt in loops.**  Both backends make every float
+  constant inside the loop body at each use: mov + 3 movk + fmov on
+  arm64, movabs + vmovq on x86.  dhorner takes 12.5 against clang's 4.9
+  on M4 (Zen 4: 29.7 against 3.0), comphorn 48 against 28.  Loop
+  invariant constants should be hoisted into registers (or loaded from
+  a pool) when registers allow.
+- **No SIMD**: clang and gcc vectorize the elementwise loops (Horner,
+  Estrin, ddmul, orient2d) 2 doubles wide on M4 and 4 to 8 on Zen 4.
+- **Relaxed reductions keep one accumulator**: ddot_r takes 1.7
+  (lat 3.3) against 0.37 (lat 0.6), since the JIT does not split a
+  loop-carried sum into several under SLP_FP_REASSOC.
+- Near parity: strict ddot and sdot (lat 2.5 against 2.3, bound 2),
+  dot2 (3.1 against 3.0, bound 2.5), ddmul (2.3 against 2.0 to 2.2,
+  bound 1.75), and the 16-point FFT (56 against 51 to 52; its radix-2
+  algorithm does 195 ops, 49 cycles on 4 pipes, against genfft's 42).
+  orient2d takes 3.8 against 2.7, which clang gets by vectorizing.  On
+  Zen 4, clang's 16-point FFT (57) is below the scalar bound (72): it
+  pairs re and im in SIMD.
+
 ## Plan
 
 Kernels to add to p-bench first, each with its bounds: one or two from
 every domain that is expressible now, picked where C compilers are known
 to lose or where strict IEEE matters.
 
-1. Floats in p-bench's C emitter (emit_c.h), then: dot, Horner and Estrin
-   (strict and relaxed), Dot2 and compensated Horner, double-double mul,
-   a 16-point complex FFT codelet, orient2d.
+1. (Done.) Floats in p-bench's C emitter (emit_c.h), then: dot, Horner
+   and Estrin (strict and relaxed), Dot2 and compensated Horner,
+   double-double mul, a 16-point complex FFT codelet, orient2d.
 2. Montgomery multiplication of 4 and 6 limbs, and the 2^255 - 19 field
    mul, against fiat-crypto's C and blst/OpenSSL asm; Poly1305 blocks.
 3. nmod: Shoup scalar times vector, delayed-reduction dot, a lazy NTT

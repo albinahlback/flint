@@ -36,8 +36,13 @@
  * cycle).  Then the time to compile: the JIT's in microseconds, each C
  * compiler's (the whole process) in milliseconds.
  *
+ * Kernels over floats (doubles or floats) take no float scalars and
+ * return none, the harness passing words in general registers: they read
+ * and write arrays, and report per element of their output.
+ *
  * The C compilers are taken from SLP_BENCH_CC, as "label=command;...",
- * by default "clang=clang;gcc=gcc"; they get -O3 and the host's CPU.
+ * by default "clang=clang;gcc=gcc"; they get -O3, the host's CPU and
+ * -ffp-contract=off (slp's floats round each op).
  *
  *     p-bench            the kernels
  *     p-bench NAME...    the kernels named
@@ -56,6 +61,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -67,6 +73,7 @@
 #include "ulong_extras.h"
 #include "mpn_extras.h"
 #include "gr.h"
+#include "dfloat.h"
 #include "slp.h"
 #include "emit_c.h"
 
@@ -191,9 +198,11 @@ typedef enum
     ARG_OUT,        /* array of len limbs, written */
     ARG_INOUT,      /* array of len limbs, random, written */
     ARG_ZIN,        /* array of len Z64, random in [-1000, 1000] */
-    ARG_N,          /* the size n */
+    ARG_N,          /* the size n, times len if not 0 */
     ARG_LIMB,       /* a random limb */
-    ARG_Z64         /* the Z64 value len (as a bound) */
+    ARG_Z64,        /* the Z64 value len (as a bound) */
+    ARG_FIN,        /* array of len floats of the kernel's, random in [-1, 1) */
+    ARG_FOUT        /* array of len floats (or one, if len is 0), written */
 }
 arg_kind;
 
@@ -217,6 +226,10 @@ typedef struct
     int ref_ret;            /* of its words, those to compare */
     const slong * sizes;    /* the sizes of a fixed kernel, ending in 0;
                                NULL for 2, 4 and 8 */
+    int flt;                /* MAIN values: limbs (0), doubles (64) or floats (32) */
+    uint32_t fp;            /* SLP_FP_* allowed (and the C compilers' like
+                               options): then results are compared to slp_run
+                               to within a tolerance, not bitwise */
 }
 kernel;
 
@@ -789,6 +802,338 @@ _build_clamp(slp_t p, gr_ctx_t ctx, slong n)
     slp_return(p, res);
 }
 
+/* Floats ********************************************************************/
+
+/* The float of p's ring (double or float) nearest to v, as a constant. */
+static slp_val
+_cf(slp_t p, double v)
+{
+    float x = (float) v;
+
+    return (_slp_ctx_float(p->ctx) == 64) ? slp_const_main(p, &v) : slp_const_main(p, &x);
+}
+
+/* ap, bp, rp, n -> rp[0] = the sum of ap[i] bp[i], left to right (as C,
+ * by mul and add); rp has one element */
+static void
+_build_fdot(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr ap, bp, rp;
+    slp_val nv, z, s, res;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 8);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    rp = slp_output(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, ap, nv);
+    slp_arr_len(p, bp, nv);
+    slp_arr_len(p, rp, slp_const_z64(p, 1));
+    z = _cf(p, 0);
+
+    l = slp_loop_begin(p, nv, 1, 1, 1, &z);
+    s = slp_loop_carried(l, 0);
+    s = slp_add(p, s, slp_mul(p, slp_load(p, ap, l.index, 0), slp_load(p, bp, l.index, 0)));
+    slp_loop_end(p, l, &s, &res);
+    slp_store(p, rp, slp_const_z64(p, 0), 0, res);
+}
+
+/* The coefficients of the polynomials: c_k = (-1)^k / (k + 1) */
+#define POLY_DEG 15
+static double _poly_c(slong k) { return ((k & 1) ? -1.0 : 1.0) / (double) (k + 1); }
+
+/* The polynomial at x, of degree POLY_DEG: by Horner's rule (estrin 0) or
+ * Estrin's scheme, by mul and add (as C). */
+static slp_val
+_poly(slp_t p, slp_val x, int estrin)
+{
+    slp_val c[POLY_DEG + 1], y;
+    slong k, m;
+
+    for (k = 0; k <= POLY_DEG; k++)
+        c[k] = _cf(p, _poly_c(k));
+    if (!estrin)
+    {
+        y = c[POLY_DEG];
+        for (k = POLY_DEG - 1; k >= 0; k--)
+            y = slp_add(p, slp_mul(p, y, x), c[k]);
+        return y;
+    }
+    /* pairs, by x, x^2, x^4, ... */
+    for (m = POLY_DEG + 1; m > 1; m /= 2)
+    {
+        for (k = 0; k < m / 2; k++)
+            c[k] = slp_add(p, c[2 * k], slp_mul(p, c[2 * k + 1], x));
+        if (m > 2)
+            x = slp_mul(p, x, x);
+    }
+    return c[0];
+}
+
+/* xp, yp, n -> yp[i] = the polynomial at xp[i] */
+static void
+_build_poly_n(slp_t p, gr_ctx_t ctx, slong n, int estrin)
+{
+    slp_arr xp, yp;
+    slp_val nv;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 128, 128, 8);
+    xp = slp_input(p, SLP_MAIN);
+    yp = slp_output(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, xp, nv);
+    slp_arr_len(p, yp, nv);
+
+    l = slp_loop_begin(p, nv, 1, 1, 0, NULL);
+    slp_store(p, yp, l.index, 0, _poly(p, slp_load(p, xp, l.index, 0), estrin));
+    slp_loop_end(p, l, NULL, NULL);
+}
+
+static void _build_horner_n(slp_t p, gr_ctx_t ctx, slong n) { _build_poly_n(p, ctx, n, 0); }
+static void _build_estrin_n(slp_t p, gr_ctx_t ctx, slong n) { _build_poly_n(p, ctx, n, 1); }
+
+/* (s, e) with s + e = a + b exactly, s = a + b rounded (TwoSum) */
+static void
+_two_sum(slp_t p, slp_val * s, slp_val * e, slp_val a, slp_val b)
+{
+    slp_val z;
+
+    *s = slp_add(p, a, b);
+    z = slp_sub(p, *s, a);
+    *e = slp_add(p, slp_sub(p, a, slp_sub(p, *s, z)), slp_sub(p, b, z));
+}
+
+/* (h, e) with h + e = a b exactly, h = a b rounded (TwoProd, by FMA) */
+static void
+_two_prod(slp_t p, slp_val * h, slp_val * e, slp_val a, slp_val b)
+{
+    *h = slp_mul(p, a, b);
+    *e = slp_fma(p, a, b, slp_neg(p, *h));
+}
+
+/* ap, bp, rp, n -> rp[0] = the sum of ap[i] bp[i] as if computed in twice
+ * the precision (Ogita, Rump and Oishi's Dot2); rp has one element */
+static void
+_build_dot2(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr ap, bp, rp;
+    slp_val nv, init[2], s, c, h, e, t, u, next[2], res[2];
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 64, 8);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    rp = slp_output(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, ap, nv);
+    slp_arr_len(p, bp, nv);
+    slp_arr_len(p, rp, slp_const_z64(p, 1));
+    init[0] = init[1] = _cf(p, 0);
+
+    slp_exact_begin(p);
+    l = slp_loop_begin(p, nv, 1, 1, 2, init);
+    s = slp_loop_carried(l, 0);
+    c = slp_loop_carried(l, 1);
+    _two_prod(p, &h, &e, slp_load(p, ap, l.index, 0), slp_load(p, bp, l.index, 0));
+    _two_sum(p, &t, &u, s, h);
+    next[0] = t;
+    next[1] = slp_add(p, c, slp_add(p, u, e));
+    slp_loop_end(p, l, next, res);
+    slp_store(p, rp, slp_const_z64(p, 0), 0, slp_add(p, res[0], res[1]));
+    slp_exact_end(p);
+}
+
+/* xp, yp, n -> yp[i] = the polynomial at xp[i], by Horner's rule
+ * compensated (Graillat, Langlois and Louvet): as if in twice the
+ * precision */
+static void
+_build_comphorner(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr xp, yp;
+    slp_val nv, x, r, cr, h, e, t, u;
+    slp_loop l;
+    slong k;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 256, 256, 8);
+    xp = slp_input(p, SLP_MAIN);
+    yp = slp_output(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, xp, nv);
+    slp_arr_len(p, yp, nv);
+
+    slp_exact_begin(p);
+    l = slp_loop_begin(p, nv, 1, 1, 0, NULL);
+    x = slp_load(p, xp, l.index, 0);
+    r = _cf(p, _poly_c(POLY_DEG));
+    cr = _cf(p, 0);
+    for (k = POLY_DEG - 1; k >= 0; k--)
+    {
+        _two_prod(p, &h, &e, r, x);
+        _two_sum(p, &t, &u, h, _cf(p, _poly_c(k)));
+        r = t;
+        cr = slp_fma(p, cr, x, slp_add(p, e, u));
+    }
+    slp_store(p, yp, l.index, 0, slp_add(p, r, cr));
+    slp_loop_end(p, l, NULL, NULL);
+    slp_exact_end(p);
+}
+
+/* ap, bp, rp, 2 n, n -> rp[i] = ap[i] bp[i] for i < n, of double-doubles
+ * (hi, lo) in pairs of words: the product of the his by TwoProd, the cross
+ * products added to its error, and renormalised (as QD's sloppy mul) */
+static void
+_build_ddmul(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr ap, bp, rp;
+    slp_val nv, len, i, ah, al, bh, bl, h, e, rh, rl;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 64, 8);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    rp = slp_output(p, SLP_MAIN);
+    len = slp_scalar(p, SLP_Z64);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, bp, len);
+    slp_arr_len(p, rp, len);
+
+    l = slp_loop_begin(p, nv, 1, 1, 0, NULL);
+    i = slp_add(p, l.index, l.index);
+    ah = slp_load(p, ap, i, 0);
+    al = slp_load(p, ap, i, 1);
+    bh = slp_load(p, bp, i, 0);
+    bl = slp_load(p, bp, i, 1);
+    _two_prod(p, &h, &e, ah, bh);
+    e = slp_fma(p, ah, bl, e);
+    e = slp_fma(p, al, bh, e);
+    rh = slp_add(p, h, e);
+    rl = slp_sub(p, e, slp_sub(p, rh, h));
+    slp_store(p, rp, i, 0, rh);
+    slp_store(p, rp, i, 1, rl);
+    slp_loop_end(p, l, NULL, NULL);
+}
+
+/* The DFT of the n complex values x (re, im) into y, as x_k sum w^(jk) for
+ * w = e^(-2 pi i / n), by radix 2 (decimation in time), straight-line:
+ * twiddles of 1 and -i taken as no product, others as 4 mul and 2 add */
+#define PI 3.14159265358979323846
+
+static void
+_fft_rec(slp_t p, slp_val * y, const slp_val * x, slong n, slong stride)
+{
+    slp_val e[128], o[128];
+    slong k;
+
+    if (n == 1)
+    {
+        y[0] = x[0];
+        y[1] = x[1];
+        return;
+    }
+    _fft_rec(p, e, x, n / 2, 2 * stride);
+    _fft_rec(p, o, x + 2 * stride, n / 2, 2 * stride);
+    for (k = 0; k < n / 2; k++)
+    {
+        slp_val tr, ti, ar = o[2 * k], ai = o[2 * k + 1];
+
+        if (k == 0)
+        {
+            tr = ar;
+            ti = ai;
+        }
+        else if (4 * k == n)
+        {
+            /* (-i) (ar + i ai) = ai - i ar */
+            tr = ai;
+            ti = slp_neg(p, ar);
+        }
+        else
+        {
+            double c = cos(2 * PI * k / n), sn = -sin(2 * PI * k / n);
+            slp_val wc = _cf(p, c), ws = _cf(p, sn);
+
+            tr = slp_sub(p, slp_mul(p, ar, wc), slp_mul(p, ai, ws));
+            ti = slp_add(p, slp_mul(p, ar, ws), slp_mul(p, ai, wc));
+        }
+        y[2 * k] = slp_add(p, e[2 * k], tr);
+        y[2 * k + 1] = slp_add(p, e[2 * k + 1], ti);
+        y[2 * (k + n / 2)] = slp_sub(p, e[2 * k], tr);
+        y[2 * (k + n / 2) + 1] = slp_sub(p, e[2 * k + 1], ti);
+    }
+}
+
+/* xp, yp -> yp = the DFT of the n complex values of xp (see _fft_rec) */
+static void
+_build_fft(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr xp, yp;
+    slp_val len, i0, x[128], y[128];
+    slong k;
+
+    FLINT_ASSERT(n <= 64);
+    slp_init(p, ctx);
+    slp_fit_length(p, 64 * n + 64, 64 * n + 64, 8);
+    xp = slp_input(p, SLP_MAIN);
+    yp = slp_output(p, SLP_MAIN);
+    len = slp_const_z64(p, 2 * n);
+    slp_arr_len(p, xp, len);
+    slp_arr_len(p, yp, len);
+    i0 = slp_const_z64(p, 0);
+    for (k = 0; k < 2 * n; k++)
+        x[k] = slp_load(p, xp, i0, (int32_t) k);
+    _fft_rec(p, y, x, n, 1);
+    for (k = 0; k < 2 * n; k++)
+        slp_store(p, yp, i0, (int32_t) k, y[k]);
+}
+
+/* tp, 6 n, rp, n -> rp[i] = the orientation of the points a, b, c (tp[6 i] on:
+ * ax, ay, bx, by, cx, cy), as det = (ax - cx)(by - cy) - (ay - cy)(bx - cx),
+ * if its sign is certain by the error bound of Shewchuk's orient2d (its
+ * fast stage), else 0 (for the exact stages) */
+static void
+_build_orient2d(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr tp, rp;
+    slp_val nv, len, i, c[6], l, r, det, bound;
+    slp_loop lp;
+    slong k;
+    double eps = 0x1p-53;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 64, 8);
+    tp = slp_input(p, SLP_MAIN);
+    len = slp_scalar(p, SLP_Z64);
+    rp = slp_output(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, tp, len);
+    slp_arr_len(p, rp, nv);
+
+    lp = slp_loop_begin(p, nv, 1, 1, 0, NULL);
+    i = slp_mul(p, lp.index, slp_const_z64(p, 6));
+    for (k = 0; k < 6; k++)
+        c[k] = slp_load(p, tp, i, (int32_t) k);
+    l = slp_mul(p, slp_sub(p, c[0], c[4]), slp_sub(p, c[3], c[5]));
+    r = slp_mul(p, slp_sub(p, c[1], c[5]), slp_sub(p, c[2], c[4]));
+    det = slp_sub(p, l, r);
+    bound = slp_mul(p, _cf(p, (3 + 16 * eps) * eps), slp_add(p, slp_abs(p, l), slp_abs(p, r)));
+    slp_store(p, rp, lp.index, 0, slp_sel(p, slp_le(p, bound, slp_abs(p, det)), det, _cf(p, 0)));
+    slp_loop_end(p, lp, NULL, NULL);
+}
+
 static void * _ref_add_n(slong n) { (void) n; return (void *) mpn_add_n; }
 static void * _ref_sub_n(slong n) { (void) n; return (void *) mpn_sub_n; }
 static void * _ref_mul_1(slong n) { (void) n; return (void *) mpn_mul_1; }
@@ -834,6 +1179,10 @@ static void * _ref_mullo_n(slong n)
 }
 
 static const slong horner_sizes[] = { 16, 0 };
+static const slong fft_sizes[] = { 8, 16, 0 };
+
+/* the relaxations of the relaxed float kernels: all */
+#define FP_RELAX (SLP_FP_FINITE | SLP_FP_NO_SIGNED_ZEROS | SLP_FP_REASSOC | SLP_FP_RECIP | SLP_FP_CONTRACT)
 
 static const kernel kernels[] = {
     { "add_n", _build_add, 0, 4, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_IN, 1 }, { ARG_N, 0 } },
@@ -870,6 +1219,31 @@ static const kernel kernels[] = {
         2, NULL, NULL, 0 },
     { "clamp", _build_clamp, 0, 4, { { ARG_ZIN, 1 }, { ARG_N, 0 }, { ARG_Z64, -300 }, { ARG_Z64, 300 } },
         1, NULL, NULL, 0 },
+
+    /* floats: d doubles, s floats; _r relaxed */
+#define FK_DOT(name, build, flt, fp) { name, build, 0, 4, \
+        { { ARG_FIN, 1 }, { ARG_FIN, 1 }, { ARG_FOUT, 0 }, { ARG_N, 0 } }, 0, NULL, NULL, 0, NULL, flt, fp }
+#define FK_POLY(name, build, flt, fp) { name, build, 0, 3, \
+        { { ARG_FIN, 1 }, { ARG_FOUT, 1 }, { ARG_N, 0 } }, 0, NULL, NULL, 0, NULL, flt, fp }
+    FK_DOT("ddot", _build_fdot, 64, 0),
+    FK_DOT("ddot_r", _build_fdot, 64, FP_RELAX),
+    FK_DOT("sdot", _build_fdot, 32, 0),
+    FK_DOT("sdot_r", _build_fdot, 32, FP_RELAX),
+    FK_POLY("dhorner", _build_horner_n, 64, 0),
+    FK_POLY("dhorner_r", _build_horner_n, 64, FP_RELAX),
+    FK_POLY("destrin", _build_estrin_n, 64, 0),
+    FK_POLY("destrin_r", _build_estrin_n, 64, FP_RELAX),
+    FK_POLY("sestrin_r", _build_estrin_n, 32, FP_RELAX),
+    FK_DOT("dot2", _build_dot2, 64, 0),
+    FK_POLY("comphorn", _build_comphorner, 64, 0),
+    { "ddmul", _build_ddmul, 0, 5, { { ARG_FIN, 2 }, { ARG_FIN, 2 }, { ARG_FOUT, 2 }, { ARG_N, 2 }, { ARG_N, 1 } },
+        0, NULL, NULL, 0, NULL, 64, 0 },
+    { "dfft", _build_fft, 1, 2, { { ARG_FIN, 2 }, { ARG_FOUT, 2 } }, 0, NULL, NULL, 0, fft_sizes, 64, 0 },
+    { "sfft", _build_fft, 1, 2, { { ARG_FIN, 2 }, { ARG_FOUT, 2 } }, 0, NULL, NULL, 0, fft_sizes, 32, 0 },
+    { "orient2d", _build_orient2d, 0, 4, { { ARG_FIN, 6 }, { ARG_N, 6 }, { ARG_FOUT, 1 }, { ARG_N, 1 } },
+        0, NULL, NULL, 0, NULL, 64, 0 },
+#undef FK_DOT
+#undef FK_POLY
 };
 
 #define NR_KERNELS ((slong) (sizeof(kernels) / sizeof(kernels[0])))
@@ -905,15 +1279,30 @@ _compilers(compiler * cc, int max)
     return n;
 }
 
-/* Compiles the C file src to a shared library lib with c; returns the
- * time it took in milliseconds, or -1. */
-static double
-_cc(const compiler * c, const char * src, const char * lib)
+/* The C compilers' options for the relaxations fp (SLP_FP_*). */
+static void
+_fp_flags(char * s, size_t n, uint32_t fp)
 {
-    char cmd[1024];
+    snprintf(s, n, "-fno-math-errno%s%s%s%s%s",
+            (fp & SLP_FP_FINITE) ? " -ffinite-math-only" : "",
+            (fp & SLP_FP_NO_SIGNED_ZEROS) ? " -fno-signed-zeros" : "",
+            /* (GCC reassociates only with these) */
+            (fp & SLP_FP_REASSOC) ? " -fassociative-math -fno-trapping-math" : "",
+            (fp & SLP_FP_RECIP) ? " -freciprocal-math" : "",
+            (fp & SLP_FP_CONTRACT) ? " -ffp-contract=fast" : " -ffp-contract=off");
+}
+
+/* Compiles the C file src to a shared library lib with c, allowing the
+ * relaxations fp; returns the time it took in milliseconds, or -1. */
+static double
+_cc(const compiler * c, const char * src, const char * lib, uint32_t fp)
+{
+    char cmd[1024], flags[256];
     double t0 = _now();
 
-    snprintf(cmd, sizeof(cmd), "%s -O3 " BENCH_CPU " -w -shared -fPIC -o %s %s", c->cmd, lib, src);
+    _fp_flags(flags, sizeof(flags), fp);
+    snprintf(cmd, sizeof(cmd), "%s -O3 " BENCH_CPU " %s -w -shared -fPIC -o %s %s",
+            c->cmd, flags, lib, src);
     if (system(cmd) != 0)
         return -1;
     return (_now() - t0) / 1e6;
@@ -928,12 +1317,32 @@ typedef struct
     arg_spec spec[6];
     uint64_t * arr[6];          /* the arrays */
     uint64_t * init[6];         /* their first contents */
-    slong len[6];
+    slong len[6];               /* in elements */
+    slong bytes[6];
     uint64_t scalar[6];
     uint64_t word[8];           /* the arguments, as words */
     void * ptr[6];              /* as for slp_run */
 }
 bench_args;
+
+/* A random float of flt bits in [-1, 1), as its bits. */
+static uint64_t
+_rand_float(flint_rand_t state, int flt)
+{
+    double d = (double) (n_randlimb(state) >> 11) * 0x1p-52 - 1.0;
+    uint64_t w;
+
+    if (flt == 32)
+    {
+        float x = (float) d;
+        uint32_t u;
+
+        memcpy(&u, &x, 4);
+        return u;
+    }
+    memcpy(&w, &d, 8);
+    return w;
+}
 
 static void
 _args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
@@ -954,16 +1363,32 @@ _args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
         {
             case ARG_IN: case ARG_OUT: case ARG_INOUT: case ARG_ZIN:
                 A->len[k] = s->len * n;
-                A->arr[k] = flint_malloc(A->len[k] * sizeof(uint64_t));
-                A->init[k] = flint_malloc(A->len[k] * sizeof(uint64_t));
+                A->bytes[k] = A->len[k] * sizeof(uint64_t);
+                A->arr[k] = flint_malloc(A->bytes[k]);
+                A->init[k] = flint_malloc(A->bytes[k]);
                 for (i = 0; i < A->len[k]; i++)
                     A->init[k][i] = (s->kind == ARG_ZIN) ? (uint64_t) ((int64_t) n_randint(state, 2001) - 1000)
                                                          : n_randtest(state);
                 A->word[k] = (uint64_t) (uintptr_t) A->arr[k];
                 A->ptr[k] = A->arr[k];
                 break;
+            case ARG_FIN: case ARG_FOUT:
+                /* (in words, the last one padded) */
+                A->len[k] = (s->len == 0) ? 1 : s->len * n;
+                A->bytes[k] = A->len[k] * (K->flt / 8);
+                A->arr[k] = flint_calloc((A->bytes[k] + 7) / 8, sizeof(uint64_t));
+                A->init[k] = flint_calloc((A->bytes[k] + 7) / 8, sizeof(uint64_t));
+                for (i = 0; i < A->len[k]; i++)
+                {
+                    uint64_t w = (s->kind == ARG_FIN) ? _rand_float(state, K->flt) : 0;
+
+                    memcpy((char *) A->init[k] + i * (K->flt / 8), &w, K->flt / 8);
+                }
+                A->word[k] = (uint64_t) (uintptr_t) A->arr[k];
+                A->ptr[k] = A->arr[k];
+                break;
             case ARG_N:
-                A->scalar[k] = (uint64_t) n;
+                A->scalar[k] = (uint64_t) (n * FLINT_MAX(s->len, 1));
                 break;
             case ARG_LIMB:
                 A->scalar[k] = n_randtest(state);
@@ -990,7 +1415,7 @@ _args_reset(bench_args * A)
 
     for (k = 0; k < A->nr; k++)
         if (A->arr[k] != NULL)
-            memcpy(A->arr[k], A->init[k], A->len[k] * sizeof(uint64_t));
+            memcpy(A->arr[k], A->init[k], A->bytes[k]);
 }
 
 static void
@@ -1005,38 +1430,86 @@ _args_clear(bench_args * A)
     }
 }
 
-/* The written arrays and nr returned words, for comparing. */
+/* The written arrays and nr returned words, for comparing, as bytes. */
 typedef struct
 {
-    uint64_t * w;
+    char * w;
     slong len;
 }
 bench_result;
 
+static int
+_written(arg_kind kind)
+{
+    return kind == ARG_OUT || kind == ARG_INOUT || kind == ARG_FOUT;
+}
+
 static void
 _result(bench_result * R, const bench_args * A, const uint64_t * ret, int nr_ret)
 {
-    slong k, len = nr_ret;
+    slong k, len = 8 * nr_ret;
 
     for (k = 0; k < A->nr; k++)
-        if (A->arr[k] != NULL && A->spec[k].kind != ARG_IN && A->spec[k].kind != ARG_ZIN)
-            len += A->len[k];
-    R->w = flint_malloc(FLINT_MAX(len, 1) * sizeof(uint64_t));
+        if (A->arr[k] != NULL && _written(A->spec[k].kind))
+            len += A->bytes[k];
+    R->w = flint_malloc(FLINT_MAX(len, 1));
     R->len = 0;
     for (k = 0; k < A->nr; k++)
-        if (A->arr[k] != NULL && A->spec[k].kind != ARG_IN && A->spec[k].kind != ARG_ZIN)
+        if (A->arr[k] != NULL && _written(A->spec[k].kind))
         {
-            memcpy(R->w + R->len, A->arr[k], A->len[k] * sizeof(uint64_t));
-            R->len += A->len[k];
+            memcpy(R->w + R->len, A->arr[k], A->bytes[k]);
+            R->len += A->bytes[k];
         }
-    for (k = 0; k < nr_ret; k++)
-        R->w[R->len++] = ret[k];
+    memcpy(R->w + R->len, ret, 8 * nr_ret);
+    R->len += 8 * nr_ret;
 }
 
 static int
 _result_equal(const bench_result * a, const bench_result * b)
 {
-    return a->len == b->len && memcmp(a->w, b->w, a->len * sizeof(uint64_t)) == 0;
+    return a->len == b->len && memcmp(a->w, b->w, a->len) == 0;
+}
+
+/* Whether the floats of flt bits a and b (results of relaxed code) agree
+ * to within 2^-(precision - 12) relative to 1 + |b|, the kernels' values
+ * being small sums of products of numbers in [-1, 1). */
+static int
+_result_close(const bench_result * a, const bench_result * b, int flt)
+{
+    slong i, sz = flt / 8;
+    double tol = (flt == 64) ? 0x1p-41 : 0x1p-12;
+
+    if (a->len != b->len)
+        return 0;
+    for (i = 0; i + sz <= a->len; i += sz)
+    {
+        double x, y;
+
+        if (flt == 64)
+        {
+            memcpy(&x, a->w + i, 8);
+            memcpy(&y, b->w + i, 8);
+        }
+        else
+        {
+            float u, v;
+
+            memcpy(&u, a->w + i, 4);
+            memcpy(&v, b->w + i, 4);
+            x = u;
+            y = v;
+        }
+        if (!(fabs(x - y) <= tol * (1 + fabs(y))))
+            return 0;
+    }
+    return 1;
+}
+
+/* Whether the result got of K agrees with want, that of slp_run. */
+static int
+_result_agrees(const kernel * K, const bench_result * got, const bench_result * want)
+{
+    return (K->fp != 0) ? _result_close(got, want, K->flt) : _result_equal(got, want);
 }
 
 static void
@@ -1087,7 +1560,7 @@ _run_chained(const bench_fn * F, const uint64_t * w, slong reps, uint64_t * dst,
 }
 
 /* The words of A through which calls are chained for their latency: the
- * first limb of its first input array, the last of its first output, or
+ * first word of its first input array, the last of its first output, or
  * 0 if it has none such. */
 static int
 _chain_words(uint64_t ** dst, const uint64_t ** src, const bench_args * A)
@@ -1098,10 +1571,10 @@ _chain_words(uint64_t ** dst, const uint64_t ** src, const bench_args * A)
     *src = NULL;
     for (k = 0; k < A->nr; k++)
     {
-        if (*dst == NULL && A->spec[k].kind == ARG_IN && A->len[k] > 0)
+        if (*dst == NULL && (A->spec[k].kind == ARG_IN || A->spec[k].kind == ARG_FIN) && A->len[k] > 0)
             *dst = A->arr[k];
-        if (*src == NULL && (A->spec[k].kind == ARG_OUT || A->spec[k].kind == ARG_INOUT) && A->len[k] > 0)
-            *src = A->arr[k] + A->len[k] - 1;
+        if (*src == NULL && _written(A->spec[k].kind) && A->len[k] > 0)
+            *src = A->arr[k] + (A->bytes[k] - 1) / 8;
     }
     return *dst != NULL && *src != NULL;
 }
@@ -1185,24 +1658,32 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
     compiler cc[MAX_CC];
     int nr_cc = _compilers(cc, MAX_CC), j;
     double ghz = _ghz(), unit = (ghz > 0) ? ghz : 1;
-    gr_ctx_t ctx;
+    gr_ctx_t limb, dbl, flt;
     slp_compiler_t comp;
     slong ki, si;
 
-    gr_ctx_init_limb(ctx);
+    gr_ctx_init_limb(limb);
+    GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
+    gr_ctx_init_ffloat(flt);
     slp_compiler_init(comp);
 
     if (ghz > 0)
-        flint_printf("cycles per limb (loops, by n) or per call (fixed sizes), at %.2f GHz;\n", ghz);
+        flint_printf("cycles per limb or element (loops, by n) or per call (fixed sizes), at %.2f GHz;\n", ghz);
     else
-        flint_printf("nanoseconds per limb (loops, by n) or per call (fixed sizes);\n");
-    flint_printf("lat: the latency of a call of a fixed size (one waiting for the one before)\n");
+        flint_printf("nanoseconds per limb or element (loops, by n) or per call (fixed sizes);\n");
+    flint_printf("lat: of a call waiting for the one before (by its first input word, on the last\n"
+                 "word of its first output), per limb or element or per call as above: what a\n"
+                 "reduction takes, while the columns before (of calls independent, which the\n"
+                 "processor overlaps) are throughput\n");
     flint_printf("compile times: the JIT's in us, the C compilers' (whole process) in ms\n\n");
 
     flint_printf("%-9s %5s %9s", "kernel", "n", "jit");
     for (j = 0; j < nr_cc; j++)
         flint_printf(" %9s", cc[j].label);
-    flint_printf(" %9s  %-19s %9s %9s %9s", "ref", "", "jit lat", "ref lat", "jit us");
+    flint_printf(" %9s  %-19s %9s", "ref", "", "jit lat");
+    for (j = 0; j < nr_cc; j++)
+        flint_printf(" %5s lat", cc[j].label);
+    flint_printf(" %9s %9s", "ref lat", "jit us");
     for (j = 0; j < nr_cc; j++)
         flint_printf(" %6s ms", cc[j].label);
     flint_printf("\n");
@@ -1237,9 +1718,10 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             char src[512], so[512];
             FILE * out;
             bench_fn ref = { (K->ref != NULL) ? K->ref(n) : NULL, K->nr_args + 1 };
+            slp_opts_struct opts[1];
             slong r;
 
-            K->build(p, ctx, n);
+            K->build(p, (K->flt == 64) ? dbl : (K->flt == 32) ? flt : limb, n);
             slp_code_init(f);
             _args_init(&A, K, n, state);
 
@@ -1251,7 +1733,11 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             _result(&want, &A, ret, K->nr_ret);
 
             /* the JIT */
-            if (slp_compile(f, comp, p, NULL) != SLP_SUCCESS)
+            opts->bind = NULL;
+            opts->nr_bind = 0;
+            opts->target = NULL;
+            opts->fp = K->fp;
+            if (slp_compile(f, comp, p, opts) != SLP_SUCCESS)
             {
                 flint_printf("%s: not compiled\n", K->name);
                 flint_abort();
@@ -1260,7 +1746,7 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
                 double t0 = _now();
 
                 for (r = 0; r < 100; r++)
-                    slp_compile(f, comp, p, NULL);
+                    slp_compile(f, comp, p, opts);
                 tjit = (_now() - t0) / 100 / 1e3;
             }
             _args_reset(&A);
@@ -1268,7 +1754,7 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             jit.k = K->nr_args;
             _call(&jit, &A, ret);
             _result(&got, &A, ret, K->nr_ret);
-            if (!_result_equal(&want, &got))
+            if (!_result_agrees(K, &got, &want))
             {
                 flint_printf("%s %wd: the JIT's code disagrees\n", K->name, n);
                 flint_abort();
@@ -1284,7 +1770,7 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             for (j = 0; j < nr_cc; j++)
             {
                 snprintf(so, sizeof(so), "%s/%s_%ld_%s.so", dir, K->name, (long) n, cc[j].label);
-                tcc[j] = _cc(cc + j, src, so);
+                tcc[j] = _cc(cc + j, src, so, K->fp);
                 lib[j] = NULL;
                 fn[j].f = NULL;
                 fn[j].k = K->nr_args;
@@ -1295,7 +1781,7 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
                 _args_reset(&A);
                 _call(fn + j, &A, ret);
                 _result(&got, &A, ret, K->nr_ret);
-                if (!_result_equal(&want, &got))
+                if (!_result_agrees(K, &got, &want))
                 {
                     flint_printf("%s %wd: %s's code disagrees\n", K->name, n, cc[j].label);
                     flint_abort();
@@ -1312,7 +1798,7 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
                 _call(&ref, &A, ret);
                 _result(&got, &A, ret, K->ref_ret);
                 w2 = want;
-                w2.len = want.len - K->nr_ret + K->ref_ret;
+                w2.len = want.len - 8 * (K->nr_ret - K->ref_ret);
                 if (!_result_equal(&w2, &got))
                 {
                     flint_printf("%s %wd: %s disagrees\n", K->name, n, K->ref_name);
@@ -1340,9 +1826,6 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
 
                 _args_reset(&A);
                 _time_all(t, lat, all, nf, &A);
-                if (!K->fixed)
-                    for (j = 0; j < nf; j++)
-                        lat[j] = -1;
 
                 flint_printf("%-9s %5wd %9.2f", K->name, n, t[0] * unit / scale);
                 for (j = 0; j < nr_cc; j++)
@@ -1357,11 +1840,18 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
                 else
                     flint_printf(" %9s  %-19s", "-", "");
                 if (lat[0] >= 0)
-                    flint_printf(" %9.2f", lat[0] * unit);
+                    flint_printf(" %9.2f", lat[0] * unit / scale);
                 else
                     flint_printf(" %9s", "-");
+                for (j = 0; j < nr_cc; j++)
+                {
+                    if (fn[j].f != NULL && lat[at[j]] >= 0)
+                        flint_printf(" %9.2f", lat[at[j]] * unit / scale);
+                    else
+                        flint_printf(" %9s", "-");
+                }
                 if (ref.f != NULL && lat[nf - 1] >= 0)
-                    flint_printf(" %9.2f", lat[nf - 1] * unit);
+                    flint_printf(" %9.2f", lat[nf - 1] * unit / scale);
                 else
                     flint_printf(" %9s", "-");
             }
@@ -1380,12 +1870,38 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
     }
 
     slp_compiler_clear(comp);
-    gr_ctx_clear(ctx);
+    gr_ctx_clear(limb);
+    gr_ctx_clear(dbl);
+    gr_ctx_clear(flt);
 }
 
 /* Checking the C emitter ****************************************************/
 
 typedef void (* boxed_fn)(uint64_t *, void * const *);
+
+/* Whether the returns ra and rb of p agree: floats as their bits, but any
+ * NaN as any other (as in t-compile). */
+static int
+_ret_same(const slp_struct * p, const uint64_t * ra, const uint64_t * rb)
+{
+    int flt = _slp_ctx_float(p->ctx);
+    slong ix, k;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_RETURN)
+        {
+            for (k = 0; k < 2; k++)
+            {
+                slp_val v = p->ins[ix].in[k];
+
+                if (v != SLP_NONE && p->vals[v].type == SLP_MAIN && flt != 0
+                        ? !_slp_float_same_n(ra[k], rb[k], flt) : ra[k] != rb[k])
+                    return 0;
+            }
+            return 1;
+        }
+    return ra[0] == rb[0] && ra[1] == rb[1];
+}
 
 #define CHECK_BATCH 25
 
@@ -1394,15 +1910,21 @@ _check(const char * dir, slong nr, flint_rand_t state)
 {
     compiler cc[MAX_CC];
     int nr_cc = _compilers(cc, MAX_CC);
-    gr_ctx_t ctx;
-    slong preset, done, nr_checked = 0, nr_skipped = 0;
+    gr_ctx_t ctxs[3];
+    slong preset, done, nr_checked = 0, nr_skipped = 0, ri;
 
     if (nr_cc == 0)
         flint_abort();
-    gr_ctx_init_limb(ctx);
+    gr_ctx_init_limb(ctxs[0]);
+    GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctxs[1], 1, 0));
+    gr_ctx_init_ffloat(ctxs[2]);
 
+    /* over limbs, doubles and floats */
+    for (ri = 0; ri < 3; ri++)
     for (preset = 0; preset <= SLP_RAND_MIXED; preset++)
     {
+        gr_ctx_struct * ctx = ctxs[ri];
+
         for (done = 0; done < nr; done += CHECK_BATCH)
         {
             slp_t p[CHECK_BATCH];
@@ -1414,7 +1936,7 @@ _check(const char * dir, slong nr, flint_rand_t state)
             void * lib;
 
             snprintf(src, sizeof(src), "%s/check.c", dir);
-            snprintf(so, sizeof(so), "%s/check_%ld_%ld.so", dir, (long) preset, (long) done);
+            snprintf(so, sizeof(so), "%s/check_%ld_%ld_%ld.so", dir, (long) ri, (long) preset, (long) done);
             out = fopen(src, "w");
             slp_emit_c_prelude(out);
 
@@ -1433,7 +1955,7 @@ _check(const char * dir, slong nr, flint_rand_t state)
             }
             fclose(out);
 
-            if (_cc(cc, src, so) < 0 || (lib = dlopen(so, RTLD_NOW | RTLD_LOCAL)) == NULL)
+            if (_cc(cc, src, so, 0) < 0 || (lib = dlopen(so, RTLD_NOW | RTLD_LOCAL)) == NULL)
             {
                 flint_printf("check: %s did not compile %s\n", cc[0].label, src);
                 flint_abort();
@@ -1464,11 +1986,12 @@ _check(const char * dir, slong nr, flint_rand_t state)
                     if (slp_run(ra, p[b], x->ptr, SLP_RUN_DEBUG) != GR_SUCCESS)
                         continue;
                     g(rb, y->ptr);
-                    if (!slp_randtest_args_equal(x, y) || ra[0] != rb[0] || ra[1] != rb[1])
+                    if (!slp_randtest_args_equal(x, y) || !_ret_same(p[b], ra, rb))
                     {
                         slp_print(p[b]);
-                        flint_printf("\ncheck: %s disagrees with slp_run (preset %wd, program %wd, in %s)\n",
-                                name, preset, b, src);
+                        flint_printf("\ncheck: %s disagrees with slp_run (ring %wd, preset %wd, program %wd, in %s)\n"
+                                "returned %wx %wx, expected %wx %wx\n",
+                                name, ri, preset, b, src, rb[0], rb[1], ra[0], ra[1]);
                         flint_abort();
                     }
                 }
@@ -1487,7 +2010,8 @@ _check(const char * dir, slong nr, flint_rand_t state)
     }
 
     flint_printf("check: %wd programs agree with slp_run (%wd not supported)\n", nr_checked, nr_skipped);
-    gr_ctx_clear(ctx);
+    for (ri = 0; ri < 3; ri++)
+        gr_ctx_clear(ctxs[ri]);
 }
 
 int
