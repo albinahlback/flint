@@ -79,13 +79,13 @@ throughout, and C compilers are typically well behind it.
 | Kernel | Where it is used | Reference | Bound's dominant term | Status |
 |---|---|---|---|---|
 | add_n, sub_n, mul_1(c), addmul_1(c), dot, horner, mul/sqr/mullo/mulhi/sqrlo/sqrhi of 1..16 limbs | everything above | GMP, FLINT asm | carry chain (x86 adc lat 1/limb), products | in p-bench |
-| submul_1 | division, gcd | GMP | as addmul_1 | now |
-| addmul_2, mul_basecase rows by 2 | GMP's mul_basecase on most CPUs | GMP | n^2 products; half the loads/stores of addmul_1 rows | now |
-| lshift, rshift, addlsh1_n, rsh1add_n | division normalisation, sqrt, Toom interpolation | GMP | shift units (M4: units 5/6, extr unit 6 only, on M1) | now (shifts as mul_2exp/div_2exp) |
+| submul_1 | division, gcd | GMP | as addmul_1 | in p-bench (two forms) |
+| addmul_2, mul_basecase rows by 2 | GMP's mul_basecase on most CPUs | GMP | n^2 products; half the loads/stores of addmul_1 rows | in p-bench (addmul_2) |
+| lshift, rshift, addlsh1_n, rsh1add_n | division normalisation, sqrt, Toom interpolation | GMP | shift units (M4: units 5/6, extr unit 6 only, on M1) | in p-bench (lshift) |
 | cnd_add_n, cnd_sub_n, cnd_swap | constant-time crypto (mpn_sec_*) | GMP, OpenSSL | carry chain | now |
-| divrem_1 / mod_1 by a preinverse (Möller–Granlund) | radix conversion, divisibility, multi-modular | GMP, FLINT | recurrence: ~2 mul latencies + adds per limb | now (UDIVREM_2BY1 on x86; the formula by mulfull on both) |
+| divrem_1 / mod_1 by a preinverse (Möller–Granlund) | radix conversion, divisibility, multi-modular | GMP, FLINT | recurrence: ~2 mul latencies + adds per limb | in p-bench (by mulfull) |
 | mod_1s_4p (several limbs per step) | as above, long operands | GMP | products, as the chain is broken | now |
-| divexact_1, bdiv_q_1 (Hensel) | exact division, gcd cofactors | GMP | recurrence: mul + sub latency per limb | now |
+| divexact_1, bdiv_q_1 (Hensel) | exact division, gcd cofactors | GMP | recurrence: mul + sub latency per limb | in p-bench (divexact_1, d odd) |
 | redc_1, Montgomery multiply of 4, 6, 8, 12 limbs (CIOS, FIOS) | P-256, secp256k1, BN254 (4), BLS12-381 (6), RSA/DH (16..64) | blst and mcl (asm), fiat-crypto (C, the clang/gcc case), OpenSSL | 2n^2 + n products | in p-bench (BLS12-381 r and p, 4 and 6 limbs, against blst) |
 | 2^255 - 19 field mul/sqr, radix 2^64 and 2^51 | X25519, Ed25519 | OpenSSL asm, donna/ref10 C | ~n^2 products + reduction | in p-bench (radix 2^64) |
 | P-256 Solinas reduction | ECDSA | OpenSSL ecp_nistz256 asm | adds/carries | now |
@@ -248,6 +248,9 @@ Found by the kernels in p-bench, in code the compiler can already make
 - **several accumulators for a relaxed reduction**: under SLP_FP_REASSOC
   a sum carried by a loop stays one chain; ddot_r takes 1.7 cycles an
   element on M4 against 0.37 for clang.
+- **variable shift counts tested once**, **subtractions in product carry
+  chains**, **selects or branches for rare corrections** (see "Limb loops
+  of step 4 in p-bench").
 - **x86 loop ends by dec and jnz** where no flags live across the back
   edge, and the order of products on Zen 4 (see "nmod kernels in
   p-bench").
@@ -387,6 +390,54 @@ product and the 2-limb dot.  Found:
 - **powmod**: at FLINT on M4, as FLINT's and the C compilers' on Zen 4
   (20 a bit) but for the JIT, 25.8: to look at with the x86 schedule.
 
+## Limb loops of step 4 in p-bench
+
+Per limb; d of 62 bits (FLINT's normalisation by shifts in divrem_1),
+odd in divexact_1; the reference for addmul_2 is two mpn_addmul_1, as GMP
+does not export its own:
+
+| Kernel | Bound (M4; Zen 4) |
+|---|---|
+| submul_1 (s = lo + h, rp - s, both carries into the next h), submul_1c (the carry and the borrow chained across limbs, as GMP's) | 1 full product: 0.67; 1 (GMP: 1.19; 2.54) |
+| addmul_2 | 2 full products: 1.33; 2 |
+| lshift by a count unknown when compiling | a load, a store, 3 ops: 0.5; 0.75 |
+| divrem_1 (Moller-Granlund, the corrections by selects) | recurrence: high product, adds, low product, two corrections: ~13; ~14 (~10 with the corrections branches) |
+| divexact_1 (Hensel) | recurrence: sub, low product, high product, add: 8; ~9 |
+
+Measured (2026-12-22; M4 / Zen 4, cycles; n = 256):
+
+| Kernel | JIT | clang | gcc | GMP or FLINT |
+|---|---|---|---|---|
+| submul_1 | 4.88 / 3.29 | 4.93 / 3.36 | 4.93 / 3.28 | 1.19 / 2.56 |
+| submul_1c | 1.53 / 4.31 | 2.59 / 3.87 | 2.65 / 5.28 | 1.19 / 2.54 |
+| addmul_2 | 2.75 / 3.76 | 3.14 / 4.85 | 3.16 / 10.95 | 2.41 / 4.98 |
+| lshift | 1.07 / 2.31 | 0.51 / 0.30 | 0.51 / 1.73 | 0.58 / 1.47 |
+| divrem_1 | 13.2 / 15.6 | 14.7 / 14.0 | 14.8 / 10.3 | 13.7 / 13.2 |
+| divexact_1 | 7.55 / 8.27 | 7.56 / 8.17 | 7.56 / 8.17 | 7.39 / 7.42 |
+
+The recurrences (divrem_1 on M4, divexact_1) are at their bounds and at
+GMP's and FLINT's; addmul_2 beats two addmul_1 on Zen 4.  Found:
+
+- **variable shift counts**: slp's shifts give 0 from a count of 64 on,
+  which arm64 makes by a cmp and a csel after every shift (x86 likewise):
+  6 ops a limb in lshift instead of 3.  clang unswitches the loop on the
+  test, which does not change in it; the JIT would need the count's range
+  (range analysis, with layout switching below) or to test it once
+  outside the loop.
+- **subtractions in the carry chains of products**: written as
+  addmul_1 is (s = lo + h, then rp - s), submul_1 runs at 4.9 cycles a
+  limb on M4 for the JIT and the C compilers alike, where addmul_1 so
+  written takes 1.2 (its additions are reassociated into columns, the
+  subtraction not).  With the borrow chained (submul_1c) the JIT takes
+  1.53 on M4 (GMP 1.19) but 4.31 on Zen 4, where the first form is the
+  faster (3.29; GMP 2.54).
+- **rare corrections by selects or branches**: divrem_1's two
+  corrections are selects in slp, on the recurrence: 15.6 on Zen 4 where
+  gcc, branching on them (they are rare, so predicted), takes 10.3.  On
+  M4 the selects are the faster (13.2 against clang's branches, 14.7).
+  The kernel could choose by target with slp's ifs, or the JIT turn
+  selects on a recurrence into branches where a target's selects cost.
+
 ## Plan
 
 Kernels to add to p-bench first, each with its bounds: one or two from
@@ -406,7 +457,8 @@ to lose or where strict IEEE matters.
    delayed-reduction dot, a lazy NTT butterfly loop, Goldilocks mul,
    n_powmod (latency); sd_fft butterflies once rounding exists (not
    yet).
-4. divrem_1 by a preinverse, divexact_1, submul_1, addmul_2, lshift.
+4. (Done, against GMP and FLINT.) divrem_1 by a preinverse, divexact_1,
+   submul_1, addmul_2, lshift.
 5. Extensions: F_p^2 and F_p^12 mul over BLS12-381, point doubling,
    fq_nmod mul of degree 4 and 8, 4x4 matrix products over Z/p and
    doubles.

@@ -213,6 +213,8 @@ typedef enum
     ARG_SHOUP,      /* array of len pairs: w below the kernel's modulus p,
                            then floor(w 2^64 / p) */
     ARG_RLIMB,      /* a random limb below the kernel's modulus */
+    ARG_MULT,       /* array of len limbs, a random multiple of the
+                           kernel's modulus as a number */
     ARG_MOD,        /* the word mod[len] of the kernel */
     ARG_FIN,        /* array of len floats of the kernel's, random in [-1, 1) */
     ARG_FOUT        /* array of len floats (or one, if len is 0), written */
@@ -360,6 +362,157 @@ _build_mul1c(slp_t p, gr_ctx_t ctx, slong n)
     slp_return(p, t);
 }
 static void _build_addmul1(slp_t p, gr_ctx_t ctx, slong n) { _build_mul_1(p, ctx, n, 1); }
+
+/* rp, ap, n, b -> borrow limb, rp = rp - ap * b: s = lo_i + h, rp[i] -
+ * s, the carry and the borrow added to hi_i for the next h */
+static void
+_build_submul1(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap;
+    slp_val nv, bv, zl, zc, cy, a, r, lo, hi, s, c, t, u, d, res;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 24, 48, 8);
+    rp = slp_inplace(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    bv = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, ap, nv);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+
+    l = slp_loop_begin(p, nv, 1, 1, 1, &zl);
+    cy = slp_loop_carried(l, 0);
+    a = slp_load(p, ap, l.index, 0);
+    r = slp_load(p, rp, l.index, 0);
+    slp_mulfull(p, &lo, &hi, a, bv);
+    slp_adc(p, &s, &c, lo, cy, zc);
+    slp_adc(p, &t, &u, hi, zl, c);
+    slp_sbb(p, &d, &c, r, s, zc);
+    slp_adc(p, &t, &u, t, zl, c);
+    slp_store(p, rp, l.index, 0, d);
+    slp_loop_end(p, l, &t, &res);
+    slp_return(p, res);
+}
+
+/* rp, ap, n, b -> borrow limb, rp = rp - ap * b, both chains across the
+ * limbs: s = lo_i + hi_(i-1) + c, rp[i] - s - b, the loop carrying the
+ * carry c, the borrow b and hi */
+static void
+_build_submul1c(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap;
+    slp_val nv, bv, zl, init[3], c, b, h, a, r, lo, hi, s, d, next[3], res[3], t, u;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 24, 48, 8);
+    rp = slp_inplace(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    bv = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, ap, nv);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    init[0] = init[1] = slp_const_carry(p, 0);
+    init[2] = zl;
+
+    l = slp_loop_begin(p, nv, 1, 1, 3, init);
+    c = slp_loop_carried(l, 0);
+    b = slp_loop_carried(l, 1);
+    h = slp_loop_carried(l, 2);
+    a = slp_load(p, ap, l.index, 0);
+    r = slp_load(p, rp, l.index, 0);
+    slp_mulfull(p, &lo, &hi, a, bv);
+    slp_adc(p, &s, &next[0], lo, h, c);
+    slp_sbb(p, &d, &next[1], r, s, b);
+    slp_store(p, rp, l.index, 0, d);
+    next[2] = hi;
+    slp_loop_end(p, l, next, res);
+    slp_adc(p, &t, &u, res[2], zl, res[0]);
+    slp_adc(p, &t, &u, t, zl, res[1]);
+    slp_return(p, t);
+}
+
+/* rp, ap, 2n, n, v0, v1 -> the limb above rp[n], rp[0..n] = rp[0..n-1] +
+ * ap (v0 + 2^64 v1) (as GMP's mpn_addmul_2, rp of 2n limbs): the loop
+ * carries the two limbs above column i, a0 and a1 */
+static void
+_build_addmul2(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap;
+    slp_val nv, v0, v1, zl, zc, init[2], a0, a1, u, r, lo0, hi0, lo1, hi1, s, t, c1, c2, c3, c4, w,
+        next[2], res[2];
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 48, 96, 8);
+    rp = slp_inplace(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, rp, slp_scalar(p, SLP_Z64));
+    nv = slp_scalar(p, SLP_Z64);
+    v0 = slp_scalar(p, SLP_MAIN);
+    v1 = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, ap, nv);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+    init[0] = init[1] = zl;
+
+    l = slp_loop_begin(p, nv, 1, 1, 2, init);
+    a0 = slp_loop_carried(l, 0);
+    a1 = slp_loop_carried(l, 1);
+    u = slp_load(p, ap, l.index, 0);
+    r = slp_load(p, rp, l.index, 0);
+    slp_mulfull(p, &lo0, &hi0, u, v0);
+    slp_mulfull(p, &lo1, &hi1, u, v1);
+    /* column i: r + lo0 + a0 */
+    slp_adc(p, &s, &c1, r, lo0, zc);
+    slp_adc(p, &s, &c2, s, a0, zc);
+    slp_store(p, rp, l.index, 0, s);
+    /* column i + 1: a1 + hi0 + lo1 and the carries; column i + 2: hi1 */
+    slp_adc(p, &t, &c3, a1, hi0, c1);
+    slp_adc(p, &next[0], &c4, t, lo1, c2);
+    slp_adc(p, &w, &c1, hi1, zl, c3);
+    slp_adc(p, &next[1], &c1, w, zl, c4);
+    slp_loop_end(p, l, next, res);
+    slp_store(p, rp, nv, 0, res[0]);
+    slp_return(p, res[1]);
+}
+
+/* rp, ap, n, k -> the bits shifted out, rp = ap * 2^k for 0 < k < 64, from
+ * the bottom limb up (the loop carrying the limb before) */
+static void
+_build_lshift(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap;
+    slp_val nv, kv, rk, zl, prev, a, res;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 24, 48, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    kv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, ap, nv);
+    rk = slp_sub(p, slp_const_z64(p, FLINT_BITS), kv);
+    zl = slp_const_main(p, (ulong []) { 0 });
+
+    l = slp_loop_begin(p, nv, 1, 1, 1, &zl);
+    prev = slp_loop_carried(l, 0);
+    a = slp_load(p, ap, l.index, 0);
+    slp_store(p, rp, l.index, 0, slp_or(p, slp_mul_2exp(p, a, kv), slp_div_2exp(p, prev, rk)));
+    slp_loop_end(p, l, &a, &res);
+    slp_return(p, slp_div_2exp(p, res, rk));
+}
+
 
 /* rp, ap, n, b -> carry limb, rp = rp + ap * b, with both carries chained
  * across the limbs: s = lo_i + hi_(i-1) + c1, rp[i] = rp[i] + s + c2, the
@@ -1038,20 +1191,25 @@ _build_poly1305(slp_t p, gr_ctx_t ctx, slong n)
 
 /* The moduli of the nmod kernels, with what they precompute: p, FLINT's
  * ninv and norm (nmod_t's), a multiplier c < p and its Shoup quotient
- * floor(c 2^64 / p), and p - 2 (an exponent: of inverses by
- * Fermat); filled by _nmod_tables_init. */
-enum { NM_P, NM_NINV, NM_NORM, NM_C, NM_CPRE, NM_PM2, NM_LEN };
+ * floor(c 2^64 / p), p - 2 (an exponent: of inverses by
+ * Fermat) and 1 / p mod 2^64; filled by _nmod_tables_init. */
+enum { NM_P, NM_NINV, NM_NORM, NM_C, NM_CPRE, NM_PM2, NM_BINV, NM_LEN };
 static ulong _nm50[NM_LEN], _nm62[NM_LEN];
 
 static void
 _nmod_table(ulong * t, ulong p)
 {
+    int k;
+
     t[NM_P] = p;
     t[NM_NINV] = n_preinvert_limb(p);
     t[NM_NORM] = flint_clz(p);
     t[NM_C] = p / 3 + 12345;
     t[NM_CPRE] = n_mulmod_precomp_shoup(t[NM_C], p);
     t[NM_PM2] = p - 2;
+    t[NM_BINV] = p;
+    for (k = 0; k < 5; k++)
+        t[NM_BINV] *= 2 - p * t[NM_BINV];
 }
 
 static void
@@ -1300,6 +1458,104 @@ _build_nmod_powmod(slp_t p, gr_ctx_t ctx, slong n)
     next[1] = _mulmod_norm(p, m, b, b);
     slp_loop_end(p, l, next, res);
     slp_return(p, slp_div_2exp(p, res[0], m->norm));
+}
+
+/* Division by a limb ********************************************************/
+
+/* (q, r) = (nh 2^64 + nl) / d, for d normalised, nh < d and di its
+ * inverse: udiv_qrnnd_preinv (Moller and Granlund), without a branch */
+static void
+_udiv_preinv(slp_t p, slp_val * q, slp_val * r, slp_val nh, slp_val nl, slp_val d, slp_val di)
+{
+    slp_val zc = slp_const_carry(p, 0), one = slp_const_main(p, (ulong []) { 1 });
+    slp_val qh, ql, c, u, rr, m;
+
+    slp_mulfull(p, &ql, &qh, nh, di);
+    slp_adc(p, &ql, &c, ql, nl, zc);
+    slp_adc(p, &qh, &u, qh, slp_add(p, nh, one), c);
+    rr = slp_sub(p, nl, slp_mul(p, qh, d));
+    m = slp_lt(p, ql, rr);
+    qh = slp_sel(p, m, slp_sub(p, qh, one), qh);
+    rr = slp_sel(p, m, slp_add(p, rr, d), rr);
+    m = slp_le(p, d, rr);
+    *q = slp_sel(p, m, slp_add(p, qh, one), qh);
+    *r = slp_sel(p, m, slp_sub(p, rr, d), rr);
+}
+
+/* qp, up, n, d, dinv, norm -> up mod d, qp = up / d, for d of norm leading
+ * zeros and dinv the inverse of d 2^norm (as flint_mpn_divrem_1_preinv):
+ * from the top limb down, through up shifted by norm, the loop carrying the
+ * remainder and the limb above the one it loads */
+static void
+_build_divrem1(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr qp, up;
+    slp_val nv, i, nm2, init[2], r, cur, next, u, q, next2[2], res[2];
+    nm_args m[1];
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 128, 8);
+    qp = slp_output(p, SLP_MAIN);
+    up = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    _nm_args(p, m);
+    slp_arr_len(p, qp, nv);
+    slp_arr_len(p, up, nv);
+    nm2 = slp_sub(p, nv, slp_const_z64(p, 2));
+    init[1] = slp_load(p, up, nv, -1);
+    init[0] = slp_div_2exp(p, init[1], m->rnorm);
+
+    /* the limbs n - 1 down to 1 of the quotient */
+    l = slp_loop_begin(p, slp_sub(p, nv, slp_const_z64(p, 1)), 0, 1, 2, init);
+    r = slp_loop_carried(l, 0);
+    cur = slp_loop_carried(l, 1);
+    i = slp_sub(p, nm2, l.index);
+    next = slp_load(p, up, i, 0);
+    u = slp_or(p, slp_mul_2exp(p, cur, m->norm), slp_div_2exp(p, next, m->rnorm));
+    _udiv_preinv(p, &q, &next2[0], r, u, m->d, m->ninv);
+    slp_store(p, qp, i, 1, q);
+    next2[1] = next;
+    slp_loop_end(p, l, next2, res);
+
+    _udiv_preinv(p, &q, &r, res[0], slp_mul_2exp(p, res[1], m->norm), m->d, m->ninv);
+    slp_store(p, qp, slp_const_z64(p, 0), 0, q);
+    slp_return(p, slp_div_2exp(p, r, m->norm));
+}
+
+/* rp, up, n, d, dinv -> rp = up / d, for d odd dividing up and dinv its
+ * inverse modulo 2^64: Hensel's division from the bottom limb up (as
+ * GMP's mpn_divexact_1 for odd d), the loop carrying c, which is subtracted
+ * from the next limb */
+static void
+_build_divexact1(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, up;
+    slp_val nv, dv, di, zl, zc, c, a, s, b, q, u, res;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 24, 48, 8);
+    rp = slp_output(p, SLP_MAIN);
+    up = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    dv = slp_scalar(p, SLP_MAIN);
+    di = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, up, nv);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+
+    l = slp_loop_begin(p, nv, 1, 1, 1, &zl);
+    c = slp_loop_carried(l, 0);
+    a = slp_load(p, up, l.index, 0);
+    slp_sbb(p, &s, &b, a, c, zc);
+    q = slp_mul(p, s, di);
+    slp_store(p, rp, l.index, 0, q);
+    slp_adc(p, &c, &u, slp_mulhi(p, q, dv), zl, b);
+    slp_loop_end(p, l, &c, &res);
 }
 
 /* Floats ********************************************************************/
@@ -1697,6 +1953,21 @@ static void * _ref_nm_dot3(slong n)
 }
 static void * _ref_nm_powmod(slong n) { (void) n; return (void *) _nm_powmod; }
 
+/* mpn_addmul_2, which GMP does not export, as two mpn_addmul_1 */
+static ulong
+_addmul_2(nn_ptr rp, nn_srcptr up, slong rlen, slong n, ulong v0, ulong v1)
+{
+    (void) rlen;
+    rp[n] = mpn_addmul_1(rp, up, n, v0);
+    return mpn_addmul_1(rp + 1, up, n, v1);
+}
+
+static void * _ref_submul_1(slong n) { (void) n; return (void *) mpn_submul_1; }
+static void * _ref_addmul_2(slong n) { (void) n; return (void *) _addmul_2; }
+static void * _ref_lshift(slong n) { (void) n; return (void *) mpn_lshift; }
+static void * _ref_divrem_1(slong n) { (void) n; return (void *) flint_mpn_divrem_1_preinv; }
+static void * _ref_divexact_1(slong n) { (void) n; return (void *) mpn_divexact_1; }
+
 static void * _ref_add_n(slong n) { (void) n; return (void *) mpn_add_n; }
 static void * _ref_sub_n(slong n) { (void) n; return (void *) mpn_sub_n; }
 static void * _ref_mul_1(slong n) { (void) n; return (void *) mpn_mul_1; }
@@ -1765,6 +2036,20 @@ static const kernel kernels[] = {
         1, "mpn_addmul_1", _ref_addmul_1, 1 },
     { "addmul_1a", _build_addmul1a, 0, 4, { { ARG_INOUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
         1, "mpn_addmul_1", _ref_addmul_1, 1 },
+    { "submul_1", _build_submul1, 0, 4, { { ARG_INOUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
+        1, "mpn_submul_1", _ref_submul_1, 1 },
+    { "submul_1c", _build_submul1c, 0, 4, { { ARG_INOUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 } },
+        1, "mpn_submul_1", _ref_submul_1, 1 },
+    { "addmul_2", _build_addmul2, 0, 6, { { ARG_INOUT, 2 }, { ARG_IN, 1 }, { ARG_N, 2 }, { ARG_N, 0 },
+        { ARG_LIMB, 0 }, { ARG_LIMB, 0 } }, 1, "mpn_addmul_1 x2", _ref_addmul_2, 1 },
+    { "lshift", _build_lshift, 0, 4, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_Z64, 13 } },
+        1, "mpn_lshift", _ref_lshift, 1 },
+    { "divrem_1", _build_divrem1, 0, 6, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 },
+        { ARG_MOD, NM_P }, { ARG_MOD, NM_NINV }, { ARG_MOD, NM_NORM } },
+        1, "flint_mpn_divrem_1_", _ref_divrem_1, 1, NULL, 0, 0, _nm62 },
+    { "divexact_1", _build_divexact1, 0, 5, { { ARG_OUT, 1 }, { ARG_MULT, 1 }, { ARG_N, 0 },
+        { ARG_MOD, NM_P }, { ARG_MOD, NM_BINV } },
+        0, "mpn_divexact_1", _ref_divexact_1, 0, NULL, 0, 0, _nm62 },
     { "mul", _build_mul_fixed, 1, 3, { { ARG_OUT, 2 }, { ARG_IN, 1 }, { ARG_IN, 1 } },
         0, "flint_mpn_mul", _ref_mul_n, 0 },
     { "sqr", _build_sqr_fixed, 1, 2, { { ARG_OUT, 2 }, { ARG_IN, 1 } },
@@ -1958,7 +2243,7 @@ _args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
         switch (s->kind)
         {
             case ARG_IN: case ARG_OUT: case ARG_INOUT: case ARG_ZIN: case ARG_FIELD:
-            case ARG_RED: case ARG_SHOUP:
+            case ARG_RED: case ARG_SHOUP: case ARG_MULT:
                 A->len[k] = (s->len < 0) ? -s->len : s->len * n * ((s->kind == ARG_SHOUP) ? 2 : 1);
                 A->bytes[k] = A->len[k] * sizeof(uint64_t);
                 A->arr[k] = flint_malloc(A->bytes[k]);
@@ -1971,6 +2256,9 @@ _args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
                     A->init[k][i] = n_randint(state, K->mod[n - 1]);
                 for (i = 0; s->kind == ARG_RED && i < A->len[k]; i++)
                     A->init[k][i] = n_randint(state, K->mod[0]);
+                if (s->kind == ARG_MULT)
+                    A->init[k][A->len[k] - 1] = mpn_mul_1((nn_ptr) A->init[k], (nn_srcptr) A->init[k],
+                                                                    A->len[k] - 1, K->mod[0]);
                 for (i = 0; s->kind == ARG_SHOUP && i < A->len[k]; i += 2)
                 {
                     A->init[k][i] = n_randint(state, K->mod[0]);
@@ -2199,7 +2487,8 @@ _chain_words(uint64_t ** dst, slong * dk, const uint64_t ** src, const bench_arg
     {
         arg_kind kind = A->spec[k].kind;
 
-        if (*dst == NULL && (kind == ARG_IN || kind == ARG_FIELD || kind == ARG_RED || kind == ARG_FIN)
+        if (*dst == NULL && (kind == ARG_IN || kind == ARG_FIELD || kind == ARG_RED || kind == ARG_FIN
+                    || kind == ARG_MULT)
                 && A->len[k] > 0)
             *dst = A->arr[k];
         if (*dk < 0 && (kind == ARG_LIMB || kind == ARG_RLIMB))
