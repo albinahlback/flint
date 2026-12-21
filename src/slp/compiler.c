@@ -139,19 +139,38 @@ _check(const slp_t p, const char * stage)
 #endif
 
 void
-slp_compiler_optimize(slp_compiler_t c, const slp_t p)
+_slp_compiler_optimize(slp_compiler_t c, const slp_t p, uint32_t fp)
 {
     _check(p, NULL);
 
     _slp_arena_reset(&c->arena);
     _slp_reset(&c->tmp, p->ctx);
-    _slp_simplify(&c->tmp, p, &c->arena);
+    _slp_simplify(&c->tmp, p, fp, &c->arena);
     _check(&c->tmp, "slp_simplify");
 
     _slp_arena_reset(&c->arena);
     _slp_reset(&c->work, p->ctx);
     _slp_dce(&c->work, &c->tmp, &c->arena);
     _check(&c->work, "slp_dce");
+
+    if (fp == 0)
+        return;
+
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->tmp, p->ctx);
+    _slp_simplify(&c->tmp, &c->work, fp, &c->arena);
+    _check(&c->tmp, "slp_simplify");
+
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->work, p->ctx);
+    _slp_dce(&c->work, &c->tmp, &c->arena);
+    _check(&c->work, "slp_dce");
+}
+
+void
+slp_compiler_optimize(slp_compiler_t c, const slp_t p)
+{
+    _slp_compiler_optimize(c, p, 0);
 }
 
 int
@@ -173,7 +192,7 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
         if (p->ins[ix].op == SLP_OP_SEAM)
             return SLP_ERR_UNSUPPORTED;
 
-    slp_compiler_optimize(c, p);
+    _slp_compiler_optimize(c, p, (opts != NULL) ? opts->fp : 0);
 
     /* (what unroll makes needs no simplifying) */
     _slp_arena_reset(&c->arena);

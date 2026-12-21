@@ -184,7 +184,7 @@ slp_op_t;
  * operand slots fit in in[], they are stored there; otherwise all of them
  * are stored contiguously in the program's ext array, starting at
  * ext[in[0]].  flags are 0 but for ops MOVE to GET_Z64, which may have
- * SLP_INS_EXACT. */
+ * SLP_INS_EXACT or relaxations (SLP_INS_RELAX). */
 typedef struct
 {
     uint8_t op;
@@ -206,6 +206,19 @@ typedef const slp_ins_struct * slp_ins_srcptr;
  * transforms (TwoSum, Dekker products) in multi-word float arithmetic.
  * Without relaxations it changes nothing. */
 #define SLP_INS_EXACT   1
+
+/* Relaxations of IEEE 754 semantics that the compiler may (but need not)
+ * apply to the instruction, as the bits SLP_FP_* of slp_opts_struct.fp,
+ * one place up (SLP_INS_FINITE is SLP_FP_FINITE << 1, ...): slp_compile
+ * gives every instruction on doubles without SLP_INS_EXACT those of its
+ * options, and its passes read them here.  Not with SLP_INS_EXACT;
+ * slp_run ignores them. */
+#define SLP_INS_FINITE          2
+#define SLP_INS_NO_SIGNED_ZEROS 4
+#define SLP_INS_REASSOC         8
+#define SLP_INS_RECIP           16
+#define SLP_INS_CONTRACT        32
+#define SLP_INS_RELAX           62      /* all of them */
 
 #define SLP_NONE ((uint32_t) UINT32_MAX)
 
@@ -424,7 +437,9 @@ typedef const slp_binding_struct * slp_binding_srcptr;
  * need not) apply, in slp_opts_struct.fp.  They are the one exception to
  * options not changing what a program computes: with any of them, results
  * may differ from those of slp_run, which is always strict.  Instructions
- * with SLP_INS_EXACT are never relaxed. */
+ * with SLP_INS_EXACT are never relaxed.  A relaxation of a few
+ * instructions together (a contraction, or a reassociated sum) is made
+ * only if all of them allow it. */
 #define SLP_FP_FINITE       1   /* assume no operand or result is a NaN or
                                    an infinity */
 #define SLP_FP_NO_SIGNED_ZEROS 2 /* -0 and +0 may be taken for each other */
@@ -759,11 +774,19 @@ void slp_compiler_clear(slp_compiler_t c);
  * each pass likewise. */
 void slp_compiler_optimize(slp_compiler_t c, const slp_t p);
 
+/* As slp_compiler_optimize, with the relaxations fp (SLP_FP_*) for
+ * _slp_simplify; with any, it runs both passes twice, as what simplify
+ * makes of the relaxations may leave loops in the second round. */
+void _slp_compiler_optimize(slp_compiler_t c, const slp_t p, uint32_t fp);
+
 /* As slp_dce, with scratch memory from a.  q must be empty and not p. */
 void _slp_dce(slp_t q, const slp_t p, slp_arena_ptr a);
 
-/* As slp_simplify, with scratch memory from a.  q must be empty and not p. */
-void _slp_simplify(slp_t q, const slp_t p, slp_arena_ptr a);
+/* As slp_simplify, with scratch memory from a, and with the relaxations fp
+ * (SLP_FP_*) of the instructions on doubles that are not exact: they get
+ * them as flags, and simplify applies what they allow (see simplify.c).
+ * q must be empty and not p. */
+void _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a);
 
 /* The instructions of a program to move out of loops (see licm.c).  Those
  * moved to just before the LOOP_BEGIN, DO_BEGIN or IF ix are, in order,

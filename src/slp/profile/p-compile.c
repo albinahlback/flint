@@ -624,7 +624,7 @@ main(int argc, char ** argv)
             {
                 _slp_arena_reset(&a);
                 _slp_reset(q, ctx);
-                _slp_simplify(q, p[k], &a);
+                _slp_simplify(q, p[k], 0, &a);
                 h += q->nr_ins;
             }
             TIMEIT_STOP_VALUES(tcpu, tsimp);

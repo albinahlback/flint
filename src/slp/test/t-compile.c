@@ -529,6 +529,120 @@ _compile_check_many(slp_compiler_t c, const _compile_tgt * T, const slp_t p,
     slp_code_clear(f);
 }
 
+/* Empties the programs of c, which hold the MAIN constants of ctx, before
+ * ctx is cleared. */
+static void
+_compile_drop(slp_compiler_t c, gr_ctx_t ctx)
+{
+    _slp_reset(&c->work, ctx);
+    _slp_reset(&c->tmp, ctx);
+}
+
+/* Relaxations: with all of them, exact instructions compute as slp_run,
+ * on every special triple, for programs each relaxation would rewrite
+ * otherwise; and the code contracts a b + c (rounding once) and divides
+ * by 10 as a product by 0.1. */
+static void
+_compile_relaxed(slp_compiler_t c, const _compile_tgt * T)
+{
+    slp_opts_struct o = { NULL, 0, NULL, 0 };
+    _compile_tgt R = *T;
+    gr_ctx_t ctx;
+    slong nd = _COMPILE_NR_DBL, i, j, k, l, n = 0;
+    void ** args = flint_malloc(3 * nd * nd * nd * sizeof(void *));
+
+    if (T->opts != NULL)
+        o = *T->opts;
+    o.fp = SLP_FP_FINITE | SLP_FP_NO_SIGNED_ZEROS | SLP_FP_REASSOC
+         | SLP_FP_RECIP | SLP_FP_CONTRACT;
+    R.opts = &o;
+    GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+
+    for (i = 0; i < nd; i++)
+        for (j = 0; j < nd; j++)
+            for (k = 0; k < nd; k++)
+            {
+                args[3 * n] = (void *) (_compile_dbl + i);
+                args[3 * n + 1] = (void *) (_compile_dbl + j);
+                args[3 * n + 2] = (void *) (_compile_dbl + k);
+                n++;
+            }
+
+    for (l = 0; l < 6; l++)
+    {
+        slp_t p;
+        slp_val x, y, z, r, s;
+        double three = 3.0, zero = 0.0;
+
+        slp_init(p, ctx);
+        slp_fit_length(p, 8, 16, 0);
+        x = slp_scalar(p, SLP_MAIN);
+        y = slp_scalar(p, SLP_MAIN);
+        z = slp_scalar(p, SLP_MAIN);
+        slp_exact_begin(p);
+        switch (l)
+        {
+            case 0: r = slp_add(p, slp_mul(p, x, y), z); s = slp_sub(p, z, slp_mul(p, x, slp_const_main(p, &three))); break;
+            case 1: r = slp_sub(p, x, x); s = slp_div(p, y, y); break;
+            case 2: r = slp_add(p, slp_div(p, x, y), slp_div(p, z, y)); s = slp_div(p, x, slp_const_main(p, &three)); break;
+            case 3: r = slp_mul(p, x, slp_const_main(p, &zero)); s = slp_add(p, y, slp_const_main(p, &zero)); break;
+            case 4: r = slp_eq(p, x, x); s = slp_le(p, y, y); break;
+            default: r = slp_ne(p, x, x); s = slp_sub(p, slp_mul(p, x, y), slp_const_main(p, &three)); break;
+        }
+        slp_exact_end(p);
+        slp_return2(p, r, s);
+        _compile_check_many(c, &R, p, args, 3, n, "relaxed: exact");
+        slp_clear(p);
+    }
+
+    /* relaxed */
+    {
+        slp_code_t f;
+        slp_t p;
+        double ab = 1 + 0x1p-52, cc = -(1 + 0x1p-51), ten = 10.0, xt = 3.0, rr[2];
+        void * a1[3] = { &ab, &ab, &cc };
+        void * a2[1] = { &xt };
+        slp_val x, y, z;
+
+        slp_code_init(f);
+        slp_init(p, ctx);
+        slp_fit_length(p, 8, 16, 0);
+        x = slp_scalar(p, SLP_MAIN);
+        y = slp_scalar(p, SLP_MAIN);
+        z = slp_scalar(p, SLP_MAIN);
+        slp_return(p, slp_add(p, slp_mul(p, x, y), z));
+        if (slp_compile(f, c, p, &o) != SLP_SUCCESS)
+            flint_throw(FLINT_ERROR, "relaxed: fma not compiled\n");
+        if (R.runs)
+        {
+            ((_compile_boxed_fn) f->boxed)((uint64_t *) rr, a1);
+            if (rr[0] != 0x1p-104)
+                flint_throw(FLINT_ERROR, "relaxed: a b + c is %a, not rounded once\n", rr[0]);
+        }
+        slp_clear(p);
+
+        slp_init(p, ctx);
+        slp_fit_length(p, 8, 16, 0);
+        x = slp_scalar(p, SLP_MAIN);
+        slp_return(p, slp_div(p, x, slp_const_main(p, &ten)));
+        if (slp_compile(f, c, p, &o) != SLP_SUCCESS)
+            flint_throw(FLINT_ERROR, "relaxed: x / 10 not compiled\n");
+        if (R.runs)
+        {
+            ((_compile_boxed_fn) f->boxed)((uint64_t *) rr, a2);
+            /* (3 / 10 rounds to the double below 0.3, 3 * 0.1 above) */
+            if (rr[0] != 3 * 0.1 || rr[0] == 3 / ten)
+                flint_throw(FLINT_ERROR, "relaxed: 3 / 10 is %a\n", rr[0]);
+        }
+        slp_clear(p);
+        slp_code_clear(f);
+    }
+
+    flint_free(args);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
 static void
 _compile_doubles(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
 {
@@ -819,6 +933,7 @@ _compile_doubles(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
         slp_clear(p);
     }
 
+    _compile_drop(c, ctx);
     gr_ctx_clear(ctx);
 }
 
@@ -2250,6 +2365,7 @@ TEST_FUNCTION_START(slp_compile, state)
         T.arch = SLP_ARCH_ARM64;
         T.runs = _COMPILE_RUNS;
         _compile_doubles(c, &T, state);
+        _compile_relaxed(c, &T);
 
         slp_target_host(&host);
         for (evex = 0; evex < 2; evex++)
@@ -2263,6 +2379,7 @@ TEST_FUNCTION_START(slp_compile, state)
             T.arch = SLP_ARCH_X86_64;
             T.runs = host.arch == SLP_ARCH_X86_64 && (host.features & t.features) == t.features;
             _compile_doubles(c, &T, state);
+            _compile_relaxed(c, &T);
         }
     }
     slp_compiler_clear(c);

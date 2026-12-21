@@ -9,6 +9,7 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <math.h>
 #include <string.h>
 #include "longlong.h"
 #include "fmpz.h"
@@ -44,9 +45,27 @@
  *
  * Over a float ring, only identities that hold for every double, -0 and
  * NaN included, are applied: x + -0 = x, x - +0 = x, x * 1 = x, x / 1 = x,
- * x * 2^0 = x, min and max of x and x, and x < x false (but not x + 0 = x,
- * x * 0 = 0, x - x = 0 or x <= x).  Loops and ifs are copied as they are, with all their carried
- * values and results; what becomes unused is left to slp_dce. */
+ * x * 2^0 = x, min and max of x and x, and x < x false (but not x + 0 = x, x * 0 = 0, x - x = 0 or x <= x), and x / c is x * (1
+ * / c) for c = +-2^k where 1 / c is a double (both are x / c rounded
+ * once).  Loops and ifs are copied as they are, with all their carried
+ * values and results; what becomes unused is left to slp_dce.
+ *
+ * With relaxations (fp, the SLP_FP_* of the options), each instruction on
+ * doubles without SLP_INS_EXACT gets them as its flags (SLP_INS_*, see
+ * _flags), and what its flags allow is done:
+ *
+ *  - SLP_INS_NO_SIGNED_ZEROS: x + 0 = x and x - -0 = x;
+ *  - SLP_INS_FINITE: x - x = 0, x / x = 1, x == x and x <= x true and
+ *    x != x false; with both, x * 0 = 0;
+ *  - SLP_INS_RECIP: x / c = x * (1 / c) for every constant c, and x / y =
+ *    x * (1 / y) where p has more than one division by y, or y is made
+ *    before the innermost loop around the division (so that 1 / y leaves
+ *    the loop in the next round);
+ *  - SLP_INS_CONTRACT: a b + c, a b - k and c - a k (k a constant) as an
+ *    FMA, if the product a b allows it too.
+ *
+ * What a relaxation of two instructions makes has the flags they both
+ * have. */
 
 /* An instruction, or a constant (op SLP_OP_COUNT, with its value in in[0]
  * and in[1]), in a hash table. */
@@ -84,6 +103,8 @@ typedef struct
     h;
     slong mark;
     slong learnt;               /* nr_learnt when it was opened */
+    slp_val vals;               /* nr_vals of q when it was opened */
+    int loop;                   /* a loop or a do loop */
 }
 slp_simplify_block;
 
@@ -94,6 +115,9 @@ typedef struct
     gr_ctx_struct * ctx;
     int limb;
     int flt;                    /* over a float ring */
+    uint32_t fp;                /* the relaxations, SLP_FP_* */
+    uint32_t * nr_div;          /* value of p -> the divisions by it that
+                                   may be relaxed (NULL if none) */
     int word;                   /* MAIN values are held in words: limb or flt */
     slp_val * map;              /* value of p -> value of q */
     slp_cse_table ins;          /* instructions, scoped by blocks */
@@ -443,15 +467,14 @@ _may_simplify(slp_op_t op, const uint32_t * t, unsigned c)
     return ((_binary_identities >> op) & 1) && ((c & 2) || t[0] == t[1]);
 }
 
-/* Folds the instruction ins of p with operands t of q, all constants;
- * returns 0 if it cannot. */
+/* Folds the instruction ins of p, as op with nr_in operands t of q, all
+ * constants; returns 0 if it cannot. */
 static int
-_fold(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * t)
+_fold(slp_simplify_struct * o, slp_ins_srcptr ins, slp_op_t op, slong nr_in, const uint32_t * t)
 {
     slp_srcptr p = o->p;
     slp_ptr q = o->q;
-    slp_op_t op = (slp_op_t) ins->op;
-    slong nr_in = ins->nr_in, nr_out = ins->nr_out, k;
+    slong nr_out = ins->nr_out, k;
     slong sz = o->ctx->sizeof_elem;
     uint8_t type[8];
     const void * in[4];
@@ -508,24 +531,37 @@ _is_float(const slp_simplify_struct * o, slp_val v, uint64_t w)
 #define FLOAT_NEG_ZERO  UINT64_C(0x8000000000000000)
 
 /* _identity over a float ring (see above), for ops whose first operand is
- * MAIN. */
+ * MAIN, of an instruction with flags fl. */
 static slp_val
-_identity_float(slp_simplify_struct * o, slp_op_t op, const uint32_t * t)
+_identity_float(slp_simplify_struct * o, slp_op_t op, const uint32_t * t, unsigned fl)
 {
     slp_val a = t[0], b = t[1];
+    int nsz = (fl & SLP_INS_NO_SIGNED_ZEROS) != 0, fin = (fl & SLP_INS_FINITE) != 0;
 
     switch (op)
     {
         case SLP_OP_ADD:
-            return _is_float(o, b, FLOAT_NEG_ZERO) ? a : SLP_NONE;
+            return (_is_float(o, b, FLOAT_NEG_ZERO) || (nsz && _is_float(o, b, 0))) ? a : SLP_NONE;
         case SLP_OP_SUB:
-            return _is_float(o, b, 0) ? a : SLP_NONE;
+            if (fin && a == b)
+                return _const_word(o, SLP_MAIN, 0);
+            return (_is_float(o, b, 0) || (nsz && _is_float(o, b, FLOAT_NEG_ZERO))) ? a : SLP_NONE;
         case SLP_OP_MUL:
+            if (fin && nsz && (_is_float(o, b, 0) || _is_float(o, b, FLOAT_NEG_ZERO)))
+                return _const_word(o, SLP_MAIN, 0);
+            return _is_float(o, b, FLOAT_ONE) ? a : SLP_NONE;
         case SLP_OP_DIV:
+            if (fin && a == b)
+                return _const_word(o, SLP_MAIN, FLOAT_ONE);
             return _is_float(o, b, FLOAT_ONE) ? a : SLP_NONE;
         case SLP_OP_MIN:
         case SLP_OP_MAX:
             return (a == b) ? a : SLP_NONE;
+        case SLP_OP_EQ:
+        case SLP_OP_LE:
+            return (fin && a == b) ? _const_word(o, SLP_CARRY, 1) : SLP_NONE;
+        case SLP_OP_NE:
+            return (fin && a == b) ? _const_word(o, SLP_CARRY, 0) : SLP_NONE;
         case SLP_OP_LT:
             return (a == b) ? _const_word(o, SLP_CARRY, 0) : SLP_NONE;
         case SLP_OP_MUL_2EXP:
@@ -536,19 +572,16 @@ _identity_float(slp_simplify_struct * o, slp_op_t op, const uint32_t * t)
     }
 }
 
-#undef FLOAT_ONE
-#undef FLOAT_NEG_ZERO
-
-/* A value equal to the output of the one-output op on operands t of q, by
- * an identity, or SLP_NONE. */
+/* A value equal to the output of the one-output op on operands t of q,
+ * with flags fl, by an identity, or SLP_NONE. */
 static slp_val
-_identity(slp_simplify_struct * o, slp_op_t op, uint8_t type, const uint32_t * t)
+_identity(slp_simplify_struct * o, slp_op_t op, uint8_t type, const uint32_t * t, unsigned fl)
 {
     slp_val a = t[0], b = t[1];
     uint8_t ta = o->q->vals[a].type;
 
     if (o->flt && ta == SLP_MAIN && op != SLP_OP_MOVE)
-        return _identity_float(o, op, t);
+        return _identity_float(o, op, t, fl);
 
     switch (op)
     {
@@ -652,28 +685,33 @@ _reduce(slp_simplify_struct * o, slp_op_t op, uint32_t * t)
     return op;
 }
 
-/* Appends op with operands t of q, for ins of p, and maps its outputs. */
+/* Appends op with flags fl and nr_in operands t of q, for ins of p (whose
+ * immediates follow its operands s), and maps its outputs.  If op is not
+ * that of ins, it has no immediates. */
 static void
-_emit(slp_simplify_struct * o, slp_op_t op, slp_ins_srcptr ins, const uint32_t * s, const uint32_t * t)
+_emit(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong nr_in, slp_ins_srcptr ins,
+      const uint32_t * s, const uint32_t * t)
 {
     slp_srcptr p = o->p;
     slp_ptr q = o->q;
-    slong nr_slots = slp_ins_nr_slots(ins), k;
+    slong nr_imm = slp_op_nr_imm(op), k;
     slp_ins_ptr out;
     uint32_t * u;
 
+    FLINT_ASSERT(op == ins->op || nr_imm == 0);
+
     out = q->ins + q->nr_ins;
     out->op = op;
-    out->flags = (op >= SLP_OP_MOVE) ? ins->flags : 0;
-    out->nr_in = ins->nr_in;
+    out->flags = (op >= SLP_OP_MOVE) ? fl : 0;
+    out->nr_in = nr_in;
     out->nr_out = ins->nr_out;
     out->out0 = (ins->nr_out != 0) ? q->nr_vals : SLP_NONE;
 
-    u = _slp_ins_alloc_slots(q, out, nr_slots);
-    for (k = 0; k < ins->nr_in; k++)
+    u = _slp_ins_alloc_slots(q, out, nr_in + nr_imm);
+    for (k = 0; k < nr_in; k++)
         u[k] = t[k];
-    for (k = ins->nr_in; k < nr_slots; k++)
-        u[k] = s[k];
+    for (k = 0; k < nr_imm; k++)
+        u[nr_in + k] = s[ins->nr_in + k];
 
     for (k = 0; k < ins->nr_out; k++)
     {
@@ -688,14 +726,233 @@ _emit(slp_simplify_struct * o, slp_op_t op, slp_ins_srcptr ins, const uint32_t *
     q->nr_ins++;
 }
 
+/* Relaxations **************************************************************/
+
+/* The flags of ins of p (with operands s) in q: with the relaxations of o
+ * if it is on doubles (has a MAIN operand or output) and not exact. */
+static unsigned
+_flags(const slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+{
+    slp_srcptr p = o->p;
+    unsigned fl = ins->flags;
+    slong k;
+    int dbl;
+
+    if (o->fp == 0 || ins->op < SLP_OP_MOVE || (fl & SLP_INS_EXACT))
+        return fl;
+
+    dbl = (ins->nr_out != 0 && p->vals[ins->out0].type == SLP_MAIN);
+    for (k = 0; k < ins->nr_in && !dbl; k++)
+        dbl = (s[k] != SLP_NONE && p->vals[s[k]].type == SLP_MAIN);
+
+    return dbl ? (fl | (o->fp << 1)) : fl;
+}
+
+/* Whether v (of q) is a double constant, which is then set. */
+static int
+_double(const slp_simplify_struct * o, slp_val v, double * d)
+{
+    uint64_t w;
+
+    if (o->q->vals[v].type != SLP_MAIN || !_word_const(o, v, &w))
+        return 0;
+    memcpy(d, &w, sizeof(double));
+    return 1;
+}
+
+static slp_val
+_const_double(slp_simplify_struct * o, double d)
+{
+    uint64_t w;
+
+    memcpy(&w, &d, sizeof(double));
+    return _const_word(o, SLP_MAIN, w);
+}
+
+/* The MUL of q that makes v, if it may be contracted, else NULL. */
+static slp_ins_srcptr
+_product(const slp_simplify_struct * o, slp_val v)
+{
+    slp_ins_srcptr m;
+
+    if (o->q->vals[v].kind != SLP_VAL_INS)
+        return NULL;
+    m = o->q->ins + o->q->vals[v].aux;
+    return (m->op == SLP_OP_MUL && (m->flags & SLP_INS_CONTRACT)) ? m : NULL;
+}
+
+/* nr_vals of q when the innermost open loop was opened, or 0 if there is
+ * none: values below it are made before the loop. */
+static slp_val
+_loop_vals(const slp_simplify_struct * o)
+{
+    slong k;
+
+    for (k = o->nr_blk - 1; k >= 0; k--)
+        if (o->blk[k].loop)
+            return o->blk[k].vals;
+    return 0;
+}
+
+/* The MAIN value of op with flags fl on the nr_in operands t of q (with no
+ * immediates), merged with one visible here or made here. */
+static slp_val
+_make(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong nr_in, const uint32_t * t)
+{
+    slp_ptr q = o->q;
+    uint16_t key = (uint16_t) (op | (fl << 8));
+    uint32_t h = _hash(key, 0, nr_in, t);
+    slp_val v = _find(&o->ins, h, key, 0, nr_in, t);
+    slp_ins_ptr out;
+    slong k;
+
+    if (v != SLP_NONE)
+        return v;
+
+    FLINT_ASSERT(slp_op_nr_imm(op) == 0 && nr_in <= 4);
+    FLINT_ASSERT(q->nr_ins < q->alloc_ins && q->nr_vals < q->alloc_vals);
+
+    v = q->nr_vals++;
+    q->vals[v].type = SLP_MAIN;
+    q->vals[v].kind = SLP_VAL_INS;
+    q->vals[v].aux = q->nr_ins;
+
+    out = q->ins + q->nr_ins++;
+    out->op = op;
+    out->flags = fl;
+    out->nr_in = nr_in;
+    out->nr_out = 1;
+    out->out0 = v;
+    for (k = 0; k < nr_in; k++)
+        out->in[k] = t[k];
+
+    _insert(&o->ins, h, key, 0, nr_in, t, v);
+    return v;
+}
+
+#define FLOAT_SIGN UINT64_C(0x8000000000000000)
+
+/* Rewrites op on operands t of q (from ins of p, with operands s), with
+ * flags *fl, to another op if the relaxations allow it, or if it is exact
+ * (x / +-2^k): sets t, *nr_in and *fl and returns the new op.  The new op
+ * has no immediates. */
+static slp_op_t
+_rewrite(slp_simplify_struct * o, slp_op_t op, const uint32_t * s, slong * nr_in, uint32_t * t, unsigned * fl)
+{
+    slp_ptr q = o->q;
+    double d, r;
+    slong k;
+    int e;
+
+    if (!o->flt || q->vals[t[0]].type != SLP_MAIN)
+        return op;
+
+    if (op == SLP_OP_DIV)
+    {
+        if (_double(o, t[1], &d))
+        {
+            r = 1.0 / d;
+            if ((*fl & SLP_INS_RECIP) || (fabs(frexp(d, &e)) == 0.5 && isfinite(r)))
+            {
+                t[1] = _const_double(o, r);
+                return SLP_OP_MUL;
+            }
+        }
+        else if ((*fl & SLP_INS_RECIP) && o->nr_div != NULL
+                && (o->nr_div[s[1]] > 1 || t[1] < _loop_vals(o)))
+        {
+            t[1] = _make(o, SLP_OP_INV, *fl, 1, t + 1);
+            return SLP_OP_MUL;
+        }
+        return op;
+    }
+
+    /* a b + c, a b - k = fma(a, b, -k) and c - a k = fma(a, -k, c) */
+    if ((op == SLP_OP_ADD || op == SLP_OP_SUB) && (*fl & SLP_INS_CONTRACT))
+    {
+        for (k = 0; k < 2; k++)
+        {
+            slp_ins_srcptr m = _product(o, t[k]);
+            uint32_t a, b, c = t[1 - k];
+            unsigned mfl;
+            uint64_t w;
+
+            if (m == NULL)
+                continue;
+            a = m->in[0];
+            b = m->in[1];
+            mfl = m->flags;
+
+            if (op == SLP_OP_SUB && k == 0)
+            {
+                if (!_word_const(o, c, &w))
+                    continue;
+                c = _const_word(o, SLP_MAIN, w ^ FLOAT_SIGN);
+            }
+            else if (op == SLP_OP_SUB)
+            {
+                /* (the constant of a product is second) */
+                if (!_word_const(o, b, &w))
+                    continue;
+                b = _const_word(o, SLP_MAIN, w ^ FLOAT_SIGN);
+            }
+
+            t[0] = a;
+            t[1] = b;
+            t[2] = c;
+            *nr_in = 3;
+            *fl &= mfl;
+            return SLP_OP_FMA;
+        }
+    }
+
+    return op;
+}
+
+#undef FLOAT_SIGN
+
+/* Instructions, again *******************************************************/
+
+/* Puts the operands t of op, of which those in the mask *c are constants,
+ * in canonical form (see above). */
+static void
+_canonical(const slp_simplify_struct * o, slp_op_t op, uint32_t * t, unsigned * c)
+{
+    unsigned c01 = *c & 3;
+
+    if (!((_commutes >> op) & 1))
+        return;
+
+    if (c01 == 1 || (c01 == 0 && t[0] > t[1])
+            || (c01 == 3 && _const_after(o, t[0], t[1])))
+    {
+        FLINT_SWAP(uint32_t, t[0], t[1]);
+        *c ^= (c01 == 1 || c01 == 2) ? 3 : 0;
+    }
+}
+
+/* The mask of the constants among the nr_in operands t of q. */
+static unsigned
+_consts(const slp_simplify_struct * o, slong nr_in, const uint32_t * t)
+{
+    unsigned c = 0;
+    slong k;
+
+    for (k = 0; k < nr_in; k++)
+        if (t[k] != SLP_NONE && o->q->vals[t[k]].kind == SLP_VAL_CONST)
+            c |= 1u << k;
+    return c;
+}
+
 static void
 _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
     slp_srcptr p = o->p;
-    slp_op_t op = (slp_op_t) ins->op;
+    slp_op_t op = (slp_op_t) ins->op, op2;
     slong nr_in = ins->nr_in, k;
+    unsigned fl = _flags(o, ins, s);
     uint32_t t[4];
-    unsigned c = 0;     /* bit k: t[k] is a constant */
+    unsigned c;         /* bit k: t[k] is a constant */
     uint32_t h;
     uint16_t key;
     slp_val v;
@@ -703,31 +960,18 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     FLINT_ASSERT(nr_in <= 4);
 
     for (k = 0; k < nr_in; k++)
-    {
         t[k] = _val(o, s[k]);
-        if (t[k] != SLP_NONE && o->q->vals[t[k]].kind == SLP_VAL_CONST)
-            c |= 1u << k;
-    }
+    c = _consts(o, nr_in, t);
 
     if (op == SLP_OP_LOAD || op == SLP_OP_STORE || op == SLP_OP_RETURN)
     {
-        _emit(o, op, ins, s, t);
+        _emit(o, op, fl, nr_in, ins, s, t);
         return;
     }
 
-    if ((_commutes >> op) & 1)
-    {
-        unsigned c01 = c & 3;
+    _canonical(o, op, t, &c);
 
-        if (c01 == 1 || (c01 == 0 && t[0] > t[1])
-                || (c01 == 3 && _const_after(o, t[0], t[1])))
-        {
-            FLINT_SWAP(uint32_t, t[0], t[1]);
-            c ^= (c01 == 1 || c01 == 2) ? 3 : 0;
-        }
-    }
-
-    if (c == (1u << nr_in) - 1 && _fold(o, ins, t))
+    if (c == (1u << nr_in) - 1 && _fold(o, ins, op, nr_in, t))
         return;
 
     /* x + 0 + 0 and x - 0 - 0: x, carrying nothing */
@@ -741,11 +985,30 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
     if (ins->nr_out == 1 && _may_simplify(op, t, c))
     {
-        v = _identity(o, op, p->vals[ins->out0].type, t);
+        v = _identity(o, op, p->vals[ins->out0].type, t, fl);
         if (v != SLP_NONE)
         {
             o->map[ins->out0] = v;
             return;
+        }
+    }
+
+    /* (a rewritten op has an identity only if it is a product, which
+       cannot fold: the dividend is not constant) */
+    op2 = _rewrite(o, op, s, &nr_in, t, &fl);
+    if (op2 != op)
+    {
+        op = op2;
+        c = _consts(o, nr_in, t);
+        _canonical(o, op, t, &c);
+        if (_may_simplify(op, t, c))
+        {
+            v = _identity(o, op, p->vals[ins->out0].type, t, fl);
+            if (v != SLP_NONE)
+            {
+                o->map[ins->out0] = v;
+                return;
+            }
         }
     }
 
@@ -755,7 +1018,7 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
     /* the key is op and flags, so that an exact instruction and one that
        may be relaxed are not merged */
-    key = (uint16_t) (op | (ins->flags << 8));
+    key = (uint16_t) (op | (fl << 8));
     h = _hash(key, 0, nr_in, t);
     v = _find(&o->ins, h, key, 0, nr_in, t);
     if (v != SLP_NONE)
@@ -765,15 +1028,19 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         return;
     }
 
-    _emit(o, op, ins, s, t);
+    _emit(o, op, fl, nr_in, ins, s, t);
     _insert(&o->ins, h, key, 0, nr_in, t, o->map[ins->out0]);
 }
 
 /* Blocks ********************************************************************/
 
+/* Opens the block at blk[nr_blk], of q, a loop or not, whose handle is set
+ * and which q had nr_vals values before. */
 static void
-_open(slp_simplify_struct * o)
+_open(slp_simplify_struct * o, slp_val nr_vals, int loop)
 {
+    o->blk[o->nr_blk].vals = nr_vals;
+    o->blk[o->nr_blk].loop = loop;
     o->blk[o->nr_blk].mark = o->ins.nr_entry;
     o->blk[o->nr_blk].learnt = o->nr_learnt;
     o->nr_blk++;
@@ -824,7 +1091,7 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
         slp_ins_srcptr ins = p->ins + ix;
         const uint32_t * s = _slots(p, ins);
         slong nr_in = ins->nr_in;
-        slp_val c;
+        slp_val c, v0;
 
         top = o->blk + o->nr_blk - 1;
 
@@ -837,12 +1104,13 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
                     a[k - 1] = _val(o, s[k]);
 
                 top = o->blk + o->nr_blk;
+                v0 = q->nr_vals;
                 top->h.loop = slp_loop_begin(q, c, (int32_t) s[nr_in], (int32_t) s[nr_in + 1],
                                              nr_in - 1, a);
                 o->map[ins->out0] = slp_loop_index(top->h.loop);
                 for (k = 1; k < nr_in; k++)
                     o->map[ins->out0 + k] = slp_loop_carried(top->h.loop, k - 1);
-                _open(o);
+                _open(o, v0, 1);
                 break;
 
             case SLP_OP_DO_BEGIN:
@@ -851,10 +1119,11 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
                     a[k] = _val(o, s[k]);
 
                 top = o->blk + o->nr_blk;
+                v0 = q->nr_vals;
                 top->h.dos = slp_do_begin(q, nr_in, a);
                 for (k = 0; k < nr_in; k++)
                     o->map[ins->out0 + k] = slp_do_carried(top->h.dos, k);
-                _open(o);
+                _open(o, v0, 1);
                 break;
 
             /* the number of results is set at the ELSE or FI, as the
@@ -864,7 +1133,7 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
                 c = _val(o, s[0]);
                 top = o->blk + o->nr_blk;
                 top->h.cond = slp_if(q, c, 0);
-                _open(o);
+                _open(o, q->nr_vals, 0);
                 break;
 
             case SLP_OP_LOOP_END:
@@ -904,7 +1173,7 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
                 c = _val(o, s[0]);
                 if (!_is(o, c, 1))
                 {
-                    _emit(o, SLP_OP_ASSUME, ins, s, &c);
+                    _emit(o, SLP_OP_ASSUME, 0, 1, ins, s, &c);
                     _learn(o, c, 1);
                 }
                 break;
@@ -945,10 +1214,42 @@ _signature(slp_simplify_struct * o)
         slp_arr_len(q, k, _val(o, p->arrs[k].len));
 }
 
+/* Counts the divisions of p that may be relaxed by each divisor, in
+ * o->nr_div; returns how many there are. */
+static slong
+_count_divs(slp_simplify_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    slong ix, n = 0;
+
+    o->nr_div = NULL;
+    if (!(o->fp & SLP_FP_RECIP))
+        return 0;
+
+    o->nr_div = _slp_arena_alloc(a, p->nr_vals * sizeof(uint32_t));
+    memset(o->nr_div, 0, p->nr_vals * sizeof(uint32_t));
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = _slots(p, ins);
+
+        if (ins->op == SLP_OP_DIV && p->vals[s[0]].type == SLP_MAIN
+                && (_flags(o, ins, s) & SLP_INS_RECIP))
+        {
+            o->nr_div[s[1]]++;
+            n++;
+        }
+    }
+
+    return n;
+}
+
 void
-_slp_simplify(slp_t q, const slp_t p, slp_arena_ptr a)
+_slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a)
 {
     slp_simplify_struct o;
+    slong nr_div, room;
 
     o.p = p;
     o.q = q;
@@ -956,29 +1257,34 @@ _slp_simplify(slp_t q, const slp_t p, slp_arena_ptr a)
     o.limb = (p->ctx->which_ring == GR_CTX_LIMB);
     o.flt = (_slp_ctx_float(p->ctx) != 0);
     o.word = o.limb || o.flt;
+    o.fp = o.flt ? (fp & (SLP_INS_RELAX >> 1)) : 0;
     o.map = _slp_arena_alloc(a, p->nr_vals * sizeof(slp_val));
     memset(o.map, 0xff, p->nr_vals * sizeof(slp_val));
 
-    /* q has at most the instructions and ext slots of p, and its values
-       are those of p besides constants, and at most two constants per
-       instruction (from a fold, an identity or a power of two) besides
-       those of p.  With this room, nothing below needs to grow q. */
-    slp_fit_length(q, p->nr_ins, p->nr_vals + 2 * p->nr_ins, p->nr_ext);
+    /* q has at most the instructions and ext slots of p, and an INV for
+       each division that may be relaxed, and its values are those of p
+       besides constants, and the INVs, and at most two constants per
+       instruction (from a fold, an identity, a rewrite or a power of two)
+       besides those of p.  With this room, nothing below needs to grow
+       q. */
+    nr_div = _count_divs(&o, a);
+    room = p->nr_vals + 2 * p->nr_ins + nr_div;
+    slp_fit_length(q, p->nr_ins + nr_div, room, p->nr_ext);
     _slp_fit_tables(q, p->nr_args, p->nr_arrs, p->nr_cst64 + 2 * p->nr_ins,
                     p->nr_cst + 2 * p->nr_ins);
 
     /* at most one entry per instruction, and one per constant, of which
        fold and _const_small make at most two per instruction */
-    _table_init(&o.ins, p->nr_ins, a);
+    _table_init(&o.ins, p->nr_ins + nr_div, a);
     _table_init(&o.cst, p->nr_cst64 + p->nr_cst + 2 * p->nr_ins, a);
 
     /* a block takes at least two instructions */
     o.blk = _slp_arena_alloc(a, (p->nr_ins / 2 + 1) * sizeof(slp_simplify_block));
     o.nr_blk = 0;
 
-    o.known = _slp_arena_alloc(a, (p->nr_vals + 2 * p->nr_ins) * sizeof(slp_val));
-    memset(o.known, 0xff, (p->nr_vals + 2 * p->nr_ins) * sizeof(slp_val));
-    o.learnt = _slp_arena_alloc(a, (p->nr_vals + 2 * p->nr_ins) * sizeof(slp_val));
+    o.known = _slp_arena_alloc(a, room * sizeof(slp_val));
+    memset(o.known, 0xff, room * sizeof(slp_val));
+    o.learnt = _slp_arena_alloc(a, room * sizeof(slp_val));
     o.nr_learnt = 0;
 
     _slp_licm(&o.licm, p, a);
@@ -995,7 +1301,7 @@ slp_simplify(slp_t q, const slp_t p)
     _slp_arena_init(&a);
     slp_init(t, p->ctx);
 
-    _slp_simplify(t, p, &a);
+    _slp_simplify(t, p, 0, &a);
 
     /* q may be p */
     _slp_arena_clear(&a);

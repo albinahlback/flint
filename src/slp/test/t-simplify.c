@@ -99,6 +99,32 @@ _simplify_dce(slp_t q, const slp_t p)
     slp_dce(q, q);
 }
 
+/* _slp_simplify with the relaxations fp, then dce */
+static void
+_simplify_fp(slp_t q, const slp_t p, uint32_t fp)
+{
+    slp_arena_struct a;
+    slp_t t;
+
+    _slp_arena_init(&a);
+    slp_init(t, p->ctx);
+    _slp_simplify(t, p, fp, &a);
+    _slp_arena_clear(&a);
+    slp_clear(q);
+    *q = *t;
+    slp_dce(q, q);
+}
+
+#define _SIMPLIFY_FP_ALL (SLP_FP_FINITE | SLP_FP_NO_SIGNED_ZEROS | SLP_FP_REASSOC \
+                          | SLP_FP_RECIP | SLP_FP_CONTRACT)
+
+/* Whether the double with bits w is neither infinite nor NaN. */
+static int
+_simplify_finite(uint64_t w)
+{
+    return ((w >> 52) & 0x7ff) != 0x7ff;
+}
+
 /* The number of instructions _slp_licm moves out of loops in p. */
 static slong
 _simplify_licm(const slp_t p)
@@ -206,6 +232,35 @@ TEST_FUNCTION_START(slp_simplify, state)
                 _simplify_print();
                 TEST_FUNCTION_FAIL("instruction %wd is not exact\n", k);
             }
+        /* with every instruction exact, relaxations change nothing; and
+           whatever they are, the output is valid */
+        if (_slp_ctx_float(ctx))
+        {
+            uint32_t fp = (o.exact == 1000) ? _SIMPLIFY_FP_ALL : n_randint(state, 32);
+
+            _simplify_fp(q2, p, fp);
+            err = slp_verify(&where, q2);
+            if (err != SLP_SUCCESS)
+                TEST_FUNCTION_FAIL("relaxed %u: error %d at %wd\n", (unsigned) fp, err, where);
+            if (o.exact == 1000)
+            {
+                slp_t q3;
+
+                slp_init(q3, ctx);
+                _simplify_fp(q3, p, 0);
+                slp_get_str(&s1, q3);
+                slp_get_str(&s2, q2);
+                if (strcmp(s1, s2) != 0)
+                {
+                    _simplify_print();
+                    TEST_FUNCTION_FAIL("relaxed but exact:\n%s\nstrict:\n%s", s2, s1);
+                }
+                flint_free(s1);
+                flint_free(s2);
+                slp_clear(q3);
+            }
+        }
+
         _simplify_dce(q2, q);
         slp_get_str(&s1, q);
         slp_get_str(&s2, q2);
@@ -853,9 +908,12 @@ TEST_FUNCTION_START(slp_simplify, state)
 
     /* doubles: x op c, c op x and x op x keep their value for every x and
        c among the special doubles, -0 and NaN included, whatever
-       identities simplify applies */
+       identities simplify applies (and x / c is x * (1 / c) only where
+       1 / c is exact: for c = 2^1023, 2^-1023, but not -2^-1024); and with
+       relaxations of signed zeros and of infinities and NaNs, keep it up
+       to the sign of zero, or where x, c and the result are finite */
     {
-        static const uint64_t e[16] = {
+        static const uint64_t e[19] = {
             UINT64_C(0), UINT64_C(0x8000000000000000), UINT64_C(0x3ff0000000000000),
             UINT64_C(0xbff0000000000000), UINT64_C(0x4000000000000000),
             UINT64_C(0x3ff0000000000001), UINT64_C(0x7ff0000000000000),
@@ -863,22 +921,26 @@ TEST_FUNCTION_START(slp_simplify, state)
             UINT64_C(0xfff8000000000001), UINT64_C(0x0000000000000001),
             UINT64_C(0x000fffffffffffff), UINT64_C(0x0010000000000000),
             UINT64_C(0x7fefffffffffffff), UINT64_C(0x8010000000000000),
-            UINT64_C(0x4008000000000000) };
+            UINT64_C(0x4008000000000000), UINT64_C(0x7fe0000000000000),
+            UINT64_C(0x0008000000000000), UINT64_C(0x8004000000000000) };
         static const slp_op_t ops[10] = {
             SLP_OP_ADD, SLP_OP_SUB, SLP_OP_MUL, SLP_OP_DIV, SLP_OP_MIN,
             SLP_OP_MAX, SLP_OP_EQ, SLP_OP_NE, SLP_OP_LT, SLP_OP_LE };
         static const int64_t counts[5] = { 0, 1, 1075, 2200, 5000 };
+        static const uint32_t fps[4] = { 0, SLP_FP_NO_SIGNED_ZEROS, SLP_FP_FINITE,
+                                         SLP_FP_FINITE | SLP_FP_NO_SIGNED_ZEROS };
         gr_ctx_t ctx;
         slp_t p, q;
         slp_val x, c, r;
-        int i, j, k, order;
+        int i, j, k, order, f;
 
         GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
 
         /* order 0: x op c, 1: c op x, 2: x op x; then x * 2^k, x / 2^k */
+        for (f = 0; f < 4; f++)
         for (i = 0; i < 10 + 2; i++)
         for (order = 0; order < 3; order++)
-        for (j = 0; j < ((i < 10) ? 16 : 5); j++)
+        for (j = 0; j < ((i < 10) ? 19 : 5); j++)
         {
             if (i >= 10 && order != 0)
                 continue;
@@ -904,24 +966,32 @@ TEST_FUNCTION_START(slp_simplify, state)
 
             _simplify_p = p;
             _simplify_q = q;
-            slp_simplify(q, p);
-            slp_dce(q, q);
+            _simplify_fp(q, p, fps[f]);
 
-            for (k = 0; k < 16; k++)
+            for (k = 0; k < 19; k++)
             {
                 uint64_t rp[2], rq[2], xv = e[k];
                 void * args[1] = { &xv };
+                int cmp = (i >= 6 && i < 10);
 
                 if (slp_run(rp, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
                         || slp_run(rq, q, args, SLP_RUN_DEBUG) != GR_SUCCESS)
                     TEST_FUNCTION_FAIL("doubles: status\n");
 
+                if ((fps[f] & SLP_FP_FINITE) && (!_simplify_finite(xv)
+                        || (i < 10 && order != 2 && !_simplify_finite(e[j]))
+                        || (!cmp && !_simplify_finite(rp[0]))))
+                    continue;
+                if ((fps[f] & SLP_FP_NO_SIGNED_ZEROS) && !cmp
+                        && (rp[0] << 1) == 0 && (rq[0] << 1) == 0)
+                    continue;
+
                 if (!_slp_float_same(rp[0], rq[0]))
                 {
                     _simplify_print();
-                    TEST_FUNCTION_FAIL("doubles: %s (order %d), x = %016llx: %016llx, simplified %016llx\n",
+                    TEST_FUNCTION_FAIL("doubles: %s (order %d, fp %u), x = %016llx: %016llx, simplified %016llx\n",
                         slp_op_info[(i < 10) ? ops[i] : (i == 10) ? SLP_OP_MUL_2EXP : SLP_OP_DIV_2EXP].name,
-                        order, (unsigned long long) xv, (unsigned long long) rp[0],
+                        order, (unsigned) fps[f], (unsigned long long) xv, (unsigned long long) rp[0],
                         (unsigned long long) rq[0]);
                 }
             }
@@ -931,6 +1001,241 @@ TEST_FUNCTION_START(slp_simplify, state)
             slp_clear(q);
         }
 
+        gr_ctx_clear(ctx);
+    }
+
+    /* relaxations: what fires, with which flags, and not on exact
+       instructions */
+    {
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_val x, y, z, v[2];
+        slong k;
+        double three = 3.0, w;
+
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+        slp_init(q, ctx);
+
+        /* case k: the instructions left of x - x, x / x, x == x, x <= x,
+           x != x, x + 0, x - -0, x * 0, with FINITE (even), NO_SIGNED_ZEROS
+           (odd), both (k >= 16) or none, and exact (k & 2) */
+        for (k = 0; k < 24 * 8; k++)
+        {
+            static const uint32_t fps[3] = { SLP_FP_FINITE, SLP_FP_NO_SIGNED_ZEROS,
+                                             SLP_FP_FINITE | SLP_FP_NO_SIGNED_ZEROS };
+            slong which = k % 8, mode = k / 8;
+            uint32_t fp = (mode % 4 == 3) ? 0 : fps[(mode >= 16) ? 2 : (mode % 4) & 1];
+            int exact = (mode & 2) != 0 && fp != 0, fires;
+            slp_val r, zero;
+            double nz = -0.0, pz = 0.0;
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 4, 8, 0);
+            x = slp_scalar(p, SLP_MAIN);
+            zero = slp_const_main(p, (which == 6) ? &nz : &pz);
+            if (exact)
+                slp_exact_begin(p);
+            switch (which)
+            {
+                case 0: r = slp_sub(p, x, x); break;
+                case 1: r = slp_div(p, x, x); break;
+                case 2: r = slp_eq(p, x, x); break;
+                case 3: r = slp_le(p, x, x); break;
+                case 4: r = slp_ne(p, x, x); break;
+                case 5: r = slp_add(p, x, zero); break;
+                case 6: r = slp_sub(p, x, zero); break;
+                default: r = slp_mul(p, x, zero); break;
+            }
+            slp_exact_end(p);
+            slp_return(p, r);
+
+            _simplify_p = p;
+            _simplify_q = q;
+            _simplify_fp(q, p, fp);
+            fires = !exact && ((which <= 4) ? (fp & SLP_FP_FINITE) != 0
+                             : (which <= 6) ? (fp & SLP_FP_NO_SIGNED_ZEROS) != 0
+                             : fp == (SLP_FP_FINITE | SLP_FP_NO_SIGNED_ZEROS));
+            if (q->nr_ins != (fires ? 1 : 2))
+            {
+                _simplify_print();
+                TEST_FUNCTION_FAIL("relaxed identity %wd (fp %u, exact %d): %wd instructions\n",
+                        which, (unsigned) fp, exact, q->nr_ins);
+            }
+            _simplify_p = _simplify_q = NULL;
+            slp_clear(p);
+        }
+
+        /* with RECIP (k = 0, 1), x / 3 as x * (1 / 3), and x / y + z / y as
+           x * (1 / y) + z * (1 / y), but z / y alone stays; strict (k = 2)
+           or exact (k = 3), all stay */
+        for (k = 0; k < 4; k++)
+        {
+            slp_init(p, ctx);
+            slp_fit_length(p, 8, 16, 0);
+            x = slp_scalar(p, SLP_MAIN);
+            y = slp_scalar(p, SLP_MAIN);
+            z = slp_scalar(p, SLP_MAIN);
+            if (k == 3)
+                slp_exact_begin(p);
+            v[0] = slp_div(p, x, slp_const_main(p, &three));
+            v[1] = (k == 1) ? slp_div(p, z, y) : slp_add(p, slp_div(p, x, y), slp_div(p, z, y));
+            slp_exact_end(p);
+            slp_return2(p, v[0], v[1]);
+
+            _simplify_p = p;
+            _simplify_q = q;
+            _simplify_fp(q, p, (k == 2) ? 0 : SLP_FP_RECIP);
+            if (_simplify_count(q, SLP_OP_DIV) != ((k == 0) ? 0 : (k == 1) ? 1 : 3)
+                    || _simplify_count(q, SLP_OP_INV) != (k == 0)
+                    || _simplify_count(q, SLP_OP_MUL) != ((k == 0) ? 3 : (k == 1) ? 1 : 0))
+            {
+                _simplify_print();
+                TEST_FUNCTION_FAIL("recip %wd\n", k);
+            }
+            w = 1.0 / 3;
+            if (k <= 1 && (q->ins[0].op != SLP_OP_MUL || q->vals[q->ins[0].in[1]].kind != SLP_VAL_CONST
+                    || memcmp(GR_ENTRY(q->cst, q->vals[q->ins[0].in[1]].aux, ctx->sizeof_elem),
+                              &w, sizeof(double)) != 0))
+            {
+                _simplify_print();
+                TEST_FUNCTION_FAIL("recip %wd: not by 1 / 3\n", k);
+            }
+            _simplify_p = _simplify_q = NULL;
+            slp_clear(p);
+        }
+
+        /* r[i] = a[i] / y in a loop: 1 / y before it, in the second round */
+        {
+            slp_compiler_t c;
+            slp_arr a, r;
+            slp_loop l;
+            slp_val n, i;
+
+            slp_compiler_init(c);
+            slp_init(p, ctx);
+            slp_fit_length(p, 8, 16, 0);
+            a = slp_input(p, SLP_MAIN);
+            r = slp_output(p, SLP_MAIN);
+            n = slp_scalar(p, SLP_Z64);
+            y = slp_scalar(p, SLP_MAIN);
+            slp_arr_len(p, a, n);
+            slp_arr_len(p, r, n);
+            l = slp_loop_begin(p, n, 0, 1, 0, NULL);
+            i = slp_loop_index(l);
+            slp_store(p, r, i, 0, slp_div(p, slp_load(p, a, i, 0), y));
+            slp_loop_end(p, l, NULL, NULL);
+
+            _simplify_p = p;
+            _simplify_q = &c->work;
+            _slp_compiler_optimize(c, p, SLP_FP_RECIP);
+            if (_simplify_count(&c->work, SLP_OP_DIV) != 0
+                    || _simplify_depth(&c->work, SLP_OP_INV, 0) != 0
+                    || _simplify_depth(&c->work, SLP_OP_MUL, 0) != 1)
+            {
+                _simplify_print();
+                TEST_FUNCTION_FAIL("recip in a loop\n");
+            }
+            _simplify_p = _simplify_q = NULL;
+            slp_clear(p);
+            slp_compiler_clear(c);
+        }
+
+        /* contraction: x y + z, x y - 3, z - x 3 (k < 3) as an FMA; not
+           z - x y, nor with the add or the product exact, nor without
+           CONTRACT (k = 3 to 6) */
+        for (k = 0; k < 7; k++)
+        {
+            slp_val m;
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 8, 16, 0);
+            x = slp_scalar(p, SLP_MAIN);
+            y = slp_scalar(p, SLP_MAIN);
+            z = slp_scalar(p, SLP_MAIN);
+            if (k == 5)
+                slp_exact_begin(p);
+            m = slp_mul(p, x, (k == 2) ? slp_const_main(p, &three) : y);
+            slp_exact_end(p);
+            if (k == 4)
+                slp_exact_begin(p);
+            if (k == 1) v[0] = slp_sub(p, m, slp_const_main(p, &three));
+            else if (k == 2 || k == 3) v[0] = slp_sub(p, z, m);
+            else v[0] = slp_add(p, m, z);
+            slp_exact_end(p);
+            slp_return(p, v[0]);
+
+            _simplify_p = p;
+            _simplify_q = q;
+            _simplify_fp(q, p, (k == 6) ? _SIMPLIFY_FP_ALL & ~SLP_FP_CONTRACT : _SIMPLIFY_FP_ALL);
+            if (_simplify_count(q, SLP_OP_FMA) != (k < 3) || q->nr_ins != ((k < 3) ? 2 : 3))
+            {
+                _simplify_print();
+                TEST_FUNCTION_FAIL("contract %wd\n", k);
+            }
+            if (k < 3)
+            {
+                /* (1 + 2^-52)^2 - (1 + 2^-51) is 2^-104 rounded once, 0
+                   rounded twice */
+                double ab = 1 + 0x1p-52, cc = -(1 + 0x1p-51), rr[2];
+                void * args[3] = { &ab, &ab, &cc };
+
+                /* (the flags are those of both, here all) */
+                if (q->ins[0].flags != (_SIMPLIFY_FP_ALL << 1))
+                    TEST_FUNCTION_FAIL("contract %wd: flags %d\n", k, (int) q->ins[0].flags);
+                GR_MUST_SUCCEED(slp_run((uint64_t *) rr, q, args, SLP_RUN_DEBUG));
+                if (k == 0 && rr[0] != 0x1p-104)
+                {
+                    _simplify_print();
+                    TEST_FUNCTION_FAIL("contract: not rounded once\n");
+                }
+
+                /* (on small integers, all is exact) */
+                {
+                    double xs[3] = { 2.0, 5.0, 7.0 }, rp[2];
+                    void * small[3] = { xs, xs + 1, xs + 2 };
+
+                    GR_MUST_SUCCEED(slp_run((uint64_t *) rp, p, small, SLP_RUN_DEBUG));
+                    GR_MUST_SUCCEED(slp_run((uint64_t *) rr, q, small, SLP_RUN_DEBUG));
+                    if (rp[0] != rr[0])
+                    {
+                        _simplify_print();
+                        TEST_FUNCTION_FAIL("contract %wd: %g, expected %g\n", k, rr[0], rp[0]);
+                    }
+                }
+            }
+            _simplify_p = _simplify_q = NULL;
+            slp_clear(p);
+        }
+
+        /* the flags of an FMA from flags of the instructions, without
+           options: those of both */
+        {
+            slp_val m;
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 8, 16, 0);
+            x = slp_scalar(p, SLP_MAIN);
+            y = slp_scalar(p, SLP_MAIN);
+            z = slp_scalar(p, SLP_MAIN);
+            m = slp_mul(p, x, y);
+            slp_return(p, slp_add(p, m, z));
+            p->ins[0].flags = SLP_INS_CONTRACT | SLP_INS_FINITE | SLP_INS_RECIP;
+            p->ins[1].flags = SLP_INS_CONTRACT | SLP_INS_FINITE | SLP_INS_NO_SIGNED_ZEROS;
+
+            _simplify_p = p;
+            _simplify_q = q;
+            _simplify_fp(q, p, 0);
+            if (q->nr_ins != 2 || q->ins[0].op != SLP_OP_FMA
+                    || q->ins[0].flags != (SLP_INS_CONTRACT | SLP_INS_FINITE))
+            {
+                _simplify_print();
+                TEST_FUNCTION_FAIL("contract by flags\n");
+            }
+            _simplify_p = _simplify_q = NULL;
+            slp_clear(p);
+        }
+
+        slp_clear(q);
         gr_ctx_clear(ctx);
     }
 
