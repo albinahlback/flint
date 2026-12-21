@@ -699,15 +699,18 @@ void slp_simplify(slp_t q, const slp_t p);
  * virtual registers, at opnd[ins->opnd]; flags are virtual registers too,
  * of their own class.  op is a pseudo op (SLP_MIR_*) or an op of the
  * target; cc is a condition code, imm an immediate and aux a label, as the
- * op says.  A virtual register gets a register of its class (reg) from
- * register assignment, or before. */
+ * op says.  single marks an op on floats, or a load or store of one, of
+ * single precision (4 bytes); else ops on floats are on doubles, and loads
+ * and stores move words.  A virtual register gets a register of its class
+ * (reg) from register assignment, or before. */
 typedef struct
 {
     uint16_t op;
     uint8_t nr_def;
     uint8_t nr_use;
     uint8_t cc;
-    uint8_t _unused[3];
+    uint8_t single;
+    uint8_t _unused[2];
     uint32_t opnd;
     uint32_t aux;
     int64_t imm;
@@ -866,9 +869,9 @@ slong _slp_columns(slp_t q, const slp_t p, int carries, slp_arena_ptr a);
 
 /* Machine code in memory of its own, which is executable but never writable
  * at the same time.  entry follows the platform calling convention, with
- * the arguments of the program in order (a double as a double, the others
- * as words), returning one value as its type and two as a struct of
- * them; boxed is called as
+ * the arguments of the program in order (a double as a double, a float as
+ * a float, the others as words), returning one value as its type and two
+ * as a struct of them; boxed is called as
  * boxed(ret, args), with ret and args as for slp_run.  Both are NULL until
  * code is set. */
 typedef struct

@@ -142,6 +142,17 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_LDRD_POST UINT32_C(0xfc400400) /* [rn], then rn += imm9 */
 #define A64_STRD_POST UINT32_C(0xfc000400)
 
+/* single precision: the loads and stores of the 32-bit SIMD&FP register
+   st are those of x registers with bit 30 clear (bit 31 for pairs), and
+   bit 26 set: [rn + 4 imm12], [rn + 4 rm] and [rn + 4 imm7] for pairs.
+   The arithmetic below is on sd with A64_SINGLE clear, and the moves of
+   the bits are fmov sd, wn and fmov wd, sn */
+#define A64_LDRS    UINT32_C(0xbd400000)   /* [rn + 4 imm12] */
+#define A64_STRS    UINT32_C(0xbd000000)
+#define A64_FMOV_SW UINT32_C(0x1e270000)   /* fmov sd, wn */
+#define A64_FMOV_WS UINT32_C(0x1e260000)   /* fmov wd, sn */
+#define A64_SINGLE  (UINT32_C(1) << 22)
+
 /* double-precision arithmetic on SIMD&FP registers: with a64_rrr (dd; dn,
    dm), a64_rrrr (fmadd: dd = da + dn dm), a64_rr (dd; dn, and the
    conversions xd; dn and dd; xn), a64_csel (fcsel) and a64_rrr into 0
@@ -403,7 +414,8 @@ a64_ldst_pair(uint32_t op, unsigned rt, unsigned rt2, unsigned rn, int off)
 }
 
 /* The imm8 of fmov dd, #imm8 that makes the double with bits x, or -1 if
- * there is none: x = +-(16 + m) / 16 2^e with 0 <= m < 16, -3 <= e <= 4. */
+ * there is none: x = +-(16 + m) / 16 2^e with 0 <= m < 16, -3 <= e <= 4.
+ * (fmov sd, #imm8 makes the same value as a float.) */
 static inline int
 a64_fp_imm8(uint64_t x)
 {

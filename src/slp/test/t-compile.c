@@ -58,8 +58,11 @@ _ret_same(const slp_t p, const uint64_t * ra, const uint64_t * rb)
             {
                 slp_val v = p->ins[ix].in[k];
 
+                /* (a float as its bits, zero-extended) */
                 if (v != SLP_NONE && p->vals[v].type == SLP_MAIN && _slp_ctx_float(p->ctx)
-                        ? !_slp_float_same(ra[k], rb[k]) : ra[k] != rb[k])
+                        ? !_slp_float_same_n(ra[k], rb[k], _slp_ctx_float(p->ctx))
+                          || (_slp_ctx_float(p->ctx) == 32 && (rb[k] >> 32) != 0)
+                        : ra[k] != rb[k])
                     return 0;
             }
             return 1;
@@ -484,6 +487,25 @@ _compile_x86_readable(const slp_compiler_t c)
     return 1;
 }
 
+/* Whether every word of the arm64 code of c is an instruction the
+ * disassembler reads (as hardware may run some encodings that are not). */
+static int
+_compile_a64_readable(const slp_compiler_t c)
+{
+    size_t at;
+    char s[128];
+
+    for (at = 0; at + 4 <= c->code.len; at += 4)
+    {
+        uint32_t w;
+
+        memcpy(&w, c->code.data + at, 4);
+        if (_slp_arm64_disasm(s, sizeof(s), w) != 1)
+            return 0;
+    }
+    return 1;
+}
+
 /* Compiles p for T, and where it runs, runs it on each of the n sets of
  * nr_args arguments at args, checking it against slp_run. */
 static void
@@ -498,6 +520,11 @@ _compile_check_many(slp_compiler_t c, const _compile_tgt * T, const slp_t p,
     {
         slp_print(p);
         flint_throw(FLINT_ERROR, "%s: not compiled\n", what);
+    }
+    if (T->arch == SLP_ARCH_ARM64 && !_compile_a64_readable(c))
+    {
+        _slp_code_print(c->code.data, c->code.len, T->arch);
+        flint_throw(FLINT_ERROR, "%s: code the disassembler does not read\n", what);
     }
     if (T->arch == SLP_ARCH_X86_64 && !_compile_x86_readable(c))
     {
@@ -1051,11 +1078,494 @@ _compile_doubles(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
     gr_ctx_clear(ctx);
 }
 
+/* Floats ******************************************************************/
+
+/* special floats and some others */
+static const uint32_t _compile_flt[] = {
+    0x00000000, 0x80000000,     /* +-0 */
+    0x00000001, 0x80000001,     /* +-least subnormal */
+    0x007fffff, 0x00800000,     /* largest subnormal, least normal */
+    0x3f800000, 0xbf800000,     /* +-1 */
+    0x3fc00000, 0xc0600000,     /* 1.5, -3.5 */
+    0x3dcccccd, 0x4b800001,     /* 0.1, 2^24 + 2 */
+    0x7f7fffff, 0xff7fffff,     /* +-max */
+    0x7f800000, 0xff800000,     /* +-inf */
+    0x7fc00000, 0xffa00001,     /* NaNs */
+};
+
+#define _COMPILE_NR_FLT ((slong) (sizeof(_compile_flt) / sizeof(_compile_flt[0])))
+
+/* As _compile_doubles, for floats; and arrays of them, walked by pointers
+ * (4 bytes an element) beside arrays of words. */
+static void
+_compile_floats(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
+{
+    gr_ctx_t ctx;
+    slong nd = _COMPILE_NR_FLT, it, i, j, k, l, n;
+    void ** args = flint_malloc(3 * nd * nd * nd * sizeof(void *));
+
+    gr_ctx_init_ffloat(ctx);
+
+    /* every operation on all special values (and FMA on all triples), as
+       slp_run; FMA also with NEGs of its operands (mask m: of x, y, z),
+       folded into fmsub, fnmadd, fnmsub */
+    n = 0;
+    for (i = 0; i < nd; i++)
+        for (j = 0; j < nd; j++)
+            for (k = 0; k < nd; k++)
+            {
+                args[3 * n] = (void *) (_compile_flt + i);
+                args[3 * n + 1] = (void *) (_compile_flt + j);
+                args[3 * n + 2] = (void *) (_compile_flt + k);
+                n++;
+            }
+    for (l = 0; l < 16 + 7; l++)
+    {
+        static const slp_op_t ops[] = {
+            SLP_OP_ADD, SLP_OP_SUB, SLP_OP_MUL, SLP_OP_DIV, SLP_OP_MIN, SLP_OP_MAX,
+            SLP_OP_EQ, SLP_OP_NE, SLP_OP_LT, SLP_OP_LE, SLP_OP_NEG, SLP_OP_ABS,
+            SLP_OP_SQRT, SLP_OP_INV, SLP_OP_SQR, SLP_OP_FMA
+        };
+        slp_op_t op = (l < 16) ? ops[l] : SLP_OP_FMA;
+        slong m = (l < 16) ? 0 : l - 15, ix, nr_neg = 0, nr_fma = 0;
+        int np = ((m & 1) != 0) ^ ((m & 2) != 0), nc = (m & 4) != 0;
+        slp_t p;
+        slp_val x, y, z, r;
+
+        slp_init(p, ctx);
+        slp_fit_length(p, 8, 8, 0);
+        x = slp_scalar(p, SLP_MAIN);
+        y = slp_scalar(p, SLP_MAIN);
+        z = slp_scalar(p, SLP_MAIN);
+        if (m & 1) x = slp_neg(p, x);
+        if (m & 2) y = slp_neg(p, y);
+        if (m & 4) z = slp_neg(p, z);
+        switch (op)
+        {
+            case SLP_OP_ADD: r = slp_add(p, x, y); break;
+            case SLP_OP_SUB: r = slp_sub(p, x, y); break;
+            case SLP_OP_MUL: r = slp_mul(p, x, y); break;
+            case SLP_OP_DIV: r = slp_div(p, x, y); break;
+            case SLP_OP_MIN: r = slp_min(p, x, y); break;
+            case SLP_OP_MAX: r = slp_max(p, x, y); break;
+            case SLP_OP_EQ:  r = slp_eq(p, x, y); break;
+            case SLP_OP_NE:  r = slp_ne(p, x, y); break;
+            case SLP_OP_LT:  r = slp_lt(p, x, y); break;
+            case SLP_OP_LE:  r = slp_le(p, x, y); break;
+            case SLP_OP_NEG: r = slp_neg(p, x); break;
+            case SLP_OP_ABS: r = slp_abs(p, x); break;
+            case SLP_OP_SQRT: r = slp_sqrt(p, x); break;
+            case SLP_OP_INV: r = slp_inv(p, x); break;
+            case SLP_OP_SQR: r = slp_sqr(p, x); break;
+            default:         r = slp_fma(p, x, y, z); break;
+        }
+        slp_return(p, r);
+        /* (the others read the first nd^2 sets, all pairs) */
+        _compile_check_many(c, T, p, args, 3, (op == SLP_OP_FMA) ? n : nd * nd, "floats: special values");
+
+        if (m != 0 && T->arch == SLP_ARCH_ARM64)
+        {
+            unsigned want = nc ? (np ? A64M_FNMADD : A64M_FNMSUB) : (np ? A64M_FMSUB : A64M_FMADD);
+
+            for (ix = 0; ix < c->mir.nr_ins; ix++)
+            {
+                nr_neg += (c->mir.ins[ix].op == A64M_FNEG);
+                nr_fma += (c->mir.ins[ix].op == want);
+            }
+            if (nr_neg != 0 || nr_fma != 1)
+                flint_throw(FLINT_ERROR, "floats: fma of negations %wd: %wd negations, %wd of the op\n",
+                        m, nr_neg, nr_fma);
+        }
+        slp_clear(p);
+    }
+
+    /* fma rounds once: (1 + 2^-23)^2 - (1 + 2^-22) is 2^-46; and on random
+       triples, many near a tie */
+    {
+        slp_t p;
+        slp_val x, y, z;
+        uint32_t * v = flint_malloc(3 * 1000 * sizeof(uint32_t));
+        float fv[3];
+
+        for (k = 0; k < 1000; k++)
+        {
+            for (j = 0; j < 3; j++)
+                v[3 * k + j] = (uint32_t) n_randtest(state);
+            if (k == 0)
+            {
+                v[0] = v[1] = 0x3f800001;
+                v[2] = 0xbf800002;
+            }
+            else if (n_randint(state, 2))
+            {
+                for (j = 0; j < 2; j++)
+                    v[3 * k + j] = (v[3 * k + j] & 0x807fffff) | ((uint32_t) (127 - 8 + n_randint(state, 16)) << 23);
+                memcpy(fv, v + 3 * k, 2 * sizeof(float));
+                fv[2] = -(fv[0] * fv[1]);
+                memcpy(v + 3 * k + 2, fv + 2, sizeof(float));
+                v[3 * k + 2] += (uint32_t) n_randint(state, 5) - 2;
+            }
+            for (j = 0; j < 3; j++)
+                args[3 * k + j] = v + 3 * k + j;
+        }
+
+        slp_init(p, ctx);
+        slp_fit_length(p, 4, 4, 0);
+        x = slp_scalar(p, SLP_MAIN);
+        y = slp_scalar(p, SLP_MAIN);
+        z = slp_scalar(p, SLP_MAIN);
+        slp_return(p, slp_fma(p, x, y, z));
+        _compile_check_many(c, T, p, args, 3, 1000, "floats: fma");
+        {
+            uint64_t r[2];
+
+            GR_MUST_SUCCEED(slp_run(r, p, args, SLP_RUN_DEBUG));
+            if (r[0] != UINT64_C(0x28800000))
+                flint_throw(FLINT_ERROR, "floats: slp_run fma %wx\n", (ulong) r[0]);
+        }
+        slp_clear(p);
+        flint_free(v);
+    }
+
+    /* conversions: to Z64 toward zero (in range), from Z64 to nearest */
+    {
+        static const float d[] = { 0.0f, -0.0f, 0.5f, -0.5f, 1.5f, -2.5f, 1e18f, -1e18f,
+            9223371487098961920.0f, -9223372036854775808.0f, 8388609.5f };
+        static const int64_t z[] = { 0, 1, -1, INT64_MAX, INT64_MIN, (INT64_C(1) << 24) + 1,
+            -(INT64_C(1) << 24) - 3, (INT64_C(1) << 40) + (INT64_C(1) << 16) + 1 };
+        slp_t p;
+
+        slp_init(p, ctx);
+        slp_fit_length(p, 4, 4, 0);
+        slp_return(p, slp_get_z64(p, slp_scalar(p, SLP_MAIN)));
+        for (k = 0; k < 11; k++)
+            args[k] = (void *) (d + k);
+        _compile_check_many(c, T, p, args, 1, 11, "floats: get_z64");
+        slp_clear(p);
+
+        slp_init(p, ctx);
+        slp_fit_length(p, 4, 4, 0);
+        slp_return(p, slp_set_z64(p, slp_scalar(p, SLP_Z64)));
+        for (k = 0; k < 8; k++)
+            args[k] = (void *) (z + k);
+        _compile_check_many(c, T, p, args, 1, 8, "floats: set_z64");
+        slp_clear(p);
+    }
+
+    /* MUL_2EXP and DIV_2EXP by counts in a register and constant, around
+       where the steps of their lowering change */
+    {
+        static const int64_t ks[] = { 0, 1, 23, 24, 25, 101, 102, 103, 125, 126, 127, 128,
+            129, 148, 149, 150, 151, 152, 228, 229, 230, 253, 254, 255, 277, 278, 279, 280,
+            380, 381, 382, 2200, 2201, 100000, INT64_C(1) << 40, INT64_MAX };
+        static const uint32_t more[4] = { 0x00400001, 0x00000003, 0x3f800001, 0x00ffffff };
+        slong nk = sizeof(ks) / sizeof(ks[0]);
+        void ** a2 = flint_malloc(2 * (nd + 4) * nk * sizeof(void *));
+        int div;
+
+        n = 0;
+        for (i = 0; i < nd + 4; i++)
+            for (k = 0; k < nk; k++)
+            {
+                a2[2 * n] = (void *) ((i < nd) ? _compile_flt + i : more + (i - nd));
+                a2[2 * n + 1] = (void *) (ks + k);
+                n++;
+            }
+
+        for (div = 0; div < 2; div++)
+        {
+            slp_t p;
+            slp_val x, e;
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 4, 4, 0);
+            x = slp_scalar(p, SLP_MAIN);
+            e = slp_scalar(p, SLP_Z64);
+            slp_return(p, div ? slp_div_2exp(p, x, e) : slp_mul_2exp(p, x, e));
+            _compile_check_many(c, T, p, a2, 2, n, "floats: 2exp");
+            slp_clear(p);
+
+            for (k = 0; k < nk; k++)
+            {
+                slp_init(p, ctx);
+                slp_fit_length(p, 4, 4, 0);
+                x = slp_scalar(p, SLP_MAIN);
+                (void) slp_scalar(p, SLP_Z64);
+                e = slp_const_z64(p, ks[k]);
+                slp_return(p, div ? slp_div_2exp(p, x, e) : slp_mul_2exp(p, x, e));
+                /* (the count argument is not read) */
+                _compile_check_many(c, T, p, a2 + 2 * k, 2 * nk, nd + 4, "floats: 2exp by a constant");
+                slp_clear(p);
+            }
+        }
+
+        flint_free(a2);
+    }
+
+    /* returned floats in s0, s1 in every way, and mixed with a word (as
+       words); arguments past what registers hold, of both kinds in any
+       order; and constants of every kind */
+    {
+        float x[3] = { 1.25f, -2.5f, 3.75f };
+        int64_t z = -77;
+        void * a4[4] = { x, x + 1, x + 2, &z };
+
+        for (i = 0; i < 4; i++)
+            for (j = 0; j < 4; j++)
+            {
+                slp_t p;
+                slp_val v[4];
+
+                slp_init(p, ctx);
+                slp_fit_length(p, 4, 4, 0);
+                v[0] = slp_scalar(p, SLP_MAIN);
+                v[1] = slp_scalar(p, SLP_MAIN);
+                v[2] = slp_scalar(p, SLP_MAIN);
+                v[3] = slp_scalar(p, SLP_Z64);
+                slp_return2(p, v[i], v[j]);
+                _compile_check_many(c, T, p, a4, 4, 1, "floats: returns");
+                slp_clear(p);
+            }
+    }
+
+    for (it = 0; it < 20 * flint_test_multiplier(); it++)
+    {
+        slp_t p;
+        slp_val v[30], sd, sz, t;
+        float xd[30], h = 0.5f;
+        int64_t xz[30];
+        void * a30[30];
+        int isd[30];
+
+        n = 1 + n_randint(state, 30);
+        slp_init(p, ctx);
+        slp_fit_length(p, 4 * n + 8, 8 * n + 8, 0);
+        for (k = 0; k < n; k++)
+        {
+            isd[k] = n_randint(state, 2);
+            v[k] = slp_scalar(p, isd[k] ? SLP_MAIN : SLP_Z64);
+            xd[k] = (float) n_randint(state, 1000) / 8 - 60;
+            xz[k] = (int64_t) n_randint(state, 1000) - 500;
+            a30[k] = isd[k] ? (void *) (xd + k) : (void *) (xz + k);
+        }
+        sd = sz = SLP_NONE;
+        for (k = 0; k < n; k++)
+        {
+            /* (by k + 1, so that each argument tells) */
+            if (isd[k])
+            {
+                float m = (float) (k + 1);
+
+                t = slp_mul(p, v[k], slp_const_main(p, &m));
+                sd = (sd == SLP_NONE) ? t : slp_add(p, sd, t);
+            }
+            else
+            {
+                t = slp_mul(p, v[k], slp_const_z64(p, k + 1));
+                sz = (sz == SLP_NONE) ? t : slp_add(p, sz, t);
+            }
+        }
+        if (sd == SLP_NONE)
+            sd = slp_const_main(p, &h);
+        if (sz == SLP_NONE)
+            sz = slp_const_z64(p, 3);
+        slp_return2(p, sd, sz);
+        _compile_check_many(c, T, p, a30, n, 1, "floats: arguments");
+        slp_clear(p);
+    }
+
+    {
+        /* 0, the 8-bit form (fmov), and through a GPR; returned as made,
+           and stored as made */
+        static const float cs[6] = { 0.0f, 2.5f, -0.125f, 0.1f, -0.0f, 3e38f };
+        float x = 1.75f, out[6];
+        int64_t six = 6;
+        void * a3[3] = { &x, out, &six };
+
+        for (k = 0; k < 6; k++)
+        {
+            slp_t p;
+            slp_arr o;
+            slp_val y;
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 16, 32, 0);
+            y = slp_scalar(p, SLP_MAIN);
+            o = slp_output(p, SLP_MAIN);
+            slp_arr_len(p, o, slp_scalar(p, SLP_Z64));
+            for (j = 0; j < 6; j++)
+                slp_store(p, o, slp_const_z64(p, j), 0, slp_const_main(p, cs + (j + k) % 6));
+            slp_return2(p, slp_const_main(p, cs + k), slp_add(p, y, slp_const_main(p, cs + k)));
+            _compile_check_many(c, T, p, a3, 3, 1, "floats: constants");
+            if (T->runs)
+                for (j = 0; j < 6; j++)
+                    if (memcmp(out + j, cs + (j + k) % 6, sizeof(float)) != 0)
+                        flint_throw(FLINT_ERROR, "floats: constants: stored %wd\n", j);
+            slp_clear(p);
+        }
+    }
+
+    /* arrays: for i < n, b[i] = a[i] a[i + 1] + 2 a[i + 2] and w[i] = w[i] +
+       i, with floats and words walked side by side (pairs among them), in
+       arrays with a canary after each */
+    for (it = 0; it < 4; it++)
+    {
+        slp_t p;
+        slp_arr a, b, w;
+        slp_val len, i0, x, y, z, r;
+        slp_loop L;
+        float av[40], bv[40], bw[40], two = 2.0f;
+        int64_t wv[40], ww[40], nn = 1 + 8 * it + n_randint(state, 8), na = nn + 2;
+        void * a5[5] = { av, bv, wv, &nn, &na };
+        float lv[3];
+
+        for (k = 0; k < 40; k++)
+        {
+            av[k] = (float) n_randint(state, 1000) / 16 - 30;
+            bv[k] = bw[k] = -1.0f;
+            wv[k] = ww[k] = (int64_t) n_randint(state, 1000);
+        }
+
+        slp_init(p, ctx);
+        slp_fit_length(p, 64, 64, 0);
+        a = slp_input(p, SLP_MAIN);
+        b = slp_output(p, SLP_MAIN);
+        w = slp_inplace(p, SLP_Z64);
+        len = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, a, slp_scalar(p, SLP_Z64));
+        slp_arr_len(p, b, len);
+        slp_arr_len(p, w, len);
+        L = slp_loop_begin(p, len, 1, 1, 0, NULL);
+        i0 = slp_loop_index(L);
+        x = slp_load(p, a, i0, 0);
+        y = slp_load(p, a, i0, 1);
+        z = slp_load(p, a, i0, 2);
+        r = slp_fma(p, x, y, slp_mul(p, z, slp_const_main(p, &two)));
+        slp_store(p, b, i0, 0, r);
+        slp_store(p, w, i0, 0, slp_add(p, slp_load(p, w, i0, 0), i0));
+        slp_loop_end(p, L, NULL, NULL);
+        slp_return(p, slp_load(p, a, slp_const_z64(p, 0), 1));
+        _compile_check_many(c, T, p, a5, 5, 1, "floats: arrays");
+        if (T->runs)
+        {
+            for (k = 0; k < nn; k++)
+            {
+                memcpy(lv, av + k, sizeof(lv));
+                bw[k] = fmaf(lv[0], lv[1], lv[2] * 2.0f);
+                ww[k] += k;
+            }
+            /* (the code ran once more than slp_run on the same arrays) */
+            for (k = 0; k < 40; k++)
+                if (memcmp(bv + k, bw + k, sizeof(float)) != 0
+                        || wv[k] != ((k < nn) ? ww[k] + k : ww[k]))
+                    flint_throw(FLINT_ERROR, "floats: arrays: element %wd of %wd\n", k, (slong) nn);
+        }
+        slp_clear(p);
+    }
+
+    /* pointers starting at element m (an argument) and 5: for i < n,
+       b[i] = a[i + m] - a[i + 5] */
+    for (it = 0; it < 4; it++)
+    {
+        slp_t p;
+        slp_arr a, b;
+        slp_val len, i0, m;
+        slp_loop L;
+        float av[60], bv[40];
+        int64_t nn = 1 + 9 * it, na = 60, mv = (int64_t) n_randint(state, 20);
+        void * a5[5] = { av, bv, &nn, &na, &mv };
+
+        for (k = 0; k < 60; k++)
+            av[k] = (float) k * 0.25f + (float) n_randint(state, 4);
+        for (k = 0; k < 40; k++)
+            bv[k] = -1.0f;
+
+        slp_init(p, ctx);
+        slp_fit_length(p, 64, 64, 0);
+        a = slp_input(p, SLP_MAIN);
+        b = slp_output(p, SLP_MAIN);
+        len = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, a, slp_scalar(p, SLP_Z64));
+        slp_arr_len(p, b, len);
+        m = slp_scalar(p, SLP_Z64);
+        L = slp_loop_begin(p, len, 1, 1, 0, NULL);
+        i0 = slp_loop_index(L);
+        slp_store(p, b, i0, 0, slp_sub(p, slp_load(p, a, slp_add(p, i0, m), 0),
+                                       slp_load(p, a, slp_add(p, i0, slp_const_z64(p, 5)), 0)));
+        slp_loop_end(p, L, NULL, NULL);
+        _compile_check_many(c, T, p, a5, 5, 1, "floats: pointers");
+        for (k = 0; k < 40 && T->runs; k++)
+        {
+            float want = (k < nn) ? av[k + mv] - av[k + 5] : -1.0f;
+
+            if (memcmp(bv + k, &want, sizeof(float)) != 0)
+                flint_throw(FLINT_ERROR, "floats: pointers: element %wd\n", k);
+        }
+        slp_clear(p);
+    }
+
+    /* more live floats than registers: some spilled, d8 to d15 used, and
+       compares spilled around (each read again at the end) */
+    {
+        slp_t p;
+        slp_arr a;
+        slp_val v[48], s, t, e;
+        float x[48];
+        int64_t nn = 48, sh = 130;
+        void * a2[3] = { x, &nn, &sh };
+        slong nr_d8 = 0;
+
+        n = 48;
+        for (k = 0; k < n; k++)
+            x[k] = 1.0f + (float) k / 64;
+
+        slp_init(p, ctx);
+        slp_fit_length(p, 12 * n, 12 * n, 0);
+        a = slp_input(p, SLP_MAIN);
+        slp_arr_len(p, a, slp_scalar(p, SLP_Z64));
+        e = slp_scalar(p, SLP_Z64);
+        /* (and scaled by 2^-130 among them: its factors, the constants 1
+           and 2^-102, may be made again) */
+        for (k = 0; k < n; k++)
+        {
+            v[k] = slp_sqrt(p, slp_load(p, a, slp_const_z64(p, k), 0));
+            if (k % 8 == 7)
+                v[k] = slp_mul_2exp(p, slp_div_2exp(p, v[k], e), e);
+        }
+        s = v[0];
+        for (k = 1; k < n; k++)
+            s = slp_fma(p, v[k], v[k - 1], s);
+        t = v[n - 1];
+        e = slp_const_z64(p, 0);
+        for (k = n - 2; k >= 0; k--)
+        {
+            /* (constants of fmov, which may be made again where used) */
+            float h = 1.5f + (float) (k % 4) / 8;
+
+            t = slp_sub(p, slp_mul(p, t, v[k]), slp_mul(p, v[(k + 7) % n], slp_const_main(p, &h)));
+            e = slp_add(p, e, slp_sel(p, slp_lt(p, v[k], v[(k + 3) % n]), slp_const_z64(p, k), slp_const_z64(p, 1)));
+        }
+        slp_return2(p, slp_add(p, s, t), e);
+        _compile_check_many(c, T, p, a2, 3, 1, "floats: pressure");
+        for (k = 0; k < c->mir.nr_vreg; k++)
+            nr_d8 += (c->mir.vreg[k].cls == SLP_RC_FPR && c->mir.vreg[k].reg >= SLP_FPR0 + 8
+                      && c->mir.vreg[k].reg < SLP_FPR0 + 16);
+        if (c->mir.nr_slot == 0 || nr_d8 == 0)
+            flint_throw(FLINT_ERROR, "floats: pressure: %wd slots, %wd in d8 to d15\n",
+                    (slong) c->mir.nr_slot, nr_d8);
+        slp_clear(p);
+    }
+
+    flint_free(args);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
 TEST_FUNCTION_START(slp_compile, state)
 {
     slp_compiler_t c;
     gr_ctx_t limb, zz, dbl, flt;
-    slong iter, nr_compiled = 0;
+    slong iter, nr_compiled = 0, nr_flt = 0;
 
     slp_compiler_init(c);
     gr_ctx_init_limb(limb);
@@ -1064,8 +1574,8 @@ TEST_FUNCTION_START(slp_compile, state)
     gr_ctx_init_ffloat(flt);
 
     /* random programs of every preset, over limbs, Z (with no MAIN values),
-       doubles and floats (whose MAIN values no backend takes yet): what
-       compiles agrees with slp_run */
+       doubles and floats (whose MAIN values x86-64 does not take yet):
+       what compiles agrees with slp_run */
     for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
     {
         int which = n_randint(state, 5), over_z = (which == 0), over_d = (which == 1),
@@ -1098,6 +1608,12 @@ TEST_FUNCTION_START(slp_compile, state)
         if (status == SLP_SUCCESS)
         {
             nr_compiled++;
+            nr_flt += over_f;
+            if (!_compile_a64_readable(c))
+            {
+                _slp_code_print(c->code.data, c->code.len, SLP_ARCH_ARM64);
+                TEST_FUNCTION_FAIL("code the disassembler does not read\n");
+            }
             if (_COMPILE_RUNS && !_compile_agrees(f, p, spec, state, 4))
             {
                 slp_print(p);
@@ -1120,8 +1636,8 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_randtest_spec_clear(spec);
     }
 
-    if (nr_compiled < 100 * flint_test_multiplier())
-        TEST_FUNCTION_FAIL("only %wd programs compiled\n", nr_compiled);
+    if (nr_compiled < 100 * flint_test_multiplier() || nr_flt < 10 * flint_test_multiplier())
+        TEST_FUNCTION_FAIL("only %wd programs compiled, %wd over floats\n", nr_compiled, nr_flt);
 
     /* constants of every shape, returned */
     {
@@ -2500,33 +3016,34 @@ TEST_FUNCTION_START(slp_compile, state)
         }
     }
 
-    /* floats: no backend takes them yet */
+    /* floats, for arm64; x86-64 takes none yet */
     {
+        _compile_tgt T;
         slp_target_struct t;
         slp_opts_struct opts = { NULL, 0, NULL };
-        slp_t p;
         slp_code_t f;
+        slp_t p;
         slp_val x;
-        int arch;
 
-        for (arch = 0; arch < 2; arch++)
-        {
-            t.arch = arch ? SLP_ARCH_X86_64 : SLP_ARCH_ARM64;
-            t.features = arch ? _COMPILE_X86_FP | SLP_X86_EVEX : 0;
-            t.model = SLP_MODEL_GENERIC;
-            t.vector_bits = 0;
-            opts.target = &t;
+        T.opts = _compile_opts();
+        T.arch = SLP_ARCH_ARM64;
+        T.runs = _COMPILE_RUNS;
+        _compile_floats(c, &T, state);
 
-            slp_init(p, flt);
-            slp_code_init(f);
-            slp_fit_length(p, 2, 4, 0);
-            x = slp_scalar(p, SLP_MAIN);
-            slp_return(p, slp_add(p, x, x));
-            if (slp_compile(f, c, p, &opts) != SLP_ERR_UNSUPPORTED)
-                TEST_FUNCTION_FAIL("floats: compiled for arch %d\n", arch);
-            slp_code_clear(f);
-            slp_clear(p);
-        }
+        t.arch = SLP_ARCH_X86_64;
+        t.features = _COMPILE_X86_FP | SLP_X86_EVEX;
+        t.model = SLP_MODEL_GENERIC;
+        t.vector_bits = 0;
+        opts.target = &t;
+        slp_init(p, flt);
+        slp_code_init(f);
+        slp_fit_length(p, 2, 4, 0);
+        x = slp_scalar(p, SLP_MAIN);
+        slp_return(p, slp_add(p, x, x));
+        if (slp_compile(f, c, p, &opts) != SLP_ERR_UNSUPPORTED)
+            TEST_FUNCTION_FAIL("floats: compiled for x86-64\n");
+        slp_code_clear(f);
+        slp_clear(p);
         _compile_drop(c, flt);
     }
     slp_compiler_clear(c);

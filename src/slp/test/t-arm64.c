@@ -122,6 +122,16 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0x6cbf14c4, "stp d4, d5, [x6], #-16" },
     { 0x9e670020, "fmov d0, x1" },
     { 0x9e660062, "fmov x2, d3" },
+    { 0x1e222820, "fadd s0, s1, s2" },
+    { 0x1f14d672, "fmsub s18, s19, s20, s21" },
+    { 0x1e224c20, "fcsel s0, s1, s2, mi" },
+    { 0x9e220083, "scvtf s3, x4" },
+    { 0x9e3800c5, "fcvtzs x5, s6" },
+    { 0x1e381008, "fmov s8, #-0.125" },
+    { 0xbd40056a, "ldr s10, [x11, #4]" },
+    { 0xbd3ffe51, "str s17, [x18, #16380]" },
+    { 0x1e270020, "fmov s0, w1" },
+    { 0x1e260062, "fmov w2, s3" },
 };
 
 static void
@@ -234,6 +244,16 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_ldst_pair(A64_STPD_POST, 4, 5, 6, -16);
     w[n++] = a64_rr(A64_FMOV_DX, 0, 1);
     w[n++] = a64_rr(A64_FMOV_XD, 2, 3);
+    w[n++] = a64_rrr(A64_FADD, 0, 1, 2) & ~A64_SINGLE;
+    w[n++] = a64_rrrr(A64_FMSUB, 18, 19, 20, 21) & ~A64_SINGLE;
+    w[n++] = a64_csel(A64_FCSEL, 0, 1, 2, A64_MI) & ~A64_SINGLE;
+    w[n++] = a64_rr(A64_SCVTF, 3, 4) & ~A64_SINGLE;
+    w[n++] = a64_rr(A64_FCVTZS, 5, 6) & ~A64_SINGLE;
+    w[n++] = a64_fmov_imm(8, a64_fp_imm8(UINT64_C(0xbfc0000000000000))) & ~A64_SINGLE;
+    w[n++] = a64_rr(A64_LDRS, 10, 11) | (4 / 4) << 10;
+    w[n++] = a64_rr(A64_STRS, 17, 18) | (16380 / 4) << 10;
+    w[n++] = a64_rr(A64_FMOV_SW, 0, 1);
+    w[n++] = a64_rr(A64_FMOV_WS, 2, 3);
 }
 
 /* The value of the bitmask immediate with fields f = N:immr:imms, as the

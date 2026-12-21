@@ -56,18 +56,18 @@
 #include "jit.h"
 
 /* The base register of the memory access x of m, of op flags fl, with the
- * offset in bytes from it of the first word that x touches (to *off), and
- * the words it touches (to *nr_word); SLP_NONE as the base if not known
+ * offset in bytes from it of the first byte that x touches (to *off), and
+ * the bytes it touches (to *nr_byte); SLP_NONE as the base if not known
  * (indexed). */
 static uint32_t
 _addr(const slp_mir_struct * m, const slp_mins_struct * x, unsigned fl, int64_t * off,
-        slong * nr_word)
+        slong * nr_byte)
 {
     const uint32_t * op = m->opnd + x->opnd;
     int pair = (fl & SLP_MOP_PAIR) != 0;
 
     *off = x->imm;
-    *nr_word = 1 + pair;
+    *nr_byte = (1 + pair) * _SLP_MINS_SIZE(x);
     if (fl & SLP_MOP_INDEXED)
         return SLP_NONE;
     if (fl & SLP_MOP_FOLDED)
@@ -82,7 +82,7 @@ _addr(const slp_mir_struct * m, const slp_mins_struct * x, unsigned fl, int64_t 
 }
 
 /* Whether the memory accesses x and y of m, of op flags fx and fy, may
- * touch a word in common. */
+ * touch a byte in common. */
 static int
 _overlap(const slp_mir_struct * m, const slp_mins_struct * x, unsigned fx,
         const slp_mins_struct * y, unsigned fy)
@@ -97,7 +97,7 @@ _overlap(const slp_mir_struct * m, const slp_mins_struct * x, unsigned fx,
     by = _addr(m, y, fy, &oy, &ny);
     if (bx == SLP_NONE || bx != by)
         return 1;
-    return ox < oy + 8 * ny && oy < ox + 8 * nx;
+    return ox < oy + ny && oy < ox + nx;
 }
 
 /* The flags x of m defines (or SLP_NONE), and the groups of flags it then

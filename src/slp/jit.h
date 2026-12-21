@@ -306,10 +306,21 @@ typedef struct
 {
     uint8_t * role;             /* value of p -> its part in an address (0 if none) */
     slp_val * ax;               /* ... the value x added to it, or SLP_NONE */
-    int64_t * astep;            /* ... its step in bytes */
+    int64_t * astep;            /* ... its step in elements */
     char * skip;
 }
 slp_ptr_scan_struct;
+
+/* The size in bytes of an element of array arr of p in memory: 4 for
+ * floats, else 8. */
+static inline int
+_slp_elem_size(const slp_t p, slong arr)
+{
+    return (p->arrs[arr].type == SLP_MAIN && _slp_ctx_float(p->ctx) == 32) ? 4 : 8;
+}
+
+/* The size in bytes of what the load or store x moves (each, if a pair). */
+#define _SLP_MINS_SIZE(x) ((x)->single ? 4 : 8)
 
 void _slp_isel_scan_init(slp_ptr_scan_struct * S, const slp_t p, slp_arena_ptr a);
 
@@ -604,7 +615,8 @@ typedef enum
     A64M_STRPOST,                           /* rn; rn, rt, imm */
     A64M_LDPPOST,                           /* rn, rt, rt2; rn, imm */
     A64M_STPPOST,                           /* rn; rn, rt, rt2, imm */
-    /* doubles, in floating-point registers (dd, dn, ...) */
+    /* doubles, in floating-point registers (dd, dn, ...); floats (sd, sn,
+       ..., and wd, wn for xd, xn) if single */
     A64M_FADD, A64M_FSUB, A64M_FMUL, A64M_FDIV, /* dd; dn, dm */
     A64M_FMAX, A64M_FMIN,                   /* dd; dn, dm (IEEE 754-2019) */
     A64M_FMADD,                             /* dd; dn, dm, da: da + dn dm */
@@ -640,9 +652,10 @@ unsigned _slp_arm64_no_flags(unsigned op);
 
 /* Appends to m, which must be empty, the machine code of p on virtual
  * registers, with arguments 0 to 7 in x0 to x7, for the target t (of arm64).
- * For now p must have no UDIVREM_2BY1 or INV, and its MAIN values must be
- * limbs.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p has what is not
- * supported.  Scratch memory comes from a. */
+ * For now p must have no UDIVREM_2BY1 (nor INV but on floats), and its
+ * MAIN values must be limbs or floats (doubles or floats).  Returns
+ * SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p has what is not supported.
+ * Scratch memory comes from a. */
 int _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_arena_ptr a);
 
 /* Appends the machine code of m, whose registers are assigned, to b.

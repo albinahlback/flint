@@ -252,6 +252,7 @@ _remade(slp_mir_ptr m, const slp_mins_struct * d, const uint32_t * opnd, uint32_
     y->aux = d->aux;
     y->imm = d->imm;
     y->cc = d->cc;
+    y->single = d->single;
     return y;
 }
 
@@ -413,6 +414,7 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
         here = m->nr_ins;
         y = _slp_mir_add(m, op, nd, nu, ops);
         y->cc = x->cc;
+        y->single = x->single;
         y->aux = aux;
         y->imm = imm;
         newpos[ix] = here;

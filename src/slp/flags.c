@@ -581,6 +581,7 @@ _flags_move(slp_mir_ptr m, const slp_backend_struct * B, const uint8_t * spilled
 
         y = _slp_mir_add(m, x->op, nd, nu, ops);
         y->cc = (uint8_t) cc;
+        y->single = x->single;
         y->aux = x->aux;
         y->imm = x->imm;
 

@@ -98,7 +98,7 @@ _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
     touched = _slp_arena_alloc(a, (end - ix + 1) * sizeof(slp_val));
     S->role[k] = 1;
     S->ax[k] = SLP_NONE;
-    S->astep[k] = 8;
+    S->astep[k] = 1;
     touched[nr_t++] = k;
 
     for (j = ix + 1; j <= end && ok; j++)
@@ -112,7 +112,7 @@ _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
         {
             S->role[ins->out0] = 2;
             S->ax[ins->out0] = SLP_NONE;
-            S->astep[ins->out0] = INT64_C(8) << w;
+            S->astep[ins->out0] = INT64_C(1) << w;
             touched[nr_t++] = ins->out0;
             continue;
         }
@@ -160,7 +160,7 @@ _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
             e = *pt + (*nr_pt)++;
             e->addr = s[i];
             e->arr = s[i + 1];
-            e->step = S->astep[s[i]];
+            e->step = S->astep[s[i]] * _slp_elem_size(p, e->arr);
             e->x = S->ax[s[i]];
             e->reg = SLP_NONE;
             for (e->dup = 0; e->dup < *nr_pt - 1; e->dup++)
@@ -205,7 +205,7 @@ _slp_isel_may_alias(const slp_mir_struct * m, slong a1, uint32_t b1, int64_t o1,
     if (a1 >= 0 && a2 >= 0 && a1 != a2)
         return 0;
     if (b1 == b2 && !(fl & SLP_MOP_INDEXED))
-        return o1 == z->imm || (pair && o1 == z->imm + 8);
+        return o1 == z->imm || (pair && o1 == z->imm + _SLP_MINS_SIZE(z));
     return 1;
 }
 
