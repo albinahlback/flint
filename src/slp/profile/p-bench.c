@@ -43,7 +43,10 @@
  *     p-bench NAME...    the kernels named
  *     p-bench check N    checks the C emitter: N random programs of each
  *                        preset, compiled by the first compiler, against
- *                        slp_run */
+ *                        slp_run
+ *
+ * The kernels to add, by domain, with their bounds and what to compare
+ * with, are listed in applications.md. */
 
 /* mkdtemp (on macOS, such a macro would hide the QoS of threads) */
 #if defined(__linux__) && !defined(_POSIX_C_SOURCE)

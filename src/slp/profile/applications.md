@@ -1,0 +1,258 @@
+# Applications to benchmark the slp JIT on
+
+A catalog of real-world kernels to measure the JIT against: by domain,
+with what to compare with and what bounds the time from below, so that a
+C compiler's code is never taken as the target.  p-bench (p-bench.c) runs
+those already built; the others are to be added, in the order of the
+plan at the end.
+
+Status, in each table:
+
+- **now**: expressible in slp as it is (Z64, CARRY, limbs, doubles and
+  floats, loops, DO, IF, SEL), on both backends unless noted;
+- **needs X**: waits for the compiler feature X (collected in "Compiler
+  features these need" at the end);
+- **in p-bench**: built and timed already.
+
+## Bounds
+
+A kernel's time is bounded below by the largest of:
+
+1. **Resource bound**: the operations the best known algorithm must do
+   (not those some compiled code does), by unit class, each divided by
+   the throughput of that class; and all of them divided by the issue
+   width.  For example, a Montgomery product of n limbs by CIOS takes
+   2n^2 + n full products.
+2. **Recurrence bound**: the longest dependency chain the algorithm
+   carries from one iteration (or call, for latency) to the next, times
+   its latencies.  Examples: Horner's rule of degree d takes d FMA
+   latencies, a carry chain one adc latency per limb, and mod_1 by a
+   preinverse a multiply-add chain per limb.
+3. **Memory bound**: loads and stores per element over the ports'
+   throughput (all kernels here fit in L1 unless said).
+
+The bound is the largest of these on each machine. We report measured
+time as a fraction of it. Where a relaxation (SLP_FP_*) allows a faster
+algorithm, there are two bounds: the strict one, and the relaxed one
+(e.g. Estrin's scheme in place of Horner's, under SLP_FP_REASSOC).
+
+The algorithms named are not always the best for given parameters and
+machines (many kernels want algorithms specialised to both); choosing
+them is not the point here, but a bound is only as good as its
+algorithm, and should name it.
+
+For kernels that vectorize, the scalar bound is not the machine's bound.
+Both are given, as the JIT is scalar for now: a C compiler that
+vectorizes may legitimately beat it until the JIT has SIMD.  Under strict
+IEEE no C compiler may reassociate a floating-point reduction, so the
+fair comparisons are:
+- strict slp against clang/gcc -O3;
+- relaxed slp against -O3 with the matching -ffast-math pieces
+  (-ffp-contract=fast, -fassociative-math, ...).
+
+Two numbers would make this automatic in p-bench (to add):
+- the problem's bound, given with each kernel as op counts and chain
+  lengths;
+- the bound of the code the JIT made, counted from its MIR, which
+  separates a poor schedule from a poor instruction choice.
+
+Machine parameters (scalar), to confirm by microbenchmark before use
+where marked published:
+
+| | Apple M4 (P-core) | Zen 4 (ifma) | Golden Cove class (odefix) |
+|---|---|---|---|
+| 64x64 multiplies | 3/cy, any mix of mul/umulh (measured); lat 3 (published) | mulx ~1/cy (measured 1.1 ticks), mul 0.9, imul 0.8 | 1/cy (published) |
+| carry ops | flag-setting adds ~4/cy (measured); one carry flag | adc lat 1 | adc/adcx/adox on ports 0 and 6 only (measured) |
+| integer ops | ~6/cy in all (measured) | 6-wide dispatch | issue 6 uops/cy (measured) |
+| FP FMA | 4/cy, lat 4 (published, Firestorm) | 2/cy, lat 4 (published) | 2/cy, lat 4 (published) |
+| loads / stores | 3 / 2 per cy (published, Firestorm) | 3 / 2 per cy (published) | 3 / 2 per cy (published) |
+
+On M4 a limb product (mul + umulh) costs at least 2/3 cy, and a kernel's
+resource bound is max(muls/3, flag ops/4, all ops/6).
+
+## 1. Multiple-precision integers (limbs)
+
+Domains: bignum arithmetic (FLINT, GMP), computer algebra, cryptography,
+zero-knowledge provers.  Hand-written assembly is the reference
+throughout, and C compilers are typically well behind it.
+
+| Kernel | Where it is used | Reference | Bound's dominant term | Status |
+|---|---|---|---|---|
+| add_n, sub_n, mul_1(c), addmul_1(c), dot, horner, mul/sqr/mullo/mulhi/sqrlo/sqrhi of 1..16 limbs | everything above | GMP, FLINT asm | carry chain (x86 adc lat 1/limb), products | in p-bench |
+| submul_1 | division, gcd | GMP | as addmul_1 | now |
+| addmul_2, mul_basecase rows by 2 | GMP's mul_basecase on most CPUs | GMP | n^2 products; half the loads/stores of addmul_1 rows | now |
+| lshift, rshift, addlsh1_n, rsh1add_n | division normalisation, sqrt, Toom interpolation | GMP | shift units (M4: units 5/6, extr unit 6 only, on M1) | now (shifts as mul_2exp/div_2exp) |
+| cnd_add_n, cnd_sub_n, cnd_swap | constant-time crypto (mpn_sec_*) | GMP, OpenSSL | carry chain | now |
+| divrem_1 / mod_1 by a preinverse (Möller–Granlund) | radix conversion, divisibility, multi-modular | GMP, FLINT | recurrence: ~2 mul latencies + adds per limb | now (UDIVREM_2BY1 on x86; the formula by mulfull on both) |
+| mod_1s_4p (several limbs per step) | as above, long operands | GMP | products, as the chain is broken | now |
+| divexact_1, bdiv_q_1 (Hensel) | exact division, gcd cofactors | GMP | recurrence: mul + sub latency per limb | now |
+| redc_1, Montgomery multiply of 4, 6, 8, 12 limbs (CIOS, FIOS) | P-256, secp256k1, BN254 (4), BLS12-381 (6), RSA/DH (16..64) | blst and mcl (asm), fiat-crypto (C, the clang/gcc case), OpenSSL | 2n^2 + n products | now |
+| 2^255 - 19 field mul/sqr, radix 2^64 and 2^51 | X25519, Ed25519 | OpenSSL asm, donna/ref10 C | ~n^2 products + reduction | now |
+| P-256 Solinas reduction | ECDSA | OpenSSL ecp_nistz256 asm | adds/carries | now |
+| Poly1305 block (130 bits mod 2^130 - 5) | TLS, WireGuard | OpenSSL scalar asm | ~6 products per 16 bytes | now |
+| sumdiff_n; butterflies mod 2^(64n) + 1 | Schönhage–Strassen (FLINT fft) | FLINT | carry chains | now |
+| gcd_11, gcd_22 (binary), hgcd2 / Lehmer step | gcd, gcdext, rational reconstruction | GMP, FLINT hgcd2 | recurrence of a data-dependent loop | now (ctz as 63 - clz(x & -x)); needs ctz for parity |
+| get_str basecase (divide by 10^19 per limb) | printing | GMP | as mod_1 | now |
+| n_sqrt, n_cbrt, isqrt of 2 limbs | perfect powers, factoring | FLINT | sqrt latency + correction | now |
+| nfixed dot products (signed fixed point of n limbs) | nfloat/arb matrix products | FLINT nfloat | n products per term | now |
+
+## 2. Word-size modular arithmetic (Z/pZ, p < 2^64)
+
+Domains: polynomial and matrix arithmetic over finite fields (FLINT nmod,
+n_fft), multi-modular algorithms (CRT), primality and factoring, FHE,
+zero-knowledge proof systems.  These are written today as explicit Z64 or
+limb formulas; a modular ring as a MAIN type is listed as a future
+feature.
+
+| Kernel | Where it is used | Reference | Bound's dominant term | Status |
+|---|---|---|---|---|
+| scalar times vector: Barrett (n_mulmod2_preinv), Shoup (fixed multiplier), Montgomery | nmod_vec, nmod_poly | FLINT `_nmod_vec_scalar_mul_nmod(_shoup)` | 2-3 high products per element | now |
+| dot product with delayed reduction (1, 2 or 3 limbs of accumulator by p's size) | nmod_mat, nmod_poly | FLINT `_nmod_vec_dot` (with its AVX2 variants) | 1 product per element (scalar) | now (scalar); needs SIMD to match the vector variants |
+| NTT butterflies (Harvey's lazy reduction, Shoup twiddles), radix 2 and 4; straight-line NTT of 16..64 | n_fft, nmod_poly mul, FHE (SEAL, OpenFHE, Intel HEXL), ZK | FLINT n_fft, HEXL (AVX-512) | 1 Shoup product per butterfly | now |
+| Goldilocks (2^64 - 2^32 + 1) mul and NTT | Plonky2 and other provers | plonky2 (Rust) | 1 full product + special reduction | now |
+| BabyBear, KoalaBear, Mersenne-31 mul and NTT (31-bit, Montgomery 32-bit) | Plonky3, SP1, RISC Zero | Plonky3 (NEON, AVX2, AVX-512) | one 32x32 product per element | now in Z64 (wasteful); needs 32-bit lanes and SIMD |
+| n_powmod, strong probable-prime test, BPSW for 64-bit n | n_is_prime, n_factor | FLINT ulong_extras | recurrence: 64 x (mulmod latency) | now |
+| ECM stage 1 (Montgomery ladder mod n of 1-2 limbs) | n_factor_ecm, fmpz_factor_ecm | FLINT | recurrence per ladder step, throughput across curves | now |
+| n_invmod, n_gcdinv | everything modular | FLINT | data-dependent loop | now |
+| Horner mod p, schoolbook polynomial mul with delayed reduction, multipoint evaluation leaves | nmod_poly | FLINT | 1 product per term | now |
+| CRT of 2-3 primes | multi-modular, fft_small | FLINT | few products per word | now |
+| small nmod_mat blocks, matrix-vector mod p | linear algebra, Gröbner bases (msolve) | FLINT, msolve (AVX2) | n^3 products | now (scalar); needs SIMD |
+
+## 3. Floating point used for exact arithmetic
+
+Domains: FFT-based integer and polynomial multiplication, exact linear
+algebra over small primes, the floating-point side of modular arithmetic.
+
+| Kernel | Where it is used | Reference | Bound's dominant term | Status |
+|---|---|---|---|---|
+| sd_fft butterflies: doubles mod p ~ 2^50, mulmod by FMA (q = round(a b p^-1), r = fma(a, b, -q p)) | fft_small: fmpz/nmod_poly/mpn mul | FLINT fft_small (hand-vectorised, machine_vectors) | FMAs per butterfly | now except rounding: needs round to nearest; needs SIMD to match |
+| dot mod p in doubles (p < 2^26, exact sums, then one reduction) | FFLAS-FFPACK, nmod_vec dot_u52 | FLINT dot_u52, FFLAS | 1 FMA per element | now (scalar) |
+| complex double FFT for integer multiplication | mpn_mul_complex | FLINT mpn_extras | FFT flop count | now |
+| exact integer matrix products in doubles | fmpz_mat via d_mat | FLINT | n^3 FMAs | now (scalar) |
+| LLL size reduction with double Gram–Schmidt | fmpz_lll | FLINT d_lll | FMAs | now |
+
+## 4. Floating point (IEEE doubles and floats)
+
+Domains: numerical linear algebra, elementary functions, accurate
+summation, computational geometry, signal processing, simulation,
+finance, graphics, machine learning.
+
+| Kernel | Where it is used | Reference | Bound's dominant term | Status |
+|---|---|---|---|---|
+| dot, axpy, scaled nrm2, gemv | BLAS 1/2 | OpenBLAS, BLIS | FMA throughput (scalar) or memory | now (scalar); needs SIMD |
+| GEMM micro-kernel (mr x nr block of FMAs) | BLAS 3, ML | BLIS/OpenBLAS asm micro-kernels | FMA throughput | now (scalar); needs SIMD |
+| polynomial evaluation: Horner vs Estrin, degree 6..20 | libm kernels (CORE-MATH, SLEEF, musl) | clang/gcc of the same C | strict: d FMA latencies; relaxed: ~log2 d of them | now |
+| exp, log, sin/cos in full: range reduction, table, polynomial | libm | CORE-MATH, glibc | ~a few FMA latencies + table load | needs double <-> bits casts and round to nearest/floor |
+| TwoSum, FastTwoSum, TwoProd (FMA); Kahan and Neumaier sums; Sum2, Dot2 (Ogita–Rump–Oishi); compensated Horner | accurate numerics; a test of the exact bit, since -ffast-math breaks them | the same C under clang/gcc -O3 | flops; recurrence of the running sum | now |
+| double-double and quad-double add/mul/div/sqrt, dd dot and Horner | high-precision numerics | QD, CAMPARY | flops per operation | now |
+| orient2d/3d, incircle, insphere (filter, then exact expansions) | CGAL, Delaunay meshing | Shewchuk's predicates.c | flops of the filter | now (IF for the exact stage) |
+| complex FFT codelets of 4..64 points (straight-line) | FFTW, signal processing | FFTW's genfft scalar codelets compiled by clang/gcc; FFTW's SIMD codelets | genfft's operation counts | now (scalar) |
+| stencils (2D 5-point, 3D 7-point), FIR filters | PDE solvers, DSP | the same C | FMAs or memory | now (scalar) |
+| biquad IIR, Goertzel | DSP | the same C | recurrence: 2 FMA latencies per sample | now |
+| N-body forces (1/sqrt r^2), with relaxed approximate reciprocal sqrt | astrophysics, molecular dynamics | the same C | sqrt/div throughput | now (strict); needs an approximate rsqrt op relaxed |
+| SpMV in CSR (indirect loads) | sparse linear algebra | MKL, the same C | memory | now |
+| Black–Scholes | finance | the same C with libm | exp/log/erf | needs the libm items above |
+| interval and ball arithmetic (radius updates rounded up) | arb/mag, validated numerics | FLINT mag, arb | flops + rounding | needs directed rounding (or casts for nextafter) |
+| fixed ODE steps (RK4 on Lorenz etc.), forward-mode AD (dual numbers, Taylor jets) of a fixed expression | ODEs, optimisation | the same C | flops | now |
+| small MLP layer (gemv + ReLU = max) in floats | ML inference | the same C, oneDNN | FMAs | now (scalar); needs SIMD, float16/bfloat16 |
+| 4x4 transforms, quaternions, 3x3 SVD by Jacobi rotations | graphics, robotics | the same C | flops | now |
+| de Casteljau / de Boor evaluation, Newton polishing of polynomial roots | CAD, root finding | the same C | recurrence of FMAs | now |
+
+## 5. Fixed-point arithmetic
+
+Domains: embedded DSP and audio codecs, multi-limb fixed point in
+arbitrary-precision libraries.
+
+| Kernel | Where it is used | Reference | Bound's dominant term | Status |
+|---|---|---|---|---|
+| Q15/Q31 FIR, biquad, FFT | CMSIS-DSP, audio codecs (Opus, AAC fixed-point builds) | CMSIS-DSP (NEON) | multiply-accumulates | needs 16/32-bit types and arrays, saturating and rounding-doubling ops (sqrdmulh), SIMD |
+| CORDIC sin/cos/atan | embedded, FPGAs | the same C | recurrence: shift-add per bit | now |
+| multi-limb fixed point: nfixed dots, arb's Taylor series kernels in limbs | nfloat, arb exp/sin | FLINT | products per term | now |
+| fixed-point Newton reciprocal and rsqrt (n_preinvert_limb, recip_small) | division, sqrt | FLINT, GMP | recurrence of products | now |
+
+## 6. Extensions: fields, polynomials, matrices, series, curves
+
+Domains: pairing-based and elliptic-curve cryptography, finite fields of
+small degree, computer algebra over the base rings above.  These are
+large straight-line programs: good stress tests for register allocation
+and scheduling.
+
+| Kernel | Where it is used | Reference | Bound's dominant term | Status |
+|---|---|---|---|---|
+| F_p^2, F_p^6, F_p^12 mul/sqr, cyclotomic squaring, Frobenius over 4- and 6-limb Montgomery fields | BN254, BLS12-381 pairings | blst, mcl | base-field products (Karatsuba counts) x Montgomery bound | now |
+| elliptic-curve point add/double (Jacobian, projective; EFD formulas), Montgomery ladder | ECDSA, X25519, MSM in ZK, ECM factoring | blst, OpenSSL, FLINT ECM | field products per EFD counts | now |
+| fq_nmod multiply (polynomial mul + reduction mod the defining polynomial), degree 2..16 | finite fields of prime power order | FLINT fq_nmod | d^2 (or Karatsuba) word products + reduction | now |
+| GF(2^8) arithmetic by tables (Reed–Solomon encoding) | storage, coding theory | ISA-L | table loads | needs byte arrays; needs SIMD (pshufb/tbl) to compete |
+| polynomial mul of fixed degree (schoolbook, Karatsuba d = 4..32) over Z/p, doubles, limbs; division by a monic polynomial; Taylor shift | nmod_poly, fmpz_poly, arb_poly basecases | FLINT | products | now |
+| fixed n x n matrix products (n = 2..8), determinants (Bareiss over Z, LU over floats), 4x4 inverse, 3x3 symmetric eigenvalues | linear algebra, graphics | FLINT, Eigen fixed-size | n^3 products | now |
+| truncated power series inverse, exp, log by Newton, fixed length | gr_series, nmod_poly | FLINT | products | now |
+| quadratic fields, Gaussian integers of a word | nf_elem, fmpzi | FLINT | products | now |
+| Hensel lifting mod p^k of a word | padic, factoring | FLINT | products | now |
+
+## 7. Integers and bits (Z64)
+
+Domains: hashing, random number generation, symmetric cryptography,
+sorting, encoding, game search.
+
+| Kernel | Where it is used | Reference | Bound's dominant term | Status |
+|---|---|---|---|---|
+| SipHash-2-4, xxHash64/XXH3 scalar, wyhash, MurmurHash3 finaliser | hash tables, networking | the same C (wyhash, xxHash) | ARX recurrence per round | now (rotates as two shifts and an or); needs rotate for parity |
+| splitmix64, xoshiro256**, PCG64 (128-bit LCG), Philox4x32-10, Threefry | Monte Carlo | the same C | recurrence of the state update | now |
+| Keccak-f[1600] | SHA-3, SHAKE | XKCP (asm) | ~ 25 lanes x 24 rounds of xor/andn/rotate | now (as above); needs rotate and andn for parity |
+| SHA-512, BLAKE2b (64-bit) | hashing | OpenSSL asm | ARX per round | now (as above) |
+| ChaCha20, SHA-256, BLAKE2s, BLAKE3 (32-bit lanes) | TLS, hashing | OpenSSL asm | ARX per round | needs 32-bit types, rotate, SIMD |
+| AES, GHASH, CRC32 | TLS, storage | OpenSSL, zlib-ng | the instructions | needs AES/PMULL/PCLMUL/CRC instructions |
+| sorting networks of 4..32 elements, median of k (branchless min/max), on Z64 and doubles | sorting, image filters | the same C, vectorised networks | comparators x (min + max) | now |
+| prefix sums, delta decoding | databases, compression | the same C | recurrence: 1 add per element | now |
+| division by constants (multiply-high magic numbers) | everywhere | libdivide | 1 high product + shifts | now |
+| magic-bitboard move generation (mul, shift, table load) | chess engines (Stockfish) | the same C | products and loads | now |
+| varint/LEB128 decode, base64 encode/decode | protobuf, serialisation | simdutf, the same C | bytes per cycle | needs byte arrays (and SIMD to compete) |
+| popcount-based kernels (Hamming distance, bit-sliced logic) | similarity search, bioinformatics | the same C | popcount throughput | needs popcount |
+| Morton (Z-order) encoding | spatial indexing | the same C with pdep | pdep | needs pdep/pext (or slow shift networks now) |
+
+## Compiler features these need
+
+For future reference, the features the kernels marked "needs" wait for,
+with the kernels each one opens up:
+
+- **SIMD lanes** (NEON/SVE, AVX2/AVX-512): every vectorisable table entry
+  above: dot, gemv, GEMM, NTT, sd_fft, CMSIS, 32-bit fields, ML.  Without
+  it, compare at the scalar bound and say so.
+- **narrow integer types and arrays (8, 16, 32 bits)**: 31-bit fields,
+  Q15/Q31, ChaCha/SHA-256/BLAKE3, byte codecs, GF(2^8).
+- **bit operations**: rotate, ctz, popcount, andn, pdep/pext.
+- **casts between a float and its bits; round to nearest, floor, ceil**:
+  libm functions, sd_fft's mulmod, nextafter.
+- **directed rounding modes**: interval and ball arithmetic.
+- **fixed-point ops**: saturating add/sub, rounding doubling high
+  multiply, rounding shifts.
+- **approximate reciprocal and rsqrt (relaxed)**: N-body, graphics.
+- **carry-less multiply, AES, SHA, CRC instructions**: GHASH, AES-GCM,
+  CRC32, binary fields.
+- **float16 and bfloat16**: ML inference.
+- **a modular ring as MAIN** (Z/pZ, with mulmod and lazy reduction built
+  in): section 2 written as ring arithmetic, and extensions of it.
+- **calls**: kernels that use libm or each other.
+- **arm64 UDIVREM_2BY1, INV of limbs**: divrem_1 and n_invmod as single
+  ops.
+
+## Plan
+
+Kernels to add to p-bench first, each with its bounds: one or two from
+every domain that is expressible now, picked where C compilers are known
+to lose or where strict IEEE matters.
+
+1. Floats in p-bench's C emitter (emit_c.h), then: dot, Horner and Estrin
+   (strict and relaxed), Dot2 and compensated Horner, double-double mul,
+   a 16-point complex FFT codelet, orient2d.
+2. Montgomery multiplication of 4 and 6 limbs, and the 2^255 - 19 field
+   mul, against fiat-crypto's C and blst/OpenSSL asm; Poly1305 blocks.
+3. nmod: Shoup scalar times vector, delayed-reduction dot, a lazy NTT
+   butterfly loop, Goldilocks mul, n_powmod (latency); sd_fft butterflies
+   once rounding exists.
+4. divrem_1 by a preinverse, divexact_1, submul_1, addmul_2, lshift.
+5. Extensions: F_p^2 and F_p^12 mul over BLS12-381, point doubling,
+   fq_nmod mul of degree 4 and 8, 4x4 matrix products over Z/p and
+   doubles.
+6. Integers: SipHash, xoshiro256**, PCG64, Keccak-f, a 16-element sorting
+   network, division by a constant.
