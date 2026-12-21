@@ -745,7 +745,8 @@ typedef enum
                                                the flags), for the stubs at aux */
     X86M_JMPR,                              /* ; rs: to the address rs, which is
                                                a stub at label aux or after */
-    /* doubles, in xmm registers (fd, fa, fb), by scalar AVX and FMA */
+    /* doubles, in xmm registers (fd, fa, fb), by scalar AVX and FMA; or
+       floats, by the ss (ps) forms, if single (see x86_single) */
     X86M_VADDSD, X86M_VSUBSD, X86M_VMULSD,  /* fd; fa, fb */
     X86M_VDIVSD, X86M_VMINSD, X86M_VMAXSD,  /* (fb if unordered or both 0) */
     X86M_VANDPD, X86M_VORPD, X86M_VXORPD,   /* fd; fa, fb: of the bits */
@@ -795,16 +796,18 @@ unsigned _slp_x86_arg_reg(slong k);
 /* At most this many arguments are compiled for x86-64. */
 #define SLP_X86_MAX_ARGS 4000
 
-/* The features of AVX-512 that the doubles use: xmm16 to xmm31, mask
-   registers, vscalefsd (F); EVEX vmovaps, vpsllq, vpternlogd (VL); EVEX
-   vandpd, vorpd, vxorpd, vxorps (DQ) */
+/* The features of AVX-512 that the floats use: xmm16 to xmm31, mask
+   registers, vscalefsd and vscalefss (F); EVEX vmovaps, vpsllq, vpslld,
+   vpternlogd (VL); EVEX vandpd, vorpd, vxorpd and their ps forms (DQ) */
 #define SLP_X86_EVEX (SLP_X86_AVX512F | SLP_X86_AVX512VL | SLP_X86_AVX512DQ)
 
 /* Appends to m, which must be empty, the machine code of p on virtual
  * registers, with arguments 0 to 5 in their registers, for the target t
  * of x86-64, whose features it may use (none if t is NULL).  For now p
- * must have no INV, and its MAIN values must be limbs.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p has
- * what is not supported.  Scratch memory comes from a. */
+ * must have no INV but on floats, and its MAIN values must be limbs, or
+ * floats (doubles or floats) with AVX2 and FMA.  Returns SLP_SUCCESS, or
+ * SLP_ERR_UNSUPPORTED if p has what is not supported.  Scratch memory
+ * comes from a. */
 int _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_arena_ptr a);
 
 /* Appends the machine code of m, whose registers are assigned, to b, as a

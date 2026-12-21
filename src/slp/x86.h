@@ -63,6 +63,8 @@ x86_cond_t;
 #define X86_VEX         (UINT32_C(1) << 14)     /* VEX-encoded, with L = 0 */
 #define X86_EVEX        (UINT32_C(1) << 15)     /* EVEX-encoded only, with L'L = 0 */
 #define X86_EXT(n)      ((uint32_t) (n) << 16)  /* the reg field of ModRM */
+#define X86_SINGLE      (UINT32_C(1) << 19)     /* of floats (x86_single): EVEX.W is
+                                                   VEX.W, operands in memory 4 bytes */
 
 #define _X86_OPC(op)    ((op) & 0xff)
 #define _X86_MAP(op)    (((op) >> 8) & 3)
@@ -522,15 +524,49 @@ x86_vmovaps(uint8_t * s, unsigned d, unsigned a)
     return x86_vex(s, X86_VMOVAPS, d, 0, a);
 }
 
+/* The op on floats of an op on doubles above (a 32-bit mov of a 64-bit
+ * one): vaddss of vaddsd, vandps of vandpd, vmovd of vmovq, vpslld of
+ * vpsllq, the W 0 forms of FMA and vscalefsd; vcvtsi2ss and vcvttss2si keep
+ * W 1, for 64-bit GPRs.  Those of neither (vxorps, vmovaps) are kept. */
+static inline uint32_t
+x86_single(uint32_t op)
+{
+    unsigned opc = _X86_OPC(op), pp = _X86_PP(op), map = _X86_MAP(op);
+    uint32_t w = X86_OP(0, 0, 0, 1);
+
+    if (map == 0)
+        return op & ~w;
+    if (map == 1 && opc == 0x73)                        /* vpsllq, vpsrlq */
+        return (op & ~0xffu) | 0x72 | X86_SINGLE;
+    if (map == 1 && (opc == 0x6e || opc == 0x7e))       /* vmovq */
+        return (op & ~w) | X86_SINGLE;
+    if (map == 1 && pp == 3 && (opc == 0x2a || opc == 0x2c))
+        return (op & ~X86_OP(1, 0, 0, 0)) | X86_SINGLE;
+    if (map == 1 && pp == 3)                            /* sd -> ss */
+        return (op & ~(X86_OP(1, 0, 0, 0) | w)) | X86_SINGLE;
+    if (map == 1 && pp == 1)                            /* pd -> ps */
+    {
+        FLINT_ASSERT(opc == 0x54 || opc == 0x56 || opc == 0x57 || opc == 0x2e);
+        return (op & ~X86_OP(3, 0, 0, 0)) | X86_SINGLE;
+    }
+    if (map == 2)                                       /* FMA, vscalef */
+        return (op & ~w) | X86_SINGLE;
+    FLINT_ASSERT(map == 1 && pp == 0);
+    return op | X86_SINGLE;
+}
+
 /* The EVEX op of a VEX op of the doubles above: W 1 but for those of
- * singles (pp 0: vxorps, vmovaps), as for doubles and 64-bit GPRs.  (Not
- * of vpcmpeqd or vcmpsd, whose EVEX forms write a mask register.) */
+ * singles (pp 0: vxorps, vmovaps), as for doubles and 64-bit GPRs, and
+ * but for ops of floats, whose W stays.  (Not of vpcmpeqd or vcmpsd,
+ * whose EVEX forms write a mask register.) */
 static inline uint32_t
 x86_evex_of(uint32_t op)
 {
     if (op & X86_EVEX)
         return op;
     FLINT_ASSERT((op & X86_VEX) && _X86_OPC(op) != 0x76 && _X86_OPC(op) != 0xc2);
+    if (op & X86_SINGLE)
+        return (op & ~X86_VEX) | X86_EVEX;
     return (op & ~(X86_VEX | X86_OP(0, 0, 0, 1))) | X86_EVEX | X86_OP(0, 0, 0, _X86_PP(op) != 0);
 }
 
@@ -563,7 +599,7 @@ x86_evex(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned rm, uns
     return n;
 }
 
-/* EVEX op reg, vvvv, [m], of an operand of 8 bytes. */
+/* EVEX op reg, vvvv, [m], of an operand of 8 bytes (4 for X86_SINGLE). */
 static inline unsigned
 x86_evex_m(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, x86_mem m)
 {
@@ -571,7 +607,7 @@ x86_evex_m(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, x86_mem m)
     unsigned base = (m.base == X86_NOREG) ? 0 : m.base;
     unsigned n = _x86_evex_head(s, x86_evex_of(op), reg, vvvv, index >> 3, base >> 3, 0);
 
-    return n + _x86_modmem_n(s + n, reg, &m, 8);
+    return n + _x86_modmem_n(s + n, reg, &m, (op & X86_SINGLE) ? 4 : 8);
 }
 
 /* op reg, vvvv, rm of doubles: by VEX if it has one and all are below 16

@@ -275,17 +275,20 @@ TEST_FUNCTION_START(slp_compile_x86, state)
     if (nr_compiled < 280 * flint_test_multiplier())
         TEST_FUNCTION_FAIL("only %wd programs compiled\n", nr_compiled);
 
-    /* random programs of every preset over doubles, with AVX2 and FMA
-       (where the code runs, if the host has them) */
+    /* random programs of every preset over doubles and floats, with AVX2
+       and FMA (where the code runs, if the host has them) */
     if (!_CX_RUNS || (host->features & _CX_FP) == _CX_FP)
     {
-        gr_ctx_t dbl;
+        gr_ctx_t dbl, flt;
+        slong nr_flt = 0;
 
         GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
+        gr_ctx_init_ffloat(flt);
         nr_compiled = 0;
         for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
         {
-            int preset = (int) n_randint(state, SLP_RAND_MIXED + 1);
+            int preset = (int) n_randint(state, SLP_RAND_MIXED + 1), single = n_randint(state, 2);
+            gr_ctx_struct * ctx = single ? flt : dbl;
             slp_randtest_opts_struct o;
             slp_randtest_spec_t spec;
             slp_target_struct t;
@@ -294,7 +297,7 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             slp_t p;
             int status;
 
-            slp_randtest_opts_init(&o, dbl, preset);
+            slp_randtest_opts_init(&o, ctx, preset);
             o.nr_ins = 1 + n_randint(state, n_randint(state, 8) ? 80 : 400);
             o.nr_ret = (int) n_randint(state, 4) - 1;
             o.nr_scalars = n_randint(state, 12);
@@ -302,7 +305,7 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             o.locality = n_randint(state, 1001);
             o.w_op[SLP_OP_UDIVREM_2BY1] = 0;
 
-            slp_init(p, dbl);
+            slp_init(p, ctx);
             slp_randtest_spec_init(spec);
             slp_randtest(p, spec, state, &o);
 
@@ -319,23 +322,28 @@ TEST_FUNCTION_START(slp_compile_x86, state)
                 if (!_CX_RUNS && n_randint(state, 2))
                     f |= SLP_X86_EVEX;
                 nr_compiled++;
+                nr_flt += single;
                 if (!_cx_check(c, p, spec, f, state, 4))
-                    TEST_FUNCTION_FAIL("random program over doubles, preset %d\n", preset);
+                    TEST_FUNCTION_FAIL("random program over %s, preset %d\n",
+                            single ? "floats" : "doubles", preset);
             }
             else if (status != SLP_ERR_UNSUPPORTED)
             {
                 slp_print(p);
-                TEST_FUNCTION_FAIL("status %d, preset %d, over doubles\n", status, preset);
+                TEST_FUNCTION_FAIL("status %d, preset %d, over %s\n", status, preset,
+                        single ? "floats" : "doubles");
             }
 
             slp_clear(p);
             slp_randtest_spec_clear(spec);
         }
 
-        if (nr_compiled < 250 * flint_test_multiplier())
-            TEST_FUNCTION_FAIL("only %wd programs over doubles compiled\n", nr_compiled);
+        if (nr_compiled < 250 * flint_test_multiplier() || nr_flt < 100 * flint_test_multiplier())
+            TEST_FUNCTION_FAIL("only %wd programs over doubles and floats compiled, %wd over floats\n",
+                    nr_compiled, nr_flt);
 
         gr_ctx_clear(dbl);
+        gr_ctx_clear(flt);
     }
 
     /* each op on few values (so constants, flags and pinned registers

@@ -834,6 +834,8 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
     {
         slp_mins_srcptr x = m->ins + ix;
         const slp_mop_info_struct * info;
+        uint32_t op;
+        unsigned sc;
         uint8_t * s;
 
         /* the longest besides copies: return moves and an epilogue */
@@ -945,43 +947,48 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         FLINT_ASSERT(info->fmt == F_MOVI || x->imm == IMM32);
         s = AT(b);
 
+        /* (an op on floats, and the scale of their index, from those of
+           doubles) */
+        op = x->single ? x86_single(info->base) : info->base;
+        sc = x->single ? 2 : 3;
+
         switch (info->fmt)
         {
-            case F_ALU:   b->len += x86_rr(s, info->base, U(1), D(0)); break;
-            case F_RM:    b->len += x86_rr(s, info->base, D(0), U(1)); break;
-            case F_CMP:   b->len += x86_rr(s, info->base, U(1), U(0)); break;
-            case F_ALUI:  b->len += x86_ri(s, info->base, D(0), IMM32); break;
-            case F_CMPI:  b->len += x86_ri(s, info->base, U(0), IMM32); break;
-            case F_BT:    b->len += x86_ri8(s, info->base, U(0), (unsigned) x->imm); break;
+            case F_ALU:   b->len += x86_rr(s, op, U(1), D(0)); break;
+            case F_RM:    b->len += x86_rr(s, op, D(0), U(1)); break;
+            case F_CMP:   b->len += x86_rr(s, op, U(1), U(0)); break;
+            case F_ALUI:  b->len += x86_ri(s, op, D(0), IMM32); break;
+            case F_CMPI:  b->len += x86_ri(s, op, U(0), IMM32); break;
+            case F_BT:    b->len += x86_ri8(s, op, U(0), (unsigned) x->imm); break;
             case F_CLC:   b->len += x86_clc(s); break;
-            case F_ZERO:  b->len += x86_rr(s, info->base, D(0), D(0)); break;
+            case F_ZERO:  b->len += x86_rr(s, op, D(0), D(0)); break;
             case F_IMULI: b->len += x86_imul_ri(s, D(0), U(0), IMM32); break;
-            case F_SHI:   b->len += x86_ri8(s, info->base, D(0), (unsigned) x->imm); break;
+            case F_SHI:   b->len += x86_ri8(s, op, D(0), (unsigned) x->imm); break;
             case F_SHCL:
                 FLINT_ASSERT(U(1) == X86_RCX);
-                b->len += x86_r(s, info->base, D(0));
+                b->len += x86_r(s, op, D(0));
                 break;
-            case F_SHD:   b->len += x86_rri8(s, info->base, D(0), U(1), (unsigned) x->imm); break;
-            case F_UNARY: b->len += x86_r(s, info->base, D(0)); break;
+            case F_SHD:   b->len += x86_rri8(s, op, D(0), U(1), (unsigned) x->imm); break;
+            case F_UNARY: b->len += x86_r(s, op, D(0)); break;
             case F_MUL:
                 FLINT_ASSERT(D(0) == X86_RAX && D(1) == X86_RDX);
-                b->len += x86_r(s, info->base, U(1));
+                b->len += x86_r(s, op, U(1));
                 break;
             case F_DIV:
                 FLINT_ASSERT(D(0) == X86_RAX && D(1) == X86_RDX && U(1) == X86_RDX);
-                b->len += x86_r(s, info->base, U(2));
+                b->len += x86_r(s, op, U(2));
                 break;
             case F_CQO:
                 FLINT_ASSERT(D(0) == X86_RDX && U(0) == X86_RAX);
                 b->len += x86_cqo(s);
                 break;
-            case F_BIT:   b->len += x86_rr(s, info->base, D(0), U(0)); break;
+            case F_BIT:   b->len += x86_rr(s, op, D(0), U(0)); break;
             case F_MULX:
                 FLINT_ASSERT(U(0) == X86_RDX && D(0) != D(1));
-                b->len += x86_vex(s, info->base, D(0), D(1), U(1));
+                b->len += x86_vex(s, op, D(0), D(1), U(1));
                 break;
-            case F_SHX:   b->len += x86_vex(s, info->base, D(0), U(1), U(0)); break;
-            case F_ANDN:  b->len += x86_vex(s, info->base, D(0), U(0), U(1)); break;
+            case F_SHX:   b->len += x86_vex(s, op, D(0), U(1), U(0)); break;
+            case F_ANDN:  b->len += x86_vex(s, op, D(0), U(0), U(1)); break;
             case F_MOVI:
                 if (x->imm == 0 && calm[ix])
                     b->len += x86_rr(s, X86_OP(0, 0, 0x31, 0), D(0), D(0));
@@ -989,25 +996,25 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                     b->len += x86_mov_ri(s, D(0), (uint64_t) x->imm);
                 break;
             case F_LEA:
-                b->len += x86_rm(s, info->base, D(0), x86_addr(U(0), X86_NOREG, 0, IMM32));
+                b->len += x86_rm(s, op, D(0), x86_addr(U(0), X86_NOREG, 0, IMM32));
                 break;
             case F_LEAX:
-                b->len += x86_rm(s, info->base, D(0), x86_addr(U(0), U(1), x->aux, IMM32));
+                b->len += x86_rm(s, op, D(0), x86_addr(U(0), U(1), x->aux, IMM32));
                 break;
             case F_LEAS:
-                b->len += x86_rm(s, info->base, D(0), x86_addr(X86_NOREG, U(0), x->aux, IMM32));
+                b->len += x86_rm(s, op, D(0), x86_addr(X86_NOREG, U(0), x->aux, IMM32));
                 break;
             case F_LOAD:
-                b->len += x86_rm(s, info->base, D(0), x86_addr(U(0), X86_NOREG, 0, IMM32));
+                b->len += x86_rm(s, op, D(0), x86_addr(U(0), X86_NOREG, 0, IMM32));
                 break;
             case F_LOADX:
-                b->len += x86_rm(s, info->base, D(0), x86_addr(U(0), U(1), 3, IMM32));
+                b->len += x86_rm(s, op, D(0), x86_addr(U(0), U(1), sc, IMM32));
                 break;
             case F_STORE:
-                b->len += x86_rm(s, info->base, U(0), x86_addr(U(1), X86_NOREG, 0, IMM32));
+                b->len += x86_rm(s, op, U(0), x86_addr(U(1), X86_NOREG, 0, IMM32));
                 break;
             case F_STOREX:
-                b->len += x86_rm(s, info->base, U(0), x86_addr(U(1), U(2), 3, IMM32));
+                b->len += x86_rm(s, op, U(0), x86_addr(U(1), U(2), sc, IMM32));
                 break;
             case F_SETCC:
                 b->len += x86_setcc(s, (x86_cond_t) x->cc, D(0));
@@ -1015,14 +1022,14 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 break;
             case F_CMOV:  b->len += x86_cmov(s, (x86_cond_t) x->cc, D(0), U(1)); break;
             case F_RMEM:
-                b->len += x86_rm(s, info->base, D(0), x86_addr(U(1), X86_NOREG, 0, IMM32));
+                b->len += x86_rm(s, op, D(0), x86_addr(U(1), X86_NOREG, 0, IMM32));
                 break;
             case F_CMPM:
-                b->len += x86_rm(s, info->base, U(0), x86_addr(U(1), X86_NOREG, 0, IMM32));
+                b->len += x86_rm(s, op, U(0), x86_addr(U(1), X86_NOREG, 0, IMM32));
                 break;
             case F_MULXM:
                 FLINT_ASSERT(U(0) == X86_RDX && D(0) != D(1));
-                b->len += x86_vex_m(s, info->base, D(0), D(1), x86_addr(U(1), X86_NOREG, 0, IMM32));
+                b->len += x86_vex_m(s, op, D(0), D(1), x86_addr(U(1), X86_NOREG, 0, IMM32));
                 break;
             case F_LEARIP:
                 b->len += x86_lea_rip(s, D(0), 0);
@@ -1037,50 +1044,51 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 stride_u = x->imm;
                 break;
             case F_JMPR:  b->len += x86_jmp_r(s, U(0)); break;
-            case F_VRRR:  b->len += x86_vx(s, info->base, D(0), U(0), U(1)); break;
-            case F_VSQRT: b->len += x86_vx(s, info->base, D(0), U(0), U(0)); break;
-            case F_VFMA:  b->len += x86_vx(s, info->base, D(0), U(1), U(2)); break;
+            case F_VRRR:  b->len += x86_vx(s, op, D(0), U(0), U(1)); break;
+            case F_VSQRT: b->len += x86_vx(s, op, D(0), U(0), U(0)); break;
+            case F_VFMA:  b->len += x86_vx(s, op, D(0), U(1), U(2)); break;
             case F_VCMP:
-                b->len += x86_vx_i8(s, info->base, D(0), U(0), U(1), (unsigned) x->imm);
+                b->len += x86_vx_i8(s, op, D(0), U(0), U(1), (unsigned) x->imm);
                 break;
-            case F_VUCOM: b->len += x86_vx(s, info->base, U(0), 0, U(1)); break;
+            case F_VUCOM: b->len += x86_vx(s, op, U(0), 0, U(1)); break;
             case F_VCVTSI:
                 b->len += x86_vx(s, X86_VXORPS, D(0), D(0), D(0));
-                b->len += x86_vx(AT(b), info->base, D(0), D(0), U(0));
+                b->len += x86_vx(AT(b), op, D(0), D(0), U(0));
                 break;
-            case F_VCVTSD: b->len += x86_vx(s, info->base, D(0), 0, U(0)); break;
-            case F_VMOVXR: b->len += x86_vx(s, info->base, D(0), 0, U(0)); break;
-            case F_VMOVRX: b->len += x86_vx(s, info->base, U(0), 0, D(0)); break;
-            case F_VZERO: b->len += x86_vx(s, info->base, D(0), D(0), D(0)); break;
+            case F_VCVTSD: b->len += x86_vx(s, op, D(0), 0, U(0)); break;
+            case F_VMOVXR: b->len += x86_vx(s, op, D(0), 0, U(0)); break;
+            case F_VMOVRX: b->len += x86_vx(s, op, U(0), 0, D(0)); break;
+            case F_VZERO: b->len += x86_vx(s, op, D(0), D(0), D(0)); break;
             case F_VMASK:
                 b->len += x86_vones(s, D(0));
-                b->len += x86_vx_shift(AT(b), info->base, D(0), D(0),
-                        (x->op == X86M_VSIGN) ? 63 : 1);
+                b->len += x86_vx_shift(AT(b), op, D(0), D(0),
+                        (x->op == X86M_VSIGN) ? (x->single ? 31 : 63) : 1);
                 break;
             case F_VLOAD:
-                b->len += x86_vx_m(s, info->base, D(0), 0, x86_addr(U(0), X86_NOREG, 0, IMM32));
+                b->len += x86_vx_m(s, op, D(0), 0, x86_addr(U(0), X86_NOREG, 0, IMM32));
                 break;
             case F_VLOADX:
-                b->len += x86_vx_m(s, info->base, D(0), 0, x86_addr(U(0), U(1), 3, IMM32));
+                b->len += x86_vx_m(s, op, D(0), 0, x86_addr(U(0), U(1), sc, IMM32));
                 break;
             case F_VSTORE:
-                b->len += x86_vx_m(s, info->base, U(0), 0, x86_addr(U(1), X86_NOREG, 0, IMM32));
+                b->len += x86_vx_m(s, op, U(0), 0, x86_addr(U(1), X86_NOREG, 0, IMM32));
                 break;
             case F_VSTOREX:
-                b->len += x86_vx_m(s, info->base, U(0), 0, x86_addr(U(1), U(2), 3, IMM32));
+                b->len += x86_vx_m(s, op, U(0), 0, x86_addr(U(1), U(2), sc, IMM32));
                 break;
             case F_VCMPK:
                 /* (vcmpsd into k1 clears its other bits) */
-                b->len += x86_vx_i8(s, info->base, 1, U(0), U(1), (unsigned) x->imm);
+                b->len += x86_vx_i8(s, op, 1, U(0), U(1), (unsigned) x->imm);
                 b->len += x86_vex(AT(b), X86_KMOVW_RK, D(0), 0, 1);
                 break;
             case F_VSELK:
                 b->len += x86_vex(s, X86_KMOVW_KR, 1, 0, U(2));
-                b->len += x86_evex(AT(b), info->base, D(0), D(0), U(1), 1);
+                b->len += x86_evex(AT(b), op, D(0), D(0), U(1), 1);
                 break;
             case F_VNANK:
-                b->len += x86_vx_i8(s, X86_VCMPSD_K, 1, U(1), U(2), X86_CMP_UNORD_Q);
-                b->len += x86_evex(AT(b), info->base, D(0), U(1), U(2), 1);
+                b->len += x86_vx_i8(s, x->single ? x86_single(X86_VCMPSD_K) : X86_VCMPSD_K,
+                        1, U(1), U(2), X86_CMP_UNORD_Q);
+                b->len += x86_evex(AT(b), op, D(0), U(1), U(2), 1);
                 break;
             case F_JMP:
             case F_JCC:
@@ -1122,7 +1130,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
 static int
 _nr_ret(const slp_t p, int * fl)
 {
-    int fp = (_slp_ctx_float(p->ctx) == 64), n = 0, k;
+    int fp = (_slp_ctx_float(p->ctx) != 0), n = 0, k;
     slong ix;
 
     fl[0] = fl[1] = 0;
@@ -1144,13 +1152,15 @@ _nr_ret(const slp_t p, int * fl)
  * the others in an area at rsp, aligned to 16 at the call, a word each in
  * order), calls it, and stores what it returns at ret (words from rax and
  * rdx, doubles from xmm0 and xmm1, each in order).  A CARRY argument is an
- * int, taken as 1 if not 0, as by slp_run. */
+ * int, taken as 1 if not 0, as by slp_run.  Floats are as doubles, of 4
+ * bytes, and returned as words, zero-extended. */
 size_t
 _slp_x86_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
 {
     slong k, n = p->nr_args, nx = 0, nd = 0, nst = 0;
     int32_t stack;
-    int fl[2], nr_ret = _nr_ret(p, fl), fp = (_slp_ctx_float(p->ctx) == 64);
+    int fl[2], nr_ret = _nr_ret(p, fl), fp = (_slp_ctx_float(p->ctx) != 0);
+    int single = (_slp_ctx_float(p->ctx) == 32);
     int32_t * loc = flint_malloc(FLINT_MAX(n, 1) * sizeof(int32_t));
     size_t start;
 
@@ -1205,7 +1215,10 @@ _slp_x86_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
                 b->len += x86_setcc(AT(b), X86_NE, r);
             }
             else if (loc[k] >= SLP_FPR0 && loc[k] < 64)
-                b->len += x86_vex_m(AT(b), X86_VMOVSD_XM, loc[k] - SLP_FPR0, 0, v);
+                b->len += x86_vex_m(AT(b), single ? x86_single(X86_VMOVSD_XM) : X86_VMOVSD_XM,
+                        loc[k] - SLP_FPR0, 0, v);
+            else if (single && p->vals[g->idx].type == SLP_MAIN)
+                b->len += x86_rm(AT(b), X86_LOAD32, r, v);
             else
                 b->len += x86_rm(AT(b), X86_LOAD, r, v);
         }
@@ -1224,7 +1237,12 @@ _slp_x86_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
     {
         x86_mem at = x86_addr(X86_RBX, X86_NOREG, 0, (int32_t) (8 * k));
 
-        if (fl[k])
+        if (fl[k] && single)
+        {
+            b->len += x86_vex(AT(b), x86_single(X86_VMOVQ_RX), (unsigned) nd++, 0, X86_R10);
+            b->len += x86_rm(AT(b), X86_MOV, X86_R10, at);
+        }
+        else if (fl[k])
             b->len += x86_vex_m(AT(b), X86_VMOVSD_MX, (unsigned) nd++, 0, at);
         else
             b->len += x86_rm(AT(b), X86_MOV, (nx++ == 0) ? X86_RAX : X86_RDX, at);
