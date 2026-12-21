@@ -515,3 +515,261 @@ _slp_isel_schedule(slp_mir_ptr m, slong top, const uint32_t * cin, slong nr_cin,
         ins[i] = m->ins[top + order[i]];
     memcpy(m->ins + top, ins, n * sizeof(slp_mins_struct));
 }
+
+/* Constants out of loops *****************************************************/
+
+/* The flags of ops that do more than make their defs from their uses. */
+#define _IMPURE (SLP_MOP_LOAD | SLP_MOP_STORE | SLP_MOP_BRANCH | SLP_MOP_VARIABLE \
+        | SLP_MOP_JUMP | SLP_MOP_FLAGS | SLP_MOP_CLOBBER | SLP_MOP_CC | SLP_MOP_CARRY \
+        | SLP_MOP_KEEPCARRY | SLP_MOP_INDEXED | SLP_MOP_PAIR | SLP_MOP_ONLYCARRY \
+        | SLP_MOP_ONLYOVER | SLP_MOP_FOLDED)
+
+/* Whether x of m is a target op whose def 0 is in the register of its use
+ * 0. */
+static int
+_tied(const slp_mir_struct * m, const slp_mins_struct * x)
+{
+    return x->op >= SLP_MIR_TARGET && x->nr_def >= 1 && x->nr_use >= 1
+        && (_slp_mop_info(m, x->op)->flags & SLP_MOP_TIED);
+}
+
+/* A hash of x of m, its uses taken as rep[] of them. */
+static ulong
+_hash(const slp_mir_struct * m, const slp_mins_struct * x, const uint32_t * rep)
+{
+    const uint32_t * o = m->opnd + x->opnd;
+    ulong h = x->op;
+    slong k;
+
+    h = h * 1000003 + x->cc;
+    h = h * 1000003 + x->single;
+    h = h * 1000003 + x->aux;
+    h = h * 1000003 + (ulong) x->imm;
+    for (k = 0; k < x->nr_use; k++)
+        h = h * 1000003 + rep[o[x->nr_def + k]];
+    return h ^ (h >> 29);
+}
+
+static int
+_same(const slp_mir_struct * m, const slp_mins_struct * x, const slp_mins_struct * y,
+        const uint32_t * rep)
+{
+    const uint32_t * o = m->opnd + x->opnd, * q = m->opnd + y->opnd;
+    slong k;
+
+    if (x->op != y->op || x->nr_use != y->nr_use || x->cc != y->cc || x->single != y->single
+            || x->aux != y->aux || x->imm != y->imm)
+        return 0;
+    for (k = 0; k < x->nr_use; k++)
+        if (rep[o[x->nr_def + k]] != rep[q[y->nr_def + k]])
+            return 0;
+    return 1;
+}
+
+/* An instruction x is moved (and makes a constant) if it is a target op
+ * with one def, a register made at or after top (so first defined there),
+ * defined by x alone, not given its register before and with no flags,
+ * and either takes no uses and is an op that the hook constant takes, or
+ * is pure (writes nothing but its def, reads nothing but its uses: no
+ * flags, no memory) and its uses are all made by moved instructions
+ * before it and not given their registers.  Pure ops cannot fail, so
+ * they may run where the loop would not have run them.  But a constant
+ * is moved only if a pure op moved uses it: one made by a single
+ * instruction is made again where it is used, if spilled (see spill.c),
+ * so that moving it gains an instruction an iteration, which is not
+ * worth a register through the loop.  They go to top, before anything
+ * of the loop, which may branch past its body (to its exit) before its
+ * first label.
+ *
+ * Of moved instructions with the same op, fields and uses (up to those
+ * merged), the first is kept, and the others are removed, their defs
+ * replaced by its in the code from top; but for those that a tied op
+ * then could not take (see below). */
+void
+_slp_isel_hoist(slp_mir_ptr m, slong top, slong vtop, slp_arena_ptr a)
+{
+    const slp_backend_struct * B = _slp_backend(m->arch);
+    slong n = m->nr_ins - top, ix, k, v, nr_vreg = m->nr_vreg, mask, nr_moved = 0, i;
+    slong * ndef, * table, * cnt, * def;
+    uint32_t * rep, * orig;
+    uint8_t * moved, * gone;
+    slp_mins_struct * buf;
+
+    if (n <= 0 || B->constant == NULL)
+        return;
+
+    ndef = _slp_arena_alloc(a, FLINT_MAX(nr_vreg - vtop, 1) * sizeof(slong));
+    rep = _slp_arena_alloc(a, nr_vreg * sizeof(uint32_t));
+    moved = _slp_arena_alloc(a, n);
+    gone = _slp_arena_alloc(a, n);
+    orig = _slp_arena_alloc(a, n * sizeof(uint32_t));
+    cnt = _slp_arena_alloc(a, FLINT_MAX(nr_vreg - vtop, 1) * sizeof(slong));
+    def = _slp_arena_alloc(a, FLINT_MAX(nr_vreg - vtop, 1) * sizeof(slong));
+    for (v = 0; v < nr_vreg - vtop; v++)
+        ndef[v] = def[v] = 0;
+    for (v = 0; v < nr_vreg; v++)
+        rep[v] = (uint32_t) v;
+
+    for (ix = top; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        const uint32_t * o = m->opnd + x->opnd;
+
+        for (k = 0; k < x->nr_def; k++)
+            if (o[k] >= vtop)
+                ndef[o[k] - vtop]++;
+    }
+
+    /* which to move */
+    for (ix = top; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        const uint32_t * o = m->opnd + x->opnd;
+        int ok;
+
+        moved[ix - top] = gone[ix - top] = 0;
+        if (x->op < SLP_MIR_TARGET || x->nr_def != 1 || o[0] < vtop || ndef[o[0] - vtop] != 1
+                || m->vreg[o[0]].reg != SLP_NOREG || m->vreg[o[0]].flags != 0
+                || m->vreg[o[0]].cls == SLP_RC_FLAGS)
+            continue;
+
+        if (x->nr_use == 0)
+            ok = B->constant(x->op);
+        else
+        {
+            ok = !(_slp_mop_info(m, x->op)->flags & _IMPURE);
+            for (k = 0; k < x->nr_use && ok; k++)
+            {
+                uint32_t u = o[1 + k];
+
+                /* (moved: made at or after top, by a moved instruction,
+                   as the only def; marked below) */
+                ok = (u >= vtop && ndef[u - vtop] == -1);
+            }
+        }
+        if (ok)
+        {
+            moved[ix - top] = 1;
+            ndef[o[0] - vtop] = -1;
+        }
+    }
+
+    /* (the constants that no pure op moved uses left where they are) */
+    for (ix = top; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        if (moved[ix - top] && x->nr_use == 0)
+            moved[ix - top] = 2;
+    }
+    for (ix = top; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        const uint32_t * o = m->opnd + x->opnd;
+
+        if (moved[ix - top] && x->nr_use != 0)
+            for (k = 0; k < x->nr_use; k++)
+                def[o[1 + k] - vtop] = -2;
+    }
+    for (ix = top; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        if (moved[ix - top] == 2)
+            moved[ix - top] = (def[m->opnd[x->opnd] - vtop] == -2);
+        nr_moved += moved[ix - top];
+    }
+
+    if (nr_moved == 0)
+        return;
+
+    /* the same constants merged, by a table of the first of each */
+    for (mask = 1; mask < 2 * nr_moved; mask = 2 * mask + 1)
+        ;
+    table = _slp_arena_alloc(a, (mask + 1) * sizeof(slong));
+    for (i = 0; i <= mask; i++)
+        table[i] = -1;
+    for (ix = top; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        if (!moved[ix - top])
+            continue;
+        for (i = (slong) (_hash(m, x, rep) & (ulong) mask); table[i] >= 0; i = (i + 1) & mask)
+            if (_same(m, x, m->ins + table[i], rep))
+                break;
+        if (table[i] >= 0)
+        {
+            gone[ix - top] = 1;
+            rep[m->opnd[x->opnd]] = m->opnd[m->ins[table[i]].opnd];
+        }
+        else
+            table[i] = ix;
+    }
+
+    for (ix = top; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        uint32_t * o = m->opnd + x->opnd;
+
+        if (_tied(m, x))
+            orig[ix - top] = o[x->nr_def];
+        for (k = x->nr_def; k < x->nr_def + x->nr_use; k++)
+            o[k] = rep[o[k]];
+    }
+
+    /* A tied op (as movk) takes the register of its use 0, which must then
+       have no other use: where merging gave it others, the op uses what it
+       did, and the instruction making that is kept after all (and looked
+       at in its turn, if tied), by the uses left of each register. */
+    for (v = 0; v < nr_vreg - vtop; v++)
+        cnt[v] = 0;
+    for (ix = top; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        const uint32_t * o = m->opnd + x->opnd;
+
+        if (x->op >= SLP_MIR_TARGET && moved[ix - top])
+            def[o[0] - vtop] = ix;
+        for (k = x->nr_def; k < x->nr_def + x->nr_use && !gone[ix - top]; k++)
+            if (o[k] >= vtop)
+                cnt[o[k] - vtop]++;
+    }
+    for (ix = m->nr_ins - 1; ix >= top; ix--)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        uint32_t * o = m->opnd + x->opnd, r, u;
+        slong z;
+
+        if (gone[ix - top] || !_tied(m, x))
+            continue;
+        r = o[x->nr_def];
+        u = orig[ix - top];
+        if (r == u || cnt[r - vtop] < 2)
+            continue;
+        o[x->nr_def] = u;
+        cnt[r - vtop]--;
+        cnt[u - vtop]++;
+        z = def[u - vtop];
+        gone[z - top] = 0;
+        for (k = 0; k < m->ins[z].nr_use; k++)
+        {
+            uint32_t w = m->opnd[m->ins[z].opnd + 1 + k];
+
+            if (w >= vtop)
+                cnt[w - vtop]++;
+        }
+    }
+
+    /* the moved first, then the others, each in their order */
+    buf = _slp_arena_alloc(a, n * sizeof(slp_mins_struct));
+    i = 0;
+    for (ix = top; ix < m->nr_ins; ix++)
+        if (moved[ix - top] && !gone[ix - top])
+            buf[i++] = m->ins[ix];
+    for (ix = top; ix < m->nr_ins; ix++)
+        if (!moved[ix - top])
+            buf[i++] = m->ins[ix];
+    memcpy(m->ins + top, buf, i * sizeof(slp_mins_struct));
+    m->nr_ins = top + i;
+}

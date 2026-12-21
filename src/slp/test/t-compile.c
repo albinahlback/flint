@@ -565,6 +565,101 @@ _compile_drop(slp_compiler_t c, gr_ctx_t ctx)
     _slp_reset(&c->tmp, ctx);
 }
 
+/* Constants out of loops (_slp_isel_hoist): a loop over doubles making
+ * constants of more than one instruction (through a general register),
+ * two of them sharing their low 32 bits (so that merged, they would share
+ * a tied movk on arm64), one twice, and one the initial value of what it
+ * carries, its result when it runs no times (made on the exit path): as
+ * slp_run for 0 to 16 iterations, and none of those instructions is left
+ * in a loop (from a label to a branch back to it; unrolling may make the
+ * loop two, each with its own constants). */
+static void
+_compile_hoisted(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
+{
+    static const uint64_t w[] = {
+        UINT64_C(0x3fd5555555555555), UINT64_C(0x4000123400005678),
+        UINT64_C(0x4010123400005678), UINT64_C(0x3fb999999999999a),
+        UINT64_C(0x4000123400005678)
+    };
+    static const int64_t ns[] = { 0, 1, 2, 3, 7, 16 };
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr xp, yp;
+    slp_val n, k[5], x, y, s, res;
+    slp_loop l;
+    double xs[16], ys[16];
+    void * args[3 * 6];
+    slong i, ix, nr_loops;
+
+    GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 64, 8);
+    xp = slp_input(p, SLP_MAIN);
+    yp = slp_output(p, SLP_MAIN);
+    n = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, xp, n);
+    slp_arr_len(p, yp, n);
+    for (i = 0; i < 5; i++)
+    {
+        double d;
+
+        memcpy(&d, w + i, 8);
+        k[i] = slp_const_main(p, &d);
+    }
+
+    l = slp_loop_begin(p, n, 0, 1, 1, k);
+    s = slp_loop_carried(l, 0);
+    x = slp_load(p, xp, l.index, 0);
+    y = slp_add(p, slp_mul(p, slp_add(p, slp_mul(p, x, k[1]), k[2]), x), k[3]);
+    slp_store(p, yp, l.index, 0, slp_mul(p, y, k[4]));
+    s = slp_fma(p, s, k[3], y);
+    slp_loop_end(p, l, &s, &res);
+    slp_return(p, res);
+
+    for (i = 0; i < 16; i++)
+        xs[i] = (double) n_randint(state, 1000) / 500 - 1;
+    for (i = 0; i < 6; i++)
+    {
+        args[3 * i] = xs;
+        args[3 * i + 1] = ys;
+        args[3 * i + 2] = (void *) (ns + i);
+    }
+    _compile_check_many(c, T, p, args, 3, 6, "constants out of loops");
+
+    /* (c holds the code of the last compile): each loop, from a label to
+       a branch back to it */
+    nr_loops = 0;
+    for (ix = 0; ix < c->mir.nr_ins; ix++)
+    {
+        const slp_mins_struct * z = c->mir.ins + ix;
+        slong j, t;
+
+        if (z->op < SLP_MIR_TARGET || !(_slp_mop_info(&c->mir, z->op)->flags & SLP_MOP_BRANCH))
+            continue;
+        for (j = 0; j < ix && !(c->mir.ins[j].op == SLP_MIR_LABEL && c->mir.ins[j].aux == z->aux); j++)
+            ;
+        if (j == ix)
+            continue;
+        nr_loops++;
+        for (t = j; t < ix; t++)
+        {
+            unsigned op = c->mir.ins[t].op;
+
+            if (T->arch == SLP_ARCH_ARM64 ? (op == A64M_MOVK || op == A64M_FMOVDX) : op == X86M_VMOVQ_XR)
+            {
+                _slp_mir_print(&c->mir);
+                flint_throw(FLINT_ERROR, "constants out of loops: one made in a loop\n");
+            }
+        }
+    }
+    if (nr_loops == 0)
+        flint_throw(FLINT_ERROR, "constants out of loops: no loop\n");
+
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
 /* Relaxations: with all of them, exact instructions compute as slp_run,
  * on every special triple, for programs each relaxation would rewrite
  * otherwise; and the code contracts a b + c (rounding once) and divides
@@ -3012,6 +3107,7 @@ TEST_FUNCTION_START(slp_compile, state)
         T.runs = _COMPILE_RUNS;
         _compile_doubles(c, &T, state);
         _compile_relaxed(c, &T);
+        _compile_hoisted(c, &T, state);
 
         slp_target_host(&host);
         for (evex = 0; evex < 2; evex++)
@@ -3026,6 +3122,7 @@ TEST_FUNCTION_START(slp_compile, state)
             T.runs = host.arch == SLP_ARCH_X86_64 && (host.features & t.features) == t.features;
             _compile_doubles(c, &T, state);
             _compile_relaxed(c, &T);
+            _compile_hoisted(c, &T, state);
         }
     }
 

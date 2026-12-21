@@ -369,6 +369,14 @@ void _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * in, const uin
 void _slp_isel_schedule(slp_mir_ptr m, slong top, const uint32_t * cin, slong nr_cin,
         const uint32_t * out, slong nr, slp_arena_ptr a);
 
+/* Moves the constants made in a loop out of it: the instructions of m
+ * from top on, the code of a loop (with that setting it up) and of the
+ * loops in it, that make a value from immediates alone in more than one
+ * instruction, by an op that the hook constant takes and then pure ops
+ * (see isel.c) of those, are put at top, once for each value.
+ * vtop is the number of virtual registers at top. */
+void _slp_isel_hoist(slp_mir_ptr m, slong top, slong vtop, slp_arena_ptr a);
+
 /* Scheduling (sched.c) ******************************************************/
 
 /* The dependency graph of nr instructions: the successors of instruction i

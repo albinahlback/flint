@@ -2509,7 +2509,7 @@ int
 _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_arena_ptr a)
 {
     x86_isel_struct o;
-    slong ix, k;
+    slong ix, k, loops = 0, ltop = 0, lvtop = 0;
     int status = SLP_SUCCESS;
 
     if (p->nr_args > SLP_X86_MAX_ARGS)
@@ -2639,7 +2639,16 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
     {
         slp_ins_srcptr ins = p->ins + o.ix;
 
+        if ((ins->op == SLP_OP_LOOP_BEGIN || ins->op == SLP_OP_DO_BEGIN) && loops++ == 0)
+        {
+            ltop = m->nr_ins;
+            lvtop = m->nr_vreg;
+        }
         status = _instruction(&o, ins, _slots(p, ins));
+        /* (the constants of loops made before them) */
+        if ((ins->op == SLP_OP_LOOP_END || ins->op == SLP_OP_DO_END) && --loops == 0
+                && status == SLP_SUCCESS)
+            _slp_isel_hoist(m, ltop, lvtop, o.a);
     }
 
     /* a program returning nothing may end without RETURN */

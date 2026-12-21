@@ -265,12 +265,15 @@ the one before) give the time of a single call.
 
 What they showed first (2026-12-21; M4, cycles per element at n = 256):
 
-- **Constants are rebuilt in loops.**  Both backends make every float
-  constant inside the loop body at each use: mov + 3 movk + fmov on
-  arm64, movabs + vmovq on x86.  dhorner takes 12.5 against clang's 4.9
-  on M4 (Zen 4: 29.7 against 3.0), comphorn 48 against 28.  Loop
-  invariant constants should be hoisted into registers (or loaded from
-  a pool) when registers allow.
+- **Constants were rebuilt in loops** (fixed by _slp_isel_hoist): both
+  backends made every float constant inside the loop body at each use,
+  mov + 3 movk + fmov on arm64, movabs + vmovq on x86.  Made once before
+  the loop, M4 / Zen 4: dhorner 12.5 -> 9.2 / 29.7 -> 22.2, dhorner_r
+  8.4 -> 4.1 / 15.7 -> 10.2, destrin_r 8.7 -> 4.5 / 15.7 -> 9.5 (bounds
+  4.5 / 9).  What is left of strict Horner and comphorn is latency: an
+  element is a chain of 75 to 90 cycles, and the copies of an unrolled
+  body are scheduled one after the other, not interleaved, so the
+  out-of-order window overlaps only a few elements.
 - **No SIMD**: clang and gcc vectorize the elementwise loops (Horner,
   Estrin, ddmul, orient2d) 2 doubles wide on M4 and 4 to 8 on Zen 4.
 - **Relaxed reductions keep one accumulator**: ddot_r takes 1.7
