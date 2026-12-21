@@ -208,6 +208,9 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 5, { 0xc4, 0x41, 0x39, 0x76, 0xc0 }, "vpcmpeqd xmm8, xmm8, xmm8" },
     { 5, { 0xc4, 0xe2, 0xf1, 0xb9, 0xc2 }, "vfmadd231sd xmm0, xmm1, xmm2" },
     { 5, { 0xc4, 0x42, 0x99, 0xb9, 0xce }, "vfmadd231sd xmm9, xmm12, xmm14" },
+    { 5, { 0xc4, 0xe2, 0xf1, 0xbb, 0xc2 }, "vfmsub231sd xmm0, xmm1, xmm2" },
+    { 5, { 0xc4, 0x42, 0x99, 0xbd, 0xce }, "vfnmadd231sd xmm9, xmm12, xmm14" },
+    { 6, { 0xc4, 0xe2, 0xd9, 0xbf, 0x58, 0x08 }, "vfnmsub231sd xmm3, xmm4, qword ptr [rax + 8]" },
     { 4, { 0xc5, 0xe3, 0x51, 0xdb }, "vsqrtsd xmm3, xmm3, xmm3" },
     { 5, { 0xc4, 0x41, 0x23, 0x51, 0xdb }, "vsqrtsd xmm11, xmm11, xmm11" },
     { 5, { 0xc4, 0xe1, 0xfb, 0x2a, 0xc7 }, "vcvtsi2sd xmm0, xmm0, rdi" },
@@ -260,6 +263,9 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 6, { 0x62, 0x01, 0x95, 0x00, 0x56, 0xf4 }, "vorpd xmm30, xmm29, xmm28" },
     { 6, { 0x62, 0xa1, 0x74, 0x00, 0x57, 0xc9 }, "vxorps xmm17, xmm17, xmm17" },
     { 6, { 0x62, 0xa2, 0xf5, 0x00, 0xb9, 0xc2 }, "vfmadd231sd xmm16, xmm17, xmm18" },
+    { 6, { 0x62, 0xa2, 0xf5, 0x00, 0xbb, 0xc2 }, "vfmsub231sd xmm16, xmm17, xmm18" },
+    { 6, { 0x62, 0x82, 0xf5, 0x08, 0xbd, 0xe6 }, "vfnmadd231sd xmm20, xmm1, xmm30" },
+    { 8, { 0x62, 0xe2, 0xf5, 0x00, 0xbf, 0x44, 0x24, 0x08 }, "vfnmsub231sd xmm16, xmm17, qword ptr [rsp + 64]" },
     { 6, { 0x62, 0xe1, 0xdf, 0x00, 0x2a, 0xe7 }, "vcvtsi2sd xmm20, xmm20, rdi" },
     { 6, { 0x62, 0xc1, 0xdf, 0x00, 0x2a, 0xe4 }, "vcvtsi2sd xmm20, xmm20, r12" },
     { 6, { 0x62, 0xb1, 0xff, 0x08, 0x2c, 0xc5 }, "vcvttsd2si rax, xmm21" },
@@ -672,6 +678,12 @@ _x86_encode(uint8_t * out, unsigned * len)
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vex(s, X86_VFMADD231SD, 9, 12, 14);
     s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VFMSUB231SD, 0, 1, 2);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VFNMADD231SD, 9, 12, 14);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_m(s, X86_VFNMSUB231SD, 3, 4, x86_addr(X86_RAX, X86_NOREG, 0, 8));
+    s = out + X86_MAX_LEN * n;
     len[n++] = x86_vex(s, X86_VSQRTSD, 3, 3, 3);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vex(s, X86_VSQRTSD, 11, 11, 11);
@@ -773,6 +785,12 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_vx(s, X86_VXORPS, 17, 17, 17);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx(s, X86_VFMADD231SD, 16, 17, 18);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VFMSUB231SD, 16, 17, 18);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VFNMADD231SD, 20, 1, 30);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_m(s, X86_VFNMSUB231SD, 16, 17, x86_addr(X86_RSP, X86_NOREG, 0, 64));
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx(s, X86_VCVTSI2SD, 20, 20, X86_RDI);
     s = out + X86_MAX_LEN * n;

@@ -153,6 +153,9 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_FMAX    UINT32_C(0x1e604800)   /* NaN if either is, -0 < +0 */
 #define A64_FMIN    UINT32_C(0x1e605800)
 #define A64_FMADD   UINT32_C(0x1f400000)   /* da + dn dm, rounded once */
+#define A64_FMSUB   UINT32_C(0x1f408000)   /* da - dn dm, rounded once */
+#define A64_FNMADD  UINT32_C(0x1f600000)   /* -da - dn dm, rounded once */
+#define A64_FNMSUB  UINT32_C(0x1f608000)   /* -da + dn dm, rounded once */
 #define A64_FMOV    UINT32_C(0x1e604000)   /* fmov dd, dn */
 #define A64_FABS    UINT32_C(0x1e60c000)
 #define A64_FNEG    UINT32_C(0x1e614000)

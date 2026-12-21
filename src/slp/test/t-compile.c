@@ -595,6 +595,60 @@ _compile_relaxed(slp_compiler_t c, const _compile_tgt * T)
         slp_clear(p);
     }
 
+    /* relaxed MIN and MAX (one vminsd on x86-64), up to the sign of 0, and
+       EQ and NE (by vucomisd), on finite special pairs */
+    for (l = 0; l < 4; l++)
+    {
+        slp_code_t f;
+        slp_t p;
+        slp_val x, y;
+        slong ix, nr_op = 0;
+
+        slp_code_init(f);
+        slp_init(p, ctx);
+        slp_fit_length(p, 8, 8, 0);
+        x = slp_scalar(p, SLP_MAIN);
+        y = slp_scalar(p, SLP_MAIN);
+        slp_return(p, (l == 0) ? slp_min(p, x, y) : (l == 1) ? slp_max(p, x, y)
+                    : (l == 2) ? slp_eq(p, x, y) : slp_ne(p, x, y));
+        if (slp_compile(f, c, p, &o) != SLP_SUCCESS)
+            flint_throw(FLINT_ERROR, "relaxed: min, max, eq, ne not compiled\n");
+
+        for (ix = 0; ix < c->mir.nr_ins; ix++)
+        {
+            unsigned op = c->mir.ins[ix].op;
+
+            nr_op += (l < 2) ? (op == X86M_VMINSD || op == X86M_VMAXSD)
+                             : (op == X86M_VCMPSD || op == X86M_VCMPK);
+        }
+        if (T->arch == SLP_ARCH_X86_64 && nr_op != ((l < 2) ? 1 : 0))
+        {
+            _slp_code_print(c->code.data, c->code.len, T->arch);
+            flint_throw(FLINT_ERROR, "relaxed: min, max, eq, ne %wd: %wd ops\n", l, nr_op);
+        }
+
+        for (i = 0; i < nd && R.runs; i++)
+            for (j = 0; j < nd; j++)
+            {
+                uint64_t ra[2] = { 0, 0 }, rb[2] = { 0, 0 };
+                void * a2[2] = { (void *) (_compile_dbl + i), (void *) (_compile_dbl + j) };
+
+                if (((_compile_dbl[i] >> 52) & 0x7ff) == 0x7ff || ((_compile_dbl[j] >> 52) & 0x7ff) == 0x7ff)
+                    continue;
+                GR_MUST_SUCCEED(slp_run(ra, p, a2, SLP_RUN_DEBUG));
+                ((_compile_boxed_fn) f->boxed)(rb, a2);
+                if (ra[0] != rb[0] && !(l < 2 && (ra[0] << 1) == 0 && (rb[0] << 1) == 0))
+                {
+                    slp_print(p);
+                    _slp_code_print(c->code.data, c->code.len, T->arch);
+                    flint_throw(FLINT_ERROR, "relaxed: min, max, eq, ne %wd on %016wx, %016wx: %wx, expected %wx\n",
+                            l, (ulong) _compile_dbl[i], (ulong) _compile_dbl[j], (ulong) rb[0], (ulong) ra[0]);
+                }
+            }
+        slp_clear(p);
+        slp_code_clear(f);
+    }
+
     /* relaxed */
     {
         slp_code_t f;
@@ -732,6 +786,66 @@ _compile_doubles(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
                 flint_throw(FLINT_ERROR, "doubles: slp_run fma %wx\n", (ulong) r[0]);
         }
         slp_clear(p);
+    }
+
+    /* FMA with NEGs of its operands (mask m: of x, y, z), folded into
+       fmsub, fnmadd, fnmsub (vfmsub231sd, ...), as slp_run on every
+       special triple; none left */
+    {
+        void ** args = flint_malloc(3 * nd * nd * nd * sizeof(void *));
+        slong i, j, k, n = 0, m;
+
+        for (i = 0; i < nd; i++)
+            for (j = 0; j < nd; j++)
+                for (k = 0; k < nd; k++)
+                {
+                    args[3 * n] = (void *) (_compile_dbl + i);
+                    args[3 * n + 1] = (void *) (_compile_dbl + j);
+                    args[3 * n + 2] = (void *) (_compile_dbl + k);
+                    n++;
+                }
+
+        for (m = 1; m < 8; m++)
+        {
+            slp_t p;
+            slp_val x, y, z;
+            slong ix, nr_neg = 0, nr_fma = 0;
+            int np = ((m & 1) != 0) ^ ((m & 2) != 0), nc = (m & 4) != 0;
+            unsigned want;
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 8, 8, 0);
+            x = slp_scalar(p, SLP_MAIN);
+            y = slp_scalar(p, SLP_MAIN);
+            z = slp_scalar(p, SLP_MAIN);
+            if (m & 1) x = slp_neg(p, x);
+            if (m & 2) y = slp_neg(p, y);
+            if (m & 4) z = slp_neg(p, z);
+            slp_return(p, slp_fma(p, x, y, z));
+            _compile_check_many(c, T, p, args, 3, n, "doubles: fma of negations");
+
+            if (T->arch == SLP_ARCH_ARM64)
+                want = nc ? (np ? A64M_FNMADD : A64M_FNMSUB) : (np ? A64M_FMSUB : A64M_FMADD);
+            else
+                want = np ? (nc ? X86M_VFNMSUB : X86M_VFNMADD) : (nc ? X86M_VFMSUB : X86M_VFMADD);
+            for (ix = 0; ix < c->mir.nr_ins; ix++)
+            {
+                unsigned op = c->mir.ins[ix].op;
+
+                nr_neg += (T->arch == SLP_ARCH_ARM64) ? (op == A64M_FNEG) : (op == X86M_VXORPD);
+                nr_fma += (op == want);
+            }
+            if (nr_neg != 0 || nr_fma != 1)
+            {
+                slp_print(p);
+                _slp_code_print(c->code.data, c->code.len, T->arch);
+                flint_throw(FLINT_ERROR, "doubles: fma of negations %wd: %wd negations, %wd of the op\n",
+                        m, nr_neg, nr_fma);
+            }
+            slp_clear(p);
+        }
+
+        flint_free(args);
     }
 
     /* conversions: to Z64 toward zero (in range), from Z64 to nearest */

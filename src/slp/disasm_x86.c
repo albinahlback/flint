@@ -583,6 +583,9 @@ _map1(_dis * d, char * s, size_t n, unsigned op)
     }
 }
 
+/* vfmadd231sd, ... by bits 1 and 2 of the opcode (0xb9, 0xbb, 0xbd, 0xbf) */
+static const char * _fma_name[4] = { "vfmadd231sd", "vfmsub231sd", "vfnmadd231sd", "vfnmsub231sd" };
+
 static const char * _xmm[32] = {
     "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
     "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
@@ -629,7 +632,7 @@ _vex(_dis * d, char * s, size_t n, int two)
         _out(s, n, "mulx %s, %s, %s", _r64[d->reg], _r64[vvvv], _rm(d, b, sizeof(b)));
     else if (mem && !(map == 1 && pp == 3 && (op == 0x10 || op == 0x11 || op == 0x51
                 || (op >= 0x58 && op <= 0x5f && op != 0x5a && op != 0x5b)) && !w)
-            && !(map == 2 && pp == 1 && op == 0xb9 && w))
+            && !(map == 2 && pp == 1 && (op & 0xf9) == 0xb9 && w))
         return 0;
     else if (map == 2 && op == 0xf7 && pp != 0 && w)
         _out(s, n, "%s %s, %s, %s", (pp == 1) ? "shlx" : (pp == 3) ? "shrx" : "sarx",
@@ -652,8 +655,9 @@ _vex(_dis * d, char * s, size_t n, int two)
     }
     else if (map == 1 && pp == 3 && !w && op == 0x51)
         _out(s, n, "vsqrtsd %s, %s, %s", _xmm[d->reg], _xmm[vvvv], _xm(d, b, sizeof(b)));
-    else if (map == 2 && pp == 1 && w && op == 0xb9)
-        _out(s, n, "vfmadd231sd %s, %s, %s", _xmm[d->reg], _xmm[vvvv], _xm(d, b, sizeof(b)));
+    else if (map == 2 && pp == 1 && w && (op & 0xf9) == 0xb9)
+        _out(s, n, "%s %s, %s, %s", _fma_name[(op >> 1) & 3], _xmm[d->reg], _xmm[vvvv],
+             _xm(d, b, sizeof(b)));
     else if (map == 1 && pp == 3 && !w && (op == 0x10 || op == 0x11) && mem && vvvv == 0)
     {
         if (op == 0x10)
@@ -738,7 +742,7 @@ _evex(_dis * d, char * s, size_t n)
 
     arith = (map == 1 && pp == 3 && w && (op == 0x51
                 || (op >= 0x58 && op <= 0x5f && op != 0x5a && op != 0x5b)))
-         || (map == 2 && pp == 1 && w && op == 0xb9);
+         || (map == 2 && pp == 1 && w && (op & 0xf9) == 0xb9);
     if ((mem && !arith && !(map == 1 && pp == 3 && w && (op == 0x10 || op == 0x11)))
             || (aaa != 0 && !(map == 1 && pp == 3 && w && (op == 0x10 || op == 0x58) && !mem)))
         return 0;
@@ -751,7 +755,7 @@ _evex(_dis * d, char * s, size_t n)
                 mem ? (snprintf(b, sizeof(b), "qword ptr %s", d->mem), b) : _xmm[rm]);
     }
     else if (arith)
-        _out(s, n, "%s %s, %s, %s", (map == 2) ? "vfmadd231sd" : "vsqrtsd", _xmm[reg], _xmm[vvvv],
+        _out(s, n, "%s %s, %s, %s", (map == 2) ? _fma_name[(op >> 1) & 3] : "vsqrtsd", _xmm[reg], _xmm[vvvv],
                 mem ? (snprintf(b, sizeof(b), "qword ptr %s", d->mem), b) : _xmm[rm]);
     else if (map == 1 && pp == 3 && w && (op == 0x10 || op == 0x11) && mem && vvvv == 0)
     {

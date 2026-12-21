@@ -186,6 +186,18 @@ _fpr(x86_isel_struct * o)
     return _slp_mir_vreg(o->m, SLP_RC_FPR);
 }
 
+/* x if v of p, a double, is the NEG of x, with *neg flipped; else v. */
+static slp_val
+_unneg(const x86_isel_struct * o, slp_val v, int * neg)
+{
+    slp_val_info_srcptr info = o->p->vals + v;
+
+    if (info->kind != SLP_VAL_INS || o->p->ins[info->aux].op != SLP_OP_NEG)
+        return v;
+    *neg ^= 1;
+    return o->p->ins[info->aux].in[0];
+}
+
 /* Whether v of p is a double. */
 static int
 _isf(const x86_isel_struct * o, slp_val v)
@@ -1582,6 +1594,15 @@ _float(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_MIN:
         case SLP_OP_MAX:
+            /* (where neither is a NaN and the sign of 0 does not matter,
+               vminsd alone) */
+            if ((ins->flags & (SLP_INS_FINITE | SLP_INS_NO_SIGNED_ZEROS))
+                    == (SLP_INS_FINITE | SLP_INS_NO_SIGNED_ZEROS))
+            {
+                a = _get(o, s[0]);
+                d = _vop(o, (op == SLP_OP_MIN) ? X86M_VMINSD : X86M_VMAXSD, a, _get(o, s[1]));
+                break;
+            }
             /* vminsd a, b is b if they are unordered or both 0: the or of
                it and vminsd b, a is a NaN if one is, and -0 if one is; the
                and of the maxima is -0 only if both are, made a NaN (all
@@ -1636,13 +1657,21 @@ _float(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             break;
 
         case SLP_OP_FMA:
-            /* a b + c, into a copy of c */
-            a = _get(o, s[0]);
-            b = _get(o, s[1]);
-            t = _copy(o, _get(o, s[2]), SLP_NOREG);
+        {
+            /* a b + c, into a copy of c; with NEGs of the factors or of
+               the addend, vfmsub, vfnmadd or vfnmsub, which negate them as
+               exactly */
+            int np = 0, nc = 0;
+            slp_val x = _unneg(o, s[0], &np), y = _unneg(o, s[1], &np), z = _unneg(o, s[2], &nc);
+
+            a = _get(o, x);
+            b = _get(o, y);
+            t = _copy(o, _get(o, z), SLP_NOREG);
             d = _fpr(o);
-            _op(o, X86M_VFMADD, 1, 3, OPS(d, t, a, b));
+            mop = np ? (nc ? X86M_VFNMSUB : X86M_VFNMADD) : (nc ? X86M_VFMSUB : X86M_VFMADD);
+            _op(o, mop, 1, 3, OPS(d, t, a, b));
             break;
+        }
 
         case SLP_OP_MUL_2EXP:
         case SLP_OP_DIV_2EXP:
@@ -1677,9 +1706,17 @@ _float(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_EQ:
         case SLP_OP_NE:
             /* (no condition is equal and ordered) the low bit of the mask
-               of vcmpsd, by vmovq and and */
+               of vcmpsd, by vmovq and and; but where neither is a NaN, ZF of
+               vucomisd */
             a = _get(o, s[0]);
             b = _get(o, s[1]);
+            if (ins->flags & SLP_INS_FINITE)
+            {
+                f = _flags(o, (op == SLP_OP_EQ) ? X86_E : X86_NE);
+                _op(o, X86M_VUCOMISD, 1, 2, OPS(f, a, b));
+                _set(o, r, f);
+                return SLP_SUCCESS;
+            }
             if (o->evex)
             {
                 /* (into k1, and its low bit by kmovw) */

@@ -608,6 +608,7 @@ typedef enum
     A64M_FADD, A64M_FSUB, A64M_FMUL, A64M_FDIV, /* dd; dn, dm */
     A64M_FMAX, A64M_FMIN,                   /* dd; dn, dm (IEEE 754-2019) */
     A64M_FMADD,                             /* dd; dn, dm, da: da + dn dm */
+    A64M_FMSUB, A64M_FNMADD, A64M_FNMSUB,   /* da - dn dm, -da - dn dm, -da + dn dm */
     A64M_FMOV, A64M_FABS, A64M_FNEG, A64M_FSQRT,    /* dd; dn */
     A64M_SCVTF,                             /* dd; xn */
     A64M_FCVTZS,                            /* xd; dn */
@@ -738,6 +739,7 @@ typedef enum
     X86M_VSQRTSD,                           /* fd; fa */
     X86M_VFMADD,                            /* fd; fd, fa, fb: fd + fa fb, rounded
                                                once (vfmadd231sd) */
+    X86M_VFMSUB, X86M_VFNMADD, X86M_VFNMSUB, /* fa fb - fd, -fa fb + fd, -fa fb - fd */
     X86M_VCMPSD,                            /* fd; fa, fb: all ones if predicate
                                                imm holds, else 0 */
     X86M_VUCOMISD,                          /* f; fa, fb: as cmp for unsigned

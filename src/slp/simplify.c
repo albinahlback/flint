@@ -61,11 +61,19 @@
  *    x * (1 / y) where p has more than one division by y, or y is made
  *    before the innermost loop around the division (so that 1 / y leaves
  *    the loop in the next round);
- *  - SLP_INS_CONTRACT: a b + c, a b - k and c - a k (k a constant) as an
- *    FMA, if the product a b allows it too.
+ *  - SLP_INS_CONTRACT: a b + c, a b - c and c - a b as an FMA, if the
+ *    product a b allows it too: the last two as fma(a, b, -c) and fma(-a,
+ *    b, c), where -c and -a are constants or NEGs, which the backends make
+ *    part of the FMA;
+ *  - SLP_INS_REASSOC: a tree of ADDs and SUBs, or of MULs, each used once,
+ *    by the next in the same block (see _find_trees), is made again from
+ *    its leaves: its constants as one, and the rest paired two at a time,
+ *    those of least height (the longest chain of instructions that makes
+ *    them) first, so that the tree is as low as it can be.
  *
- * What a relaxation of two instructions makes has the flags they both
- * have. */
+ * What a relaxation of several instructions makes has the flags they all
+ * have.  A tree is made of ADDs, SUBs and MULs as they are: it is
+ * contracted as it is made again. */
 
 /* An instruction, or a constant (op SLP_OP_COUNT, with its value in in[0]
  * and in[1]), in a hash table. */
@@ -118,6 +126,15 @@ typedef struct
     uint32_t fp;                /* the relaxations, SLP_FP_* */
     uint32_t * nr_div;          /* value of p -> the divisions by it that
                                    may be relaxed (NULL if none) */
+    uint32_t * height;          /* value of q -> its height (NULL if no
+                                   reassociation) */
+    char * interior;            /* instruction of p -> inside a tree, not
+                                   its root (NULL if no reassociation) */
+    char * root;                /* ... the root of a tree */
+    uint32_t * stack;           /* room for walking a tree, */
+    slp_val * leaf;             /* for its leaves, */
+    uint32_t * leaf_height;
+    int8_t * sign;              /* and their signs */
     int word;                   /* MAIN values are held in words: limb or flt */
     slp_val * map;              /* value of p -> value of q */
     slp_cse_table ins;          /* instructions, scoped by blocks */
@@ -685,6 +702,19 @@ _reduce(slp_simplify_struct * o, slp_op_t op, uint32_t * t)
     return op;
 }
 
+/* The height of an instruction on the nr_in operands t of q. */
+static uint32_t
+_height(const slp_simplify_struct * o, slong nr_in, const uint32_t * t)
+{
+    uint32_t h = 0;
+    slong k;
+
+    for (k = 0; k < nr_in; k++)
+        if (t[k] != SLP_NONE)
+            h = FLINT_MAX(h, o->height[t[k]]);
+    return h + 1;
+}
+
 /* Appends op with flags fl and nr_in operands t of q, for ins of p (whose
  * immediates follow its operands s), and maps its outputs.  If op is not
  * that of ins, it has no immediates. */
@@ -717,6 +747,8 @@ _emit(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong nr_in, slp_ins_sr
     {
         slp_val r = q->nr_vals++;
 
+        if (o->height != NULL)
+            o->height[r] = _height(o, nr_in, t);
         q->vals[r].type = p->vals[ins->out0 + k].type;
         q->vals[r].kind = SLP_VAL_INS;
         q->vals[r].aux = q->nr_ins;
@@ -816,6 +848,8 @@ _make(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong nr_in, const uint
     q->vals[v].type = SLP_MAIN;
     q->vals[v].kind = SLP_VAL_INS;
     q->vals[v].aux = q->nr_ins;
+    if (o->height != NULL)
+        o->height[v] = _height(o, nr_in, t);
 
     out = q->ins + q->nr_ins++;
     out->op = op;
@@ -831,6 +865,21 @@ _make(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong nr_in, const uint
 }
 
 #define FLOAT_SIGN UINT64_C(0x8000000000000000)
+
+/* -v, for v of q a double: a constant, the operand of a NEG, or a NEG
+ * with flags fl. */
+static slp_val
+_negate(slp_simplify_struct * o, slp_val v, unsigned fl)
+{
+    slp_ptr q = o->q;
+    uint64_t w;
+
+    if (_word_const(o, v, &w))
+        return _const_word(o, SLP_MAIN, w ^ FLOAT_SIGN);
+    if (q->vals[v].kind == SLP_VAL_INS && q->ins[q->vals[v].aux].op == SLP_OP_NEG)
+        return q->ins[q->vals[v].aux].in[0];
+    return _make(o, SLP_OP_NEG, fl, 1, &v);
+}
 
 /* Rewrites op on operands t of q (from ins of p, with operands s), with
  * flags *fl, to another op if the relaxations allow it, or if it is exact
@@ -867,7 +916,8 @@ _rewrite(slp_simplify_struct * o, slp_op_t op, const uint32_t * s, slong * nr_in
         return op;
     }
 
-    /* a b + c, a b - k = fma(a, b, -k) and c - a k = fma(a, -k, c) */
+    /* a b + c, a b - c = fma(a, b, -c) and c - a b = fma(-a, b, c) (or
+       fma(a, -b, c) for a constant b, second in the product) */
     if ((op == SLP_OP_ADD || op == SLP_OP_SUB) && (*fl & SLP_INS_CONTRACT))
     {
         for (k = 0; k < 2; k++)
@@ -875,33 +925,25 @@ _rewrite(slp_simplify_struct * o, slp_op_t op, const uint32_t * s, slong * nr_in
             slp_ins_srcptr m = _product(o, t[k]);
             uint32_t a, b, c = t[1 - k];
             unsigned mfl;
-            uint64_t w;
 
             if (m == NULL)
                 continue;
             a = m->in[0];
             b = m->in[1];
             mfl = m->flags;
+            *fl &= mfl;
 
             if (op == SLP_OP_SUB && k == 0)
-            {
-                if (!_word_const(o, c, &w))
-                    continue;
-                c = _const_word(o, SLP_MAIN, w ^ FLOAT_SIGN);
-            }
+                c = _negate(o, c, *fl);
+            else if (op == SLP_OP_SUB && q->vals[b].kind == SLP_VAL_CONST)
+                b = _negate(o, b, *fl);
             else if (op == SLP_OP_SUB)
-            {
-                /* (the constant of a product is second) */
-                if (!_word_const(o, b, &w))
-                    continue;
-                b = _const_word(o, SLP_MAIN, w ^ FLOAT_SIGN);
-            }
+                a = _negate(o, a, *fl);
 
             t[0] = a;
             t[1] = b;
             t[2] = c;
             *nr_in = 3;
-            *fl &= mfl;
             return SLP_OP_FMA;
         }
     }
@@ -1030,6 +1072,259 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
     _emit(o, op, fl, nr_in, ins, s, t);
     _insert(&o->ins, h, key, 0, nr_in, t, o->map[ins->out0]);
+}
+
+/* Reassociation *************************************************************/
+
+/* The class of trees that ins of p (with operands s) may be a node of: 1
+ * for ADD and SUB, 2 for MUL, on doubles that may be reassociated; else
+ * 0. */
+static int
+_tree_class(const slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+{
+    if ((ins->op != SLP_OP_ADD && ins->op != SLP_OP_SUB && ins->op != SLP_OP_MUL)
+            || o->p->vals[ins->out0].type != SLP_MAIN
+            || !(_flags(o, ins, s) & SLP_INS_REASSOC))
+        return 0;
+    return (ins->op == SLP_OP_MUL) ? 2 : 1;
+}
+
+/* Finds the trees of p.  An instruction is inside a tree if it is of a
+ * class (see _tree_class), its output is used once, by an instruction of
+ * the same class in the same block (or arm), and neither is moved out of a
+ * loop.  A tree is rooted at an instruction with an operand inside a tree
+ * that is not inside one itself. */
+static void
+_find_trees(slp_simplify_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    slong n = p->nr_ins, ix, k, depth = 0;
+    uint32_t * uses, * blk, * open;
+    char * cls;
+
+    o->interior = o->root = NULL;
+    if (!(o->fp & SLP_FP_REASSOC))
+        return;
+
+    uses = _slp_arena_alloc(a, p->nr_vals * sizeof(uint32_t));
+    memset(uses, 0, p->nr_vals * sizeof(uint32_t));
+    blk = _slp_arena_alloc(a, n * sizeof(uint32_t));
+    open = _slp_arena_alloc(a, (n + 1) * sizeof(uint32_t));
+    cls = _slp_arena_alloc(a, n);
+    o->interior = _slp_arena_alloc(a, n);
+    o->root = _slp_arena_alloc(a, n);
+    memset(o->interior, 0, n);
+    memset(o->root, 0, n);
+
+    /* the block of an instruction is the instruction that opens it, or its
+       arm, ELSE; n outside of any */
+    open[0] = n;
+    for (ix = 0; ix < n; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = _slots(p, ins);
+        slp_op_t op = (slp_op_t) ins->op;
+
+        for (k = 0; k < ins->nr_in; k++)
+            if (s[k] != SLP_NONE)
+                uses[s[k]]++;
+
+        if (op == SLP_OP_LOOP_END || op == SLP_OP_DO_END || op == SLP_OP_FI)
+            depth--;
+        blk[ix] = open[depth];
+        if (op == SLP_OP_LOOP_BEGIN || op == SLP_OP_DO_BEGIN || op == SLP_OP_IF)
+            open[++depth] = ix;
+        else if (op == SLP_OP_ELSE)
+            open[depth] = ix;
+
+        cls[ix] = (op >= SLP_OP_MOVE && ins->nr_out == 1) ? _tree_class(o, ins, s) : 0;
+    }
+
+    for (ix = 0; ix < n; ix++)
+    {
+        const uint32_t * s = _slots(p, p->ins + ix);
+
+        if (cls[ix] == 0 || (o->licm.moved != NULL && o->licm.moved[ix]))
+            continue;
+
+        for (k = 0; k < 2; k++)
+        {
+            slp_val_info_srcptr v = p->vals + s[k];
+
+            if (v->kind == SLP_VAL_INS && cls[v->aux] == cls[ix] && uses[s[k]] == 1
+                    && blk[v->aux] == blk[ix]
+                    && (o->licm.moved == NULL || !o->licm.moved[v->aux]))
+            {
+                o->interior[v->aux] = 1;
+                o->root[ix] = 1;
+            }
+        }
+    }
+
+    for (ix = 0; ix < n; ix++)
+        o->root[ix] &= !o->interior[ix];
+
+    o->stack = _slp_arena_alloc(a, (n + 1) * sizeof(uint32_t));
+    o->leaf = _slp_arena_alloc(a, (n + 2) * sizeof(slp_val));
+    o->leaf_height = _slp_arena_alloc(a, (n + 2) * sizeof(uint32_t));
+    o->sign = _slp_arena_alloc(a, (n + 2) * sizeof(int8_t));
+}
+
+/* The value of op (ADD, SUB or MUL) with flags fl on a and b of q,
+ * doubles, not both constants: simplified, contracted and merged as an
+ * instruction would be. */
+static slp_val
+_node(slp_simplify_struct * o, slp_op_t op, unsigned fl, slp_val a, slp_val b)
+{
+    uint32_t t[4] = { a, b, SLP_NONE, SLP_NONE };
+    slong nr_in = 2;
+    unsigned c = _consts(o, 2, t);
+    slp_op_t op2;
+    slp_val v;
+
+    _canonical(o, op, t, &c);
+    if (_may_simplify(op, t, c) && (v = _identity(o, op, SLP_MAIN, t, fl)) != SLP_NONE)
+        return v;
+
+    op2 = _rewrite(o, op, NULL, &nr_in, t, &fl);
+    if (op2 != op)
+    {
+        c = _consts(o, nr_in, t);
+        _canonical(o, op2, t, &c);
+    }
+    return _make(o, op2, fl, nr_in, t);
+}
+
+/* Swaps heap entries i and j of the leaves. */
+static void
+_heap_swap(slp_simplify_struct * o, slong i, slong j)
+{
+    FLINT_SWAP(slp_val, o->leaf[i], o->leaf[j]);
+    FLINT_SWAP(uint32_t, o->leaf_height[i], o->leaf_height[j]);
+    FLINT_SWAP(int8_t, o->sign[i], o->sign[j]);
+}
+
+/* Whether leaf i comes before leaf j: by height, then by value. */
+static int
+_heap_less(const slp_simplify_struct * o, slong i, slong j)
+{
+    return o->leaf_height[i] < o->leaf_height[j]
+        || (o->leaf_height[i] == o->leaf_height[j] && o->leaf[i] < o->leaf[j]);
+}
+
+static void
+_heap_down(slp_simplify_struct * o, slong i, slong n)
+{
+    while (2 * i + 1 < n)
+    {
+        slong j = 2 * i + 1;
+
+        if (j + 1 < n && _heap_less(o, j + 1, j))
+            j++;
+        if (!_heap_less(o, j, i))
+            break;
+        _heap_swap(o, i, j);
+        i = j;
+    }
+}
+
+static void
+_heap_up(slp_simplify_struct * o, slong i)
+{
+    while (i > 0 && _heap_less(o, i, (i - 1) / 2))
+    {
+        _heap_swap(o, i, (i - 1) / 2);
+        i = (i - 1) / 2;
+    }
+}
+
+/* Takes the first leaf out of the heap of n, into *v, *h and *sg. */
+static void
+_heap_pop(slp_simplify_struct * o, slong n, slp_val * v, uint32_t * h, int8_t * sg)
+{
+    *v = o->leaf[0];
+    *h = o->leaf_height[0];
+    *sg = o->sign[0];
+    _heap_swap(o, 0, n - 1);
+    _heap_down(o, 0, n - 1);
+}
+
+/* Makes the tree rooted at ix of p again, and maps its output. */
+static void
+_tree(slp_simplify_struct * o, slong ix)
+{
+    slp_srcptr p = o->p;
+    int mul = (p->ins[ix].op == SLP_OP_MUL);
+    unsigned fl = ~0u;
+    slong top = 0, nl = 0, nk = 0, k;
+    double cst = mul ? 1.0 : 0.0, d;
+    slp_val v, w;
+    uint32_t hv, hw;
+    int8_t sv, sw;
+
+    /* the leaves, and their signs (in stack, the sign is the low bit) */
+    o->stack[top++] = 2 * (uint32_t) ix;
+    while (top > 0)
+    {
+        uint32_t e = o->stack[--top];
+        slp_ins_srcptr ins = p->ins + (e >> 1);
+        const uint32_t * s = _slots(p, ins);
+
+        fl &= _flags(o, ins, s);
+        for (k = 1; k >= 0; k--)
+        {
+            slp_val_info_srcptr info = p->vals + s[k];
+            uint32_t neg = (e & 1) ^ (ins->op == SLP_OP_SUB && k == 1);
+
+            if (info->kind == SLP_VAL_INS && o->interior[info->aux])
+                o->stack[top++] = 2 * info->aux + neg;
+            else if (_double(o, (v = _val(o, s[k])), &d))
+            {
+                cst = mul ? cst * d : neg ? cst - d : cst + d;
+                nk++;
+            }
+            else
+            {
+                o->leaf[nl] = v;
+                o->sign[nl] = neg ? -1 : 1;
+                nl++;
+            }
+        }
+    }
+
+    if (nk != 0)
+    {
+        o->leaf[nl] = _const_double(o, cst);
+        o->sign[nl] = 1;
+        nl++;
+    }
+
+    for (k = 0; k < nl; k++)
+        o->leaf_height[k] = o->height[o->leaf[k]];
+    for (k = nl / 2 - 1; k >= 0; k--)
+        _heap_down(o, k, nl);
+
+    /* pairs the two lowest; + and + make +, - and - make -, and + and -
+       make + */
+    while (nl > 1)
+    {
+        _heap_pop(o, nl--, &v, &hv, &sv);
+        _heap_pop(o, nl--, &w, &hw, &sw);
+        if (mul) v = _node(o, SLP_OP_MUL, fl, v, w);
+        else if (sv == sw) v = _node(o, SLP_OP_ADD, fl, v, w);
+        else if (sv > 0) v = _node(o, SLP_OP_SUB, fl, v, w);
+        else v = _node(o, SLP_OP_SUB, fl, w, v);
+        o->leaf[nl] = v;
+        o->leaf_height[nl] = o->height[v];
+        o->sign[nl] = (sv < 0 && sw < 0) ? -1 : 1;
+        _heap_up(o, nl++);
+    }
+
+    /* (a tree has a leaf of sign +, its first, so this is not reached) */
+    v = o->leaf[0];
+    if (o->sign[0] < 0)
+        v = _negate(o, v, fl);
+    o->map[p->ins[ix].out0] = v;
 }
 
 /* Blocks ********************************************************************/
@@ -1179,7 +1474,13 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
                 break;
 
             default:
-                if (o->licm.moved == NULL || !o->licm.moved[ix])
+                if (o->licm.moved != NULL && o->licm.moved[ix])
+                    break;
+                if (o->interior != NULL && o->interior[ix])
+                    break;
+                if (o->root != NULL && o->root[ix])
+                    _tree(o, ix);
+                else
                     _instruction(o, ins, s);
         }
     }
@@ -1249,7 +1550,7 @@ void
 _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a)
 {
     slp_simplify_struct o;
-    slong nr_div, room;
+    slong extra, room;
 
     o.p = p;
     o.q = q;
@@ -1261,22 +1562,31 @@ _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a)
     o.map = _slp_arena_alloc(a, p->nr_vals * sizeof(slp_val));
     memset(o.map, 0xff, p->nr_vals * sizeof(slp_val));
 
-    /* q has at most the instructions and ext slots of p, and an INV for
-       each division that may be relaxed, and its values are those of p
-       besides constants, and the INVs, and at most two constants per
-       instruction (from a fold, an identity, a rewrite or a power of two)
-       besides those of p.  With this room, nothing below needs to grow
-       q. */
-    nr_div = _count_divs(&o, a);
-    room = p->nr_vals + 2 * p->nr_ins + nr_div;
-    slp_fit_length(q, p->nr_ins + nr_div, room, p->nr_ext);
+    /* q has at most the instructions and ext slots of p, and with
+       relaxations as many more and one (an INV for a division, a NEG for
+       a contraction, and for trees, which make no more instructions than
+       they had, a NEG for each and one more), and its values are those of
+       p besides constants, the instructions added, and at most two
+       constants per instruction (from a fold, an identity, a rewrite or a
+       power of two) besides those of p, and with relaxations one for
+       each tree.  With this room, nothing below needs to grow q. */
+    (void) _count_divs(&o, a);
+    extra = (o.fp & (SLP_FP_RECIP | SLP_FP_CONTRACT | SLP_FP_REASSOC)) ? p->nr_ins + 1 : 0;
+    room = p->nr_vals + 2 * p->nr_ins + 2 * extra;
+    slp_fit_length(q, p->nr_ins + extra, room, p->nr_ext);
     _slp_fit_tables(q, p->nr_args, p->nr_arrs, p->nr_cst64 + 2 * p->nr_ins,
-                    p->nr_cst + 2 * p->nr_ins);
+                    p->nr_cst + 2 * p->nr_ins + extra);
 
     /* at most one entry per instruction, and one per constant, of which
        fold and _const_small make at most two per instruction */
-    _table_init(&o.ins, p->nr_ins + nr_div, a);
-    _table_init(&o.cst, p->nr_cst64 + p->nr_cst + 2 * p->nr_ins, a);
+    _table_init(&o.ins, p->nr_ins + extra, a);
+    _table_init(&o.cst, p->nr_cst64 + p->nr_cst + 2 * p->nr_ins + extra, a);
+    o.height = NULL;
+    if (o.fp & SLP_FP_REASSOC)
+    {
+        o.height = _slp_arena_alloc(a, room * sizeof(uint32_t));
+        memset(o.height, 0, room * sizeof(uint32_t));
+    }
 
     /* a block takes at least two instructions */
     o.blk = _slp_arena_alloc(a, (p->nr_ins / 2 + 1) * sizeof(slp_simplify_block));
@@ -1288,6 +1598,7 @@ _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a)
     o.nr_learnt = 0;
 
     _slp_licm(&o.licm, p, a);
+    _find_trees(&o, a);
     _signature(&o);
     _rebuild(&o, a);
 }

@@ -125,6 +125,22 @@ _simplify_finite(uint64_t w)
     return ((w >> 52) & 0x7ff) != 0x7ff;
 }
 
+/* The height of v in p without blocks: the longest chain of instructions
+ * that make it. */
+static slong
+_simplify_height(const slp_t p, slp_val v)
+{
+    slp_ins_srcptr ins;
+    slong h = 0, k;
+
+    if (p->vals[v].kind != SLP_VAL_INS)
+        return 0;
+    ins = p->ins + p->vals[v].aux;
+    for (k = 0; k < ins->nr_in; k++)
+        h = FLINT_MAX(h, _simplify_height(p, ins->in[k]));
+    return h + 1;
+}
+
 /* The number of instructions _slp_licm moves out of loops in p. */
 static slong
 _simplify_licm(const slp_t p)
@@ -1140,9 +1156,9 @@ TEST_FUNCTION_START(slp_simplify, state)
             slp_compiler_clear(c);
         }
 
-        /* contraction: x y + z, x y - 3, z - x 3 (k < 3) as an FMA; not
-           z - x y, nor with the add or the product exact, nor without
-           CONTRACT (k = 3 to 6) */
+        /* contraction: x y + z, x y - 3, z - x 3 (k < 3) as an FMA, and
+           z - x y as one of -x (k = 3); not with the add or the product
+           exact, nor without CONTRACT (k = 4 to 6) */
         for (k = 0; k < 7; k++)
         {
             slp_val m;
@@ -1167,12 +1183,13 @@ TEST_FUNCTION_START(slp_simplify, state)
             _simplify_p = p;
             _simplify_q = q;
             _simplify_fp(q, p, (k == 6) ? _SIMPLIFY_FP_ALL & ~SLP_FP_CONTRACT : _SIMPLIFY_FP_ALL);
-            if (_simplify_count(q, SLP_OP_FMA) != (k < 3) || q->nr_ins != ((k < 3) ? 2 : 3))
+            if (_simplify_count(q, SLP_OP_FMA) != (k < 4) || _simplify_count(q, SLP_OP_NEG) != (k == 3)
+                    || q->nr_ins != ((k < 3) ? 2 : 3))
             {
                 _simplify_print();
                 TEST_FUNCTION_FAIL("contract %wd\n", k);
             }
-            if (k < 3)
+            if (k < 4)
             {
                 /* (1 + 2^-52)^2 - (1 + 2^-51) is 2^-104 rounded once, 0
                    rounded twice */
@@ -1180,7 +1197,7 @@ TEST_FUNCTION_START(slp_simplify, state)
                 void * args[3] = { &ab, &ab, &cc };
 
                 /* (the flags are those of both, here all) */
-                if (q->ins[0].flags != (_SIMPLIFY_FP_ALL << 1))
+                if (q->ins[q->nr_ins - 2].flags != (_SIMPLIFY_FP_ALL << 1))
                     TEST_FUNCTION_FAIL("contract %wd: flags %d\n", k, (int) q->ins[0].flags);
                 GR_MUST_SUCCEED(slp_run((uint64_t *) rr, q, args, SLP_RUN_DEBUG));
                 if (k == 0 && rr[0] != 0x1p-104)
@@ -1235,6 +1252,177 @@ TEST_FUNCTION_START(slp_simplify, state)
             slp_clear(p);
         }
 
+        /* reassociation: a chain of 8 sums (with SUBs) or products of
+           height 7 is made a tree of height 3; with one exact (k = 2, 3),
+           the trees on both sides of it are made again (height 4); not
+           without REASSOC (k = 4, 5); its constants as one: (x0 +
+           1) + ... + (x6 + 1) - 4 as one sum by 3 */
+        for (k = 0; k < 8; k++)
+        {
+            slp_val xs[8], r;
+            double one = 1.0, four = 4.0, rp[2], rq[2];
+            double vals[8] = { 1, -2, 3, 5, -7, 11, 13, -17 };
+            void * args[8];
+            slong j, mul = k & 1, h;
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 32, 64, 0);
+            for (j = 0; j < 8; j++)
+            {
+                xs[j] = slp_scalar(p, SLP_MAIN);
+                args[j] = vals + j;
+            }
+            if (k >= 6)
+            {
+                r = slp_add(p, xs[0], slp_const_main(p, &one));
+                for (j = 1; j < 7; j++)
+                    r = slp_add(p, r, slp_add(p, xs[j], slp_const_main(p, &one)));
+                r = slp_sub(p, r, slp_const_main(p, &four));
+                if (k == 7)
+                    r = slp_mul(p, r, xs[7]);
+            }
+            else
+            {
+                r = xs[0];
+                for (j = 1; j < 8; j++)
+                {
+                    if (k / 2 == 1 && j == 4)
+                        slp_exact_begin(p);
+                    r = mul ? slp_mul(p, r, xs[j]) : (j % 3 == 0) ? slp_sub(p, r, xs[j]) : slp_add(p, r, xs[j]);
+                    slp_exact_end(p);
+                }
+            }
+            slp_return(p, r);
+
+            _simplify_p = p;
+            _simplify_q = q;
+            _simplify_fp(q, p, (k / 2 == 2) ? _SIMPLIFY_FP_ALL & ~SLP_FP_REASSOC : _SIMPLIFY_FP_ALL);
+            h = _simplify_height(q, q->ins[q->nr_ins - 1].in[0]);
+            if (h != ((k < 2) ? 3 : (k < 4) ? 4 : (k < 6) ? 7 : (k == 6) ? 3 : 4)
+                    || (k >= 6 && q->nr_ins != ((k == 6) ? 8 : 9)))
+            {
+                _simplify_print();
+                TEST_FUNCTION_FAIL("reassoc %wd: height %wd, %wd instructions\n", k, h, q->nr_ins);
+            }
+            GR_MUST_SUCCEED(slp_run((uint64_t *) rp, p, args, SLP_RUN_DEBUG));
+            GR_MUST_SUCCEED(slp_run((uint64_t *) rq, q, args, SLP_RUN_DEBUG));
+            if (rp[0] != rq[0])
+            {
+                _simplify_print();
+                TEST_FUNCTION_FAIL("reassoc %wd: %g, expected %g\n", k, rq[0], rp[0]);
+            }
+            _simplify_p = _simplify_q = NULL;
+            slp_clear(p);
+        }
+
+        /* a sum before a loop, used once in it, is not part of a tree
+           there */
+        {
+            slp_arr a, r;
+            slp_loop l;
+            slp_val n, i, t;
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 16, 32, 0);
+            a = slp_input(p, SLP_MAIN);
+            r = slp_output(p, SLP_MAIN);
+            n = slp_scalar(p, SLP_Z64);
+            x = slp_scalar(p, SLP_MAIN);
+            y = slp_scalar(p, SLP_MAIN);
+            slp_arr_len(p, a, n);
+            slp_arr_len(p, r, n);
+            t = slp_add(p, x, y);
+            l = slp_loop_begin(p, n, 1, 1, 0, NULL);
+            i = slp_loop_index(l);
+            slp_store(p, r, i, 0, slp_add(p, slp_load(p, a, i, 0), t));
+            slp_loop_end(p, l, NULL, NULL);
+
+            _simplify_p = p;
+            _simplify_q = q;
+            _simplify_fp(q, p, _SIMPLIFY_FP_ALL);
+            if (_simplify_depth(q, SLP_OP_ADD, 0) != 0 || _simplify_depth(q, SLP_OP_ADD, 1) != 1
+                    || _simplify_count(q, SLP_OP_ADD) != 2)
+            {
+                _simplify_print();
+                TEST_FUNCTION_FAIL("reassoc across a loop\n");
+            }
+            _simplify_p = _simplify_q = NULL;
+            slp_clear(p);
+        }
+
+        slp_clear(q);
+        gr_ctx_clear(ctx);
+    }
+
+    /* random trees of ADD, SUB and MUL (some exact, some used twice) on
+       small integers, where every way of computing them is exact: with
+       relaxations of order and contraction, the same up to the sign of
+       zero */
+    for (iter = 0; iter < 200 * flint_test_multiplier(); iter++)
+    {
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_val v[64];
+        double xs[6], cs[3] = { 1.0, -2.0, 3.0 }, rp[2], rq[2];
+        void * args[6];
+        slong nv = 0, n = 1 + n_randint(state, 40), j, k, nm = 0, where;
+        uint32_t fp = SLP_FP_REASSOC | (n_randint(state, 2) ? SLP_FP_CONTRACT : 0)
+                    | (n_randint(state, 2) ? SLP_FP_NO_SIGNED_ZEROS : 0);
+
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+        slp_init(p, ctx);
+        slp_init(q, ctx);
+        slp_fit_length(p, 2 * n + 8, 4 * n + 16, 0);
+        for (j = 0; j < 6; j++)
+        {
+            v[nv++] = slp_scalar(p, SLP_MAIN);
+            args[j] = xs + j;
+        }
+        for (j = 0; j < 3; j++)
+            v[nv++] = slp_const_main(p, cs + j);
+
+        /* mostly the newest value, so that there are chains; at most 6
+           products, so that nothing is larger than 2^53 */
+        for (j = 0; j < n && nv < 64; j++)
+        {
+            slp_val a = v[nv - 1 - (slong) n_randint(state, FLINT_MIN(nv, n_randint(state, 4) ? 2 : nv))];
+            slp_val b = v[n_randint(state, nv)];
+            int op = n_randint(state, 3);
+
+            if (n_randint(state, 2))
+                FLINT_SWAP(slp_val, a, b);
+            if (op == 2 && nm++ >= 6)
+                op = 0;
+            if (n_randint(state, 10) == 0)
+                slp_exact_begin(p);
+            v[nv++] = (op == 0) ? slp_add(p, a, b) : (op == 1) ? slp_sub(p, a, b) : slp_mul(p, a, b);
+            slp_exact_end(p);
+        }
+        slp_return2(p, v[nv - 1], v[nv - 1 - n_randint(state, 3)]);
+
+        _simplify_p = p;
+        _simplify_q = q;
+        _simplify_fp(q, p, fp);
+        if (slp_verify(&where, q) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("random trees: invalid\n");
+
+        for (k = 0; k < 10; k++)
+        {
+            for (j = 0; j < 6; j++)
+                xs[j] = (double) n_randint(state, 9) - 4;
+            GR_MUST_SUCCEED(slp_run((uint64_t *) rp, p, args, SLP_RUN_DEBUG));
+            GR_MUST_SUCCEED(slp_run((uint64_t *) rq, q, args, SLP_RUN_DEBUG));
+            for (j = 0; j < 2; j++)
+                if (rp[j] != rq[j])
+                {
+                    _simplify_print();
+                    TEST_FUNCTION_FAIL("random trees (fp %u): result %wd is %g, expected %g\n",
+                            (unsigned) fp, j, rq[j], rp[j]);
+                }
+        }
+
+        _simplify_p = _simplify_q = NULL;
+        slp_clear(p);
         slp_clear(q);
         gr_ctx_clear(ctx);
     }

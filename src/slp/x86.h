@@ -176,6 +176,9 @@ x86_cond_t;
 #define X86_VXORPS  (X86_OP(0, 1, 0x57, 0) | X86_VEX)     /* (the zero idiom) */
 #define X86_VPCMPEQD (X86_OP(1, 1, 0x76, 0) | X86_VEX)    /* (with itself: all ones) */
 #define X86_VFMADD231SD (X86_OP(1, 2, 0xb9, 1) | X86_VEX) /* reg = reg + vvvv rm, rounded once */
+#define X86_VFMSUB231SD (X86_OP(1, 2, 0xbb, 1) | X86_VEX) /* reg = vvvv rm - reg */
+#define X86_VFNMADD231SD (X86_OP(1, 2, 0xbd, 1) | X86_VEX) /* reg = -vvvv rm + reg */
+#define X86_VFNMSUB231SD (X86_OP(1, 2, 0xbf, 1) | X86_VEX) /* reg = -vvvv rm - reg */
 #define X86_VCVTSI2SD (X86_OP(3, 1, 0x2a, 1) | X86_VEX)   /* reg = rm (a GPR), to nearest */
 #define X86_VMOVSD_XM (X86_OP(3, 1, 0x10, 0) | X86_VEX)   /* reg = [m], vvvv 0 */
 #define X86_VMOVSD_MX (X86_OP(3, 1, 0x11, 0) | X86_VEX)   /* [m] = reg, vvvv 0 */

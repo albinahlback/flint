@@ -124,6 +124,18 @@ _isf(const a64_isel_struct * o, slp_val v)
     return o->fl && o->p->vals[v].type == SLP_MAIN;
 }
 
+/* x if v of p, a double, is the NEG of x, with *neg flipped; else v. */
+static slp_val
+_unneg(const a64_isel_struct * o, slp_val v, int * neg)
+{
+    slp_val_info_srcptr info = o->p->vals + v;
+
+    if (info->kind != SLP_VAL_INS || o->p->ins[info->aux].op != SLP_OP_NEG)
+        return v;
+    *neg ^= 1;
+    return o->p->ins[info->aux].in[0];
+}
+
 /* A new register for v of p (not for flags). */
 static uint32_t
 _new(a64_isel_struct * o, slp_val v)
@@ -728,11 +740,19 @@ _float(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             break;
 
         case SLP_OP_FMA:
-            /* (fmadd d, n, m, a is a + n m) */
-            a = _get(o, s[0]);
-            b = _get(o, s[1]);
-            _op(o, A64M_FMADD, 1, 3, OPS(d, a, b, _get(o, s[2])));
+        {
+            /* (fmadd d, n, m, a is a + n m); with NEGs of the factors or
+               of the addend, fmsub, fnmadd or fnmsub, which negate them as
+               exactly */
+            int np = 0, na = 0;
+            slp_val x = _unneg(o, s[0], &np), y = _unneg(o, s[1], &np), z = _unneg(o, s[2], &na);
+
+            a = _get(o, x);
+            b = _get(o, y);
+            mop = na ? (np ? A64M_FNMADD : A64M_FNMSUB) : (np ? A64M_FMSUB : A64M_FMADD);
+            _op(o, mop, 1, 3, OPS(d, a, b, _get(o, z)));
             break;
+        }
 
         case SLP_OP_MUL_2EXP:
         case SLP_OP_DIV_2EXP:

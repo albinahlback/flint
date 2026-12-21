@@ -94,6 +94,9 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0x1e6e49ac, "fmax d12, d13, d14" },
     { 0x1e715a0f, "fmin d15, d16, d17" },
     { 0x1f545672, "fmadd d18, d19, d20, d21" },
+    { 0x1f54d672, "fmsub d18, d19, d20, d21" },
+    { 0x1f745672, "fnmadd d18, d19, d20, d21" },
+    { 0x1f61fbe0, "fnmsub d0, d31, d1, d30" },
     { 0x1e6142f6, "fneg d22, d23" },
     { 0x1e60c338, "fabs d24, d25" },
     { 0x1e61c37a, "fsqrt d26, d27" },
@@ -203,6 +206,9 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_rrr(A64_FMAX, 12, 13, 14);
     w[n++] = a64_rrr(A64_FMIN, 15, 16, 17);
     w[n++] = a64_rrrr(A64_FMADD, 18, 19, 20, 21);
+    w[n++] = a64_rrrr(A64_FMSUB, 18, 19, 20, 21);
+    w[n++] = a64_rrrr(A64_FNMADD, 18, 19, 20, 21);
+    w[n++] = a64_rrrr(A64_FNMSUB, 0, 31, 1, 30);
     w[n++] = a64_rr(A64_FNEG, 22, 23);
     w[n++] = a64_rr(A64_FABS, 24, 25);
     w[n++] = a64_rr(A64_FSQRT, 26, 27);

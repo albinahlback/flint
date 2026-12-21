@@ -368,9 +368,12 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
         snprintf(s, n, "%s d%u, d%u, d%u", name[(w >> 12) & 15], RD, RN, RM);
         return 1;
     }
-    if ((w & 0xffe08000) == 0x1f400000)
+    if ((w & 0xffc00000) == 0x1f400000)
     {
-        snprintf(s, n, "fmadd d%u, d%u, d%u, d%u", RD, RN, RM, RA);
+        static const char * name[4] = { "fmadd", "fmsub", "fnmadd", "fnmsub" };
+
+        snprintf(s, n, "%s d%u, d%u, d%u, d%u", name[((w >> 20) & 2) | ((w >> 15) & 1)],
+                 RD, RN, RM, RA);
         return 1;
     }
     if ((w & 0xfffe7c00) == 0x1e604000)
