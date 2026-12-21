@@ -70,7 +70,12 @@ _dce_ctx(gr_ctx_t ctx, flint_rand_t state)
         case 0:
         case 1: gr_ctx_init_limb(ctx); break;
         case 2: gr_ctx_init_fmpz(ctx); break;
-        case 3: GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0)); break;
+        case 3:
+            if (n_randint(state, 2))
+                GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+            else
+                gr_ctx_init_ffloat(ctx);
+            break;
         default:
             gr_ctx_init_nmod(ctx, n_randint(state, 2)
                 ? n_randtest_prime(state, 0) : n_randtest_not_zero(state));

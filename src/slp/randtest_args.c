@@ -120,6 +120,40 @@ _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, int e
 
         fmpz_randtest(f, state, bits);
     }
+    else if (_slp_ctx_float(ctx) == 32)
+    {
+        static const uint32_t c[16] = {
+            UINT32_C(0),                        /* +0 */
+            UINT32_C(0x80000000),               /* -0 */
+            UINT32_C(0x3f800000),               /* 1 */
+            UINT32_C(0xbf800000),               /* -1 */
+            UINT32_C(0x3f000000),               /* 0.5 */
+            UINT32_C(0x4b800000),               /* 2^24 */
+            UINT32_C(0x3f800001),               /* 1 + 2^-23 */
+            UINT32_C(0x7f800000),               /* inf */
+            UINT32_C(0xff800000),               /* -inf */
+            UINT32_C(0x7fc00000),               /* NaN */
+            UINT32_C(0x00000001),               /* least subnormal */
+            UINT32_C(0x007fffff),               /* greatest subnormal */
+            UINT32_C(0x00800000),               /* least normal */
+            UINT32_C(0x7f7fffff),               /* greatest finite */
+            UINT32_C(0x80800000),               /* -least normal */
+            UINT32_C(0xff7fffff) };             /* -greatest finite */
+        uint32_t y;
+
+        if (use_edge)
+            y = c[n_randint(state, 16)];
+        else if (n_randint(state, 4))
+        {
+            /* a modest exponent, so that sums and products stay finite */
+            y = (uint32_t) n_randtest(state) & UINT32_C(0x807fffff);
+            y |= (uint32_t) (127 - 20 + n_randint(state, 41)) << 23;
+        }
+        else
+            y = (uint32_t) n_randtest(state);
+
+        memcpy(x, &y, sizeof(y));
+    }
     else if (_slp_ctx_float(ctx))
     {
         static const uint64_t c[16] = {
@@ -380,14 +414,11 @@ slp_randtest_args_set(slp_randtest_args_t b, const slp_randtest_args_t a)
 static int
 _main_same(gr_srcptr x, gr_srcptr y, gr_ctx_t ctx)
 {
-    uint64_t u, v;
-
     if (!_slp_ctx_float(ctx))
         return gr_equal(x, y, ctx) == T_TRUE;
 
-    memcpy(&u, x, sizeof(u));
-    memcpy(&v, y, sizeof(v));
-    return _slp_float_same(u, v);
+    return _slp_float_same_n(_slp_word_get(x, ctx->sizeof_elem),
+                             _slp_word_get(y, ctx->sizeof_elem), _slp_ctx_float(ctx));
 }
 
 int
@@ -464,7 +495,8 @@ slp_randtest_args_print(const slp_randtest_args_t a)
 
 /* Differential testing ******************************************************/
 
-/* The number of values p returns; sets flt[k] if value k is a double. */
+/* The number of values p returns; sets flt[k] to the width of value k if
+ * it is a float, else to 0. */
 static int
 _nr_ret(int * flt, const slp_t p)
 {
@@ -478,8 +510,8 @@ _nr_ret(int * flt, const slp_t p)
             continue;
 
         for (k = 0; k < 2; k++)
-            flt[k] = (ins->in[k] != SLP_NONE && p->vals[ins->in[k]].type == SLP_MAIN
-                        && _slp_ctx_float(p->ctx));
+            flt[k] = (ins->in[k] != SLP_NONE && p->vals[ins->in[k]].type == SLP_MAIN)
+                        ? _slp_ctx_float(p->ctx) : 0;
 
         return (ins->in[0] != SLP_NONE) + (ins->in[1] != SLP_NONE);
     }
@@ -514,7 +546,7 @@ slp_randtest_equivalent(const slp_t p, const slp_t q,
           && slp_randtest_args_equal(a, b);
 
         for (k = 0; k < nr_ret && ok; k++)
-            ok = flt[k] ? _slp_float_same(ra[k], rb[k]) : (ra[k] == rb[k]);
+            ok = flt[k] ? _slp_float_same_n(ra[k], rb[k], flt[k]) : (ra[k] == rb[k]);
     }
 
     slp_randtest_args_clear(a);

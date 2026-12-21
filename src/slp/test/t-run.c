@@ -484,6 +484,56 @@ _run_float_ref(slp_op_t op, uint64_t xb, uint64_t yb, uint64_t zb)
     return xb;
 }
 
+/* As _run_float_ref, for floats (in the low 32 bits), by C float
+ * arithmetic. */
+static uint64_t
+_run_float32_ref(slp_op_t op, uint64_t xb, uint64_t yb, uint64_t zb)
+{
+    float x, y, z, r;
+    uint32_t u;
+    int64_t k = (int64_t) yb;
+
+    u = (uint32_t) xb; memcpy(&x, &u, sizeof(float));
+    u = (uint32_t) yb; memcpy(&y, &u, sizeof(float));
+    u = (uint32_t) zb; memcpy(&z, &u, sizeof(float));
+
+    /* counts of 300 or more under- or overflow every nonzero float */
+    if (k > 300)
+        k = 300;
+
+    switch (op)
+    {
+        case SLP_OP_ADD: r = x + y; break;
+        case SLP_OP_SUB: r = x - y; break;
+        case SLP_OP_MUL: r = x * y; break;
+        case SLP_OP_DIV: r = x / y; break;
+        case SLP_OP_MIN:
+        case SLP_OP_MAX:
+            if (isnan(x) || isnan(y))
+                r = NAN;
+            else if (x == 0 && y == 0)
+                r = ((signbit(x) != 0) == (op == SLP_OP_MIN)) ? x : y;
+            else
+                r = ((x < y) == (op == SLP_OP_MIN)) ? x : y;
+            break;
+        case SLP_OP_EQ:  return x == y;
+        case SLP_OP_NE:  return !(x == y);
+        case SLP_OP_LT:  return x < y;
+        case SLP_OP_LE:  return x <= y;
+        case SLP_OP_NEG: r = -x; break;
+        case SLP_OP_SQR: r = x * x; break;
+        case SLP_OP_INV: r = 1 / x; break;
+        case SLP_OP_ABS: r = fabsf(x); break;
+        case SLP_OP_SQRT: r = sqrtf(x); break;
+        case SLP_OP_FMA: r = fmaf(x, y, z); break;
+        case SLP_OP_MUL_2EXP: r = ldexpf(x, (int) k); break;
+        default:              r = ldexpf(x, (int) -k); break;
+    }
+
+    memcpy(&u, &r, sizeof(float));
+    return u;
+}
+
 TEST_FUNCTION_START(slp_run, state)
 {
     gr_ctx_t limb, zz;
@@ -1258,6 +1308,191 @@ TEST_FUNCTION_START(slp_run, state)
         }
 
         gr_ctx_clear(ctx);
+    }
+
+    /* floats: every op on every pair (FMA: triple) of special floats, and
+       the 2exp ops on every special float and count, against C float
+       arithmetic; FMA on random triples, many near a tie; conversions; and
+       arrays and constants of floats */
+    {
+        static const uint32_t e[18] = {
+            0, 0x80000000, 0x3f800000, 0xbf800000, 0x40000000, 0x3f800001,
+            0xbf800002, 0x3eaaaaab, 0x7f800000, 0xff800000, 0x7fc00000,
+            0xffc00001, 0x00000001, 0x007fffff, 0x00800000, 0x7f7fffff,
+            0x80800000, 0xff7fffff };
+        static const int64_t counts[10] = { 0, 1, 23, 126, 149, 150, 151, 300, 5000, INT64_MAX };
+        static const slp_op_t ops[18] = {
+            SLP_OP_ADD, SLP_OP_SUB, SLP_OP_MUL, SLP_OP_DIV, SLP_OP_MIN,
+            SLP_OP_MAX, SLP_OP_EQ, SLP_OP_NE, SLP_OP_LT, SLP_OP_LE,
+            SLP_OP_NEG, SLP_OP_SQR, SLP_OP_INV, SLP_OP_ABS, SLP_OP_SQRT,
+            SLP_OP_FMA, SLP_OP_MUL_2EXP, SLP_OP_DIV_2EXP };
+        gr_ctx_t ctx;
+        uint64_t ret[2], want;
+        void * args[3];
+        slong i, a, b, c, k, nr_in, nr_y, nr_z;
+        int cnt;
+
+        gr_ctx_init_ffloat(ctx);
+
+        /* the same results: NaNs whatever their sign and payload, but not
+           inf and NaN, or +0 and -0 */
+        if (!_slp_float_same_n(0x7fc00000, 0xffc00001, 32) || _slp_float_same_n(0x7f800000, 0x7fc00000, 32)
+                || _slp_float_same_n(0, 0x80000000, 32) || _slp_float_same_n(0x7f800000, 0xff800000, 32)
+                || !_slp_float_same_n(UINT64_C(0x7ff8000000000000), UINT64_C(0xfff0000000000001), 64)
+                || _slp_float_same_n(UINT64_C(0x7ff0000000000000), UINT64_C(0x7ff8000000000000), 64)
+                || _slp_float_same_n(0x7fc00000, 0x7fc00001, 64))
+            TEST_FUNCTION_FAIL("floats: _slp_float_same_n\n");
+
+        /* (1 + 2^-23)^2 - (1 + 2^-22) = 2^-46, fused */
+        if (_run_float32_ref(SLP_OP_FMA, e[5], e[5], e[6]) != UINT32_C(0x28800000))
+            TEST_FUNCTION_FAIL("floats: the reference fma does not fuse\n");
+
+        for (i = 0; i < 18; i++)
+        {
+            cnt = (ops[i] == SLP_OP_MUL_2EXP || ops[i] == SLP_OP_DIV_2EXP);
+            nr_in = slp_op_info[ops[i]].nr_in;
+            nr_y = (nr_in < 2) ? 1 : cnt ? 10 : 18;
+            nr_z = (nr_in < 3) ? 1 : 18;
+
+            slp_init(p, ctx);
+            _run_float_prog(p, ops[i]);
+
+            for (a = 0; a < 18; a++)
+            for (b = 0; b < nr_y; b++)
+            for (c = 0; c < nr_z; c++)
+            {
+                uint32_t xv = e[a], yv = e[b], zv = e[c];
+                int64_t kv = counts[b];
+
+                args[0] = &xv;
+                args[1] = cnt ? (void *) &kv : (void *) &yv;
+                args[2] = &zv;
+                want = _run_float32_ref(ops[i], xv, cnt ? (uint64_t) kv : yv, zv);
+                if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || !_slp_float_same_n(ret[0], want, 32))
+                    TEST_FUNCTION_FAIL("floats: %s(%08x, %08x, %08x) = %08llx, expected %08llx\n",
+                        slp_op_info[ops[i]].name, (unsigned) xv, cnt ? (unsigned) kv : (unsigned) yv,
+                        (unsigned) zv, (unsigned long long) ret[0], (unsigned long long) want);
+            }
+
+            /* FMA on random triples: of random floats, or a + b c near a
+               tie (a product of 24-bit significands and an addend that
+               cancels most of it) */
+            for (k = 0; ops[i] == SLP_OP_FMA && k < 10000 * flint_test_multiplier(); k++)
+            {
+                uint32_t v[3];
+                float f[3];
+
+                for (c = 0; c < 3; c++)
+                    v[c] = (uint32_t) n_randtest(state);
+                if (n_randint(state, 2))
+                {
+                    for (c = 0; c < 2; c++)
+                        v[c] = (v[c] & 0x807fffff) | ((uint32_t) (127 - 8 + n_randint(state, 16)) << 23);
+                    memcpy(f, v, 2 * sizeof(float));
+                    f[2] = -(f[0] * f[1]);
+                    memcpy(v + 2, f + 2, sizeof(float));
+                    v[2] += (uint32_t) n_randint(state, 5) - 2;
+                }
+                args[0] = v;
+                args[1] = v + 1;
+                args[2] = v + 2;
+                want = _run_float32_ref(SLP_OP_FMA, v[0], v[1], v[2]);
+                if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || !_slp_float_same_n(ret[0], want, 32))
+                    TEST_FUNCTION_FAIL("floats: fma(%08x, %08x, %08x) = %08llx, expected %08llx\n",
+                        (unsigned) v[0], (unsigned) v[1], (unsigned) v[2],
+                        (unsigned long long) ret[0], (unsigned long long) want);
+            }
+
+            slp_clear(p);
+        }
+
+        /* conversions: GET_Z64 toward zero, throwing out of range; SET_Z64
+           to nearest, ties to even */
+        {
+            static const struct { uint32_t x; int64_t r; } g[6] = {
+                { 0x80000000, 0 }, { 0x40200000, 2 }, { 0xc0200000, -2 },
+                { 0x3f7fffff, 0 }, { 0x5effffff, INT64_C(9223371487098961920) },
+                { 0xdf000000, INT64_MIN } };
+            static const uint32_t bad[3] = { 0x5f000000, 0x7f800000, 0x7fc00000 };
+            static const struct { int64_t x; uint32_t r; } st[5] = {
+                { -1, 0xbf800000 }, { 16777217, 0x4b800000 }, { 16777219, 0x4b800002 },
+                { INT64_MAX, 0x5f000000 }, { (INT64_C(1) << 62) + (INT64_C(1) << 38) + 1, 0x5e800001 } };
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 2, 4, 0);
+            slp_return(p, slp_get_z64(p, slp_scalar(p, SLP_MAIN)));
+            for (k = 0; k < 6; k++)
+            {
+                args[0] = (void *) &g[k].x;
+                if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS || (int64_t) ret[0] != g[k].r)
+                    TEST_FUNCTION_FAIL("floats: get_z64(%08x) = %wd\n", (unsigned) g[k].x, (slong) ret[0]);
+            }
+            for (k = 0; k < 3; k++)
+            {
+                args[0] = (void *) (bad + k);
+                if (!_run_throws(p, args))
+                    TEST_FUNCTION_FAIL("floats: get_z64(%08x) does not throw\n", (unsigned) bad[k]);
+            }
+            slp_clear(p);
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 2, 4, 0);
+            slp_return(p, slp_set_z64(p, slp_scalar(p, SLP_Z64)));
+            for (k = 0; k < 5; k++)
+            {
+                args[0] = (void *) &st[k].x;
+                if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS || ret[0] != st[k].r)
+                    TEST_FUNCTION_FAIL("floats: set_z64(%wd) = %08llx\n", (slong) st[k].x,
+                        (unsigned long long) ret[0]);
+            }
+            slp_clear(p);
+        }
+
+        /* r[0] = fma(a[0], a[1], c) and r[1] = a[0] + c, in arrays of 4-byte
+           floats, with a canary after them */
+        {
+            uint32_t av[2] = { 0x3f800001, 0x3f800001 }, rv[3] = { 0, 0, 0xdeadbeef };
+            float cv;
+            uint32_t cb = 0xbf800002;
+            slp_arr in, out;
+            slp_val x, y, r;
+            int64_t n = 2;
+            void * aa[3];
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 8, 16, 0);
+            in = slp_input(p, SLP_MAIN);
+            out = slp_output(p, SLP_MAIN);
+            x = slp_scalar(p, SLP_Z64);
+            slp_arr_len(p, in, x);
+            slp_arr_len(p, out, x);
+            memcpy(&cv, &cb, sizeof(cv));
+            y = slp_const_main(p, &cv);
+            r = slp_load(p, in, slp_const_z64(p, 0), 0);
+            slp_store(p, out, slp_const_z64(p, 0), 0,
+                      slp_fma(p, r, slp_load(p, in, slp_const_z64(p, 0), 1), y));
+            slp_store(p, out, slp_const_z64(p, 0), 1, slp_add(p, r, y));
+            slp_return(p, y);
+
+            aa[0] = av;
+            aa[1] = rv;
+            aa[2] = &n;
+            if (slp_run(ret, p, aa, SLP_RUN_DEBUG) != GR_SUCCESS)
+                TEST_FUNCTION_FAIL("floats: arrays: status\n");
+            /* 2^-46, and -2^-23; the constant returned in the low half */
+            if (rv[0] != 0x28800000 || rv[1] != 0xb4000000 || rv[2] != 0xdeadbeef || ret[0] != cb)
+                TEST_FUNCTION_FAIL("floats: arrays: %08x %08x %08x, returned %016llx\n",
+                                   (unsigned) rv[0], (unsigned) rv[1], (unsigned) rv[2],
+                                   (unsigned long long) ret[0]);
+            slp_clear(p);
+        }
+
+        gr_ctx_clear(ctx);
+    }
+
+    {
 #undef P0
 #undef N0
 #undef ONE

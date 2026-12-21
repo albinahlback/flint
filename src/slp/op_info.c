@@ -88,5 +88,8 @@ _slp_ctx_float(gr_ctx_t ctx)
             && !DFLOAT_CTX_BALL(ctx) && !DFLOAT_CTX_COMPLEX(ctx))
         return 64;
 
+    if (ctx->which_ring == GR_CTX_FFLOAT)
+        return 32;
+
     return 0;
 }

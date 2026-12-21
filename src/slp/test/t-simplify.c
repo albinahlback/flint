@@ -64,7 +64,12 @@ _simplify_ctx(gr_ctx_t ctx, flint_rand_t state)
         case 0:
         case 1: gr_ctx_init_limb(ctx); break;
         case 2: gr_ctx_init_fmpz(ctx); break;
-        case 3: GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0)); break;
+        case 3:
+            if (n_randint(state, 2))
+                GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+            else
+                gr_ctx_init_ffloat(ctx);
+            break;
         default:
             gr_ctx_init_nmod(ctx, n_randint(state, 2)
                 ? n_randtest_prime(state, 0) : n_randtest_not_zero(state));
@@ -120,8 +125,10 @@ _simplify_fp(slp_t q, const slp_t p, uint32_t fp)
 
 /* Whether the double with bits w is neither infinite nor NaN. */
 static int
-_simplify_finite(uint64_t w)
+_simplify_finite(uint64_t w, int bits)
 {
+    if (bits == 32)
+        return ((w >> 23) & 0xff) != 0xff;
     return ((w >> 52) & 0x7ff) != 0x7ff;
 }
 
@@ -927,8 +934,15 @@ TEST_FUNCTION_START(slp_simplify, state)
        identities simplify applies (and x / c is x * (1 / c) only where
        1 / c is exact: for c = 2^1023, 2^-1023, but not -2^-1024); and with
        relaxations of signed zeros and of infinities and NaNs, keep it up
-       to the sign of zero, or where x, c and the result are finite */
+       to the sign of zero, or where x, c and the result are finite; the
+       same for floats */
     {
+        static const uint32_t e32[19] = {
+            0, 0x80000000, 0x3f800000, 0xbf800000, 0x40000000, 0x3f800001,
+            0x7f800000, 0xff800000, 0x7fc00000, 0xffc00001, 0x00000001,
+            0x007fffff, 0x00800000, 0x7f7fffff, 0x80800000, 0x40400000,
+            0x7f000000, 0x00400000, 0x80200000 };
+        static const int64_t counts32[5] = { 0, 1, 150, 300, 5000 };
         static const uint64_t e[19] = {
             UINT64_C(0), UINT64_C(0x8000000000000000), UINT64_C(0x3ff0000000000000),
             UINT64_C(0xbff0000000000000), UINT64_C(0x4000000000000000),
@@ -948,75 +962,157 @@ TEST_FUNCTION_START(slp_simplify, state)
         gr_ctx_t ctx;
         slp_t p, q;
         slp_val x, c, r;
-        int i, j, k, order, f;
+        int i, j, k, order, f, bits;
 
-        GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
-
-        /* order 0: x op c, 1: c op x, 2: x op x; then x * 2^k, x / 2^k */
-        for (f = 0; f < 4; f++)
-        for (i = 0; i < 10 + 2; i++)
-        for (order = 0; order < 3; order++)
-        for (j = 0; j < ((i < 10) ? 19 : 5); j++)
+        for (bits = 64; bits >= 32; bits -= 32)
         {
-            if (i >= 10 && order != 0)
-                continue;
+            if (bits == 64)
+                GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+            else
+                gr_ctx_init_ffloat(ctx);
 
+            /* order 0: x op c, 1: c op x, 2: x op x; then x * 2^k, x / 2^k */
+            for (f = 0; f < 4; f++)
+            for (i = 0; i < 10 + 2; i++)
+            for (order = 0; order < 3; order++)
+            for (j = 0; j < ((i < 10) ? 19 : 5); j++)
+            {
+                if (i >= 10 && order != 0)
+                    continue;
+
+                slp_init(p, ctx);
+                slp_init(q, ctx);
+                slp_fit_length(p, 4, 8, 0);
+                x = slp_scalar(p, SLP_MAIN);
+
+                if (i < 10)
+                {
+                    c = (bits == 64) ? slp_const_main(p, e + j) : slp_const_main(p, e32 + j);
+                    if (order == 0) r = _simplify_op2(p, ops[i], x, c);
+                    else if (order == 1) r = _simplify_op2(p, ops[i], c, x);
+                    else r = _simplify_op2(p, ops[i], x, x);
+                }
+                else
+                {
+                    c = slp_const_z64(p, (bits == 64) ? counts[j] : counts32[j]);
+                    r = (i == 10) ? slp_mul_2exp(p, x, c) : slp_div_2exp(p, x, c);
+                }
+                slp_return(p, r);
+
+                _simplify_p = p;
+                _simplify_q = q;
+                _simplify_fp(q, p, fps[f]);
+
+                for (k = 0; k < 19; k++)
+                {
+                    uint64_t rp[2], rq[2], xv = (bits == 64) ? e[k] : e32[k];
+                    uint32_t xv32 = (uint32_t) xv;
+                    void * args[1];
+                    int cmp = (i >= 6 && i < 10);
+
+                    args[0] = (bits == 64) ? (void *) &xv : (void *) &xv32;
+                    if (slp_run(rp, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                            || slp_run(rq, q, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                        TEST_FUNCTION_FAIL("doubles: status\n");
+
+                    if ((fps[f] & SLP_FP_FINITE) && (!_simplify_finite(xv, bits)
+                            || (i < 10 && order != 2
+                                && !_simplify_finite((bits == 64) ? e[j] : e32[j], bits))
+                            || (!cmp && !_simplify_finite(rp[0], bits))))
+                        continue;
+                    /* (both zeros, of either sign) */
+                    if ((fps[f] & SLP_FP_NO_SIGNED_ZEROS) && !cmp
+                            && (rp[0] << (65 - bits)) == 0 && (rq[0] << (65 - bits)) == 0)
+                        continue;
+
+                    if (!_slp_float_same_n(rp[0], rq[0], bits))
+                    {
+                        _simplify_print();
+                        TEST_FUNCTION_FAIL("%d-bit floats: %s (order %d, fp %u), x = %016llx: %016llx, simplified %016llx\n",
+                            bits,
+                            slp_op_info[(i < 10) ? ops[i] : (i == 10) ? SLP_OP_MUL_2EXP : SLP_OP_DIV_2EXP].name,
+                            order, (unsigned) fps[f], (unsigned long long) xv, (unsigned long long) rp[0],
+                            (unsigned long long) rq[0]);
+                    }
+                }
+
+                _simplify_p = _simplify_q = NULL;
+                slp_clear(p);
+                slp_clear(q);
+            }
+
+            gr_ctx_clear(ctx);
+        }
+    }
+
+    /* floats: constants are read and made as floats, in the strict x / 2^k
+       = x * 2^-k (not for x / 3), under RECIP (x / 10 = x * fl(1 / 10)) and
+       under REASSOC (constants folded in float arithmetic, leaving one
+       instruction and the return); gone, if not SLP_OP_COUNT, is the op
+       that must be gone */
+    {
+        static const struct { int op; float c, d, x; uint32_t fp; slp_op_t gone; } c[5] = {
+            { 0, 4.0f, 0, 1.5f, 0, SLP_OP_DIV },
+            { 0, 10.0f, 0, 3.0f, SLP_FP_RECIP, SLP_OP_DIV },
+            { 1, 0.1f, 0.2f, 0.0f, SLP_FP_REASSOC, SLP_OP_COUNT },
+            { 2, 3.0f, 5.0f, 1.0f, SLP_FP_REASSOC, SLP_OP_COUNT },
+            { 0, 3.0f, 0, 1.0f, 0, SLP_OP_MUL } };
+        volatile float vc, vd, vx;
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_val x, r;
+        uint64_t ret[2];
+        uint32_t want;
+        float w;
+        void * args[1];
+        slong k;
+
+        gr_ctx_init_ffloat(ctx);
+        for (k = 0; k < 5; k++)
+        {
             slp_init(p, ctx);
             slp_init(q, ctx);
             slp_fit_length(p, 4, 8, 0);
             x = slp_scalar(p, SLP_MAIN);
-
-            if (i < 10)
+            vc = c[k].c;
+            vd = c[k].d;
+            vx = c[k].x;
+            if (c[k].op == 0)
             {
-                c = slp_const_main(p, e + j);
-                if (order == 0) r = _simplify_op2(p, ops[i], x, c);
-                else if (order == 1) r = _simplify_op2(p, ops[i], c, x);
-                else r = _simplify_op2(p, ops[i], x, x);
+                r = slp_div(p, x, slp_const_main(p, &c[k].c));
+                w = (c[k].fp & SLP_FP_RECIP) ? vx * (1.0f / vc) : vx / vc;
+            }
+            else if (c[k].op == 1)
+            {
+                r = slp_add(p, slp_add(p, x, slp_const_main(p, &c[k].c)), slp_const_main(p, &c[k].d));
+                w = vx + (vc + vd);
             }
             else
             {
-                c = slp_const_z64(p, counts[j]);
-                r = (i == 10) ? slp_mul_2exp(p, x, c) : slp_div_2exp(p, x, c);
+                r = slp_mul(p, slp_mul(p, x, slp_const_main(p, &c[k].c)), slp_const_main(p, &c[k].d));
+                w = vx * (vc * vd);
             }
             slp_return(p, r);
+            memcpy(&want, &w, sizeof(want));
 
             _simplify_p = p;
             _simplify_q = q;
-            _simplify_fp(q, p, fps[f]);
-
-            for (k = 0; k < 19; k++)
+            _simplify_fp(q, p, c[k].fp);
+            args[0] = (void *) &c[k].x;
+            if (slp_run(ret, q, args, SLP_RUN_DEBUG) != GR_SUCCESS || ret[0] != want
+                    || (c[k].gone != SLP_OP_COUNT && _simplify_count(q, c[k].gone) != 0)
+                    || (c[k].gone == SLP_OP_COUNT && q->nr_ins != 2)
+                    || (k == 4 && _simplify_count(q, SLP_OP_DIV) != 1))
             {
-                uint64_t rp[2], rq[2], xv = e[k];
-                void * args[1] = { &xv };
-                int cmp = (i >= 6 && i < 10);
-
-                if (slp_run(rp, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
-                        || slp_run(rq, q, args, SLP_RUN_DEBUG) != GR_SUCCESS)
-                    TEST_FUNCTION_FAIL("doubles: status\n");
-
-                if ((fps[f] & SLP_FP_FINITE) && (!_simplify_finite(xv)
-                        || (i < 10 && order != 2 && !_simplify_finite(e[j]))
-                        || (!cmp && !_simplify_finite(rp[0]))))
-                    continue;
-                if ((fps[f] & SLP_FP_NO_SIGNED_ZEROS) && !cmp
-                        && (rp[0] << 1) == 0 && (rq[0] << 1) == 0)
-                    continue;
-
-                if (!_slp_float_same(rp[0], rq[0]))
-                {
-                    _simplify_print();
-                    TEST_FUNCTION_FAIL("doubles: %s (order %d, fp %u), x = %016llx: %016llx, simplified %016llx\n",
-                        slp_op_info[(i < 10) ? ops[i] : (i == 10) ? SLP_OP_MUL_2EXP : SLP_OP_DIV_2EXP].name,
-                        order, (unsigned) fps[f], (unsigned long long) xv, (unsigned long long) rp[0],
-                        (unsigned long long) rq[0]);
-                }
+                _simplify_print();
+                TEST_FUNCTION_FAIL("floats: case %wd: %08llx, expected %08x\n", k,
+                                   (unsigned long long) ret[0], (unsigned) want);
             }
 
             _simplify_p = _simplify_q = NULL;
             slp_clear(p);
             slp_clear(q);
         }
-
         gr_ctx_clear(ctx);
     }
 

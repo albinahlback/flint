@@ -19,6 +19,7 @@
 #endif
 
 #include <stdint.h>
+#include <string.h>
 #include "flint.h"
 #include "gr_types.h"
 
@@ -100,9 +101,11 @@ slp_type_t;
  * over the limb ring or an ordered ring.
  *
  * Doubles are MAIN values over a float ring: dfloat with n = 1, real and
- * not a ball (gr_ctx_init_dfloat(ctx, 1, 0)).  Over a float ring only ops
- * flagged SLP_OP_FLOAT act on MAIN, and they follow IEEE 754 binary64 with
- * rounding to nearest, not the gr methods of the ring: nothing fails, x / 0
+ * not a ball (gr_ctx_init_dfloat(ctx, 1, 0)); and floats over ffloat
+ * (gr_ctx_init_ffloat), the same in single precision, for which double
+ * below means float.  Over a float ring only ops flagged SLP_OP_FLOAT act
+ * on MAIN, and they follow IEEE 754 binary64 (binary32) with rounding to
+ * nearest, not the gr methods of the ring: nothing fails, x / 0
  * and INV of 0 are infinities, and a comparison with a NaN is false (NE
  * true), with -0 = +0.  DIV is the rounded quotient, SQR is x * x, FMA
  * rounds once, and MUL_2EXP and DIV_2EXP multiply by 2^k and 2^-k, rounding
@@ -112,7 +115,7 @@ slp_type_t;
  * Z64 to the nearest double, and GET_Z64 rounds a double toward zero to a
  * Z64: undefined for a NaN or a result outside [-2^63, 2^63).  Which NaN a
  * result is (sign and payload) is unspecified.  Values are stored as
- * doubles, in arrays too.  Ops flagged SLP_OP_FLOAT_ONLY act on MAIN only
+ * doubles (floats), in arrays too.  Ops flagged SLP_OP_FLOAT_ONLY act on MAIN only
  * over a float ring. */
 typedef enum
 {
@@ -485,6 +488,41 @@ SLP_INLINE int _slp_float_same(uint64_t x, uint64_t y)
     return x == y || ((x & abs) > inf && (y & abs) > inf);
 }
 
+/* As _slp_float_same, for floats of width bits (32 or 64), those of 32
+ * bits in the low half of x and y. */
+SLP_INLINE int _slp_float_same_n(uint64_t x, uint64_t y, int bits)
+{
+    if (bits == 64)
+        return _slp_float_same(x, y);
+    return x == y || ((x & 0x7fffffff) > 0x7f800000 && (y & 0x7fffffff) > 0x7f800000);
+}
+
+/* A MAIN value held in a word, from an element of sz bytes (8, or 4 for a
+ * float, in the low half), and back. */
+SLP_INLINE uint64_t _slp_word_get(const void * x, slong sz)
+{
+    uint64_t w;
+    uint32_t u;
+
+    if (sz == 4)
+    {
+        memcpy(&u, x, 4);
+        return u;
+    }
+    memcpy(&w, x, 8);
+    return w;
+}
+
+SLP_INLINE void _slp_word_set(void * x, uint64_t w, slong sz)
+{
+    uint32_t u = (uint32_t) w;
+
+    if (sz == 4)
+        memcpy(x, &u, 4);
+    else
+        memcpy(x, &w, 8);
+}
+
 /* types is the set (as SLP_TYPE_MASK bits) of types T the op may act on.
  * Operands fixed to CARRY or Z64 (carry-in, selector, index, trip count)
  * are not part of T; the verifier checks them per op. */
@@ -609,7 +647,8 @@ int slp_verify(slong * where, const slp_t p);
  * (CARRY, 0 or 1) or an element of the context (MAIN); for an array, to its
  * first entry, of type int64_t (Z64) or an element of the context (MAIN).
  * Returned values are written to ret[0] and ret[1] (Z64 as two's
- * complement, CARRY as 0 or 1, limbs as they are), unless ret is NULL.
+ * complement, CARRY as 0 or 1, limbs as they are, doubles as their bits and
+ * floats as theirs in the low 32 bits), unless ret is NULL.
  *
  * Returns GR_SUCCESS, or the status of a failing MAIN operation, in which
  * case the outputs are unspecified.  With SLP_RUN_DEBUG, p is verified first

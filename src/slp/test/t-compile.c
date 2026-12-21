@@ -1054,20 +1054,23 @@ _compile_doubles(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
 TEST_FUNCTION_START(slp_compile, state)
 {
     slp_compiler_t c;
-    gr_ctx_t limb, zz, dbl;
+    gr_ctx_t limb, zz, dbl, flt;
     slong iter, nr_compiled = 0;
 
     slp_compiler_init(c);
     gr_ctx_init_limb(limb);
     gr_ctx_init_fmpz(zz);
     GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
+    gr_ctx_init_ffloat(flt);
 
-    /* random programs of every preset, over limbs, Z (with no MAIN values)
-       and doubles: what compiles agrees with slp_run */
+    /* random programs of every preset, over limbs, Z (with no MAIN values),
+       doubles and floats (whose MAIN values no backend takes yet): what
+       compiles agrees with slp_run */
     for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
     {
-        int which = n_randint(state, 4), over_z = (which == 0), over_d = (which == 1);
-        gr_ctx_struct * ctx = over_z ? zz : over_d ? dbl : limb;
+        int which = n_randint(state, 5), over_z = (which == 0), over_d = (which == 1),
+            over_f = (which == 2);
+        gr_ctx_struct * ctx = over_z ? zz : over_d ? dbl : over_f ? flt : limb;
         slp_randtest_opts_struct o;
         slp_randtest_spec_t spec;
         slp_t p;
@@ -1080,7 +1083,7 @@ TEST_FUNCTION_START(slp_compile, state)
         o.nr_scalars = n_randint(state, 12);
         o.edge = n_randint(state, 1001);
         o.locality = n_randint(state, 1001);
-        if (!over_d)
+        if (!over_d && !over_f)
             o.w_op[SLP_OP_INV] = 0;
         o.w_op[SLP_OP_UDIVREM_2BY1] = 0;
         if (over_z)
@@ -2496,11 +2499,42 @@ TEST_FUNCTION_START(slp_compile, state)
             _compile_relaxed(c, &T);
         }
     }
+
+    /* floats: no backend takes them yet */
+    {
+        slp_target_struct t;
+        slp_opts_struct opts = { NULL, 0, NULL };
+        slp_t p;
+        slp_code_t f;
+        slp_val x;
+        int arch;
+
+        for (arch = 0; arch < 2; arch++)
+        {
+            t.arch = arch ? SLP_ARCH_X86_64 : SLP_ARCH_ARM64;
+            t.features = arch ? _COMPILE_X86_FP | SLP_X86_EVEX : 0;
+            t.model = SLP_MODEL_GENERIC;
+            t.vector_bits = 0;
+            opts.target = &t;
+
+            slp_init(p, flt);
+            slp_code_init(f);
+            slp_fit_length(p, 2, 4, 0);
+            x = slp_scalar(p, SLP_MAIN);
+            slp_return(p, slp_add(p, x, x));
+            if (slp_compile(f, c, p, &opts) != SLP_ERR_UNSUPPORTED)
+                TEST_FUNCTION_FAIL("floats: compiled for arch %d\n", arch);
+            slp_code_clear(f);
+            slp_clear(p);
+        }
+        _compile_drop(c, flt);
+    }
     slp_compiler_clear(c);
 
     gr_ctx_clear(limb);
     gr_ctx_clear(zz);
     gr_ctx_clear(dbl);
+    gr_ctx_clear(flt);
 
     TEST_FUNCTION_END(state);
 }

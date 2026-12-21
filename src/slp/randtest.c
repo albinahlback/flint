@@ -486,11 +486,18 @@ _main_const_ui(slp_gen * g, ulong c)
     return v;
 }
 
-/* Over a float ring: the constant x. */
+/* Over a float ring: the constant x (rounded to a float). */
 static slp_val
 _float_const(slp_gen * g, double x)
 {
-    slp_val v = slp_const_main(g->p, &x);
+    gr_ctx_struct * ctx = g->p->ctx;
+    slp_val v;
+    gr_ptr t;
+
+    GR_TMP_INIT(t, ctx);
+    GR_MUST_SUCCEED(gr_set_d(t, x, ctx));
+    v = slp_const_main(g->p, t);
+    GR_TMP_CLEAR(t, ctx);
 
     _info(g, v, 0, 0);
     return v;
