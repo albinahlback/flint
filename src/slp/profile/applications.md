@@ -86,10 +86,10 @@ throughout, and C compilers are typically well behind it.
 | divrem_1 / mod_1 by a preinverse (Möller–Granlund) | radix conversion, divisibility, multi-modular | GMP, FLINT | recurrence: ~2 mul latencies + adds per limb | now (UDIVREM_2BY1 on x86; the formula by mulfull on both) |
 | mod_1s_4p (several limbs per step) | as above, long operands | GMP | products, as the chain is broken | now |
 | divexact_1, bdiv_q_1 (Hensel) | exact division, gcd cofactors | GMP | recurrence: mul + sub latency per limb | now |
-| redc_1, Montgomery multiply of 4, 6, 8, 12 limbs (CIOS, FIOS) | P-256, secp256k1, BN254 (4), BLS12-381 (6), RSA/DH (16..64) | blst and mcl (asm), fiat-crypto (C, the clang/gcc case), OpenSSL | 2n^2 + n products | now |
-| 2^255 - 19 field mul/sqr, radix 2^64 and 2^51 | X25519, Ed25519 | OpenSSL asm, donna/ref10 C | ~n^2 products + reduction | now |
+| redc_1, Montgomery multiply of 4, 6, 8, 12 limbs (CIOS, FIOS) | P-256, secp256k1, BN254 (4), BLS12-381 (6), RSA/DH (16..64) | blst and mcl (asm), fiat-crypto (C, the clang/gcc case), OpenSSL | 2n^2 + n products | in p-bench (BLS12-381 r and p, 4 and 6 limbs, against blst) |
+| 2^255 - 19 field mul/sqr, radix 2^64 and 2^51 | X25519, Ed25519 | OpenSSL asm, donna/ref10 C | ~n^2 products + reduction | in p-bench (radix 2^64) |
 | P-256 Solinas reduction | ECDSA | OpenSSL ecp_nistz256 asm | adds/carries | now |
-| Poly1305 block (130 bits mod 2^130 - 5) | TLS, WireGuard | OpenSSL scalar asm | ~6 products per 16 bytes | now |
+| Poly1305 block (130 bits mod 2^130 - 5) | TLS, WireGuard | OpenSSL scalar asm | ~6 products per 16 bytes | in p-bench (one block at a time) |
 | sumdiff_n; butterflies mod 2^(64n) + 1 | Schönhage–Strassen (FLINT fft) | FLINT | carry chains | now |
 | gcd_11, gcd_22 (binary), hgcd2 / Lehmer step | gcd, gcdext, rational reconstruction | GMP, FLINT hgcd2 | recurrence of a data-dependent loop | now (ctz as 63 - clz(x & -x)); needs ctz for parity |
 | get_str basecase (divide by 10^19 per limb) | printing | GMP | as mod_1 | now |
@@ -236,6 +236,22 @@ with the kernels each one opens up:
 - **arm64 UDIVREM_2BY1, INV of limbs**: divrem_1 and n_invmod as single
   ops.
 
+Found by the kernels in p-bench, in code the compiler can already make
+(not yet done):
+
+- **interleaving the copies of an unrolled loop**: they are scheduled one
+  after the other, so a body that is one long dependency chain (strict
+  Horner, compensated Horner: 75 to 90 cycles an element) overlaps only
+  as far as the out-of-order window reaches.  dhorner takes 9.2 cycles
+  an element on M4 against its scalar bound of 7.5 (Zen 4: 22.2 against
+  7.5), comphorn 47 against 37.5 (Zen 4: 93 against 52.5).
+- **several accumulators for a relaxed reduction**: under SLP_FP_REASSOC
+  a sum carried by a loop stays one chain; ddot_r takes 1.7 cycles an
+  element on M4 against 0.37 for clang.
+- **constants of straight-line code made once**: a constant used several
+  times outside loops is still made at each use (the twiddles of the
+  FFT codelets).
+
 ## Float kernels in p-bench
 
 As built (p-bench.c), each per element of its output (dot: of its
@@ -287,6 +303,40 @@ What they showed first (2026-12-21; M4, cycles per element at n = 256):
   Zen 4, clang's 16-point FFT (57) is below the scalar bound (72): it
   pairs re and im in SIMD.
 
+## Field kernels in p-bench
+
+As built (p-bench.c), per call (poly1305: per block); references outside
+FLINT where p-bench is given them (blst, by SLP_BENCH_BLST):
+
+| Kernel | Algorithm | Products | Bound, scalar (M4; Zen 4) |
+|---|---|---|---|
+| mont_fr, mont_fp: Montgomery a b / 2^(64n) mod q, fully reduced, for BLS12-381's r (n = 4) and p (n = 6) | CIOS without the carry word (gnark's, for q's top limb below 2^63 - 1), then q subtracted unless that borrows | 2n^2 full, n low | multiplier: 22.7, 50; 40, 86 (mulx ~1.1 a cycle); a call's latency: n (low product + full product + adds) ~ 8n; 10n |
+| fe25519: a b mod 2^255 - 19, below 2^256 | 4 x 4 limbs by rows, high half times 38 folded in, then the word out times 38 | 16 full, 5 by 38 | multiplier: ~14; ~23 |
+| poly1305: h = (h + m + 2^128) r mod 2^130 - 5 per block, partly reduced | OpenSSL's 64-bit C: r1 / 4 folded in as s1 = r1 + r1 / 4 | 4 full, 2 low | recurrence ~13 a block on both (the block's chain from h back to h) |
+
+The scalar Poly1305 here is latency-bound by its algorithm: one block at
+a time.  OpenSSL's vector code (and a scalar one could) takes 2 to 4
+blocks at once with r^2 to r^4, leaving the resource bound of ~3.3
+cycles a block on M4.
+
+Measured (2026-12-22; M4 / Zen 4, cycles; lat: a call waiting for the one
+before):
+
+| Kernel | JIT | clang | gcc | blst |
+|---|---|---|---|---|
+| mont_fr | 36.6 (lat 66) / 77.2 (lat 83) | 35.3 / 73.5 | 35.3 / 84.6 | 29.5 (lat 60) / 63.7 (lat 71) |
+| mont_fp | 79.4 (lat 105) / 170 | 79.5 / 162 | 79.5 / 177 | 61.0 (lat 87) / 124 |
+| fe25519 | 25.1 / 49.2 | 22.9 / 44.8 | 23.0 / 69.2 | |
+| poly1305 (n = 256) | 15.4 / 18.8 | 14.3 / 16.1 | 14.3 / 26.2 | |
+
+The JIT is at clang on M4 for Montgomery and 5 to 8% behind it
+elsewhere; on Zen 4, 5 to 17% behind clang.  blst's asm is 1.2 to 1.4
+times as fast as either on both machines: the target here.  All are
+well above the multiplier bound, which the products' additions (two to
+three flag-writing adds a product, one carry chain a flag) and, for a
+single call, the CIOS recurrence keep out of reach; a sharper bound would
+count those (see "Two numbers would make this automatic", above).
+
 ## Plan
 
 Kernels to add to p-bench first, each with its bounds: one or two from
@@ -296,8 +346,12 @@ to lose or where strict IEEE matters.
 1. (Done.) Floats in p-bench's C emitter (emit_c.h), then: dot, Horner
    and Estrin (strict and relaxed), Dot2 and compensated Horner,
    double-double mul, a 16-point complex FFT codelet, orient2d.
-2. Montgomery multiplication of 4 and 6 limbs, and the 2^255 - 19 field
-   mul, against fiat-crypto's C and blst/OpenSSL asm; Poly1305 blocks.
+2. (Done, against blst.) Montgomery multiplication of 4 and 6 limbs, and
+   the 2^255 - 19 field mul, against fiat-crypto's C and blst/OpenSSL asm;
+   Poly1305 blocks.  Not yet as references: fiat-crypto, which has no
+   code for BLS12-381's fields ready (its generator would make it), and
+   OpenSSL, which exports neither its x25519 field product nor its
+   Poly1305 blocks (they would be taken from its source).
 3. nmod: Shoup scalar times vector, delayed-reduction dot, a lazy NTT
    butterfly loop, Goldilocks mul, n_powmod (latency); sd_fft butterflies
    once rounding exists.

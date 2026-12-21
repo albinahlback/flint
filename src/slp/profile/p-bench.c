@@ -43,6 +43,8 @@
  * The C compilers are taken from SLP_BENCH_CC, as "label=command;...",
  * by default "clang=clang;gcc=gcc"; they get -O3, the host's CPU and
  * -ffp-contract=off (slp's floats round each op).
+ * References outside FLINT are loaded where given: blst's field
+ * multiplications from the shared library at SLP_BENCH_BLST (see _blst).
  *
  *     p-bench            the kernels
  *     p-bench NAME...    the kernels named
@@ -194,6 +196,7 @@ _ghz(void)
 /* How the harness makes an argument. */
 typedef enum
 {
+    /* (arrays of limbs: of -len limbs, if len < 0) */
     ARG_IN,         /* array of len limbs, random */
     ARG_OUT,        /* array of len limbs, written */
     ARG_INOUT,      /* array of len limbs, random, written */
@@ -201,6 +204,8 @@ typedef enum
     ARG_N,          /* the size n, times len if not 0 */
     ARG_LIMB,       /* a random limb */
     ARG_Z64,        /* the Z64 value len (as a bound) */
+    ARG_FIELD,      /* array of len elements of n limbs, each below the
+                           kernel's modulus */
     ARG_FIN,        /* array of len floats of the kernel's, random in [-1, 1) */
     ARG_FOUT        /* array of len floats (or one, if len is 0), written */
 }
@@ -230,6 +235,8 @@ typedef struct
     uint32_t fp;            /* SLP_FP_* allowed (and the C compilers' like
                                options): then results are compared to slp_run
                                to within a tolerance, not bitwise */
+    const ulong * mod;      /* the modulus of the elements ARG_FIELD (of n
+                               limbs) are below */
 }
 kernel;
 
@@ -802,6 +809,223 @@ _build_clamp(slp_t p, gr_ctx_t ctx, slong n)
     slp_return(p, res);
 }
 
+/* Fields of cryptography ****************************************************/
+
+/* The moduli of the scalar field (4 limbs) and the base field (6) of
+ * BLS12-381, from the least significant limb. */
+static const ulong _bls381_r[4] = {
+    UWORD(0xffffffff00000001), UWORD(0x53bda402fffe5bfe),
+    UWORD(0x3339d80809a1d805), UWORD(0x73eda753299d7d48) };
+static const ulong _bls381_p[6] = {
+    UWORD(0xb9feffffffffaaab), UWORD(0x1eabfffeb153ffff),
+    UWORD(0x6730d2a0f6b0f624), UWORD(0x64774b84f38512bf),
+    UWORD(0x4b1ba7b6434bacd7), UWORD(0x1a0111ea397fe69a) };
+
+/* (hi, lo) = x y + t + c, which fits in two words */
+static void
+_madd(slp_t p, slp_val * hi, slp_val * lo, slp_val x, slp_val y, slp_val t, slp_val c)
+{
+    slp_val zl = slp_const_main(p, (ulong []) { 0 }), zc = slp_const_carry(p, 0), l, h, c1, c2, u;
+
+    slp_mulfull(p, &l, &h, x, y);
+    slp_adc(p, &l, &c1, l, t, zc);
+    slp_adc(p, &h, &u, h, zl, c1);
+    slp_adc(p, lo, &c2, l, c, zc);
+    slp_adc(p, hi, &u, h, zl, c2);
+}
+
+/* rp, ap, bp -> rp = a b / 2^(64 n) mod q, for a, b < q, the modulus of n
+ * limbs q (of BLS12-381): Montgomery multiplication by CIOS without
+ * the carry word (gnark's; q's top limb is below 2^63 - 1), then q
+ * subtracted if that leaves no borrow */
+static void
+_build_montmul(slp_t p, gr_ctx_t ctx, slong n, const ulong * q)
+{
+    slp_arr rp, ap, bp;
+    slp_val i0, zl, zc, a[8], b[8], qv[8], t[8], d[8], A, C, m, t0, bw, u, mv;
+    ulong inv = q[0];
+    slong i, j;
+
+    /* -1/q mod 2^64, by Newton's iteration */
+    for (i = 0; i < 6; i++)
+        inv *= 2 - q[0] * inv;
+    inv = -inv;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 32 * n * n + 64, 64 * n * n + 64, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, rp, slp_const_z64(p, n));
+    slp_arr_len(p, ap, slp_const_z64(p, n));
+    slp_arr_len(p, bp, slp_const_z64(p, n));
+    i0 = slp_const_z64(p, 0);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+    mv = slp_const_main(p, &inv);
+
+    for (i = 0; i < n; i++)
+    {
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+        b[i] = slp_load(p, bp, i0, (int32_t) i);
+        qv[i] = slp_const_main(p, q + i);
+        t[i] = zl;
+    }
+    for (i = 0; i < n; i++)
+    {
+        _madd(p, &A, &t0, a[0], b[i], t[0], zl);
+        m = slp_mul(p, t0, mv);
+        _madd(p, &C, &u, m, qv[0], t0, zl);
+        for (j = 1; j < n; j++)
+        {
+            _madd(p, &A, &t[j], a[j], b[i], t[j], A);
+            _madd(p, &C, &t[j - 1], m, qv[j], t[j], C);
+        }
+        t[n - 1] = slp_add(p, C, A);
+    }
+
+    /* t - q, unless it borrows */
+    bw = zc;
+    for (i = 0; i < n; i++)
+        slp_sbb(p, &d[i], &bw, t[i], qv[i], bw);
+    for (i = 0; i < n; i++)
+        slp_store(p, rp, i0, (int32_t) i, slp_sel(p, bw, t[i], d[i]));
+}
+
+static void _build_mont_fr(slp_t p, gr_ctx_t ctx, slong n) { _build_montmul(p, ctx, n, _bls381_r); }
+static void _build_mont_fp(slp_t p, gr_ctx_t ctx, slong n) { _build_montmul(p, ctx, n, _bls381_p); }
+
+/* rp, ap, bp -> rp = a b mod 2^255 - 19, below 2^256 (not reduced
+ * further, as in the 4-limb code of curve25519 libraries): the product of
+ * 8 limbs row by row, then its high half times 38 added to its low half,
+ * and the word carried out times 38 again */
+static void
+_build_fe25519_mul(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap, bp;
+    slp_val i0, zl, k38, a[4], b[4], r[16], s[4], c, hi, u;
+    slong i, j;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 512, 1024, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, rp, slp_const_z64(p, 4));
+    slp_arr_len(p, ap, slp_const_z64(p, 4));
+    slp_arr_len(p, bp, slp_const_z64(p, 4));
+    i0 = slp_const_z64(p, 0);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    k38 = slp_const_main(p, (ulong []) { 38 });
+
+    for (i = 0; i < 4; i++)
+    {
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+        b[i] = slp_load(p, bp, i0, (int32_t) i);
+    }
+    for (i = 0; i < 8; i++)
+        r[i] = SLP_NONE;
+    for (j = 0; j < 4; j++)
+        _mul_row(p, r, a, b[j], j, 0, 4, 0, 0);
+
+    /* r[0..3] + 38 r[4..7] */
+    c = zl;
+    for (i = 0; i < 4; i++)
+        _madd(p, &c, &s[i], r[4 + i], k38, r[i], c);
+
+    /* + 38 c (c < 39), and 38 once more if that carries out */
+    _madd(p, &hi, &s[0], c, k38, s[0], zl);
+    slp_adc(p, &s[1], &u, s[1], zl, slp_ne(p, hi, zl));
+    slp_adc(p, &s[2], &u, s[2], zl, u);
+    slp_adc(p, &s[3], &u, s[3], zl, u);
+    s[0] = slp_add(p, s[0], slp_sel(p, u, k38, zl));
+
+    for (i = 0; i < 4; i++)
+        slp_store(p, rp, i0, (int32_t) i, s[i]);
+}
+
+/* hp, mp, n, r0, r1 -> h = (h + m_i + 2^128) r mod 2^130 - 5 for the n
+ * blocks m_i (two limbs each) in turn, partly reduced, for r clamped
+ * (Poly1305's blocks, as OpenSSL's 64-bit C); h has three limbs, its top
+ * one (below 4 on entry, here masked so) the bits above 2^128 */
+static void
+_build_poly1305(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr hp, mp;
+    slp_val nv, len, r0, r1, s1, i0, zl, zc, one, three, k2, init[3], h0, h1, h2, i,
+        m0, m1, c, u, d0l, d0h, d1l, d1h, t, next[3], res[3];
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 256, 512, 8);
+    hp = slp_inplace(p, SLP_MAIN);
+    mp = slp_input(p, SLP_MAIN);
+    len = slp_scalar(p, SLP_Z64);
+    nv = slp_scalar(p, SLP_Z64);
+    r0 = slp_scalar(p, SLP_MAIN);
+    r1 = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, hp, slp_const_z64(p, 3));
+    slp_arr_len(p, mp, len);
+    i0 = slp_const_z64(p, 0);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+    one = slp_const_main(p, (ulong []) { 1 });
+    three = slp_const_main(p, (ulong []) { 3 });
+    k2 = slp_const_z64(p, 2);
+
+    r0 = slp_and(p, r0, slp_const_main(p, (ulong []) { UWORD(0x0ffffffc0fffffff) }));
+    r1 = slp_and(p, r1, slp_const_main(p, (ulong []) { UWORD(0x0ffffffc0ffffffc) }));
+    s1 = slp_add(p, r1, slp_div_2exp(p, r1, k2));
+    init[0] = slp_load(p, hp, i0, 0);
+    init[1] = slp_load(p, hp, i0, 1);
+    init[2] = slp_and(p, slp_load(p, hp, i0, 2), three);
+
+    l = slp_loop_begin(p, nv, 1, 1, 3, init);
+    h0 = slp_loop_carried(l, 0);
+    h1 = slp_loop_carried(l, 1);
+    h2 = slp_loop_carried(l, 2);
+    i = slp_add(p, l.index, l.index);
+    m0 = slp_load(p, mp, i, 0);
+    m1 = slp_load(p, mp, i, 1);
+
+    /* h += m + 2^128 */
+    slp_adc(p, &h0, &c, h0, m0, zc);
+    slp_adc(p, &h1, &c, h1, m1, c);
+    slp_adc(p, &h2, &u, h2, one, c);
+
+    /* h r, with 2^130 = 5: d0 = h0 r0 + h1 s1, d1 = h0 r1 + h1 r0 + h2 s1
+       + d0 / 2^64, h2 = h2 r0 + d1 / 2^64 */
+    _madd(p, &d0h, &d0l, h0, r0, zl, zl);
+    {
+        slp_val l2, h2_, c1, c2;
+
+        slp_mulfull(p, &l2, &h2_, h1, s1);
+        slp_adc(p, &d0l, &c1, d0l, l2, zc);
+        slp_adc(p, &d0h, &u, d0h, h2_, c1);
+        _madd(p, &d1h, &d1l, h0, r1, d0h, zl);
+        slp_mulfull(p, &l2, &h2_, h1, r0);
+        slp_adc(p, &d1l, &c2, d1l, l2, zc);
+        slp_adc(p, &d1h, &u, d1h, h2_, c2);
+        slp_adc(p, &d1l, &c2, d1l, slp_mul(p, h2, s1), zc);
+        slp_adc(p, &d1h, &u, d1h, zl, c2);
+    }
+    h2 = slp_add(p, slp_mul(p, h2, r0), d1h);
+
+    /* the bits from 2^130 on, times 5, added to the bottom */
+    t = slp_add(p, slp_div_2exp(p, h2, k2), slp_and(p, h2, slp_not(p, three)));
+    h2 = slp_and(p, h2, three);
+    slp_adc(p, &next[0], &c, d0l, t, zc);
+    slp_adc(p, &next[1], &c, d1l, zl, c);
+    slp_adc(p, &next[2], &u, h2, zl, c);
+    slp_loop_end(p, l, next, res);
+
+    slp_store(p, hp, i0, 0, res[0]);
+    slp_store(p, hp, i0, 1, res[1]);
+    slp_store(p, hp, i0, 2, res[2]);
+}
+
 /* Floats ********************************************************************/
 
 /* The float of p's ring (double or float) nearest to v, as a constant. */
@@ -1134,6 +1358,30 @@ _build_orient2d(slp_t p, gr_ctx_t ctx, slong n)
     slp_loop_end(p, lp, NULL, NULL);
 }
 
+/* A function of blst (github.com/supranational/blst), from the shared
+ * library at SLP_BENCH_BLST (built as cc -O2 -fno-builtin -fPIC -shared
+ * src/server.c build/assembly.S, with -D__ADX__ on x86-64 with ADX), or
+ * NULL */
+static void *
+_blst(const char * name)
+{
+    static void * lib = NULL;
+    static int tried = 0;
+
+    if (!tried)
+    {
+        const char * path = getenv("SLP_BENCH_BLST");
+
+        tried = 1;
+        if (path != NULL)
+            lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    }
+    return (lib != NULL) ? dlsym(lib, name) : NULL;
+}
+
+static void * _ref_blst_fr(slong n) { (void) n; return _blst("blst_fr_mul"); }
+static void * _ref_blst_fp(slong n) { (void) n; return _blst("blst_fp_mul"); }
+
 static void * _ref_add_n(slong n) { (void) n; return (void *) mpn_add_n; }
 static void * _ref_sub_n(slong n) { (void) n; return (void *) mpn_sub_n; }
 static void * _ref_mul_1(slong n) { (void) n; return (void *) mpn_mul_1; }
@@ -1180,6 +1428,8 @@ static void * _ref_mullo_n(slong n)
 
 static const slong horner_sizes[] = { 16, 0 };
 static const slong fft_sizes[] = { 8, 16, 0 };
+static const slong four[] = { 4, 0 };
+static const slong six[] = { 6, 0 };
 
 /* the relaxations of the relaxed float kernels: all */
 #define FP_RELAX (SLP_FP_FINITE | SLP_FP_NO_SIGNED_ZEROS | SLP_FP_REASSOC | SLP_FP_RECIP | SLP_FP_CONTRACT)
@@ -1219,6 +1469,16 @@ static const kernel kernels[] = {
         2, NULL, NULL, 0 },
     { "clamp", _build_clamp, 0, 4, { { ARG_ZIN, 1 }, { ARG_N, 0 }, { ARG_Z64, -300 }, { ARG_Z64, 300 } },
         1, NULL, NULL, 0 },
+
+    /* fields of cryptography */
+    { "mont_fr", _build_mont_fr, 1, 3, { { ARG_OUT, 1 }, { ARG_FIELD, 1 }, { ARG_FIELD, 1 } },
+        0, "blst_fr_mul", _ref_blst_fr, 0, four, 0, 0, _bls381_r },
+    { "mont_fp", _build_mont_fp, 1, 3, { { ARG_OUT, 1 }, { ARG_FIELD, 1 }, { ARG_FIELD, 1 } },
+        0, "blst_fp_mul", _ref_blst_fp, 0, six, 0, 0, _bls381_p },
+    { "fe25519", _build_fe25519_mul, 1, 3, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_IN, 1 } },
+        0, NULL, NULL, 0, four, 0, 0, NULL },
+    { "poly1305", _build_poly1305, 0, 6, { { ARG_INOUT, -3 }, { ARG_IN, 2 }, { ARG_N, 2 }, { ARG_N, 1 },
+        { ARG_LIMB, 0 }, { ARG_LIMB, 0 } }, 0, NULL, NULL, 0, NULL, 0, 0, NULL },
 
     /* floats: d doubles, s floats; _r relaxed */
 #define FK_DOT(name, build, flt, fp) { name, build, 0, 4, \
@@ -1361,14 +1621,17 @@ _args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
         A->arr[k] = A->init[k] = NULL;
         switch (s->kind)
         {
-            case ARG_IN: case ARG_OUT: case ARG_INOUT: case ARG_ZIN:
-                A->len[k] = s->len * n;
+            case ARG_IN: case ARG_OUT: case ARG_INOUT: case ARG_ZIN: case ARG_FIELD:
+                A->len[k] = (s->len < 0) ? -s->len : s->len * n;
                 A->bytes[k] = A->len[k] * sizeof(uint64_t);
                 A->arr[k] = flint_malloc(A->bytes[k]);
                 A->init[k] = flint_malloc(A->bytes[k]);
                 for (i = 0; i < A->len[k]; i++)
                     A->init[k][i] = (s->kind == ARG_ZIN) ? (uint64_t) ((int64_t) n_randint(state, 2001) - 1000)
                                                          : n_randtest(state);
+                /* (below the modulus by its top limb) */
+                for (i = n - 1; s->kind == ARG_FIELD && i < A->len[k]; i += n)
+                    A->init[k][i] = n_randint(state, K->mod[n - 1]);
                 A->word[k] = (uint64_t) (uintptr_t) A->arr[k];
                 A->ptr[k] = A->arr[k];
                 break;
@@ -1571,7 +1834,8 @@ _chain_words(uint64_t ** dst, const uint64_t ** src, const bench_args * A)
     *src = NULL;
     for (k = 0; k < A->nr; k++)
     {
-        if (*dst == NULL && (A->spec[k].kind == ARG_IN || A->spec[k].kind == ARG_FIN) && A->len[k] > 0)
+        if (*dst == NULL && (A->spec[k].kind == ARG_IN || A->spec[k].kind == ARG_FIELD
+                    || A->spec[k].kind == ARG_FIN) && A->len[k] > 0)
             *dst = A->arr[k];
         if (*src == NULL && _written(A->spec[k].kind) && A->len[k] > 0)
             *src = A->arr[k] + (A->bytes[k] - 1) / 8;

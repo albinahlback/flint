@@ -29,7 +29,7 @@
  * become do-while loops (with a test first if they may run no times),
  * updating their carried values at once at the end; ifs become ifs.  Carry
  * chains use __builtin_addcll and __builtin_subcll (clang, and GCC from 14
- * on), products of two limbs unsigned __int128.  Z64 arithmetic is C's,
+ * on; else __builtin_add_overflow and __builtin_sub_overflow), products of two limbs unsigned __int128.  Z64 arithmetic is C's,
  * with its undefined overflow as in slp.  Floats are C's, as slp_run's
  * (IEEE, rounding each op once: compile with -ffp-contract=off, as GCC
  * contracts across statements by default), but for the ops of slp's own
@@ -59,6 +59,36 @@ slp_emit_c_prelude(FILE * out)
         "typedef struct { uint64_t r0, r1; } slp_c_ret;\n"
         "\n"
         "static inline uint64_t slp_c_clz(uint64_t a) { return a ? (uint64_t) __builtin_clzll(a) : 64; }\n"
+        "\n"
+        "/* a + b + c and a - b - c with their carries, for c 0 or 1 (by the\n"
+        "   builtins of clang and GCC 14 where there are) */\n"
+        "#if defined(__has_builtin)\n"
+        "# if __has_builtin(__builtin_addcll) && __has_builtin(__builtin_subcll)\n"
+        "#  define SLP_C_ADDCLL\n"
+        "# endif\n"
+        "#endif\n"
+        "static inline uint64_t slp_c_addc(uint64_t a, uint64_t b, uint64_t c, unsigned long long * co)\n"
+        "{\n"
+        "#ifdef SLP_C_ADDCLL\n"
+        "    return __builtin_addcll(a, b, c, co);\n"
+        "#else\n"
+        "    uint64_t s, t;\n"
+        "    int c1 = __builtin_add_overflow(a, b, &s), c2 = __builtin_add_overflow(s, c, &t);\n"
+        "    *co = c1 | c2;\n"
+        "    return t;\n"
+        "#endif\n"
+        "}\n"
+        "static inline uint64_t slp_c_subc(uint64_t a, uint64_t b, uint64_t c, unsigned long long * co)\n"
+        "{\n"
+        "#ifdef SLP_C_ADDCLL\n"
+        "    return __builtin_subcll(a, b, c, co);\n"
+        "#else\n"
+        "    uint64_t s, t;\n"
+        "    int c1 = __builtin_sub_overflow(a, b, &s), c2 = __builtin_sub_overflow(s, c, &t);\n"
+        "    *co = c1 | c2;\n"
+        "    return t;\n"
+        "#endif\n"
+        "}\n"
         "\n"
         "/* the inverse of odd a modulo 2^64, by Newton (3 bits to 96) */\n"
         "static inline uint64_t slp_c_inv(uint64_t a)\n"
@@ -462,7 +492,7 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
             case SLP_OP_ADC:
             case SLP_OP_SBB:
                 _c_indent(out, depth);
-                fprintf(out, "{ unsigned long long c; v%u = __builtin_%scll(v%u, v%u, v%u, &c); v%u = c; }\n",
+                fprintf(out, "{ unsigned long long c; v%u = slp_c_%sc(v%u, v%u, v%u, &c); v%u = c; }\n",
                         (unsigned) r, (op == SLP_OP_ADC) ? "add" : "sub", (unsigned) s[0],
                         (unsigned) s[1], (unsigned) s[2], (unsigned) (r + 1));
                 break;
