@@ -106,12 +106,12 @@ feature.
 
 | Kernel | Where it is used | Reference | Bound's dominant term | Status |
 |---|---|---|---|---|
-| scalar times vector: Barrett (n_mulmod2_preinv), Shoup (fixed multiplier), Montgomery | nmod_vec, nmod_poly | FLINT `_nmod_vec_scalar_mul_nmod(_shoup)` | 2-3 high products per element | now |
-| dot product with delayed reduction (1, 2 or 3 limbs of accumulator by p's size) | nmod_mat, nmod_poly | FLINT `_nmod_vec_dot` (with its AVX2 variants) | 1 product per element (scalar) | now (scalar); needs SIMD to match the vector variants |
-| NTT butterflies (Harvey's lazy reduction, Shoup twiddles), radix 2 and 4; straight-line NTT of 16..64 | n_fft, nmod_poly mul, FHE (SEAL, OpenFHE, Intel HEXL), ZK | FLINT n_fft, HEXL (AVX-512) | 1 Shoup product per butterfly | now |
-| Goldilocks (2^64 - 2^32 + 1) mul and NTT | Plonky2 and other provers | plonky2 (Rust) | 1 full product + special reduction | now |
+| scalar times vector: Barrett (n_mulmod2_preinv), Shoup (fixed multiplier), Montgomery | nmod_vec, nmod_poly | FLINT `_nmod_vec_scalar_mul_nmod(_shoup)` | 2-3 high products per element | in p-bench (Shoup, against FLINT) |
+| dot product with delayed reduction (1, 2 or 3 limbs of accumulator by p's size) | nmod_mat, nmod_poly | FLINT `_nmod_vec_dot` (with its AVX2 variants) | 1 product per element (scalar) | in p-bench (2 and 3 limbs, scalar, against FLINT); needs SIMD to match the vector variants |
+| NTT butterflies (Harvey's lazy reduction, Shoup twiddles), radix 2 and 4; straight-line NTT of 16..64 | n_fft, nmod_poly mul, FHE (SEAL, OpenFHE, Intel HEXL), ZK | FLINT n_fft, HEXL (AVX-512) | 1 Shoup product per butterfly | in p-bench (a radix-2 layer's loop) |
+| Goldilocks (2^64 - 2^32 + 1) mul and NTT | Plonky2 and other provers | plonky2 (Rust) | 1 full product + special reduction | in p-bench (mul) |
 | BabyBear, KoalaBear, Mersenne-31 mul and NTT (31-bit, Montgomery 32-bit) | Plonky3, SP1, RISC Zero | Plonky3 (NEON, AVX2, AVX-512) | one 32x32 product per element | now in Z64 (wasteful); needs 32-bit lanes and SIMD |
-| n_powmod, strong probable-prime test, BPSW for 64-bit n | n_is_prime, n_factor | FLINT ulong_extras | recurrence: 64 x (mulmod latency) | now |
+| n_powmod, strong probable-prime test, BPSW for 64-bit n | n_is_prime, n_factor | FLINT ulong_extras | recurrence: 64 x (mulmod latency) | in p-bench (n_powmod, against FLINT) |
 | ECM stage 1 (Montgomery ladder mod n of 1-2 limbs) | n_factor_ecm, fmpz_factor_ecm | FLINT | recurrence per ladder step, throughput across curves | now |
 | n_invmod, n_gcdinv | everything modular | FLINT | data-dependent loop | now |
 | Horner mod p, schoolbook polynomial mul with delayed reduction, multipoint evaluation leaves | nmod_poly | FLINT | 1 product per term | now |
@@ -248,6 +248,9 @@ Found by the kernels in p-bench, in code the compiler can already make
 - **several accumulators for a relaxed reduction**: under SLP_FP_REASSOC
   a sum carried by a loop stays one chain; ddot_r takes 1.7 cycles an
   element on M4 against 0.37 for clang.
+- **x86 loop ends by dec and jnz** where no flags live across the back
+  edge, and the order of products on Zen 4 (see "nmod kernels in
+  p-bench").
 - **constants of straight-line code made once**: a constant used several
   times outside loops is still made at each use (the twiddles of the
   FFT codelets).
@@ -337,6 +340,53 @@ three flag-writing adds a product, one carry chain a flag) and, for a
 single call, the CIOS recurrence keep out of reach; a sharper bound would
 count those (see "Two numbers would make this automatic", above).
 
+## nmod kernels in p-bench
+
+Loops, per element (nm_powmod: per bit of the exponent); p of 62 bits
+(nm_dot2: 50 bits), its inputs below it (ntt_bfly's below 4p):
+
+| Kernel | Algorithm | Bound, scalar (M4; Zen 4) |
+|---|---|---|
+| nm_shoup: c a[i] mod p | Shoup's product (c' = floor(c 2^64 / p)): one high product, two low, a conditional subtraction | 3 products: 1; 3 |
+| nm_dot2, nm_dot3: the sum of a[i] b[i] mod p | summed in 2 (p of 50 bits) or 3 limbs, reduced once at the end (n_ll_mod_preinv) | 1 full product: 0.67; 1 (and the carry chain, 1 a limb summed) |
+| ntt_bfly: (x + w y, x - w y + 2p) | Harvey's lazy butterfly, twiddles from a table with their Shoup quotients | 3 products, ~12 ops: 2; 3 |
+| goldilocks: a[i] b[i] mod 2^64 - 2^32 + 1 | plonky2's reduce128 (partly reduced) | 1 full product, ~11 ops: 1.8; ~2 |
+| nm_powmod: a^(p - 2) mod p (an inverse) | right to left, values kept times 2^norm, the product by the bits made without a branch (n_powmod_ui_preinv's, which branches) | recurrence: one modular product's latency a bit, ~18; ~20 |
+
+Measured (2026-12-22; M4 / Zen 4, cycles; n = 256):
+
+| Kernel | JIT | clang | gcc | FLINT |
+|---|---|---|---|---|
+| nm_shoup | 1.43 / 4.59 | 1.69 / 2.54 | 1.71 / 3.03 | 1.95 / 2.63 |
+| nm_dot2 | 0.86 / 2.00 | 1.35 / 2.09 | 1.41 / 2.18 | 0.89 / 0.54 |
+| nm_dot3 | 1.38 / 2.37 | 1.41 / 2.37 | 1.39 / 7.17 | 1.01 / 1.10 |
+| ntt_bfly | 2.78 / 6.59 | 2.55 / 4.14 | 2.41 / 5.55 | |
+| goldilocks | 2.27 / 5.14 | 2.43 / 4.47 | 2.57 / 5.14 | |
+| nm_powmod | 19.7 / 25.8 | 19.3 / 24.6 | 19.3 / 20.6 | 18.9 / 20.0 |
+
+On M4 the JIT is at the bounds or close, ahead of clang on the Shoup
+product and the 2-limb dot.  Found:
+
+- **x86 loop ends**: the JIT ends its x86 loops by lea, jrcxz and jmp,
+  which leave the flags alone; where none are live across the back edge
+  (all of these), dec and jnz would do.  In-process on Zen 4, the
+  nm_shoup loop takes 3.98 cycles an element as the JIT makes it, 3.54
+  with dec and jnz.
+- **Zen 4 and three products an element** (nm_shoup, ntt_bfly): gcc's
+  loop of one element runs at the bound, 3.06 cycles; the JIT's (two
+  elements an iteration) 3.5 even with dec and jnz, and gcc's own loop
+  unrolled by two 4.5.  How the products of the copies are ordered seems
+  to decide it; not understood yet.  The scalar dots there take 2.0 to 2.4
+  cycles an element against the bound of 1, the JIT's as the C
+  compilers'.
+- **FLINT's algorithms win where they differ**: its 3-limb dot (1.01 on
+  M4) sums the high halves apart and carries rarely, where the kernel
+  here carries at every element (1.38); on Zen 4 its dots use AVX-512
+  IFMA for p of 50 bits (0.54) and clang vectorises the Shoup product by
+  vpmullq (2.54).
+- **powmod**: at FLINT on M4, as FLINT's and the C compilers' on Zen 4
+  (20 a bit) but for the JIT, 25.8: to look at with the x86 schedule.
+
 ## Plan
 
 Kernels to add to p-bench first, each with its bounds: one or two from
@@ -352,9 +402,10 @@ to lose or where strict IEEE matters.
    code for BLS12-381's fields ready (its generator would make it), and
    OpenSSL, which exports neither its x25519 field product nor its
    Poly1305 blocks (they would be taken from its source).
-3. nmod: Shoup scalar times vector, delayed-reduction dot, a lazy NTT
-   butterfly loop, Goldilocks mul, n_powmod (latency); sd_fft butterflies
-   once rounding exists.
+3. (Done, against FLINT.) nmod: Shoup scalar times vector,
+   delayed-reduction dot, a lazy NTT butterfly loop, Goldilocks mul,
+   n_powmod (latency); sd_fft butterflies once rounding exists (not
+   yet).
 4. divrem_1 by a preinverse, divexact_1, submul_1, addmul_2, lshift.
 5. Extensions: F_p^2 and F_p^12 mul over BLS12-381, point doubling,
    fq_nmod mul of degree 4 and 8, 4x4 matrix products over Z/p and

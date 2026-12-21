@@ -30,7 +30,8 @@
  * JIT's code and the reference's too: each call made to wait for the one
  * before, its first input limb made to depend (with its value unchanged)
  * on the last word of its output, so that it includes forwarding that
- * word from the store to the load, a few cycles.  Cycles are calibrated by
+ * word from the store to the load, a few cycles (for kernels without
+ * these, the first scalar limb, on the word returned).  Cycles are calibrated by
  * a chain of dependent adds of a register to itself (adds of an immediate
  * may be folded, as Intel's Golden Cove does, and seem faster than a
  * cycle).  Then the time to compile: the JIT's in microseconds, each C
@@ -74,6 +75,7 @@
 #include "profiler.h"
 #include "ulong_extras.h"
 #include "mpn_extras.h"
+#include "nmod_vec.h"
 #include "gr.h"
 #include "dfloat.h"
 #include "slp.h"
@@ -206,6 +208,12 @@ typedef enum
     ARG_Z64,        /* the Z64 value len (as a bound) */
     ARG_FIELD,      /* array of len elements of n limbs, each below the
                            kernel's modulus */
+    ARG_RED,        /* array of len limbs, each below the kernel's modulus
+                           (mod[0]) */
+    ARG_SHOUP,      /* array of len pairs: w below the kernel's modulus p,
+                           then floor(w 2^64 / p) */
+    ARG_RLIMB,      /* a random limb below the kernel's modulus */
+    ARG_MOD,        /* the word mod[len] of the kernel */
     ARG_FIN,        /* array of len floats of the kernel's, random in [-1, 1) */
     ARG_FOUT        /* array of len floats (or one, if len is 0), written */
 }
@@ -229,8 +237,8 @@ typedef struct
     const char * ref_name;
     void * (* ref)(slong n);    /* the reference for size n, or NULL */
     int ref_ret;            /* of its words, those to compare */
-    const slong * sizes;    /* the sizes of a fixed kernel, ending in 0;
-                               NULL for 2, 4 and 8 */
+    const slong * sizes;    /* the sizes, ending in 0; NULL for 2, 4 and 8
+                               (fixed kernels) or 16 and 256 (loops) */
     int flt;                /* MAIN values: limbs (0), doubles (64) or floats (32) */
     uint32_t fp;            /* SLP_FP_* allowed (and the C compilers' like
                                options): then results are compared to slp_run
@@ -1026,6 +1034,274 @@ _build_poly1305(slp_t p, gr_ctx_t ctx, slong n)
     slp_store(p, hp, i0, 2, res[2]);
 }
 
+/* Word-size moduli ***********************************************************/
+
+/* The moduli of the nmod kernels, with what they precompute: p, FLINT's
+ * ninv and norm (nmod_t's), a multiplier c < p and its Shoup quotient
+ * floor(c 2^64 / p), and p - 2 (an exponent: of inverses by
+ * Fermat); filled by _nmod_tables_init. */
+enum { NM_P, NM_NINV, NM_NORM, NM_C, NM_CPRE, NM_PM2, NM_LEN };
+static ulong _nm50[NM_LEN], _nm62[NM_LEN];
+
+static void
+_nmod_table(ulong * t, ulong p)
+{
+    t[NM_P] = p;
+    t[NM_NINV] = n_preinvert_limb(p);
+    t[NM_NORM] = flint_clz(p);
+    t[NM_C] = p / 3 + 12345;
+    t[NM_CPRE] = n_mulmod_precomp_shoup(t[NM_C], p);
+    t[NM_PM2] = p - 2;
+}
+
+static void
+_nmod_tables_init(void)
+{
+    _nmod_table(_nm50, n_nextprime(UWORD(1) << 49, 1));
+    _nmod_table(_nm62, n_nextprime(UWORD(1) << 61, 1));
+}
+
+/* the arguments p, ninv and norm of the nmod kernels, and p << norm, 64 -
+ * norm and 0 */
+typedef struct
+{
+    slp_val p, ninv, norm, d, rnorm, zl, zc;
+}
+nm_args;
+
+static void
+_nm_args(slp_t p, nm_args * m)
+{
+    m->p = slp_scalar(p, SLP_MAIN);
+    m->ninv = slp_scalar(p, SLP_MAIN);
+    m->norm = slp_scalar(p, SLP_Z64);
+    m->d = slp_mul_2exp(p, m->p, m->norm);
+    m->rnorm = slp_sub(p, slp_const_z64(p, FLINT_BITS), m->norm);
+    m->zl = slp_const_main(p, (ulong []) { 0 });
+    m->zc = slp_const_carry(p, 0);
+}
+
+/* (u1, u0) mod d = p << norm, for u1 < d: Moller and Granlund's division
+ * by the normalised d, as in n_ll_mod_preinv */
+static slp_val
+_rem_norm(slp_t p, const nm_args * m, slp_val u1, slp_val u0)
+{
+    slp_val q1, q0, c, u, r;
+
+    slp_mulfull(p, &q0, &q1, m->ninv, u1);
+    slp_adc(p, &q0, &c, q0, u0, m->zc);
+    slp_adc(p, &q1, &u, q1, u1, c);
+    r = slp_sub(p, slp_sub(p, u0, slp_mul(p, q1, m->d)), m->d);
+    r = slp_sel(p, slp_lt(p, q0, r), slp_add(p, r, m->d), r);
+    return slp_sel(p, slp_le(p, m->d, r), slp_sub(p, r, m->d), r);
+}
+
+/* (h, l) mod p, for h < p: n_ll_mod_preinv past its first step */
+static slp_val
+_mod2(slp_t p, const nm_args * m, slp_val h, slp_val l)
+{
+    slp_val u1, u0;
+
+    u1 = slp_or(p, slp_mul_2exp(p, h, m->norm), slp_div_2exp(p, l, m->rnorm));
+    u0 = slp_mul_2exp(p, l, m->norm);
+    return slp_div_2exp(p, _rem_norm(p, m, u1, u0), m->norm);
+}
+
+/* a b mod d, for a, b < d = p << norm multiples of 2^norm: n_mulmod_preinv
+ * (the product of a / 2^norm and b, a multiple of 2^norm, reduced) */
+static slp_val
+_mulmod_norm(slp_t p, const nm_args * m, slp_val a, slp_val b)
+{
+    slp_val h, l;
+
+    slp_mulfull(p, &l, &h, slp_div_2exp(p, a, m->norm), b);
+    return _rem_norm(p, m, h, l);
+}
+
+/* rp, ap, n, p, c, c' -> rp = c ap mod p, by Shoup's product (c' =
+ * floor(c 2^64 / p), p < 2^63), as _nmod_vec_scalar_mul_nmod_shoup */
+static void
+_build_nmod_shoup(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap;
+    slp_val nv, pv, cv, cpre, a, q, r;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 32, 64, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    pv = slp_scalar(p, SLP_MAIN);
+    cv = slp_scalar(p, SLP_MAIN);
+    cpre = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, ap, nv);
+
+    l = slp_loop_begin(p, nv, 1, 1, 0, NULL);
+    a = slp_load(p, ap, l.index, 0);
+    q = slp_mulhi(p, cpre, a);
+    r = slp_sub(p, slp_mul(p, a, cv), slp_mul(p, q, pv));
+    r = slp_sel(p, slp_le(p, pv, r), slp_sub(p, r, pv), r);
+    slp_store(p, rp, l.index, 0, r);
+    slp_loop_end(p, l, NULL, NULL);
+}
+
+/* ap, bp, n, p, ninv, norm -> the sum of ap[i] bp[i] mod p, for ap[i],
+ * bp[i] < p, reduced once at the end: summed in two limbs (limbs = 2, for p
+ * of 50 bits and n < 2^13) or three (limbs = 3) */
+static void
+_build_nmod_dot(slp_t p, gr_ctx_t ctx, int limbs)
+{
+    slp_arr ap, bp;
+    slp_val nv, init[3], s[3], a, b, lo, hi, c, u, next[3], res[3], r;
+    nm_args m[1];
+    slp_loop l;
+    int k;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 128, 8);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    _nm_args(p, m);
+    slp_arr_len(p, ap, nv);
+    slp_arr_len(p, bp, nv);
+    for (k = 0; k < limbs; k++)
+        init[k] = m->zl;
+
+    l = slp_loop_begin(p, nv, 1, 1, limbs, init);
+    for (k = 0; k < limbs; k++)
+        s[k] = slp_loop_carried(l, k);
+    a = slp_load(p, ap, l.index, 0);
+    b = slp_load(p, bp, l.index, 0);
+    slp_mulfull(p, &lo, &hi, a, b);
+    slp_adc(p, &next[0], &c, s[0], lo, m->zc);
+    slp_adc(p, &next[1], &c, s[1], hi, c);
+    if (limbs == 3)
+        slp_adc(p, &next[2], &u, s[2], m->zl, c);
+    slp_loop_end(p, l, next, res);
+
+    if (limbs == 2)
+        r = _mod2(p, m, res[1], res[0]);
+    else
+        r = _mod2(p, m, _mod2(p, m, res[2], res[1]), res[0]);
+    slp_return(p, r);
+}
+
+static void _build_nmod_dot2(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_nmod_dot(p, ctx, 2); }
+static void _build_nmod_dot3(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_nmod_dot(p, ctx, 3); }
+
+/* ap, bp, wp, 2n, n, p -> (ap[i], bp[i]) = (x + w y, x - w y + 2p), for x =
+ * ap[i] less 2p if not below it, y = bp[i] and w = wp[2i] (its Shoup
+ * quotient wp[2i + 1]), w y in [0, 2p): the forward butterflies of an NTT
+ * layer, Harvey's lazy ones (inputs and outputs below 4p, p < 2^62) */
+static void
+_build_ntt_bfly(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr ap, bp, wp;
+    slp_val nv, pv, p2, x, y, w, wpre, q, t, i2;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 48, 96, 8);
+    ap = slp_inplace(p, SLP_MAIN);
+    bp = slp_inplace(p, SLP_MAIN);
+    wp = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, wp, slp_scalar(p, SLP_Z64));
+    nv = slp_scalar(p, SLP_Z64);
+    pv = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, ap, nv);
+    slp_arr_len(p, bp, nv);
+    p2 = slp_add(p, pv, pv);
+
+    l = slp_loop_begin(p, nv, 1, 1, 0, NULL);
+    i2 = slp_add(p, l.index, l.index);
+    x = slp_load(p, ap, l.index, 0);
+    y = slp_load(p, bp, l.index, 0);
+    w = slp_load(p, wp, i2, 0);
+    wpre = slp_load(p, wp, i2, 1);
+    x = slp_sel(p, slp_le(p, p2, x), slp_sub(p, x, p2), x);
+    q = slp_mulhi(p, wpre, y);
+    t = slp_sub(p, slp_mul(p, w, y), slp_mul(p, q, pv));
+    slp_store(p, ap, l.index, 0, slp_add(p, x, t));
+    slp_store(p, bp, l.index, 0, slp_add(p, slp_sub(p, x, t), p2));
+    slp_loop_end(p, l, NULL, NULL);
+}
+
+/* rp, ap, bp, n -> rp = ap bp mod 2^64 - 2^32 + 1 (Goldilocks), below 2^64
+ * but not reduced further, as plonky2's reduce128 */
+static void
+_build_goldilocks(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap, bp;
+    slp_val nv, zl, zc, eps, k32, lo, hi, hh, hl, t0, t1, t2, c;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 48, 96, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, ap, nv);
+    slp_arr_len(p, bp, nv);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    zc = slp_const_carry(p, 0);
+    eps = slp_const_main(p, (ulong []) { UWORD(0xffffffff) });
+    k32 = slp_const_z64(p, 32);
+
+    l = slp_loop_begin(p, nv, 1, 1, 0, NULL);
+    slp_mulfull(p, &lo, &hi, slp_load(p, ap, l.index, 0), slp_load(p, bp, l.index, 0));
+    hh = slp_div_2exp(p, hi, k32);
+    hl = slp_and(p, hi, eps);
+    /* lo - hh, and 2^64 = 2^32 - 1 if it borrows */
+    slp_sbb(p, &t0, &c, lo, hh, zc);
+    t0 = slp_sub(p, t0, slp_sel(p, c, eps, zl));
+    /* + hl (2^32 - 1), likewise */
+    t1 = slp_sub(p, slp_mul_2exp(p, hl, k32), hl);
+    slp_adc(p, &t2, &c, t0, t1, zc);
+    t2 = slp_add(p, t2, slp_sel(p, c, eps, zl));
+    slp_store(p, rp, l.index, 0, t2);
+    slp_loop_end(p, l, NULL, NULL);
+}
+
+/* a, e, n, p, ninv, norm -> a^(e mod 2^n) mod p, for a < p and n <= 64:
+ * right to left, b running through the a^(2^i), r multiplied by b where e
+ * has a bit (without a branch), both kept times 2^norm (as
+ * n_powmod_ui_preinv) */
+static void
+_build_nmod_powmod(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_val av, ev, nv, one, init[2], r, b, bit, next[2], res[2];
+    nm_args m[1];
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 128, 8);
+    av = slp_scalar(p, SLP_MAIN);
+    ev = slp_scalar(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    _nm_args(p, m);
+    one = slp_const_main(p, (ulong []) { 1 });
+    init[0] = slp_mul_2exp(p, one, m->norm);
+    init[1] = slp_mul_2exp(p, av, m->norm);
+
+    l = slp_loop_begin(p, nv, 1, 1, 2, init);
+    r = slp_loop_carried(l, 0);
+    b = slp_loop_carried(l, 1);
+    bit = slp_and(p, slp_div_2exp(p, ev, l.index), one);
+    next[0] = slp_sel(p, slp_ne(p, bit, m->zl), _mulmod_norm(p, m, r, b), r);
+    next[1] = _mulmod_norm(p, m, b, b);
+    slp_loop_end(p, l, next, res);
+    slp_return(p, slp_div_2exp(p, res[0], m->norm));
+}
+
 /* Floats ********************************************************************/
 
 /* The float of p's ring (double or float) nearest to v, as a constant. */
@@ -1382,6 +1658,45 @@ _blst(const char * name)
 static void * _ref_blst_fr(slong n) { (void) n; return _blst("blst_fr_mul"); }
 static void * _ref_blst_fp(slong n) { (void) n; return _blst("blst_fp_mul"); }
 
+/* FLINT's nmod functions, called as the kernels (n after their arguments) */
+static nmod_t _nm_mod;
+static dot_params_t _nm_params;
+
+static void
+_nm_shoup(nn_ptr r, nn_srcptr a, slong len, ulong p, ulong c, ulong cpre)
+{
+    (void) p; (void) cpre;
+    _nmod_vec_scalar_mul_nmod_shoup(r, a, len, c, _nm_mod);
+}
+
+static ulong
+_nm_dot(nn_srcptr a, nn_srcptr b, slong len, ulong p, ulong ninv, ulong norm)
+{
+    (void) p; (void) ninv; (void) norm;
+    return _nmod_vec_dot(a, b, len, _nm_mod, _nm_params);
+}
+
+static ulong
+_nm_powmod(ulong a, ulong e, slong bits, ulong p, ulong ninv)
+{
+    return n_powmod2_preinv(a, (bits < FLINT_BITS) ? e & ((UWORD(1) << bits) - 1) : e, p, ninv);
+}
+
+static void * _ref_nm_shoup(slong n) { (void) n; nmod_init(&_nm_mod, _nm62[NM_P]); return (void *) _nm_shoup; }
+static void * _ref_nm_dot2(slong n)
+{
+    nmod_init(&_nm_mod, _nm50[NM_P]);
+    _nm_params = _nmod_vec_dot_params(n, _nm_mod);
+    return (void *) _nm_dot;
+}
+static void * _ref_nm_dot3(slong n)
+{
+    nmod_init(&_nm_mod, _nm62[NM_P]);
+    _nm_params = _nmod_vec_dot_params(n, _nm_mod);
+    return (void *) _nm_dot;
+}
+static void * _ref_nm_powmod(slong n) { (void) n; return (void *) _nm_powmod; }
+
 static void * _ref_add_n(slong n) { (void) n; return (void *) mpn_add_n; }
 static void * _ref_sub_n(slong n) { (void) n; return (void *) mpn_sub_n; }
 static void * _ref_mul_1(slong n) { (void) n; return (void *) mpn_mul_1; }
@@ -1430,6 +1745,7 @@ static const slong horner_sizes[] = { 16, 0 };
 static const slong fft_sizes[] = { 8, 16, 0 };
 static const slong four[] = { 4, 0 };
 static const slong six[] = { 6, 0 };
+static const slong bits62[] = { 62, 0 };
 
 /* the relaxations of the relaxed float kernels: all */
 #define FP_RELAX (SLP_FP_FINITE | SLP_FP_NO_SIGNED_ZEROS | SLP_FP_REASSOC | SLP_FP_RECIP | SLP_FP_CONTRACT)
@@ -1479,6 +1795,24 @@ static const kernel kernels[] = {
         0, NULL, NULL, 0, four, 0, 0, NULL },
     { "poly1305", _build_poly1305, 0, 6, { { ARG_INOUT, -3 }, { ARG_IN, 2 }, { ARG_N, 2 }, { ARG_N, 1 },
         { ARG_LIMB, 0 }, { ARG_LIMB, 0 } }, 0, NULL, NULL, 0, NULL, 0, 0, NULL },
+
+    /* word-size moduli */
+    { "nm_shoup", _build_nmod_shoup, 0, 6, { { ARG_OUT, 1 }, { ARG_RED, 1 }, { ARG_N, 0 },
+        { ARG_MOD, NM_P }, { ARG_MOD, NM_C }, { ARG_MOD, NM_CPRE } },
+        0, "nmod_vec_scalar_mul", _ref_nm_shoup, 0, NULL, 0, 0, _nm62 },
+    { "nm_dot2", _build_nmod_dot2, 0, 6, { { ARG_RED, 1 }, { ARG_RED, 1 }, { ARG_N, 0 },
+        { ARG_MOD, NM_P }, { ARG_MOD, NM_NINV }, { ARG_MOD, NM_NORM } },
+        1, "_nmod_vec_dot", _ref_nm_dot2, 1, NULL, 0, 0, _nm50 },
+    { "nm_dot3", _build_nmod_dot3, 0, 6, { { ARG_RED, 1 }, { ARG_RED, 1 }, { ARG_N, 0 },
+        { ARG_MOD, NM_P }, { ARG_MOD, NM_NINV }, { ARG_MOD, NM_NORM } },
+        1, "_nmod_vec_dot", _ref_nm_dot3, 1, NULL, 0, 0, _nm62 },
+    { "ntt_bfly", _build_ntt_bfly, 0, 6, { { ARG_INOUT, 1 }, { ARG_INOUT, 1 }, { ARG_SHOUP, 1 }, { ARG_N, 2 },
+        { ARG_N, 0 }, { ARG_MOD, NM_P } }, 0, NULL, NULL, 0, NULL, 0, 0, _nm62 },
+    { "goldilocks", _build_goldilocks, 0, 4, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_IN, 1 }, { ARG_N, 0 } },
+        0, NULL, NULL, 0 },
+    { "nm_powmod", _build_nmod_powmod, 0, 6, { { ARG_RLIMB, 0 }, { ARG_MOD, NM_PM2 }, { ARG_N, 0 },
+        { ARG_MOD, NM_P }, { ARG_MOD, NM_NINV }, { ARG_MOD, NM_NORM } },
+        1, "n_powmod2_preinv", _ref_nm_powmod, 1, bits62, 0, 0, _nm62 },
 
     /* floats: d doubles, s floats; _r relaxed */
 #define FK_DOT(name, build, flt, fp) { name, build, 0, 4, \
@@ -1574,6 +1908,7 @@ typedef struct
 {
     slong n;
     slong nr;                   /* arguments */
+    int nr_ret;                 /* words returned */
     arg_spec spec[6];
     uint64_t * arr[6];          /* the arrays */
     uint64_t * init[6];         /* their first contents */
@@ -1611,6 +1946,7 @@ _args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
 
     A->n = n;
     A->nr = K->nr_args;
+    A->nr_ret = K->nr_ret;
     for (k = 0; k < 8; k++)
         A->word[k] = 0;
     for (k = 0; k < K->nr_args; k++)
@@ -1622,7 +1958,8 @@ _args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
         switch (s->kind)
         {
             case ARG_IN: case ARG_OUT: case ARG_INOUT: case ARG_ZIN: case ARG_FIELD:
-                A->len[k] = (s->len < 0) ? -s->len : s->len * n;
+            case ARG_RED: case ARG_SHOUP:
+                A->len[k] = (s->len < 0) ? -s->len : s->len * n * ((s->kind == ARG_SHOUP) ? 2 : 1);
                 A->bytes[k] = A->len[k] * sizeof(uint64_t);
                 A->arr[k] = flint_malloc(A->bytes[k]);
                 A->init[k] = flint_malloc(A->bytes[k]);
@@ -1632,6 +1969,13 @@ _args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
                 /* (below the modulus by its top limb) */
                 for (i = n - 1; s->kind == ARG_FIELD && i < A->len[k]; i += n)
                     A->init[k][i] = n_randint(state, K->mod[n - 1]);
+                for (i = 0; s->kind == ARG_RED && i < A->len[k]; i++)
+                    A->init[k][i] = n_randint(state, K->mod[0]);
+                for (i = 0; s->kind == ARG_SHOUP && i < A->len[k]; i += 2)
+                {
+                    A->init[k][i] = n_randint(state, K->mod[0]);
+                    A->init[k][i + 1] = n_mulmod_precomp_shoup(A->init[k][i], K->mod[0]);
+                }
                 A->word[k] = (uint64_t) (uintptr_t) A->arr[k];
                 A->ptr[k] = A->arr[k];
                 break;
@@ -1655,6 +1999,12 @@ _args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
                 break;
             case ARG_LIMB:
                 A->scalar[k] = n_randtest(state);
+                break;
+            case ARG_RLIMB:
+                A->scalar[k] = n_randint(state, K->mod[0]);
+                break;
+            case ARG_MOD:
+                A->scalar[k] = K->mod[s->len];
                 break;
             case ARG_Z64:
                 A->scalar[k] = (uint64_t) (int64_t) s->len;
@@ -1805,42 +2155,59 @@ _run(const bench_fn * F, const uint64_t * w, slong reps)
 #undef BENCH_LOOP
 }
 
-/* reps calls of F, each waiting for the one before: *dst, an input limb,
- * made to depend on *src, the last word of an output (see above). */
+/* reps calls of F, each waiting for the one before: an input limb, *dst
+ * (if not NULL) or else the argument word dk, made to depend on *src, the
+ * last word of an output, or (if NULL) the first word returned (see
+ * above). */
 static void
-_run_chained(const bench_fn * F, const uint64_t * w, slong reps, uint64_t * dst, const uint64_t * src)
+_run_chained(const bench_fn * F, const uint64_t * w, slong reps, uint64_t * dst, slong dk,
+             const uint64_t * src)
 {
-    uint64_t keep = *dst;
+    uint64_t ww[8], keep;
+    bench_ret r;
     slong i;
 
-#define BENCH_CHAIN(g, args) for (i = 0; i < reps; i++) { g args; *dst = keep + _opaque_zero(*(volatile const uint64_t *) src); }
+    memcpy(ww, w, sizeof(ww));
+    if (dst == NULL)
+        dst = ww + dk;
+    keep = *dst;
+
+#define BENCH_CHAIN(g, args) for (i = 0; i < reps; i++) \
+    { r = g args; *dst = keep + _opaque_zero((src != NULL) ? *(volatile const uint64_t *) src : r.r0); }
     switch (F->k)
     {
-        BENCH_ARITIES(F, w, BENCH_CHAIN)
+        BENCH_ARITIES(F, ww, BENCH_CHAIN)
     }
 #undef BENCH_CHAIN
     *dst = keep;
 }
 
-/* The words of A through which calls are chained for their latency: the
- * first word of its first input array, the last of its first output, or
- * 0 if it has none such. */
+/* The words of A through which calls are chained for their latency: into
+ * the first word of its first input array, or else (dst NULL) its first
+ * scalar input of a random limb, argument dk; from the last word of its
+ * first output array, or else (src NULL) the first word returned.  0 if
+ * it has none such. */
 static int
-_chain_words(uint64_t ** dst, const uint64_t ** src, const bench_args * A)
+_chain_words(uint64_t ** dst, slong * dk, const uint64_t ** src, const bench_args * A)
 {
     slong k;
 
     *dst = NULL;
+    *dk = -1;
     *src = NULL;
     for (k = 0; k < A->nr; k++)
     {
-        if (*dst == NULL && (A->spec[k].kind == ARG_IN || A->spec[k].kind == ARG_FIELD
-                    || A->spec[k].kind == ARG_FIN) && A->len[k] > 0)
+        arg_kind kind = A->spec[k].kind;
+
+        if (*dst == NULL && (kind == ARG_IN || kind == ARG_FIELD || kind == ARG_RED || kind == ARG_FIN)
+                && A->len[k] > 0)
             *dst = A->arr[k];
-        if (*src == NULL && _written(A->spec[k].kind) && A->len[k] > 0)
+        if (*dk < 0 && (kind == ARG_LIMB || kind == ARG_RLIMB))
+            *dk = k;
+        if (*src == NULL && _written(kind) && A->len[k] > 0)
             *src = A->arr[k] + (A->bytes[k] - 1) / 8;
     }
-    return *dst != NULL && *src != NULL;
+    return (*dst != NULL || *dk >= 0) && (*src != NULL || A->nr_ret > 0);
 }
 
 /* Spins for about ms milliseconds, for the system to give this thread a
@@ -1872,8 +2239,8 @@ _time_all(double * t, double * lat, const bench_fn * f, int nf, bench_args * A)
     const uint64_t * w = A->word;
     const uint64_t * src;
     uint64_t * dst;
-    slong reps[8], r;
-    int j, chain = (lat != NULL) && _chain_words(&dst, &src, A);
+    slong reps[8], r, dk;
+    int j, chain = (lat != NULL) && _chain_words(&dst, &dk, &src, A);
 
     _warm_up(200);
 
@@ -1904,7 +2271,7 @@ _time_all(double * t, double * lat, const bench_fn * f, int nf, bench_args * A)
             if (chain)
             {
                 t0 = _now();
-                _run_chained(f + j, w, reps[j], dst, src);
+                _run_chained(f + j, w, reps[j], dst, dk, src);
                 lat[j] = FLINT_MIN(lat[j], (_now() - t0) / (double) reps[j]);
             }
         }
@@ -1955,9 +2322,9 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
     for (ki = 0; ki < NR_KERNELS; ki++)
     {
         const kernel * K = kernels + ki;
-        const slong * sizes = !K->fixed ? loop_sizes : (K->sizes != NULL) ? K->sizes : fixed_sizes;
-        slong nr_sizes = !K->fixed ? (slong) (sizeof(loop_sizes) / sizeof(loop_sizes[0]))
-                       : (K->sizes != NULL) ? 0 : (slong) (sizeof(fixed_sizes) / sizeof(fixed_sizes[0]));
+        const slong * sizes = (K->sizes != NULL) ? K->sizes : !K->fixed ? loop_sizes : fixed_sizes;
+        slong nr_sizes = (K->sizes != NULL) ? 0 : !K->fixed ? (slong) (sizeof(loop_sizes) / sizeof(loop_sizes[0]))
+                       : (slong) (sizeof(fixed_sizes) / sizeof(fixed_sizes[0]));
 
         for (j = 0; j < nr_only && strcmp(only[j], K->name) != 0; j++)
             ;
@@ -2284,6 +2651,8 @@ main(int argc, char ** argv)
     char dir[512];
     const char * tmp = getenv("TMPDIR");
     flint_rand_t state;
+
+    _nmod_tables_init();
 
 #if defined(__APPLE__)
     /* (for the fast cores) */
