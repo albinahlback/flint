@@ -1476,7 +1476,7 @@ _build_poly1305(slp_t p, gr_ctx_t ctx, slong n)
  * floor(c 2^64 / p), p - 2 (an exponent: of inverses by
  * Fermat) and 1 / p mod 2^64; filled by _nmod_tables_init. */
 enum { NM_P, NM_NINV, NM_NORM, NM_C, NM_CPRE, NM_PM2, NM_BINV, NM_LEN };
-static ulong _nm32[NM_LEN], _nm50[NM_LEN], _nm62[NM_LEN], _nm64[NM_LEN];
+static ulong _nm21[NM_LEN], _nm32[NM_LEN], _nm50[NM_LEN], _nm62[NM_LEN], _nm64[NM_LEN];
 
 static void
 _nmod_table(ulong * t, ulong p)
@@ -1497,6 +1497,7 @@ _nmod_table(ulong * t, ulong p)
 static void
 _nmod_tables_init(void)
 {
+    _nmod_table(_nm21, n_nextprime(UWORD(1) << 20, 1));
     _nmod_table(_nm32, n_nextprime(UWORD(1) << 31, 1));
     _nmod_table(_nm50, n_nextprime(UWORD(1) << 49, 1));
     _nmod_table(_nm62, n_nextprime(UWORD(1) << 61, 1));
@@ -1946,15 +1947,14 @@ _build_zn_scalar(slp_t p, gr_ctx_t ctx, int add)
 static void _build_zn_scal(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_scalar(p, ctx, 0); }
 static void _build_zn_axpy(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_scalar(p, ctx, 1); }
 
-/* ap, bp, n -> the sum of ap[i] bp[i] */
+/* ap, bp, n -> the sum of ap[i] bp[i], for n at most max (if not 0) */
 static void
-_build_zn_dot(slp_t p, gr_ctx_t ctx, slong n)
+_build_zn_dot_max(slp_t p, gr_ctx_t ctx, int64_t max)
 {
     slp_arr ap, bp;
     slp_val nv, s;
     slp_loop l;
 
-    (void) n;
     slp_init(p, ctx);
     slp_fit_length(p, 16, 32, 8);
     ap = slp_input(p, SLP_MAIN);
@@ -1963,6 +1963,8 @@ _build_zn_dot(slp_t p, gr_ctx_t ctx, slong n)
     slp_arr_len(p, ap, nv);
     slp_arr_len(p, bp, nv);
     s = slp_const_main(p, (ulong []) { 0 });
+    if (max != 0)
+        slp_assume(p, slp_le(p, nv, slp_const_z64(p, max)));
 
     l = slp_loop_begin(p, nv, 1, 1, 1, &s);
     s = slp_mul(p, slp_load(p, ap, l.index, 0), slp_load(p, bp, l.index, 0));
@@ -1970,6 +1972,9 @@ _build_zn_dot(slp_t p, gr_ctx_t ctx, slong n)
     slp_loop_end(p, l, &s, &s);
     slp_return(p, s);
 }
+
+static void _build_zn_dot(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_dot_max(p, ctx, 0); }
+static void _build_zn_dot_m(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_dot_max(p, ctx, INT64_C(1) << 20); }
 
 /* cp, n, x -> the sum of cp[i] x^i, by Horner */
 static void
@@ -3146,6 +3151,7 @@ ZN_REF(scal, 62, _zn_scal)
 ZN_REF(scal, 64, _zn_scal)
 ZN_REF(axpy, 32, _zn_axpy)
 ZN_REF(axpy, 62, _zn_axpy)
+ZN_REF(dot, 21, _zn_dot)
 ZN_REF(dot, 32, _zn_dot)
 ZN_REF(dot, 50, _zn_dot)
 ZN_REF(dot, 62, _zn_dot)
@@ -3546,21 +3552,21 @@ static const kernel kernels[] = {
         { ARG_MOD, NM_P }, { ARG_MOD, NM_NINV }, { ARG_MOD, NM_NORM } },
         1, "n_powmod2_preinv", _ref_nm_powmod, 1, bits62, 0, 0, _nm62 },
 
-    /* programs over Z/nZ, by the bits of n */
+    /* programs over Z/nZ, by the bits of n (_m: at most 2^20 terms) */
 #define ZN_VEC3(b) { "zmul" #b, _build_zn_mul, 0, 4, { { ARG_OUT, 1 }, { ARG_RED, 1 }, { ARG_RED, 1 }, { ARG_N, 0 } }, \
         0, "_nmod_vec_mul", _ref_zn_mul_##b, 0, NULL, 0, 0, _nm##b, 0, 1 }
 #define ZN_SCAL(b) { "zscal" #b, _build_zn_scal, 0, 3, { { ARG_OUT, 1 }, { ARG_RED, 1 }, { ARG_N, 0 } }, \
         0, "nmod_vec_scalar_mul", _ref_zn_scal_##b, 0, NULL, 0, 0, _nm##b, 0, 1 }
 #define ZN_AXPY(b) { "zaxpy" #b, _build_zn_axpy, 0, 3, { { ARG_RINOUT, 1 }, { ARG_RED, 1 }, { ARG_N, 0 } }, \
         0, "nmod_vec_addmul", _ref_zn_axpy_##b, 0, NULL, 0, 0, _nm##b, 0, 1 }
-#define ZN_DOT(b) { "zdot" #b, _build_zn_dot, 0, 3, { { ARG_RED, 1 }, { ARG_RED, 1 }, { ARG_N, 0 } }, \
+#define ZN_DOT(b, m) { "zdot" #b #m, _build_zn_dot##m, 0, 3, { { ARG_RED, 1 }, { ARG_RED, 1 }, { ARG_N, 0 } }, \
         1, "_nmod_vec_dot", _ref_zn_dot_##b, 1, NULL, 0, 0, _nm##b, 0, 1 }
 #define ZN_EVAL(b) { "zeval" #b, _build_zn_horner, 0, 3, { { ARG_RED, 1 }, { ARG_N, 0 }, { ARG_RLIMB, 0 } }, \
         1, "nmod_poly_evaluate", _ref_zn_eval_##b, 1, NULL, 0, 0, _nm##b, 0, 1 }
     ZN_VEC3(32), ZN_VEC3(62), ZN_VEC3(64),
     ZN_SCAL(32), ZN_SCAL(62), ZN_SCAL(64),
     ZN_AXPY(32), ZN_AXPY(62),
-    ZN_DOT(32), ZN_DOT(50), ZN_DOT(62), ZN_DOT(64),
+    ZN_DOT(21, ), ZN_DOT(21, _m), ZN_DOT(32, ), ZN_DOT(50, ), ZN_DOT(50, _m), ZN_DOT(62, ), ZN_DOT(64, ),
     ZN_EVAL(32), ZN_EVAL(62), ZN_EVAL(64),
     { "zmat50", _build_zn_mat, 1, 3, { { ARG_OUT, 4 }, { ARG_RED, 4 }, { ARG_RED, 4 } },
         0, "nmod_mat_mul", _ref_zn_mat_50, 0, four, 0, 0, _nm50, 0, 1 },

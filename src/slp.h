@@ -1399,6 +1399,15 @@ SLP_INLINE void slp_return2(slp_t p, slp_val a, slp_val b)
 /* The index runs over 0, 1, ..., n - 1, where n >= min >= 0 and mult >= 1
  * divides n (with min = 0, the loop may run no times: its results are
  * then the initial values).
+ *
+ * Where n is known to be at most a constant c, saying so before the loop,
+ *
+ *     slp_assume(p, slp_le(p, n, slp_const_z64(p, c)));
+ *
+ * may make it faster: over Z/nZ, sums of so many products may fit in fewer
+ * limbs before they are reduced.  It must then hold: with more iterations,
+ * the sums may be wrong.
+ *
  * Uses 3 + nr_carried operand slots. */
 SLP_INLINE slp_loop
 slp_loop_begin(slp_t p, slp_val n, int32_t min, int32_t mult,

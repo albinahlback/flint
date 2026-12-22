@@ -55,9 +55,10 @@
  * So is a value carried by a counted loop that does nothing with it but to
  * add terms (the values from it to the next one being its chain): with t
  * the most the terms of an iteration may be, it is at most n - 1 + t times
- * the trip count, or 2^63 - 1 if that is not constant.  If this is below
- * 2^192, it is carried in as many limbs as it takes, and the result of the
- * loop is reduced.
+ * the trip count, or the most an ASSUME before the loop, in its block or one
+ * around it, says that is by comparing it with a constant, or 2^63 - 1.  If
+ * this is below 2^192, it is carried in as many limbs as it takes, and the
+ * result of the loop is reduced.
  *
  * For n = 2^k, the ring ops need nothing reduced: values are any limbs that
  * are right mod n, masked only where they are used otherwise. */
@@ -87,6 +88,14 @@ typedef struct
 }
 _wide_struct;
 
+/* A fact learnt: the most val was known to be before it. */
+typedef struct
+{
+    slp_val val;
+    int64_t most;
+}
+_fact_struct;
+
 /* A value carried by a loop that only adds to it: the most added in an
  * iteration. */
 typedef struct
@@ -114,9 +123,16 @@ typedef struct
     uint8_t * slot;         /* the operand it is there */
     uint8_t * nr_use;       /* its uses, 2 if more */
     uint8_t * other;        /* whether a use is not by a ring op */
+    int64_t * most;         /* of a Z64: the most it is known to be here */
 
     /* by instruction of p: the one that began the block it is in */
     uint32_t * block;
+
+    /* the facts that hold here, in the order learnt */
+    _fact_struct * fact;
+    slong nr_facts;
+    slong * mark;           /* by instruction that begins a block: their
+                               number there */
 }
 slp_lower_struct;
 
@@ -664,6 +680,7 @@ _uses(slp_lower_struct * o)
         o->other[k] = 0;
         o->wide[k] = NULL;
         o->acc[k] = NULL;
+        o->most[k] = INT64_MAX;
     }
 
     for (ix = 0; ix < p->nr_ins; ix++)
@@ -756,6 +773,105 @@ _find_chains(slp_lower_struct * o, slong ix)
     }
 }
 
+/* Learns that a <= b, or a < b if strict, for b constant. */
+static void
+_learn_most(slp_lower_struct * o, slp_val a, slp_val b, int strict)
+{
+    slp_srcptr p = o->p;
+    int64_t c;
+
+    if (p->vals[b].kind != SLP_VAL_CONST || p->vals[b].type != SLP_Z64
+            || p->vals[a].kind == SLP_VAL_CONST)
+        return;
+
+    c = (int64_t) p->cst64[p->vals[b].aux];
+    if (strict && c != INT64_MIN)
+        c--;
+    if (c >= o->most[a])
+        return;
+
+    o->fact[o->nr_facts].val = a;
+    o->fact[o->nr_facts++].most = o->most[a];
+    o->most[a] = c;
+}
+
+/* Learns what the CARRY value v being 1 says of the most a Z64 may be. */
+static void
+_learn(slp_lower_struct * o, slp_val v)
+{
+    slp_srcptr p = o->p;
+    slp_ins_srcptr ins;
+    int neg = 0;
+
+    for ( ; ; v = ins->in[0], neg = !neg)
+    {
+        if (p->vals[v].kind != SLP_VAL_INS)
+            return;
+        ins = p->ins + p->vals[v].aux;
+        if (ins->op != SLP_OP_NOT)
+            break;
+    }
+
+    if (ins->op == SLP_OP_LE || ins->op == SLP_OP_LT)
+    {
+        /* (not a <= b is b < a, and not a < b is b <= a) */
+        if (neg)
+            _learn_most(o, ins->in[1], ins->in[0], ins->op == SLP_OP_LE);
+        else
+            _learn_most(o, ins->in[0], ins->in[1], ins->op == SLP_OP_LT);
+    }
+    else if (ins->op == (neg ? SLP_OP_NE : SLP_OP_EQ))
+    {
+        _learn_most(o, ins->in[0], ins->in[1], 0);
+        _learn_most(o, ins->in[1], ins->in[0], 0);
+    }
+}
+
+/* Forgets all facts but the first nr. */
+static void
+_forget(slp_lower_struct * o, slong nr)
+{
+    while (o->nr_facts > nr)
+    {
+        o->nr_facts--;
+        o->most[o->fact[o->nr_facts].val] = o->fact[o->nr_facts].most;
+    }
+}
+
+/* The facts at instruction ix: those learnt in a block (or a copy, before
+ * a SEAM, that may not be run) are forgotten where it ends. */
+static void
+_facts(slp_lower_struct * o, slong ix)
+{
+    slp_ins_srcptr ins = o->p->ins + ix;
+
+    switch (ins->op)
+    {
+        case SLP_OP_LOOP_BEGIN:
+        case SLP_OP_DO_BEGIN:
+        case SLP_OP_IF:
+            o->mark[ix] = o->nr_facts;
+            break;
+        case SLP_OP_ELSE:
+            _forget(o, o->mark[_begin(o->p, ins)]);
+            o->mark[ix] = o->nr_facts;
+            break;
+        case SLP_OP_LOOP_END:
+        case SLP_OP_DO_END:
+        case SLP_OP_FI:
+            _forget(o, o->mark[_begin(o->p, ins)]);
+            break;
+        case SLP_OP_SEAM:
+            _forget(o, o->mark[o->block[ix]]);
+            break;
+        case SLP_OP_ASSUME:
+            _learn(o, ins->in[0]);
+            break;
+        default:
+            break;
+    }
+}
+
 /* Decides which chains of the loop that instruction ix ends to carry
  * unreduced, now that what they add is known. */
 static void
@@ -768,7 +884,7 @@ _end_chains(slp_lower_struct * o, slong ix)
     slp_val nv = _slots(p, begin)[0];
     slong k, nr_slots = ins->nr_in;
     ulong trip = (p->vals[nv].kind == SLP_VAL_CONST) ? p->cst64[p->vals[nv].aux]
-                                                     : UWORD_MAX >> 1;
+                                                     : (ulong) FLINT_MAX(o->most[nv], 0);
 
     for (k = 0; k < ins->nr_in; k++)
     {
@@ -844,6 +960,7 @@ _analyse(slp_lower_struct * o)
         ulong term[2][NR_BOUND], sum[NR_BOUND];
         int wide;
 
+        _facts(o, ix);
         if (ins->op == SLP_OP_LOOP_BEGIN)
             _find_chains(o, ix);
         else if (ins->op == SLP_OP_LOOP_END)
@@ -1126,7 +1243,12 @@ _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr ar)
     o.slot = _slp_arena_alloc(ar, nr_vals);
     o.nr_use = _slp_arena_alloc(ar, nr_vals);
     o.other = _slp_arena_alloc(ar, nr_vals);
+    o.most = _slp_arena_alloc(ar, nr_vals * sizeof(int64_t));
     o.block = _slp_arena_alloc(ar, p->nr_ins * sizeof(uint32_t));
+    /* (an instruction teaches one at most, one side being a constant) */
+    o.fact = _slp_arena_alloc(ar, p->nr_ins * sizeof(_fact_struct));
+    o.mark = _slp_arena_alloc(ar, p->nr_ins * sizeof(slong));
+    o.nr_facts = 0;
     _analyse(&o);
 
     for (k = 0; k < p->nr_vals; k++)

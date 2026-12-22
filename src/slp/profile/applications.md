@@ -268,7 +268,8 @@ Found by the kernels in p-bench, in code the compiler can already make
 - **x86 loop ends by dec and jnz** where no flags live across the back
   edge, and the order of products on Zen 4 (see "nmod kernels in
   p-bench").
-- **a largest count for loops** (see "Programs over Z/nZ in p-bench").
+- **one-limb sums in several registers**, added at the end (zdot21_m, see
+  "Programs over Z/nZ in p-bench").
 - **constants of straight-line code made once**: a constant used several
   times outside loops is still made at each use (the twiddles of the
   FFT codelets; the inverses and moduli of mat_nmod and fq_mul, 176 movk
@@ -451,8 +452,8 @@ product and the 2-limb dot.  Found:
 The kernels above write their reductions out on limbs; these are programs
 over gr_ctx_init_nmod, with one op for each product or sum, and the
 compiler chooses the reductions (lower.c).  The number in the name is the
-bits of n, a prime: 32, 50, 62 or 64, n (and c) being known when
-compiling.  The C is printed from the program lowered to limbs.  Per
+bits of n, a prime: 21, 32, 50, 62 or 64, n (and c) being known when
+compiling; those ending in _m assume at most 2^20 terms.  The C is printed from the program lowered to limbs.  Per
 element, or per call for zmat and zfq; n = 256:
 
 | Kernel | Reduction chosen | Products | Bound, scalar (M4; Zen 4) |
@@ -464,7 +465,9 @@ element, or per call for zmat and zfq; n = 256:
 | zscal62 | Shoup | 3 | 1; 3 |
 | zscal64 | as zmul64 | | |
 | zaxpy32, zaxpy62: r[i] + c a[i] | as zscal, and a conditional subtraction | 2; 3 | 0.67, 1; 2, 3 |
-| zdot32 | summed in 2 limbs | 1 | 0.33; 1 |
+| zdot21_m | summed in 1 limb | 1 | 0.33; 1 |
+| zdot21, zdot32 | summed in 2 limbs | 1 | 0.33; 1 |
+| zdot50_m | summed in 2 limbs | 1 full | 0.67; 1 |
 | zdot50, zdot62, zdot64 | summed in 3 limbs | 1 full | 0.67; 1 |
 | zeval: Horner, x known when running | as zmul, of s x + c[i] | as zmul | recurrence: the latency of one step |
 | zmat50 (4 x 4) | 16 sums of 2 limbs | 64 full, 32 | 53; 96 |
@@ -482,8 +485,11 @@ Measured (2026-12-22; M4 / Zen 4, cycles):
 | zscal64 | 2.37 / 5.70 | (13.1 / 11.8) | (6.2 / 11.8) | 2.13 / 4.43 |
 | zaxpy32 | 1.03 / 3.28 | 1.52 / 2.24 | 13.8 / 16.5 | 1.52 / 0.79 |
 | zaxpy62 | 1.76 / 5.85 | 2.14 / 4.18 | 13.9 / 19.2 | 2.44 / 1.32 |
+| zdot21 | 1.09 / 1.47 | 1.10 / 1.13 | 1.22 / 2.00 | 0.58 / 0.36 |
+| zdot21_m | 0.90 / 1.01 | 0.56 / 0.28 | 1.14 / 0.28 | 0.58 / 0.30 |
 | zdot32 | 1.07 / 1.56 | 1.12 / 1.18 | 1.28 / 2.07 | 0.92 / 0.48 |
 | zdot50 | 1.38 / 2.24 | 1.51 / 2.34 | 2.36 / 4.07 | 0.92 / 0.47 |
+| zdot50_m | 0.86 / 1.89 | 1.51 / 1.95 | 1.32 / 2.67 | 0.92 / 0.46 |
 | zdot62 | 1.40 / 2.26 | 1.53 / 2.32 | 2.41 / 4.05 | 1.01 / 1.07 |
 | zdot64 | 1.36 / 2.27 | 1.68 / 2.31 | 2.45 / 5.05 | 1.45 / 1.09 |
 | zeval32 | 13.3 / 14.9 | 13.3 / 14.3 | 14.4 / 14.2 | 2.07 / 2.54 |
@@ -503,11 +509,13 @@ of the C compilers.)  Found:
   reductions having one correction and no normalisation.  On M4 the
   element-wise loops beat FLINT but for zmul32 and zscal64, and zscal32 is
   at its bound.
-- **the length of a loop has no bound in the IR**: zdot50 sums in 3
-  limbs, the count being anything below 2^63, where 2 are enough for
-  nearly 2^30 terms: nm_dot2, which takes that for granted, is at 0.86 on M4
-  and 1.95 on Zen 4.  A largest count given with the loop, as its least
-  one is, would do.
+- **the most terms a sum has** decides its limbs, and is not known from a
+  loop alone: zdot50 sums in 3 limbs, the count being anything below 2^63.
+  An ASSUME that it is at most a constant tells (zdot50_m, zdot21_m): 2
+  limbs are enough for nearly 2^30 terms of 50 bits, and 1 for nearly
+  2^24 of 21.  zdot50_m is then as nm_dot2, which takes it for granted.
+- **one-limb sums**: zdot21_m is one chain of adds, a cycle each; clang
+  sums in several registers, with SIMD.
 - **UDIVREM_2BY1 by div on x86** (since changed): with div, zmul64 took
   12.4 cycles on Zen 4, zscal64 11.8 and zeval64 23.2; by the inverse,
   5.63, 5.70 and 19.1, zmul64 as FLINT's.  Short chains of divisions

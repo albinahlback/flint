@@ -249,6 +249,26 @@ _lower_compile_all(slp_compiler_t c, const slp_t p,
     _lower_compile(c, p, SLP_ARCH_X86_64, n_randint(state, 2) ? _LOWER_X86 : 0, spec, state, nr);
 }
 
+/* Assumes that the Z64 v is at most c, said in one of _LOWER_FORMS ways. */
+#define _LOWER_FORMS 5
+
+static void
+_lower_assume(slp_t p, slp_val v, int64_t c, int form)
+{
+    slp_val k = slp_const_z64(p, c), k1 = slp_const_z64(p, c + 1), t;
+
+    slp_fit_length(p, 8, 8, 0);
+    switch (form)
+    {
+        case 0: t = slp_le(p, v, k); break;
+        case 1: t = slp_lt(p, v, k1); break;
+        case 2: t = slp_not(p, slp_lt(p, k, v)); break;
+        case 3: t = slp_not(p, slp_le(p, k1, v)); break;
+        default: t = slp_not(p, slp_not(p, slp_le(p, v, k))); break;
+    }
+    slp_assume(p, t);
+}
+
 /* Sums, kept in limbs and reduced late. */
 
 #define _LOWER_LEN 48
@@ -343,6 +363,8 @@ _lower_sums_loop(_lower_gen * g, slp_val len, int depth)
         s[k] = _lower_pick(g);
     if (n_randint(g->state, 2))
         len = slp_const_z64(p, 1 + n_randint(g->state, _LOWER_LEN));
+    else if (n_randint(g->state, 2))
+        _lower_assume(p, len, _LOWER_LEN + n_randint(g->state, 3), (int) n_randint(g->state, _LOWER_FORMS));
 
     slp_fit_length(p, 8, 32, 16);
     l = slp_loop_begin(p, len, 1, 1, nr, s);
@@ -403,18 +425,20 @@ _lower_sums(slp_t p, gr_ctx_t ctx, flint_rand_t state)
 }
 
 /* Runs p of _lower_sums (or one with its arguments) and q, p lowered, and
- * the code of p, on elements random (max = 0) or all n - 1. */
+ * the code of p, on elements random (max = 0) or all n - 1, and len (or if
+ * it is 0, a random one). */
 static void
-_lower_check_sums(slp_compiler_t c, const slp_t p, const slp_t q, flint_rand_t state, int max)
+_lower_check_sums(slp_compiler_t c, const slp_t p, const slp_t q, flint_rand_t state, int max, int64_t len)
 {
     ulong n = NMOD_CTX(p->ctx).n, a[2 * _LOWER_LEN], y[3][_LOWER_LEN], x[2];
     uint64_t ret[3][2] = { { 0, 0 }, { 0, 0 }, { 0, 0 } };
-    int64_t len = 1 + n_randint(state, _LOWER_LEN);
     slong i, j;
     slp_code_t f;
     slp_target_struct host;
     int nr = 2, high = max ? 0 : (int) n_randint(state, 3);
 
+    if (len == 0)
+        len = 1 + n_randint(state, _LOWER_LEN);
     for (i = 0; i < 2 * _LOWER_LEN; i++)
         a[i] = (max || (high && n_randint(state, 8))) ? n - 1 - (high == 2) * (n_randint(state, 3) % n)
                                                       : n_randlimb(state) % n;
@@ -450,13 +474,14 @@ _lower_check_sums(slp_compiler_t c, const slp_t p, const slp_t q, flint_rand_t s
     slp_code_clear(f);
 }
 
-/* rp, ap, len, a, b -> the sum of nr terms, x + a b or (sub) x - a b, in a
- * loop of nr or one after the other */
+/* rp, ap, len, a, b -> the sum of nr terms, x + a b or (sub) x - a b, one
+ * after the other (loop = 0), in a loop of nr (1), or in a loop of len,
+ * assumed to be at most nr (2) */
 static void
 _lower_one_sum(slp_t p, gr_ctx_t ctx, slong nr, int loop, int sub)
 {
     slp_arr rp, ap;
-    slp_val a, b, s, res;
+    slp_val a, b, s, res, len;
     slp_loop l;
     slong k;
 
@@ -464,14 +489,16 @@ _lower_one_sum(slp_t p, gr_ctx_t ctx, slong nr, int loop, int sub)
     slp_fit_length(p, 2 * nr + 8, 2 * nr + 16, 8);
     rp = slp_output(p, SLP_MAIN);
     ap = slp_input(p, SLP_MAIN);
-    (void) slp_scalar(p, SLP_Z64);
+    len = slp_scalar(p, SLP_Z64);
     a = slp_scalar(p, SLP_MAIN);
     b = slp_scalar(p, SLP_MAIN);
     slp_arr_len(p, rp, slp_const_z64(p, 1));
     slp_arr_len(p, ap, slp_const_z64(p, 1));
     s = a;
+    if (loop == 2)
+        _lower_assume(p, len, nr, (int) (nr % _LOWER_FORMS));
     if (loop)
-        l = slp_loop_begin(p, slp_const_z64(p, nr), 1, 1, 1, &s);
+        l = slp_loop_begin(p, (loop == 2) ? len : slp_const_z64(p, nr), 1, 1, 1, &s);
     if (loop)
         s = slp_loop_carried(l, 0);
     for (k = 0; k < (loop ? 1 : nr); k++)
@@ -482,6 +509,124 @@ _lower_one_sum(slp_t p, gr_ctx_t ctx, slong nr, int loop, int sub)
         s = res;
     }
     slp_return(p, s);
+}
+
+/* ap, len -> the sum of the squares of ap by a loop, with facts on len of
+ * kind (< _LOWER_FACTS), that say when compiling the loop that len is at
+ * most 2^20 (returning 1), or not */
+#define _LOWER_FACTS 19
+
+static int
+_lower_facts(slp_t p, gr_ctx_t ctx, int kind)
+{
+    static const char used[_LOWER_FACTS] = { 0, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 1 };
+    int64_t c = INT64_C(1) << 20;
+    slp_arr ap;
+    slp_val len, x, zero, one, k, s, res;
+    slp_loop l, m;
+    slp_cond h;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 64, 64);
+    ap = slp_input(p, SLP_MAIN);
+    len = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, ap, len);
+    zero = slp_const_main(p, (ulong []) { 0 });
+    one = slp_const_z64(p, 1);
+    k = slp_const_z64(p, c);
+    s = zero;
+
+#define SUM(res) do { \
+        l = slp_loop_begin(p, len, 0, 1, 1, &zero); \
+        x = slp_load(p, ap, l.index, 0); \
+        x = slp_fma(p, x, x, slp_loop_carried(l, 0)); \
+        slp_loop_end(p, l, &x, res); \
+    } while (0)
+
+    if (kind >= 1 && kind <= 5)
+        _lower_assume(p, len, c, kind - 1);
+    else if (kind == 6)
+        slp_assume(p, slp_not(p, slp_ne(p, k, len)));
+    else if (kind == 7 || kind == 8 || kind == 9)
+    {
+        /* in an arm: the loop after it, in the other, or in the same */
+        h = slp_if(p, slp_le(p, len, one), 1);
+        _lower_assume(p, len, c, 0);
+        if (kind == 9)
+            SUM(&s);
+        slp_else(p, h, &s);
+        s = zero;
+        if (kind == 8)
+            SUM(&s);
+        slp_fi(p, h, &s, &s);
+        if (kind != 7)
+        {
+            slp_return(p, s);
+            return used[kind];
+        }
+    }
+    else if (kind == 10)
+        slp_assume(p, slp_le(p, k, len));       /* the least */
+    else if (kind == 11)
+        slp_assume(p, slp_not(p, slp_le(p, len, k)));
+    else if (kind == 12)
+    {
+        _lower_assume(p, len, c, 0);
+        _lower_assume(p, len, INT64_C(1) << 40, 1);
+    }
+    else if (kind == 13)
+    {
+        /* in the body of a loop before */
+        m = slp_loop_begin(p, len, 0, 1, 0, NULL);
+        _lower_assume(p, len, c, 0);
+        slp_loop_end(p, m, NULL, NULL);
+    }
+    else if (kind == 14)
+    {
+        /* before a loop around it */
+        _lower_assume(p, len, c, 0);
+        m = slp_loop_begin(p, len, 0, 1, 1, &s);
+        SUM(&res);
+        res = slp_mul(p, res, slp_loop_carried(m, 0));
+        slp_loop_end(p, m, &res, &s);
+        slp_return(p, s);
+        return used[kind];
+    }
+    else if (kind == 15 || kind == 18)
+    {
+        /* what an arm says more is forgotten, not what was known: too much
+           for two limbs, or little enough */
+        _lower_assume(p, len, (kind == 15) ? INT64_C(1) << 40 : c, 0);
+        h = slp_if(p, slp_le(p, len, one), 0);
+        _lower_assume(p, len, (kind == 15) ? c : 1, 0);
+        slp_fi(p, h, NULL, NULL);
+    }
+    else if (kind == 16)
+    {
+        SUM(&res);
+        _lower_assume(p, len, c, 0);            /* too late */
+        slp_return(p, res);
+        return used[kind];
+    }
+    else if (kind == 17)
+        slp_assume(p, slp_lt(p, len, slp_const_z64(p, INT64_MIN + 1)));     /* never */
+
+    SUM(&res);
+    slp_return(p, res);
+#undef SUM
+    return used[kind];
+}
+
+/* The most values that a loop of p carries. */
+static slong
+_lower_carried(const slp_t p)
+{
+    slong ix, nr = 0;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_LOOP_END)
+            nr = FLINT_MAX(nr, p->ins[ix].nr_in);
+    return nr;
 }
 
 /* The square root of 2^bits / nr, about, or 2^64 - 1. */
@@ -611,7 +756,7 @@ TEST_FUNCTION_START(slp_lower, state)
             if (slp_verify(&where, q) != SLP_SUCCESS)
                 _lower_fail(p, q, n, "sums lowered to an invalid program");
             for (i = 0; i < 4; i++)
-                _lower_check_sums(c, p, q, state, i == 0);
+                _lower_check_sums(c, p, q, state, i == 0, 0);
             if (iter % 8 == 0)
                 _lower_compile(c, p, SLP_ARCH_X86_64, 0, NULL, state, 0);
 
@@ -636,7 +781,7 @@ TEST_FUNCTION_START(slp_lower, state)
     for (iter = 0; iter < 2000 * flint_test_multiplier(); iter++)
     {
         slong nr = 1 + n_randint(state, 40), bits;
-        int loop = (int) n_randint(state, 2), sub = (int) n_randint(state, 2);
+        int loop = (int) n_randint(state, 3), sub = (int) n_randint(state, 2);
         ulong n;
         gr_ctx_t ctx;
         slp_t p, q;
@@ -657,10 +802,55 @@ TEST_FUNCTION_START(slp_lower, state)
         if ((n & (n - 1)) != 0 && _lower_count(q, SLP_OP_MULHI)
                 + _lower_count(q, SLP_OP_UDIVREM_2BY1) > 3)
             _lower_fail(p, q, n, "a sum reduced more than once");
-        _lower_check_sums(c, p, q, state, 1);
-        _lower_check_sums(c, p, q, state, 0);
+        /* (a count at most nr is as good as one of nr) */
+        if (loop == 2)
+        {
+            slp_t r, t;
+
+            _lower_one_sum(r, ctx, nr, 1, sub);
+            slp_init(t, limb);
+            if (_lower(t, r) != SLP_SUCCESS || _lower_carried(t) != _lower_carried(q))
+                _lower_fail(p, q, n, "a sum of at most nr terms carried as if it had more");
+            slp_clear(r);
+            slp_clear(t);
+        }
+        _lower_check_sums(c, p, q, state, 1, nr);
+        _lower_check_sums(c, p, q, state, 0, nr);
         slp_clear(p);
         slp_clear(q);
+        gr_ctx_clear(ctx);
+    }
+
+    /* where a fact on the trip count holds: two limbs carried, not three,
+       by a loop of products modulo n of 50 bits; as the program is, and
+       simplified */
+    {
+        ulong n = n_nextprime(UWORD(1) << 49, 1);
+        gr_ctx_t ctx;
+        int k, simplify;
+
+        gr_ctx_init_nmod(ctx, n);
+        for (k = 0; k < 2 * _LOWER_FACTS; k++)
+        {
+            slp_t p, q;
+            slong nr_wide;
+            int used = _lower_facts(p, ctx, k / 2);
+
+            simplify = k % 2;
+            if (simplify)
+                slp_simplify(p, p);
+            slp_init(q, limb);
+            if (slp_verify(NULL, p) != SLP_SUCCESS || _lower(q, p) != SLP_SUCCESS)
+                _lower_fail(p, q, n, "a sum with a fact not lowered");
+            nr_wide = _lower_carried(q);
+            if (nr_wide != ((k / 2 == 17) ? 1 : used ? 2 : 3))
+            {
+                flint_printf("fact %d, simplified %d: %wd limbs carried\n", k / 2, simplify, nr_wide);
+                _lower_fail(p, q, n, "a fact used where it does not hold, or not where it does");
+            }
+            slp_clear(p);
+            slp_clear(q);
+        }
         gr_ctx_clear(ctx);
     }
 
