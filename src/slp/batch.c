@@ -1,0 +1,407 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include "ulong_extras.h"
+#include "gr.h"
+#include "slp.h"
+
+/* The program for a batch (see slp_batch in slp.h).  The element i + off
+ * of an array of len elements an instance that varies is element
+ *
+ *     i W + ((b len) W + l) + off W
+ *
+ * of the array of the batch.  The part in brackets is made once for each
+ * length, before the code of p, so that in a loop of p over i this is an
+ * address as _slp_isel_pointers knows them. */
+
+typedef struct
+{
+    slp_srcptr p;
+    slp_ptr q;
+    slp_plan_srcptr plan;
+    slp_val * map;              /* value of p -> value of q */
+    slp_val * base;             /* length (a value of p) -> (b len) W + l */
+    uint32_t * ins;             /* instruction of p -> of q, for begins */
+    uint32_t * tmp;             /* room for the operands of an instruction */
+    slp_val b, l;               /* the block, and the lane (or SLP_NONE) */
+    slp_arr ret[2];             /* the arrays of the values returned */
+}
+slp_batch_struct;
+
+/* Enough for any of the short sequences here. */
+#define NR_ROOM 16
+
+static const uint32_t *
+_slots(slp_srcptr p, slp_ins_srcptr ins)
+{
+    return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
+}
+
+static slp_val
+_map(slp_batch_struct * o, slp_val v)
+{
+    slp_srcptr p = o->p;
+    slp_val_info_srcptr info;
+
+    if (v == SLP_NONE || o->map[v] != SLP_NONE)
+        return (v == SLP_NONE) ? SLP_NONE : o->map[v];
+
+    info = p->vals + v;
+    FLINT_ASSERT(info->kind == SLP_VAL_CONST);
+
+    if (info->type == SLP_Z64)
+        o->map[v] = slp_const_z64(o->q, (int64_t) p->cst64[info->aux]);
+    else if (info->type == SLP_CARRY)
+        o->map[v] = slp_const_carry(o->q, (int) p->cst64[info->aux]);
+    else
+        o->map[v] = slp_const_main(o->q, GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem));
+
+    return o->map[v];
+}
+
+/* v W */
+static slp_val
+_times_w(slp_batch_struct * o, slp_val v)
+{
+    slp_ptr q = o->q;
+    int w = o->plan->lanes;
+    slp_val c;
+
+    if (w == 1)
+        return v;
+    c = slp_const_z64(q, ((w & (w - 1)) == 0) ? (int64_t) FLINT_BIT_COUNT((ulong) w) - 1 : w);
+    slp_fit_length(q, 1, 1, 0);
+    return ((w & (w - 1)) == 0) ? slp_mul_2exp(q, v, c) : slp_mul(q, v, c);
+}
+
+/* (b len) W + l, for a value len of q, or b W + l if it is SLP_NONE */
+static slp_val
+_base(slp_batch_struct * o, slp_val len)
+{
+    slp_ptr q = o->q;
+    slp_val v = o->b;
+
+    slp_fit_length(q, 1, 1, 0);
+    if (len != SLP_NONE)
+        v = slp_mul(q, v, len);
+    v = _times_w(o, v);
+    slp_fit_length(q, 1, 1, 0);
+    return (o->l == SLP_NONE) ? v : slp_add(q, v, o->l);
+}
+
+/* Whether the array arr of p varies. */
+static int
+_varies(const slp_batch_struct * o, slp_arr arr)
+{
+    return !o->plan->args[o->p->arrs[arr].arg].shared;
+}
+
+/* Declares the arguments of q, and returns m. */
+static slp_val
+_signature(slp_batch_struct * o, slp_ins_srcptr ret)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    slp_val m;
+    slong k;
+
+    for (k = 0; k < p->nr_args; k++)
+    {
+        slp_arg_srcptr g = p->args + k;
+
+        if (g->is_array)
+        {
+            slp_arr_info_srcptr arr = p->arrs + g->idx;
+
+            if (arr->kind == SLP_ARR_INPUT) slp_input(q, (slp_type_t) arr->type);
+            else if (arr->kind == SLP_ARR_OUTPUT) slp_output(q, (slp_type_t) arr->type);
+            else slp_inplace(q, (slp_type_t) arr->type);
+        }
+        else
+        {
+            slp_type_t type = (slp_type_t) p->vals[g->idx].type;
+
+            if (o->plan->args[k].shared)
+                o->map[g->idx] = slp_scalar(q, type);
+            else
+                slp_input(q, (type == SLP_CARRY) ? SLP_Z64 : type);
+        }
+    }
+
+    for (k = 0; k < o->plan->nr_ret; k++)
+    {
+        slp_type_t type = (slp_type_t) p->vals[ret->in[k]].type;
+
+        o->ret[k] = slp_output(q, (type == SLP_CARRY) ? SLP_Z64 : type);
+    }
+    m = slp_scalar(q, SLP_Z64);
+
+    for (k = 0; k < q->nr_arrs; k++)
+    {
+        uint32_t arg = q->arrs[k].arg;
+
+        /* (the arguments of p keep their places) */
+        if ((slong) arg < p->nr_args && p->args[arg].is_array)
+        {
+            slp_arr_len(q, k, _map(o, p->arrs[p->args[arg].idx].len));
+            if (!o->plan->args[arg].shared)
+                slp_arr_times(q, k, m);
+        }
+        else
+            slp_arr_len(q, k, m);
+    }
+
+    return m;
+}
+
+/* Appends the load or store ix of p from an array that varies. */
+static void
+_access(slp_batch_struct * o, slp_ins_srcptr ins)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    int load = (ins->op == SLP_OP_LOAD);
+    slp_val i = ins->in[load ? 0 : 1], addr;
+    slp_arr arr = ins->in[load ? 1 : 2], qarr = (slp_arr) q->args[p->arrs[arr].arg].idx;
+    int64_t off = (int32_t) ins->in[load ? 2 : 3], w = o->plan->lanes;
+
+    addr = o->base[p->arrs[arr].len];
+    if (p->vals[i].kind == SLP_VAL_CONST
+            && (int64_t) p->cst64[p->vals[i].aux] >= INT32_MIN
+            && (int64_t) p->cst64[p->vals[i].aux] <= INT32_MAX)
+        off += (int64_t) p->cst64[p->vals[i].aux];
+    else
+    {
+        slp_val iw = _times_w(o, _map(o, i));
+
+        slp_fit_length(q, 1, 1, 0);
+        addr = slp_add(q, iw, addr);
+    }
+
+    off *= w;
+    if (off < INT32_MIN || off > INT32_MAX)
+    {
+        slp_val c = slp_const_z64(q, off);
+
+        slp_fit_length(q, 1, 1, 0);
+        addr = slp_add(q, addr, c);
+        off = 0;
+    }
+
+    if (load)
+    {
+        slp_fit_length(q, 1, 1, 0);
+        o->map[ins->out0] = slp_load(q, qarr, addr, (int32_t) off);
+    }
+    else
+    {
+        slp_val v = _map(o, ins->in[0]);
+
+        slp_fit_length(q, 1, 0, 0);
+        slp_store(q, qarr, addr, (int32_t) off, v);
+    }
+}
+
+/* Copies instruction ix of p. */
+static void
+_copy(slp_batch_struct * o, slong ix)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    slp_ins_srcptr ins = p->ins + ix;
+    const uint32_t * s = _slots(p, ins);
+    slong nr = slp_ins_nr_slots(ins), k;
+    uint32_t * t = o->tmp, * u;
+    slp_ins_ptr out;
+
+    /* (constants reserve their own space) */
+    for (k = 0; k < ins->nr_in; k++)
+        t[k] = _map(o, s[k]);
+    for (; k < nr; k++)
+        t[k] = s[k];
+
+    /* the immediate of what goes on with a block or ends it is the index of
+       the loop, or the instruction that began it; those of a load or store,
+       here from an array that is shared, begin with the array */
+    if (ins->op == SLP_OP_LOOP_END)
+        t[ins->nr_in] = o->map[s[ins->nr_in]];
+    else if (ins->op == SLP_OP_DO_END || ins->op == SLP_OP_ELSE || ins->op == SLP_OP_FI)
+        t[ins->nr_in] = o->ins[s[ins->nr_in]];
+    else if (ins->op == SLP_OP_LOAD)
+        t[1] = q->args[p->arrs[s[1]].arg].idx;
+
+    slp_fit_length(q, 1, ins->nr_out, (nr > 4) ? nr : 0);
+    out = q->ins + q->nr_ins;
+    out->op = ins->op;
+    out->flags = ins->flags;
+    out->nr_in = ins->nr_in;
+    out->nr_out = ins->nr_out;
+    out->out0 = (ins->nr_out == 0) ? SLP_NONE : (uint32_t) q->nr_vals;
+
+    u = _slp_ins_alloc_slots(q, out, nr);
+    for (k = 0; k < nr; k++)
+        u[k] = t[k];
+
+    for (k = 0; k < ins->nr_out; k++)
+    {
+        slp_val_info_ptr info = q->vals + q->nr_vals;
+
+        info->type = p->vals[ins->out0 + k].type;
+        info->kind = SLP_VAL_INS;
+        info->aux = q->nr_ins;
+        o->map[ins->out0 + k] = q->nr_vals++;
+    }
+
+    o->ins[ix] = q->nr_ins++;
+}
+
+int
+slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
+{
+    slp_batch_struct o;
+    slp_loop lb, ll;
+    slp_val m, n, c, base1 = SLP_NONE;
+    slong k, ix, nr_slots = 4, nr_ins = p->nr_ins;
+    slp_ins_srcptr ret = NULL;
+    int w = plan->lanes;
+
+    if (!plan->batch || w < 1 || plan->nr_args != p->nr_args)
+        return SLP_ERR_ARG;
+
+    for (ix = 0; ix < nr_ins; ix++)
+    {
+        if (p->ins[ix].op == SLP_OP_SEAM || (p->ins[ix].op == SLP_OP_RETURN && ix != nr_ins - 1))
+            return SLP_ERR_UNSUPPORTED;
+        nr_slots = FLINT_MAX(nr_slots, slp_ins_nr_slots(p->ins + ix));
+    }
+    if (nr_ins != 0 && p->ins[nr_ins - 1].op == SLP_OP_RETURN)
+        ret = p->ins + --nr_ins;
+
+    o.p = p;
+    o.q = q;
+    o.plan = plan;
+    o.map = flint_malloc(FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val));
+    o.base = flint_malloc(FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val));
+    o.ins = flint_malloc(FLINT_MAX(p->nr_ins, 1) * sizeof(uint32_t));
+    o.tmp = flint_malloc(nr_slots * sizeof(uint32_t));
+    for (k = 0; k < p->nr_vals; k++)
+        o.map[k] = o.base[k] = SLP_NONE;
+
+    slp_fit_length(q, 2 * p->nr_ins + NR_ROOM, p->nr_vals + p->nr_ins + NR_ROOM, p->nr_ext);
+    m = _signature(&o, ret);
+
+    /* the loops over the blocks, and the lanes */
+    n = m;
+    if (w > 1)
+    {
+        int two = ((w & (w - 1)) == 0);
+
+        c = slp_const_z64(q, two ? (int64_t) FLINT_BIT_COUNT((ulong) w) - 1 : w);
+        slp_fit_length(q, 1, 1, 0);
+        n = two ? slp_div_2exp(q, m, c) : slp_div(q, m, c);
+    }
+    slp_fit_length(q, 1, 1, 0);
+    lb = slp_loop_begin(q, n, 0, 1, 0, NULL);
+    o.b = slp_loop_index(lb);
+    o.l = SLP_NONE;
+    if (w > 1)
+    {
+        c = slp_const_z64(q, w);
+        slp_fit_length(q, 1, 1, 0);
+        ll = slp_loop_begin(q, c, w, w, 0, NULL);
+        o.l = slp_loop_index(ll);
+    }
+
+    /* where the elements of the instance start, and its scalars */
+    for (k = 0; k < p->nr_arrs; k++)
+        if (_varies(&o, k) && o.base[p->arrs[k].len] == SLP_NONE)
+            o.base[p->arrs[k].len] = _base(&o, _map(&o, p->arrs[k].len));
+
+    for (k = 0; k < p->nr_args; k++)
+    {
+        slp_val v = p->args[k].idx, x;
+
+        if (p->args[k].is_array || plan->args[k].shared)
+            continue;
+        if (base1 == SLP_NONE)
+            base1 = _base(&o, SLP_NONE);
+        slp_fit_length(q, 1, 1, 0);
+        x = slp_load(q, (slp_arr) q->args[k].idx, base1, 0);
+        if (p->vals[v].type == SLP_CARRY)
+        {
+            c = slp_const_z64(q, 0);
+            slp_fit_length(q, 1, 1, 0);
+            x = slp_ne(q, x, c);
+        }
+        o.map[v] = x;
+    }
+
+    for (ix = 0; ix < nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+
+        if ((ins->op == SLP_OP_LOAD && _varies(&o, ins->in[1]))
+                || (ins->op == SLP_OP_STORE && _varies(&o, ins->in[2])))
+            _access(&o, ins);
+        else
+            _copy(&o, ix);
+    }
+
+    for (k = 0; k < plan->nr_ret; k++)
+    {
+        slp_val v = _map(&o, ret->in[k]);
+
+        if (base1 == SLP_NONE)
+            base1 = _base(&o, SLP_NONE);
+        if (q->vals[v].type == SLP_CARRY)
+        {
+            slp_val c1 = slp_const_z64(q, 1), c0 = slp_const_z64(q, 0);
+
+            slp_fit_length(q, 1, 1, 0);
+            v = slp_sel(q, v, c1, c0);
+        }
+        slp_fit_length(q, 1, 0, 0);
+        slp_store(q, o.ret[k], base1, 0, v);
+    }
+
+    slp_fit_length(q, 2, 0, 0);
+    if (w > 1)
+        slp_loop_end(q, ll, NULL, NULL);
+    slp_loop_end(q, lb, NULL, NULL);
+
+    flint_free(o.map);
+    flint_free(o.base);
+    flint_free(o.ins);
+    flint_free(o.tmp);
+    return SLP_SUCCESS;
+}
+
+int
+slp_compile_plan(slp_code_t f, slp_compiler_t c, const slp_t p, const slp_plan_t plan)
+{
+    slp_opts_struct opts;
+    slp_t q;
+    int status;
+
+    opts.target = &plan->target;
+    opts.fp = plan->fp;
+    opts.objective = plan->objective;
+
+    if (!plan->batch)
+        return slp_compile(f, c, p, &opts);
+
+    slp_init(q, p->ctx);
+    status = slp_batch(q, p, plan);
+    if (status == SLP_SUCCESS)
+        status = slp_compile(f, c, q, &opts);
+    slp_clear(q);
+    return status;
+}

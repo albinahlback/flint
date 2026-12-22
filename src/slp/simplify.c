@@ -1542,7 +1542,11 @@ _signature(slp_simplify_struct * o)
 
     /* arrays are declared in the order of p, so they keep their indices */
     for (k = 0; k < p->nr_arrs; k++)
+    {
         slp_arr_len(q, k, _val(o, p->arrs[k].len));
+        if (p->arrs[k].times != SLP_NONE)
+            slp_arr_times(q, k, _val(o, p->arrs[k].times));
+    }
 }
 
 /* Counts the divisions of p that may be relaxed by each divisor, in

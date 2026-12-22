@@ -97,6 +97,7 @@ _verify_tables(slp_srcptr p)
     {
         slp_arr_info_srcptr a = p->arrs + ix;
         slp_val_info_srcptr len;
+        int k;
 
         if ((slong) a->arg >= p->nr_args || !p->args[a->arg].is_array
                 || p->args[a->arg].idx != (uint32_t) ix)
@@ -109,11 +110,18 @@ _verify_tables(slp_srcptr p)
             return SLP_ERR_TYPE;
 
         /* the length is known at function entry */
-        if ((slong) a->len >= p->nr_vals)
-            return SLP_ERR_ARRAY;
-        len = p->vals + a->len;
-        if (len->kind == SLP_VAL_INS || len->type != SLP_Z64)
-            return SLP_ERR_ARRAY;
+        for (k = 0; k < 2; k++)
+        {
+            slp_val v = (k == 0) ? a->len : a->times;
+
+            if (k == 1 && v == SLP_NONE)
+                continue;
+            if ((slong) v >= p->nr_vals)
+                return SLP_ERR_ARRAY;
+            len = p->vals + v;
+            if (len->kind == SLP_VAL_INS || len->type != SLP_Z64)
+                return SLP_ERR_ARRAY;
+        }
     }
 
     return SLP_SUCCESS;

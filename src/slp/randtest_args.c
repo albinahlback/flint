@@ -350,6 +350,12 @@ slp_randtest_args_rand(slp_randtest_args_t a, const slp_t p,
             n = (slong) p->cst64[len->aux];
         else
             n = (slong) *(int64_t *) a->ptr[len->aux];
+        if (arr->times != SLP_NONE)
+        {
+            len = p->vals + arr->times;
+            n *= (len->kind == SLP_VAL_CONST) ? (slong) p->cst64[len->aux]
+                                              : (slong) *(int64_t *) a->ptr[len->aux];
+        }
 
         if (a->ptr[k] != NULL)
             _clear_arg(a, k);

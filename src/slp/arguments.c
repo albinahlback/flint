@@ -49,6 +49,7 @@ _slp_array(slp_t p, slp_type_t type, slp_arr_kind_t kind)
     arr->type = type;
     arr->arg = p->nr_args;
     arr->len = SLP_NONE;
+    arr->times = SLP_NONE;
 
     arg = p->args + p->nr_args;
     arg->is_array = 1;
@@ -67,4 +68,10 @@ void
 slp_arr_len(slp_t p, slp_arr arr, slp_val len)
 {
     p->arrs[arr].len = len;
+}
+
+void
+slp_arr_times(slp_t p, slp_arr arr, slp_val times)
+{
+    p->arrs[arr].times = times;
 }

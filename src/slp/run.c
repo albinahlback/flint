@@ -233,7 +233,7 @@ _list_cls(const slp_runner * R, const uint32_t * src, slong len, slong lo, slong
  *      DO_END:      jump = its DO_BEGIN, aux = the first carried value
  *      IF:          jump = its ELSE, or its FI if there is none
  *      ELSE:        jump = its FI, aux = the first result
- *      LOAD, STORE: aux = the length of the array
+ *      LOAD, STORE: aux = the array
  *
  * The stack has room for nr_ins entries. */
 static void
@@ -329,7 +329,7 @@ _decode(slp_runner * R, int64_t * stack)
             {
                 slp_arr arr = s[(op == SLP_OP_LOAD) ? 1 : 2];
 
-                d->aux = p->arrs[arr].len;
+                d->aux = arr;
                 cls = _cls(R, (slp_type_t) p->arrs[arr].type);
                 break;
             }
@@ -968,14 +968,22 @@ _op_main(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, i
 
 /* Running *******************************************************************/
 
-/* The index of an entry of an array of length W(len), at position
- * W(i) + off. */
+/* The number of elements of arr. */
+static int64_t
+_arr_len(const slp_runner * R, slp_arr arr)
+{
+    slp_arr_info_srcptr a = R->p->arrs + arr;
+
+    return (int64_t) W(a->len) * ((a->times != SLP_NONE) ? (int64_t) W(a->times) : 1);
+}
+
+/* The index of the entry of arr at position W(i) + off. */
 FLINT_FORCE_INLINE slong
-_entry(slp_runner * R, slong ix, slp_val len, slp_val i, int32_t off, int debug)
+_entry(slp_runner * R, slong ix, slp_arr arr, slp_val i, int32_t off, int debug)
 {
     int64_t k = (int64_t) W(i) + off;
 
-    CHECK(k >= 0 && k < (int64_t) W(len), "array index out of range");
+    CHECK(k >= 0 && k < _arr_len(R, arr), "array index out of range");
     return (slong) k;
 }
 

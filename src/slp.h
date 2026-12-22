@@ -306,6 +306,8 @@ typedef struct
     uint16_t _unused;
     uint32_t arg;       /* argument index */
     slp_val len;        /* Z64 value, SLP_NONE until set */
+    slp_val times;      /* Z64 value, or SLP_NONE for 1: there are len times
+                           as many elements */
 }
 slp_arr_info_struct;
 
@@ -727,6 +729,10 @@ slp_arr slp_inplace(slp_t p, slp_type_t type);
  * be given a length. */
 void slp_arr_len(slp_t p, slp_arr arr, slp_val len);
 
+/* Makes the number of elements of arr len * times, for a Z64 value times
+ * that is an argument or a constant, as len must be (or 1, for SLP_NONE). */
+void slp_arr_times(slp_t p, slp_arr arr, slp_val times);
+
 /* Constants *****************************************************************/
 
 /* These reserve their own space.  slp_const_main copies c. */
@@ -1100,6 +1106,27 @@ void slp_plan_fix_native(slp_plan_t plan, slong k);
  *
  * and then the layouts are unspecified, but what was asked for is kept. */
 int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts);
+
+/* Sets q, which must be empty, over the ring of p, and not p, to the program
+ * doing p for each of m instances, with the data laid out as plan has it,
+ * after slp_plan gave SLP_SUCCESS for p, for a batch.  The arguments of q
+ * are those of p, with input arrays for scalars that vary, then an output
+ * array for each value that p returns, and then m, a Z64 >= 0 that the lanes
+ * W of plan divide.  q is
+ *
+ *     for b in 0..m/W: for l in 0..W: p, with element i of an array that
+ *         varies, of len elements, being element (b len + i) W + l
+ *
+ * (without the inner loop if W = 1).  Returns SLP_SUCCESS, SLP_ERR_ARG if
+ * plan is not one for a batch of p, or SLP_ERR_UNSUPPORTED if p has a RETURN
+ * other than as its last instruction, or SEAMs; q is then only good for
+ * being cleared or reset. */
+int slp_batch(slp_t q, const slp_t p, const slp_plan_t plan);
+
+/* Compiles p into f as slp_compile does, but as plan, from slp_plan, says:
+ * for its target and options, and if it is for a batch, the program of
+ * slp_batch. */
+int slp_compile_plan(slp_code_t f, slp_compiler_t c, const slp_t p, const slp_plan_t plan);
 
 /* Random programs ***********************************************************/
 

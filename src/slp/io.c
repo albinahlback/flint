@@ -205,6 +205,11 @@ _write_signature(gr_stream_t out, slp_srcptr p, int width)
                 status |= gr_stream_write(out, "?");
             else
                 status |= _write_val(out, p, width, arr->len);
+            if (arr->times != SLP_NONE)
+            {
+                status |= gr_stream_write(out, " * ");
+                status |= _write_val(out, p, width, arr->times);
+            }
             status |= gr_stream_write(out, "]");
         }
     }

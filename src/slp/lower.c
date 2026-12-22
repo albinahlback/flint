@@ -531,7 +531,11 @@ _signature(slp_lower_struct * o)
     }
 
     for (k = 0; k < p->nr_arrs; k++)
+    {
         slp_arr_len(q, k, _map(o, p->arrs[k].len));
+        if (p->arrs[k].times != SLP_NONE)
+            slp_arr_times(q, k, _map(o, p->arrs[k].times));
+    }
 }
 
 /* Copies instruction ix, t having room for its slots. */
