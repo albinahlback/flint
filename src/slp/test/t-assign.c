@@ -350,5 +350,58 @@ TEST_FUNCTION_START(slp_assign, state)
         _slp_mir_clear(&m);
     }
 
+    /* a temporary tied to a value that gets no register: with N registers,
+       z and N - 2 others live, t = copy of one finds only rcx free, which c
+       (= z, dying there) is pinned to before t dies in u = rol t, c, with u
+       a temporary to be stored.  So t is spilled, and u waits for that */
+    {
+        slp_mir_struct m;
+        slp_arena_struct a;
+        const uint8_t * order;
+        uint32_t o[32], z, t, c, u, s;
+        slong k, n;
+
+        _slp_mir_init(&m);
+        _slp_arena_init(&a);
+        _slp_mir_reset(&m, SLP_ARCH_X86_64);
+        n = _slp_regs(&order, SLP_ARCH_X86_64, 0, SLP_RC_GPR) - 2;
+        z = _slp_mir_vreg(&m, SLP_RC_GPR);
+        _slp_mir_add(&m, X86M_MOVI, 1, 0, &z)->imm = 3;
+        for (k = 0; k < n; k++)
+        {
+            o[k] = _slp_mir_vreg(&m, SLP_RC_GPR);
+            _slp_mir_add(&m, X86M_MOVI, 1, 0, o + k)->imm = k + 5;
+        }
+        t = _slp_mir_vreg(&m, SLP_RC_GPR);
+        c = _slp_mir_vreg(&m, SLP_RC_GPR);
+        u = _slp_mir_vreg(&m, SLP_RC_GPR);
+        s = _slp_mir_vreg(&m, SLP_RC_GPR);
+        m.vreg[c].reg = X86_RCX;
+        m.vreg[u].flags |= SLP_VREG_TEMP;
+        m.nr_slot = 1;
+        _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { t, o[0] });
+        _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { c, z });
+        _slp_mir_add(&m, X86M_ROL, 1, 2, (const uint32_t []) { u, t, c });
+        _slp_mir_add(&m, SLP_MIR_SPILL, 0, 1, &u)->imm = 0;
+        _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { s, o[0] });
+        for (k = 1; k < n; k++)
+            _slp_mir_add(&m, X86M_ADD, 1, 2, (const uint32_t []) { s, s, o[k] });
+        _slp_mir_add(&m, SLP_MIR_RET, 0, 1, &s);
+
+        if (_slp_regalloc(&m, &a) != SLP_SUCCESS)
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("tied temporary: not allocated\n");
+        }
+        if (m.nr_slot != 2)
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("tied temporary: %wd slots\n", m.nr_slot);
+        }
+
+        _slp_arena_clear(&a);
+        _slp_mir_clear(&m);
+    }
+
     TEST_FUNCTION_END(state);
 }

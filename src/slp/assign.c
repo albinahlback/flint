@@ -304,9 +304,16 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
             if (r->reg == SLP_NOREG)
             {
                 /* to be spilled; temporaries live around one instruction
-                   and have nothing to give */
+                   and have nothing to give, but one tied to a value that is
+                   to be spilled itself only waits for it: then its operand
+                   is a temporary, in a register */
                 if (r->flags & SLP_VREG_TEMP)
+                {
+                    if (k == 0 && (info->flags & SLP_MOP_TIED)
+                            && (m->vreg[use[0]].flags & SLP_VREG_EVICT))
+                        continue;
                     return SLP_ERR_UNSUPPORTED;
+                }
                 r->flags |= SLP_VREG_EVICT;
                 nr_evict++;
                 continue;
