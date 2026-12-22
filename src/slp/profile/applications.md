@@ -231,6 +231,9 @@ with the kernels each one opens up:
 - **carry-less multiply, AES, SHA, CRC instructions**: GHASH, AES-GCM,
   CRC32, binary fields.
 - **float16 and bfloat16**: ML inference.
+- **divisions and remainders chosen by the divisor** (see "Division by
+  divisor" below): divisions by constants, divrem_1 and mod_1, a modular
+  ring's reductions.
 - **a modular ring as MAIN** (Z/pZ, with mulmod and lazy reduction built
   in): section 2 written as ring arithmetic, and extensions of it.
 - **calls**: kernels that use libm or each other.
@@ -271,6 +274,43 @@ Found by the kernels in p-bench, in code the compiler can already make
 - **andn and bic from not and and**, and **fewer spills of many live
   values on x86**, the pointers to arrays among them (keccak, see
   "Integer kernels in p-bench").
+
+## Division by divisor
+
+No one algorithm for quotients and remainders is the best for every
+divisor, and the compiler should choose by what is known of the divisor
+and by what is asked for.  Now it does so only for powers of 2 (shifts
+and masks); every other DIV, REM and DIVREM is the machine's division, a
+constant divisor's too, and UDIVREM_2BY1 is Moller and Granlund's on arm64
+and div on x86-64.  Candidates, to be measured on each machine:
+
+| Divisor | Asked for | Algorithm |
+|---|---|---|
+| constant | quotient | a high product by a rounded-up inverse and a shift, with a fix-up for some divisors [GM, W]; or by a rounded-down one, as a multiply-add [R]; the least precision that is enough is in [LBK] |
+| constant, or used many times | remainder alone | directly, without the quotient: the fractional part of n / d, a low product, times d, a high product [LKK].  Its fraction needs about w + log2(d) bits: one word for limbs of 32 bits or less, but two for those of 64 |
+| constant, or used many times | whether d divides n | a compare of that fractional part [LKK]; or for odd d, of n times the inverse of d modulo 2^w (INV) [GM] |
+| any, known to divide n | quotient | for d = 2^k d', d' odd: a product by the inverse of d' modulo 2^w (INV), and a shift |
+| used many times, two limbs by one | both | by a preinverse, with corrections [MG], by selects or by branches (see divrem_1 below) |
+| used many times, n of many limbs | remainder alone | folding by powers of 2^64 modulo d, one reduction at the end, as GMP's mod_1 functions do |
+| used once | any | the machine's division: an inverse costs one itself |
+
+Things that decide between them: whether d is normalised or how many bits
+it has to spare (fewer corrections, or none until the end), the width of
+the limbs, the range of n where it is known (less precision is enough),
+and on the machine, the cost of its division against a high product.
+Quotients by a divisor known only when run, but used many times, need the
+inverse made before the loop.
+
+- [GM] Granlund and Montgomery, Division by invariant integers using
+  multiplication, PLDI 1994.
+- [W] Warren, Hacker's Delight, chapter 10.
+- [R] Robison, N-bit unsigned division via N-bit multiply-add, ARITH 2005.
+- [MG] Moller and Granlund, Improved division by invariant integers, IEEE
+  Transactions on Computers 60, 2011.
+- [LKK] Lemire, Kaser and Kurz, Faster remainder by direct computation,
+  Software: Practice and Experience 49, 2019 (arXiv 1902.01961).
+- [LBK] Lemire, Bartlett and Kaser, Integer division by constants: optimal
+  bounds, Heliyon 7, 2021 (arXiv 2012.12369).
 
 ## Float kernels in p-bench
 
