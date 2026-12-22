@@ -154,6 +154,18 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0x78327a30, "strh w16, [x17, x18, lsl #1]" },
     { 0xb9400693, "ldr w19, [x20, #4]" },
     { 0xb9000ad5, "str w21, [x22, #8]" },
+    { 0xdac01883, "ctz x3, x4" },
+    { 0x5ac018c5, "ctz w5, w6" },
+    { 0xdac01d07, "cnt x7, x8" },
+    { 0x5ac0018b, "rbit w11, w12" },
+    { 0x1e644041, "frintn d1, d2" },
+    { 0x1e64c083, "frintp d3, d4" },
+    { 0x1e6540c5, "frintm d5, d6" },
+    { 0x1e244041, "frintn s1, s2" },
+    { 0x1e24c083, "frintp s3, s4" },
+    { 0x1e2540c5, "frintm s5, s6" },
+    { 0x0e205907, "cnt v7.8b, v8.8b" },
+    { 0x0e31b949, "addv b9, v10.8b" },
 };
 
 static void
@@ -298,6 +310,18 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_ldst_size(a64_ldst_reg(A64_STRR, 16, 17, 18, 1), 2);
     w[n++] = a64_ldst_size(a64_rr(A64_LDR, 19, 20) | 1 << 10, 4);
     w[n++] = a64_ldst_size(a64_rr(A64_STR, 21, 22) | 2 << 10, 4);
+    w[n++] = a64_rr(A64_CTZ, 3, 4);
+    w[n++] = a64_rr(A64_CTZ, 5, 6) & ~A64_SF;
+    w[n++] = a64_rr(A64_CNT, 7, 8);
+    w[n++] = a64_rr(A64_RBIT, 11, 12) & ~A64_SF;
+    w[n++] = a64_rr(A64_FRINTN, 1, 2);
+    w[n++] = a64_rr(A64_FRINTP, 3, 4);
+    w[n++] = a64_rr(A64_FRINTM, 5, 6);
+    w[n++] = a64_rr(A64_FRINTN, 1, 2) & ~A64_SINGLE;
+    w[n++] = a64_rr(A64_FRINTP, 3, 4) & ~A64_SINGLE;
+    w[n++] = a64_rr(A64_FRINTM, 5, 6) & ~A64_SINGLE;
+    w[n++] = a64_rr(A64_CNT_8B, 7, 8);
+    w[n++] = a64_rr(A64_ADDV_8B, 9, 10);
 }
 
 /* The value of the bitmask immediate with fields f = N:immr:imms, as the

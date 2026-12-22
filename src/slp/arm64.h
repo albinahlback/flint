@@ -88,6 +88,8 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 /* two registers: op rd, rn */
 #define A64_CLZ     UINT32_C(0xdac01000)
 #define A64_RBIT    UINT32_C(0xdac00000)
+#define A64_CTZ     UINT32_C(0xdac01800)   /* (with CSSC) */
+#define A64_CNT     UINT32_C(0xdac01c00)   /* (with CSSC) */
 
 /* add and sub with a 12-bit immediate, optionally shifted by 12 */
 #define A64_ADDI    UINT32_C(0x91000000)
@@ -179,12 +181,19 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_FABS    UINT32_C(0x1e60c000)
 #define A64_FNEG    UINT32_C(0x1e614000)
 #define A64_FSQRT   UINT32_C(0x1e61c000)
+#define A64_FRINTN  UINT32_C(0x1e644000)   /* to the nearest integer, ties to even */
+#define A64_FRINTP  UINT32_C(0x1e64c000)   /* up */
+#define A64_FRINTM  UINT32_C(0x1e654000)   /* down */
 #define A64_FCMP    UINT32_C(0x1e602000)
 #define A64_FCSEL   UINT32_C(0x1e600c00)   /* c ? dn : dm */
 #define A64_SCVTF   UINT32_C(0x9e620000)   /* dd = xn, rounded to nearest */
 #define A64_FCVTZS  UINT32_C(0x9e780000)   /* xd = dn, rounded toward zero */
 #define A64_FMOVI   UINT32_C(0x1e601000)   /* fmov dd, #imm8 */
 #define A64_MOVI0   UINT32_C(0x2f00e400)   /* movi dd, #0 */
+
+/* the ones of each byte of dn, and the sum of the bytes (with a64_rr) */
+#define A64_CNT_8B  UINT32_C(0x0e205800)   /* cnt vd.8b, vn.8b */
+#define A64_ADDV_8B UINT32_C(0x0e31b800)   /* addv bd, vn.8b */
 
 /* branches */
 #define A64_B       UINT32_C(0x14000000)

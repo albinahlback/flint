@@ -590,6 +590,7 @@ typedef enum
     A64M_ADCS, A64M_SBCS,                   /* rd, f; rn, rm, f */
     A64M_MADD, A64M_MSUB,                   /* rd; rn, rm, ra */
     A64M_CLZ, A64M_RBIT,                    /* rd; rn */
+    A64M_CTZ, A64M_CNT,                     /* rd; rn (with CSSC) */
     /* rd; rn, with imm the value: 0 <= imm < 4096, or a multiple of 4096
        below 2^24 */
     A64M_ADDI, A64M_SUBI,
@@ -632,6 +633,7 @@ typedef enum
     A64M_FMADD,                             /* dd; dn, dm, da: da + dn dm */
     A64M_FMSUB, A64M_FNMADD, A64M_FNMSUB,   /* da - dn dm, -da - dn dm, -da + dn dm */
     A64M_FMOV, A64M_FABS, A64M_FNEG, A64M_FSQRT,    /* dd; dn */
+    A64M_FRINTN, A64M_FRINTP, A64M_FRINTM,  /* dd; dn: to nearest, up, down */
     A64M_SCVTF,                             /* dd; xn */
     A64M_FCVTZS,                            /* xd; dn */
     A64M_FMOVDX,                            /* dd; xn: the bits */
@@ -640,6 +642,9 @@ typedef enum
     A64M_FCSEL,                             /* dd; dn, dm, f, cc */
     A64M_FMOVI,                             /* dd; imm the imm8 of fmov */
     A64M_FZERO,                             /* dd: +0 (movi) */
+    /* on the bytes of dn */
+    A64M_CNTB,                              /* dd; dn: the ones of each */
+    A64M_ADDVB,                             /* dd; dn: their sum mod 2^8 */
     A64M_END
 }
 a64_mop_t;

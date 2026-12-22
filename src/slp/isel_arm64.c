@@ -110,6 +110,7 @@ typedef struct
     int single;                 /* ... of single precision (else doubles) */
     int limb;                   /* MAIN is limbs of this width, or 0 */
     uint64_t mask;              /* ... 2^limb - 1 */
+    int cssc;                   /* ctz and cnt of general registers */
 }
 a64_isel_struct;
 
@@ -657,6 +658,57 @@ _wrap(a64_isel_struct * o, uint32_t d)
     return t;
 }
 
+/* The number of trailing zeros of the limb a, the width for 0: past a limb
+ * of 8 or 16 bits by a one put there. */
+static uint32_t
+_ctz(a64_isel_struct * o, uint32_t a)
+{
+    uint32_t t;
+
+    if (o->limb < 32)
+    {
+        t = _gpr(o);
+        _op(o, A64M_ORRI, 1, 1, OPS(t, a))->imm = INT64_C(1) << o->limb;
+        a = t;
+    }
+    if (!o->cssc)
+    {
+        t = _gpr(o);
+        _w32(o, _op(o, A64M_RBIT, 1, 1, OPS(t, a)), SLP_MAIN);
+        a = t;
+    }
+    t = _gpr(o);
+    _w32(o, _op(o, o->cssc ? A64M_CTZ : A64M_CLZ, 1, 1, OPS(t, a)), SLP_MAIN);
+    return t;
+}
+
+/* The number of ones of the limb a (of any width, zero-extended): without
+ * CSSC, summed over its bytes in an FPR. */
+static uint32_t
+_popcnt(a64_isel_struct * o, uint32_t a)
+{
+    uint32_t d = _gpr(o), t, u;
+
+    if (o->cssc)
+    {
+        _op(o, A64M_CNT, 1, 1, OPS(d, a));
+        return d;
+    }
+
+    t = _fpr(o);
+    _op(o, A64M_FMOVDX, 1, 1, OPS(t, a));
+    u = _fpr(o);
+    _op(o, A64M_CNTB, 1, 1, OPS(u, t));
+    if (o->limb > 8)
+    {
+        t = u;
+        u = _fpr(o);
+        _op(o, A64M_ADDVB, 1, 1, OPS(u, t));
+    }
+    _op(o, A64M_FMOVXD, 1, 1, OPS(d, u));
+    return d;
+}
+
 /* The inverse of a, odd, modulo 2^w for limbs of width w (of any): x = 3a
  * xor 2 is right modulo 2^5, and with a x = 1 - y, x (1 + y) is right to
  * twice as many bits, and leaves y^2 for y. */
@@ -1063,6 +1115,9 @@ _float(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_NEG: mop = A64M_FNEG; goto rr;
         case SLP_OP_ABS: mop = A64M_FABS; goto rr;
         case SLP_OP_SQRT: mop = A64M_FSQRT; goto rr;
+        case SLP_OP_ROUND: mop = A64M_FRINTN; goto rr;
+        case SLP_OP_FLOOR: mop = A64M_FRINTM; goto rr;
+        case SLP_OP_CEIL: mop = A64M_FRINTP; goto rr;
         rr:
             _op(o, mop, 1, 1, OPS(d, _get(o, s[0])));
             break;
@@ -1501,6 +1556,24 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             o->map[r] = d;
             return SLP_SUCCESS;
 
+        /* (of floats of 32 bits: of w registers, zero-extending) */
+        case SLP_OP_GET_BITS:
+        case SLP_OP_SET_BITS:
+            if (!o->fl)
+                return SLP_ERR_UNSUPPORTED;
+            d = (op == SLP_OP_GET_BITS) ? _gpr(o) : _fpr(o);
+            _op(o, (op == SLP_OP_GET_BITS) ? A64M_FMOVXD : A64M_FMOVDX, 1, 1, OPS(d, _get(o, s[0])));
+            o->map[r] = d;
+            return SLP_SUCCESS;
+
+        case SLP_OP_CTZ:
+            o->map[r] = _ctz(o, _get(o, s[0]));
+            return SLP_SUCCESS;
+
+        case SLP_OP_POPCNT:
+            o->map[r] = _popcnt(o, _get(o, s[0]));
+            return SLP_SUCCESS;
+
         case SLP_OP_MOVE:
             if (_in_flags(o, s[0]))
             {
@@ -1750,6 +1823,9 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_INV:
         case SLP_OP_ABS:
         case SLP_OP_SQRT:
+        case SLP_OP_ROUND:
+        case SLP_OP_FLOOR:
+        case SLP_OP_CEIL:
             if (o->fl && type == SLP_MAIN)
                 return _float(o, ins, s);
             if (op != SLP_OP_INV)
@@ -2063,7 +2139,7 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_a
     slong ix, k, loops = 0, ltop = 0, lvtop = 0;
     int status = SLP_SUCCESS;
 
-    (void) t;
+    o.cssc = (t != NULL && (t->features & SLP_ARM64_CSSC));
 
     /* (so that the offsets of the arguments stay in what loads reach) */
     if (p->nr_args > SLP_A64_MAX_ARGS)

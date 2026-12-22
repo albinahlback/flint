@@ -280,11 +280,13 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
     }
 
     /* one source */
-    if ((w & 0x7ffffc00) == 0x5ac01000 || (w & 0x7ffffc00) == 0x5ac00000)
+    if ((w & 0x7ffffc00) == 0x5ac01000 || (w & 0x7ffffc00) == 0x5ac00000
+            || (w & 0x7ffff800) == 0x5ac01800)
     {
+        static const char * name[4] = { "rbit", "clz", "ctz", "cnt" };
         int sf = w >> 31;
 
-        snprintf(s, n, "%s %s, %s", ((w >> 12) & 1) ? "clz" : "rbit", _r(&nm, RD, sf, 0), _r(&nm, RN, sf, 0));
+        snprintf(s, n, "%s %s, %s", name[((w >> 12) & 1) + ((w >> 11) & 1) + ((w >> 10) & 1)], _r(&nm, RD, sf, 0), _r(&nm, RN, sf, 0));
         return 1;
     }
 
@@ -425,6 +427,23 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
         static const char * name[4] = { "fmov", "fabs", "fneg", "fsqrt" };
 
         snprintf(s, n, "%s %c%u, %c%u", name[(w >> 15) & 3], fc, RD, fc, RN);
+        return 1;
+    }
+    if ((w & 0xffbe7c00) == 0x1e244000)
+    {
+        static const char * name[4] = { "frintn", "frintp", "frintm", "frintz" };
+
+        snprintf(s, n, "%s %c%u, %c%u", name[(w >> 15) & 3], fc, RD, fc, RN);
+        return 1;
+    }
+    if ((w & 0xfffffc00) == 0x0e205800)
+    {
+        snprintf(s, n, "cnt v%u.8b, v%u.8b", RD, RN);
+        return 1;
+    }
+    if ((w & 0xfffffc00) == 0x0e31b800)
+    {
+        snprintf(s, n, "addv b%u, v%u.8b", RD, RN);
         return 1;
     }
     if ((w & 0xffa0fc1f) == 0x1e202000)

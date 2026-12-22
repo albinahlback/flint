@@ -90,6 +90,8 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "msub",  A64_MSUB,  F_RRRR, 1, 3, 0 },
     { "clz",   A64_CLZ,   F_RR,   1, 1, 0 },
     { "rbit",  A64_RBIT,  F_RR,   1, 1, 0 },
+    { "ctz",   A64_CTZ,   F_RR,   1, 1, 0 },
+    { "cnt",   A64_CNT,   F_RR,   1, 1, 0 },
     { "addi",  A64_ADDI,  F_ADDI, 1, 1, 0 },
     { "subi",  A64_SUBI,  F_ADDI, 1, 1, 0 },
     { "addsi", A64_ADDSI, F_ADDI, 2, 1, FL },
@@ -147,6 +149,9 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "fabs",  A64_FABS,  F_RR,   1, 1, 0 },
     { "fneg",  A64_FNEG,  F_RR,   1, 1, 0 },
     { "fsqrt", A64_FSQRT, F_RR,   1, 1, 0 },
+    { "frintn", A64_FRINTN, F_RR, 1, 1, 0 },
+    { "frintp", A64_FRINTP, F_RR, 1, 1, 0 },
+    { "frintm", A64_FRINTM, F_RR, 1, 1, 0 },
     { "scvtf", A64_SCVTF, F_RR,   1, 1, 0 },
     { "fcvtzs", A64_FCVTZS, F_RR, 1, 1, 0 },
     { "fmovdx", A64_FMOV_DX, F_RR, 1, 1, 0 },
@@ -155,6 +160,8 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "fcsel", A64_FCSEL, F_CSEL, 1, 3, FL | CC },
     { "fmovi", A64_FMOVI, F_FMOVI, 1, 0, 0 },
     { "fzero", A64_MOVI0, F_FZERO, 1, 0, 0 },
+    { "cntb",  A64_CNT_8B, F_RR,  1, 1, 0 },
+    { "addvb", A64_ADDV_8B, F_RR, 1, 1, 0 },
 };
 
 #undef LD
@@ -278,7 +285,7 @@ _remake(unsigned op)
         case A64M_ADD: case A64M_SUB: case A64M_AND: case A64M_ORR: case A64M_EOR:
         case A64M_BIC: case A64M_ORN: case A64M_EON:
         case A64M_LSLV: case A64M_LSRV: case A64M_ASRV: case A64M_RORV:
-        case A64M_CLZ: case A64M_RBIT:
+        case A64M_CLZ: case A64M_RBIT: case A64M_CTZ: case A64M_CNT:
         case A64M_ADDI: case A64M_SUBI: case A64M_ANDI: case A64M_ORRI: case A64M_EORI:
         case A64M_LSLI: case A64M_LSRI: case A64M_ASRI: case A64M_EXTR: case A64M_UBFX:
         case A64M_NEG: case A64M_MVN:
@@ -621,7 +628,7 @@ _w_form(unsigned op)
         case A64M_ADD: case A64M_SUB: case A64M_ADDS: case A64M_SUBS: case A64M_CMP:
         case A64M_LSLV: case A64M_LSRV: case A64M_RORV: case A64M_MUL:
         case A64M_ADC: case A64M_SBC: case A64M_ADCS: case A64M_SBCS:
-        case A64M_MADD: case A64M_MSUB: case A64M_CLZ:
+        case A64M_MADD: case A64M_MSUB: case A64M_CLZ: case A64M_RBIT: case A64M_CTZ:
         case A64M_ADDI: case A64M_SUBI: case A64M_ADDSI: case A64M_SUBSI: case A64M_CMPI:
         case A64M_LSLI: case A64M_LSRI: case A64M_EXTR: case A64M_NEG: case A64M_MVN:
             return 1;

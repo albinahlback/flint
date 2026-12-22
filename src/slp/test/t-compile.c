@@ -1669,6 +1669,142 @@ _compile_floats(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
     gr_ctx_clear(ctx);
 }
 
+/* Bit counts, rounding and the bits of floats ******************************/
+
+/* CTZ and POPCNT of limbs of every width, on one-hot words, runs of ones
+ * and random ones; ROUND, FLOOR and CEIL on special values and those near
+ * integers and halves; GET_BITS and SET_BITS. */
+static void
+_compile_bits(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
+{
+    int cssc = T->arch == SLP_ARCH_ARM64 && (T->opts->target->features & SLP_ARM64_CSSC);
+    uint64_t v[400];
+    void * args[400];
+    slong n, k, j;
+    int w, op;
+
+    for (w = 8; w <= 64; w *= 2)
+    {
+        uint64_t mask = (w == 64) ? UINT64_MAX : (UINT64_C(1) << w) - 1;
+        gr_ctx_t ctx;
+
+        gr_ctx_init_uint(ctx, w);
+
+        n = 0;
+        v[n++] = 0;
+        for (k = 0; k < w; k++)
+        {
+            v[n++] = UINT64_C(1) << k;
+            v[n++] = mask >> k;
+            v[n++] = (mask << k) & mask;
+        }
+        while (n < 400)
+            v[n++] = n_randlimb(state) & n_randlimb(state) & mask;
+        for (k = 0; k < n; k++)
+            args[k] = v + k;
+
+        for (op = 0; op < 2; op++)
+        {
+            slp_t p;
+            slp_val x;
+            slong nr_f = 0, nr_c = 0;
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 4, 4, 0);
+            x = slp_scalar(p, SLP_MAIN);
+            slp_return(p, op ? slp_popcnt(p, x) : slp_ctz(p, x));
+            _compile_check_many(c, T, p, args, 1, n, op ? "popcnt" : "ctz");
+
+            /* with CSSC, by its instructions and in general registers */
+            for (k = 0; k < c->mir.nr_vreg; k++)
+                nr_f += (c->mir.vreg[k].cls == SLP_RC_FPR);
+            for (k = 0; k < c->mir.nr_ins; k++)
+                nr_c += (c->mir.ins[k].op == (op ? A64M_CNT : A64M_CTZ));
+            if (T->arch == SLP_ARCH_ARM64 && (nr_c != cssc || (nr_f != 0) != (op && !cssc)))
+                flint_throw(FLINT_ERROR, "%s of %d bits: %wd of CSSC, %wd in FPRs\n",
+                        op ? "popcnt" : "ctz", w, nr_c, nr_f);
+            slp_clear(p);
+        }
+        _compile_drop(c, ctx);
+        gr_ctx_clear(ctx);
+    }
+
+    for (w = 32; w <= 64; w *= 2)
+    {
+        gr_ctx_t ctx;
+        uint64_t f[400];
+        void * fargs[400];
+
+        if (w == 32)
+            gr_ctx_init_ffloat(ctx);
+        else
+            GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+
+        /* half integers and their neighbours, up to where there are none;
+           then any */
+        n = 0;
+        for (k = 0; k < _COMPILE_NR_DBL; k++)
+            f[n++] = (w == 64) ? _compile_dbl[k] : _compile_flt[k];
+        while (n < 400)
+        {
+            double d = ldexp((double) (n_randlimb(state) >> n_randint(state, 64)), -1);
+            float s;
+            uint32_t u;
+
+            if (n_randint(state, 2)) d = -d;
+            if (n % 4 == 0)
+                f[n] = n_randtest(state);
+            else if (w == 64)
+            {
+                memcpy(f + n, &d, 8);
+                f[n] += n_randint(state, 3) - 1;
+            }
+            else
+            {
+                s = (float) d;
+                memcpy(&u, &s, 4);
+                f[n] = (uint32_t) (u + (uint32_t) n_randint(state, 3) - 1);
+            }
+            n++;
+        }
+
+        for (op = 0; op < 5; op++)
+        {
+            slp_t p;
+            slp_val x;
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 4, 4, 0);
+            x = slp_scalar(p, (op == 4) ? SLP_Z64 : SLP_MAIN);
+            switch (op)
+            {
+                case 0: x = slp_round(p, x); break;
+                case 1: x = slp_floor(p, x); break;
+                case 2: x = slp_ceil(p, x); break;
+                case 3: x = slp_get_bits(p, x); break;
+                default: x = slp_set_bits(p, x); break;
+            }
+            slp_return(p, x);
+
+            for (j = k = 0; k < n; k++)
+            {
+                /* (the bits of a NaN are unspecified) */
+                if (op == 3 && (w == 64 ? (f[k] << 1) > UINT64_C(0xffe0000000000000)
+                                        : (uint32_t) (f[k] << 1) > UINT32_C(0xff000000)))
+                    continue;
+                /* (of which only the low half counts, for floats) */
+                if (op == 4 && w == 32)
+                    f[k] |= n_randlimb(state) << 32;
+                fargs[j++] = f + k;
+            }
+            _compile_check_many(c, T, p, fargs, 1, j, "rounding and bits of floats");
+            slp_clear(p);
+        }
+        _compile_drop(c, ctx);
+        gr_ctx_clear(ctx);
+    }
+}
+
 TEST_FUNCTION_START(slp_compile, state)
 {
     slp_compiler_t c;
@@ -1701,9 +1837,6 @@ TEST_FUNCTION_START(slp_compile, state)
         int status;
 
         slp_randtest_opts_init(&o, ctx, n_randint(state, SLP_RAND_MIXED + 1));
-        /* (not in the backends yet) */
-        for (int op = SLP_OP_CTZ; op <= SLP_OP_SET_BITS; op++)
-            o.w_op[op] = 0;
         o.nr_ins = 1 + n_randint(state, 80);
         o.nr_ret = (int) n_randint(state, 4) - 1;
         o.nr_scalars = n_randint(state, 12);
@@ -2280,9 +2413,6 @@ TEST_FUNCTION_START(slp_compile, state)
             gr_ctx_struct * ctx = n_randint(state, 2) ? limb : uint[n_randint(state, 3)];
 
             slp_randtest_opts_init(&o, ctx, n_randint(state, SLP_RAND_MIXED + 1));
-            /* (not in the backends yet) */
-            for (int op = SLP_OP_CTZ; op <= SLP_OP_SET_BITS; op++)
-                o.w_op[op] = 0;
             o.nr_ins = 100 + n_randint(state, 400);
             o.nr_ret = (int) n_randint(state, 3);
             o.locality = n_randint(state, 200);
@@ -3135,6 +3265,28 @@ TEST_FUNCTION_START(slp_compile, state)
             TEST_FUNCTION_FAIL("fmpz compiled\n");
         slp_clear(p);
         slp_code_clear(f);
+    }
+
+    /* bit counts, rounding and the bits of floats, for arm64 without CSSC
+       and with it (run on a host that has it) */
+    {
+        _compile_tgt T;
+        slp_target_struct t, host;
+        slp_opts_struct opts = { NULL, 0 };
+        int cssc;
+
+        slp_target_host(&host);
+        for (cssc = 0; cssc < 2; cssc++)
+        {
+            memset(&t, 0, sizeof(t));
+            t.arch = SLP_ARCH_ARM64;
+            t.features = cssc ? SLP_ARM64_CSSC : 0;
+            opts.target = &t;
+            T.opts = &opts;
+            T.arch = SLP_ARCH_ARM64;
+            T.runs = _COMPILE_RUNS && (host.features & t.features) == t.features;
+            _compile_bits(c, &T, state);
+        }
     }
 
     /* the doubles, for arm64, and for x86-64 with AVX2 and FMA, without

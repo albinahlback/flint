@@ -458,6 +458,19 @@ static const struct { uint32_t w; const char * s; } _disasm_golden[] = {
         { UINT32_C(0x2ab00a54), "orn w20, w18, w16, asr #2" },
         { UINT32_C(0x2a511608), "orr w8, w16, w17, lsr #5" },
         { UINT32_C(0x5ac0029a), "rbit w26, w20" },
+        { UINT32_C(0xdac01883), "ctz x3, x4" },
+        { UINT32_C(0x5ac018c5), "ctz w5, w6" },
+        { UINT32_C(0xdac01d07), "cnt x7, x8" },
+        { UINT32_C(0x5ac01d49), "cnt w9, w10" },
+        { UINT32_C(0x1e644041), "frintn d1, d2" },
+        { UINT32_C(0x1e64c083), "frintp d3, d4" },
+        { UINT32_C(0x1e6540c5), "frintm d5, d6" },
+        { UINT32_C(0x1e65c041), "frintz d1, d2" },
+        { UINT32_C(0x1e244041), "frintn s1, s2" },
+        { UINT32_C(0x1e24c083), "frintp s3, s4" },
+        { UINT32_C(0x1e2540c5), "frintm s5, s6" },
+        { UINT32_C(0x0e205907), "cnt v7.8b, v8.8b" },
+        { UINT32_C(0x0e31b949), "addv b9, v10.8b" },
         { UINT32_C(0x1ad32db6), "ror w22, w13, w19" },
         { UINT32_C(0x5a15025b), "sbc w27, w18, w21" },
         { UINT32_C(0x7a0002ce), "sbcs w14, w22, w0" },
@@ -566,12 +579,13 @@ TEST_FUNCTION_START(slp_disasm, state)
         w[nw++] = A64_NOP;
         {
             static const uint32_t f2[] = { A64_FADD, A64_FSUB, A64_FMUL, A64_FDIV, A64_FMAX, A64_FMIN };
-            static const uint32_t f1[] = { A64_FMOV, A64_FABS, A64_FNEG, A64_FSQRT, A64_SCVTF, A64_FCVTZS };
+            static const uint32_t f1[] = { A64_FMOV, A64_FABS, A64_FNEG, A64_FSQRT, A64_SCVTF, A64_FCVTZS,
+                A64_FRINTN, A64_FRINTP, A64_FRINTM, A64_CNT_8B, A64_ADDV_8B, A64_CTZ, A64_CNT };
             static const uint32_t fm[] = { A64_LDURD, A64_STURD, A64_LDRD_POST, A64_STRD_POST };
             static const uint32_t fp[] = { A64_LDPD, A64_STPD, A64_LDPD_POST, A64_STPD_POST };
 
             w[nw++] = a64_rrr(f2[n_randint(state, 6)], d, a, b);
-            w[nw++] = a64_rr(f1[n_randint(state, 6)], d, a);
+            w[nw++] = a64_rr(f1[n_randint(state, 13)], d, a);
             w[nw++] = a64_rrrr(A64_FMADD, d, a, b, k % 32);
             w[nw++] = a64_rrr(A64_FCMP, 0, a, b);
             w[nw++] = a64_csel(A64_FCSEL, d, a, b, (a64_cond_t) n_randint(state, 15));
