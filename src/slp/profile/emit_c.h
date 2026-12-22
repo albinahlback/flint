@@ -24,8 +24,11 @@
  * slp_run (a CARRY argument an int, taken as 1 if not 0).
  *
  * Each value is a C variable of its type (int64_t for Z64, uint64_t for
- * limbs and carries, carries being 0 or 1, double or float for floats),
- * declared at the top.  Loops
+ * limbs and carries, carries being 0 or 1, uint8_t, uint16_t or uint32_t
+ * for limbs of 8, 16 or 32 bits, double or float for floats), declared at
+ * the top.  Ops on narrow limbs are C's on their promotions, those that
+ * could leave int (products) on uint64_t, cast back to the limbs' type;
+ * rotations are the shifts and or that compilers make rotations of.  Loops
  * become do-while loops (with a test first if they may run no times),
  * updating their carried values at once at the end; ifs become ifs.  Carry
  * chains use __builtin_addcll and __builtin_subcll (clang, and GCC from 14
@@ -35,8 +38,8 @@
  * contracts across statements by default), but for the ops of slp's own
  * (min and max, which give a NaN if either is one and take -0 < +0;
  * get_z64 out of range; counts of 2^k from 2200 on), and returned as
- * their bits.  Programs over the limb ring, doubles (dfloat of one
- * double) or floats (ffloat) are supported, or without MAIN values.  The
+ * their bits.  Programs over the limb rings (gr_ctx_init_uint), doubles
+ * (dfloat of one double) or floats (ffloat) are supported, or without MAIN values.  The
  * relaxations of instructions (SLP_FP_*) are not printed: those are for
  * the C compiler's options to allow. */
 
@@ -116,6 +119,18 @@ slp_emit_c_prelude(FILE * out)
         "static inline int slp_c_2exp(int64_t k) { return (int) (k < 2200 ? k : 2200); }\n"
         "static inline int64_t slp_c_getd(double a)\n"
         "{ return (a >= -0x1p63 && a < 0x1p63) ? (int64_t) a : INT64_MIN; }\n");
+    /* rotations by k mod w */
+    {
+        int w;
+
+        for (w = 8; w <= 64; w *= 2)
+            fprintf(out,
+                "static inline uint%d_t slp_c_rotl%d(uint%d_t a, int64_t k)\n"
+                "{ unsigned s = (unsigned) k & %d; return (uint%d_t) ((a << s) | (a >> (-s & %d))); }\n"
+                "static inline uint%d_t slp_c_rotr%d(uint%d_t a, int64_t k)\n"
+                "{ unsigned s = (unsigned) k & %d; return (uint%d_t) ((a >> s) | (a << (-s & %d))); }\n",
+                w, w, w, w - 1, w, w - 1, w, w, w, w - 1, w, w - 1);
+    }
 }
 
 /* The C type of floats of p's MAIN values (0 if they are not floats). */
@@ -123,6 +138,15 @@ static int
 _c_flt(const slp_struct * p)
 {
     return _slp_ctx_float(p->ctx);
+}
+
+/* The width of p's limbs, if they are narrower than 64 bits, else 0. */
+static int
+_c_narrow(const slp_struct * p)
+{
+    int w = (p->ctx->which_ring == GR_CTX_LIMB) ? _slp_ctx_limb(p->ctx) : 0;
+
+    return (w < 64) ? w : 0;
 }
 
 static const uint32_t *
@@ -136,6 +160,8 @@ _c_type(const slp_struct * p, int type)
 {
     if (type == SLP_MAIN && _c_flt(p) != 0)
         return (_c_flt(p) == 64) ? "double" : "float";
+    if (type == SLP_MAIN && _c_narrow(p) != 0)
+        return (_c_narrow(p) == 8) ? "uint8_t" : (_c_narrow(p) == 16) ? "uint16_t" : "uint32_t";
     return (type == SLP_Z64) ? "int64_t" : "uint64_t";
 }
 
@@ -208,11 +234,32 @@ _c_expr_flt(char * s, size_t n, slp_op_t op, int flt, const char * a, const char
     return 1;
 }
 
-/* The expression of a one-value op, or NULL.  a, b and c name the inputs. */
+/* The expression of a one-value op, or NULL.  a, b and c name the inputs,
+ * of the type type, limbs being of w bits.  (Of a narrow limb, the result
+ * is to be cast to its type.) */
 static int
-_c_expr(char * s, size_t n, slp_op_t op, int type, const char * a, const char * b, const char * c)
+_c_expr(char * s, size_t n, slp_op_t op, int type, int w, const char * a, const char * b, const char * c)
 {
     int z = (type == SLP_Z64), carry = (type == SLP_CARRY);
+
+    if (type == SLP_MAIN && w < 64)
+        switch (op)
+        {
+            case SLP_OP_MUL:
+            case SLP_OP_MULLO: snprintf(s, n, "(uint64_t) %s * %s", a, b); return 1;
+            case SLP_OP_SQR: snprintf(s, n, "(uint64_t) %s * %s", a, a); return 1;
+            case SLP_OP_FMA: snprintf(s, n, "(uint64_t) %s * %s + %s", a, b, c); return 1;
+            case SLP_OP_MULHI: snprintf(s, n, "((uint64_t) %s * %s) >> %d", a, b, w); return 1;
+            case SLP_OP_MUL_2EXP:
+                snprintf(s, n, "((uint64_t) %s < %d ? (uint64_t) %s << %s : 0)", b, w, a, b);
+                return 1;
+            case SLP_OP_DIV_2EXP:
+                snprintf(s, n, "((uint64_t) %s < %d ? %s >> %s : 0)", b, w, a, b);
+                return 1;
+            case SLP_OP_CLZ: snprintf(s, n, "slp_c_clz(%s) - %d", a, 64 - w); return 1;
+            default:
+                break;
+        }
 
     switch (op)
     {
@@ -252,6 +299,11 @@ _c_expr(char * s, size_t n, slp_op_t op, int type, const char * a, const char * 
         case SLP_OP_DIV: snprintf(s, n, "%s / %s", a, b); break;
         case SLP_OP_REM: snprintf(s, n, "%s %% %s", a, b); break;
         case SLP_OP_INV: snprintf(s, n, "slp_c_inv(%s)", a); break;
+        /* (of limbs: the result cast to its type) */
+        case SLP_OP_SET_Z64: snprintf(s, n, "(uint64_t) %s", a); break;
+        case SLP_OP_GET_Z64: snprintf(s, n, "(int64_t) %s", a); break;
+        case SLP_OP_ROTL: snprintf(s, n, "slp_c_rotl%d(%s, %s)", w, a, b); break;
+        case SLP_OP_ROTR: snprintf(s, n, "slp_c_rotr%d(%s, %s)", w, a, b); break;
         default:
             return 0;
     }
@@ -484,6 +536,11 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
 
             case SLP_OP_MULFULL:
                 _c_indent(out, depth);
+                if (_c_narrow(p) != 0)
+                    fprintf(out, "{ uint64_t t = (uint64_t) v%u * v%u; v%u = (%s) t; v%u = (%s) (t >> %d); }\n",
+                        (unsigned) s[0], (unsigned) s[1], (unsigned) r, _c_type(p, SLP_MAIN),
+                        (unsigned) (r + 1), _c_type(p, SLP_MAIN), _c_narrow(p));
+                else
                 fprintf(out, "{ unsigned __int128 t = (unsigned __int128) v%u * v%u; "
                         "v%u = (uint64_t) t; v%u = (uint64_t) (t >> 64); }\n",
                         (unsigned) s[0], (unsigned) s[1], (unsigned) r, (unsigned) (r + 1));
@@ -492,6 +549,14 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
             case SLP_OP_ADC:
             case SLP_OP_SBB:
                 _c_indent(out, depth);
+                /* (narrow: the carry is bit w of the sum, the borrow the
+                   sign of the difference) */
+                if (_c_narrow(p) != 0 && type == SLP_MAIN)
+                    fprintf(out, "{ uint64_t t = (uint64_t) v%u %s v%u %s v%u; v%u = (%s) t; v%u = t >> %d; }\n",
+                        (unsigned) s[0], (op == SLP_OP_ADC) ? "+" : "-", (unsigned) s[1],
+                        (op == SLP_OP_ADC) ? "+" : "-", (unsigned) s[2], (unsigned) r,
+                        _c_type(p, SLP_MAIN), (unsigned) (r + 1), (op == SLP_OP_ADC) ? _c_narrow(p) : 63);
+                else
                 fprintf(out, "{ unsigned long long c; v%u = slp_c_%sc(v%u, v%u, v%u, &c); v%u = c; }\n",
                         (unsigned) r, (op == SLP_OP_ADC) ? "add" : "sub", (unsigned) s[0],
                         (unsigned) s[1], (unsigned) s[2], (unsigned) (r + 1));
@@ -525,13 +590,16 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
                         return -1;
                     }
                 }
-                else if (!_c_expr(e, sizeof(e), op, type, a, b, c))
+                else if (!_c_expr(e, sizeof(e), op, type, _c_narrow(p) ? _c_narrow(p) : 64, a, b, c))
                 {
                     flint_free(fi);
                     return -1;
                 }
                 _c_indent(out, depth);
-                fprintf(out, "v%u = %s;\n", (unsigned) r, e);
+                if (_c_narrow(p) != 0 && p->vals[r].type == SLP_MAIN)
+                    fprintf(out, "v%u = (%s) (%s);\n", (unsigned) r, _c_type(p, SLP_MAIN), e);
+                else
+                    fprintf(out, "v%u = %s;\n", (unsigned) r, e);
         }
     }
 

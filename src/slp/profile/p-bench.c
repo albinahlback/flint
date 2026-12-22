@@ -249,6 +249,9 @@ typedef struct
                                to within a tolerance, not bitwise */
     const ulong * mod;      /* the modulus of the elements ARG_FIELD (of n
                                limbs) are below */
+    int bits;               /* limbs of 8, 16 or 32 bits (gr_ctx_init_uint),
+                               or 0 for 64: arrays ARG_IN, ARG_OUT and
+                               ARG_INOUT of such limbs, ARG_LIMB below 2^bits */
 }
 kernel;
 
@@ -1970,6 +1973,485 @@ _build_divexact1(slp_t p, gr_ctx_t ctx, slong n)
     slp_loop_end(p, l, &c, &res);
 }
 
+/* Integers and bits *********************************************************/
+
+/* The constant c of p's limbs (of p->ctx's width). */
+static slp_val
+_cu(slp_t p, ulong c)
+{
+    uint8_t u8 = (uint8_t) c;
+    uint16_t u16 = (uint16_t) c;
+    uint32_t u32 = (uint32_t) c;
+
+    switch (p->ctx->sizeof_elem)
+    {
+        case 1: return slp_const_main(p, &u8);
+        case 2: return slp_const_main(p, &u16);
+        case 4: return slp_const_main(p, &u32);
+        default: return slp_const_main(p, &c);
+    }
+}
+
+/* out, in -> out = the ChaCha block of the state in (16 words of 32 bits),
+ * of n rounds (RFC 7539: 20) */
+#define CHACHA_QR(a, b, c, d) \
+    do { \
+        slp_fit_length(p, 16, 16, 0); \
+        x[a] = slp_add(p, x[a], x[b]); x[d] = slp_rotl(p, slp_xor(p, x[d], x[a]), k16); \
+        x[c] = slp_add(p, x[c], x[d]); x[b] = slp_rotl(p, slp_xor(p, x[b], x[c]), k12); \
+        x[a] = slp_add(p, x[a], x[b]); x[d] = slp_rotl(p, slp_xor(p, x[d], x[a]), k8); \
+        x[c] = slp_add(p, x[c], x[d]); x[b] = slp_rotl(p, slp_xor(p, x[b], x[c]), k7); \
+    } while (0)
+
+static void
+_build_chacha(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr op, ip;
+    slp_val i0, k16, k12, k8, k7, in[16], x[16];
+    slong i, r;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 64, 8);
+    op = slp_output(p, SLP_MAIN);
+    ip = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, op, slp_const_z64(p, 16));
+    slp_arr_len(p, ip, slp_const_z64(p, 16));
+    i0 = slp_const_z64(p, 0);
+    k16 = slp_const_z64(p, 16);
+    k12 = slp_const_z64(p, 12);
+    k8 = slp_const_z64(p, 8);
+    k7 = slp_const_z64(p, 7);
+    for (i = 0; i < 16; i++)
+    {
+        slp_fit_length(p, 1, 1, 0);
+        x[i] = in[i] = slp_load(p, ip, i0, (int32_t) i);
+    }
+    for (r = 0; r < n; r += 2)
+    {
+        CHACHA_QR(0, 4, 8, 12); CHACHA_QR(1, 5, 9, 13); CHACHA_QR(2, 6, 10, 14); CHACHA_QR(3, 7, 11, 15);
+        CHACHA_QR(0, 5, 10, 15); CHACHA_QR(1, 6, 11, 12); CHACHA_QR(2, 7, 8, 13); CHACHA_QR(3, 4, 9, 14);
+    }
+    for (i = 0; i < 16; i++)
+    {
+        slp_fit_length(p, 2, 2, 0);
+        slp_store(p, op, i0, (int32_t) i, slp_add(p, x[i], in[i]));
+    }
+}
+#undef CHACHA_QR
+
+/* floor(cbrt(x)) and floor(sqrt(x)) of x < 2^128 */
+static unsigned __int128
+_icbrt128(unsigned __int128 x)
+{
+    unsigned __int128 r = (unsigned __int128) cbrt((double) x);
+
+    while (r * r * r > x)
+        r--;
+    while ((r + 1) * (r + 1) * (r + 1) <= x)
+        r++;
+    return r;
+}
+
+static unsigned __int128
+_isqrt128(unsigned __int128 x)
+{
+    unsigned __int128 r = (unsigned __int128) sqrt((double) x);
+
+    while (r * r > x)
+        r--;
+    while ((r + 1) * (r + 1) <= x)
+        r++;
+    return r;
+}
+
+/* SHA-256's constants: the fractional parts of the cube roots of the first
+ * 64 primes, and (its initial state) of the square roots of the first 8,
+ * to 32 bits */
+static uint32_t _sha256_k[64], _sha256_h[8];
+
+static void
+_sha256_init(void)
+{
+    ulong q = 2;
+    slong i;
+
+    for (i = 0; i < 64; i++, q = n_nextprime(q, 1))
+    {
+        _sha256_k[i] = (uint32_t) _icbrt128((unsigned __int128) q << 96);
+        if (i < 8)
+            _sha256_h[i] = (uint32_t) _isqrt128((unsigned __int128) q << 64);
+    }
+}
+
+/* st, blk -> st = SHA-256's compression of the block blk (16 words of 32
+ * bits, as read big-endian) into the state st (8 words) */
+static void
+_build_sha256(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr sp, bp;
+    slp_val i0, w[64], h[8], v[8], t1, t2, e, a;
+    slong i;
+
+    (void) n;
+    if (_sha256_k[0] == 0)
+        _sha256_init();
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 64, 8);
+    sp = slp_inplace(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, sp, slp_const_z64(p, 8));
+    slp_arr_len(p, bp, slp_const_z64(p, 16));
+    i0 = slp_const_z64(p, 0);
+
+#define ROR(x, k) slp_rotr(p, x, slp_const_z64(p, k))
+#define SHR(x, k) slp_div_2exp(p, x, slp_const_z64(p, k))
+    for (i = 0; i < 16; i++)
+    {
+        slp_fit_length(p, 1, 1, 0);
+        w[i] = slp_load(p, bp, i0, (int32_t) i);
+    }
+    for (i = 16; i < 64; i++)
+    {
+        slp_val s0, s1;
+
+        slp_fit_length(p, 16, 32, 0);
+        s0 = slp_xor(p, slp_xor(p, ROR(w[i - 15], 7), ROR(w[i - 15], 18)), SHR(w[i - 15], 3));
+        s1 = slp_xor(p, slp_xor(p, ROR(w[i - 2], 17), ROR(w[i - 2], 19)), SHR(w[i - 2], 10));
+        w[i] = slp_add(p, slp_add(p, s1, w[i - 7]), slp_add(p, s0, w[i - 16]));
+    }
+    for (i = 0; i < 8; i++)
+    {
+        slp_fit_length(p, 1, 1, 0);
+        h[i] = v[i] = slp_load(p, sp, i0, (int32_t) i);
+    }
+    for (i = 0; i < 64; i++)
+    {
+        slp_val S1, ch, S0, maj;
+
+        slp_fit_length(p, 32, 48, 0);
+        e = v[4];
+        a = v[0];
+        S1 = slp_xor(p, slp_xor(p, ROR(e, 6), ROR(e, 11)), ROR(e, 25));
+        ch = slp_xor(p, slp_and(p, e, v[5]), slp_and(p, slp_not(p, e), v[6]));
+        t1 = slp_add(p, slp_add(p, v[7], S1), slp_add(p, ch, slp_add(p, _cu(p, _sha256_k[i]), w[i])));
+        S0 = slp_xor(p, slp_xor(p, ROR(a, 2), ROR(a, 13)), ROR(a, 22));
+        maj = slp_xor(p, slp_xor(p, slp_and(p, a, v[1]), slp_and(p, a, v[2])), slp_and(p, v[1], v[2]));
+        t2 = slp_add(p, S0, maj);
+        v[7] = v[6]; v[6] = v[5]; v[5] = v[4];
+        v[4] = slp_add(p, v[3], t1);
+        v[3] = v[2]; v[2] = v[1]; v[1] = v[0];
+        v[0] = slp_add(p, t1, t2);
+    }
+#undef ROR
+#undef SHR
+    for (i = 0; i < 8; i++)
+    {
+        slp_fit_length(p, 2, 2, 0);
+        slp_store(p, sp, i0, (int32_t) i, slp_add(p, h[i], v[i]));
+    }
+}
+
+/* SipHash's round on v (as the reference implementation) */
+static void
+_sipround(slp_t p, slp_val * v, const slp_val * k)
+{
+    slp_fit_length(p, 16, 16, 0);
+    v[0] = slp_add(p, v[0], v[1]); v[1] = slp_rotl(p, v[1], k[13]); v[1] = slp_xor(p, v[1], v[0]);
+    v[0] = slp_rotl(p, v[0], k[32]);
+    v[2] = slp_add(p, v[2], v[3]); v[3] = slp_rotl(p, v[3], k[16]); v[3] = slp_xor(p, v[3], v[2]);
+    v[0] = slp_add(p, v[0], v[3]); v[3] = slp_rotl(p, v[3], k[21]); v[3] = slp_xor(p, v[3], v[0]);
+    v[2] = slp_add(p, v[2], v[1]); v[1] = slp_rotl(p, v[1], k[17]); v[1] = slp_xor(p, v[1], v[2]);
+    v[2] = slp_rotl(p, v[2], k[32]);
+}
+
+/* ap, n, k0, k1 -> SipHash-2-4 with the key (k0, k1) of the 8n bytes of
+ * ap[0, n) (little-endian) */
+static void
+_build_siphash(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr ap;
+    slp_val nv, k0, k1, kr[33], init[4], v[4], m, b;
+    slp_loop l;
+    slong i;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 128, 16);
+    ap = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    k0 = slp_scalar(p, SLP_MAIN);
+    k1 = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, ap, nv);
+    for (i = 13; i <= 32; i++)
+        kr[i] = (i == 13 || i == 16 || i == 17 || i == 21 || i == 32) ? slp_const_z64(p, i) : SLP_NONE;
+    init[0] = slp_xor(p, k0, _cu(p, UWORD(0x736f6d6570736575)));
+    init[1] = slp_xor(p, k1, _cu(p, UWORD(0x646f72616e646f6d)));
+    init[2] = slp_xor(p, k0, _cu(p, UWORD(0x6c7967656e657261)));
+    init[3] = slp_xor(p, k1, _cu(p, UWORD(0x7465646279746573)));
+
+    l = slp_loop_begin(p, nv, 1, 1, 4, init);
+    for (i = 0; i < 4; i++)
+        v[i] = slp_loop_carried(l, i);
+    m = slp_load(p, ap, l.index, 0);
+    v[3] = slp_xor(p, v[3], m);
+    _sipround(p, v, kr);
+    _sipround(p, v, kr);
+    v[0] = slp_xor(p, v[0], m);
+    slp_fit_length(p, 8, 8, 8);
+    slp_loop_end(p, l, v, v);
+
+    slp_fit_length(p, 16, 16, 0);
+    /* (8n mod 256) 2^56 */
+    b = slp_mul_2exp(p, slp_set_z64(p, slp_mul_2exp(p, nv, slp_const_z64(p, 3))), slp_const_z64(p, 56));
+    v[3] = slp_xor(p, v[3], b);
+    _sipround(p, v, kr);
+    _sipround(p, v, kr);
+    v[0] = slp_xor(p, v[0], b);
+    v[2] = slp_xor(p, v[2], _cu(p, 0xff));
+    for (i = 0; i < 4; i++)
+        _sipround(p, v, kr);
+    slp_fit_length(p, 8, 8, 0);
+    slp_return(p, slp_xor(p, slp_xor(p, v[0], v[1]), slp_xor(p, v[2], v[3])));
+}
+
+/* rp, st, n -> rp[i] for i < n the outputs of xoshiro256** from the state
+ * st (4 limbs), which is left as it is after them */
+static void
+_build_xoshiro(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, sp;
+    slp_val nv, i0, k17, k45, k7, c5, c9, init[4], s[4], t, next[4], res[4];
+    slp_loop l;
+    slong i;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 128, 16);
+    rp = slp_output(p, SLP_MAIN);
+    sp = slp_inplace(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, sp, slp_const_z64(p, 4));
+    i0 = slp_const_z64(p, 0);
+    k17 = slp_const_z64(p, 17);
+    k45 = slp_const_z64(p, 45);
+    k7 = slp_const_z64(p, 7);
+    c5 = _cu(p, 5);
+    c9 = _cu(p, 9);
+    for (i = 0; i < 4; i++)
+        init[i] = slp_load(p, sp, i0, (int32_t) i);
+
+    l = slp_loop_begin(p, nv, 1, 1, 4, init);
+    for (i = 0; i < 4; i++)
+        s[i] = slp_loop_carried(l, i);
+    slp_store(p, rp, l.index, 0, slp_mul(p, slp_rotl(p, slp_mul(p, s[1], c5), k7), c9));
+    t = slp_mul_2exp(p, s[1], k17);
+    next[2] = slp_xor(p, s[2], s[0]);
+    next[3] = slp_xor(p, s[3], s[1]);
+    next[1] = slp_xor(p, s[1], next[2]);
+    next[0] = slp_xor(p, s[0], next[3]);
+    next[2] = slp_xor(p, next[2], t);
+    next[3] = slp_rotl(p, next[3], k45);
+    slp_loop_end(p, l, next, res);
+    for (i = 0; i < 4; i++)
+        slp_store(p, sp, i0, (int32_t) i, res[i]);
+}
+
+/* PCG64's multiplier (PCG_DEFAULT_MULTIPLIER_128), low and high */
+#define PCG_MUL_LO UWORD(0x4385df649fccf645)
+#define PCG_MUL_HI UWORD(0x2360ed051fc65da4)
+
+/* rp, st, n -> rp[i] for i < n the outputs of PCG64 (XSL RR 128/64, as
+ * numpy's: the state stepped, then output) of the state st = (lo, hi) and
+ * increment (st[2], st[3]), the state left as it is after them */
+static void
+_build_pcg64(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, sp;
+    slp_val nv, i0, ml, mh, il, ih, k58, zc, init[2], lo, hi, p0, p1, t, c, next[2], res[2];
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 128, 16);
+    rp = slp_output(p, SLP_MAIN);
+    sp = slp_inplace(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, sp, slp_const_z64(p, 4));
+    i0 = slp_const_z64(p, 0);
+    ml = _cu(p, PCG_MUL_LO);
+    mh = _cu(p, PCG_MUL_HI);
+    k58 = slp_const_z64(p, 58);
+    zc = slp_const_carry(p, 0);
+    init[0] = slp_load(p, sp, i0, 0);
+    init[1] = slp_load(p, sp, i0, 1);
+    il = slp_load(p, sp, i0, 2);
+    ih = slp_load(p, sp, i0, 3);
+
+    l = slp_loop_begin(p, nv, 1, 1, 2, init);
+    lo = slp_loop_carried(l, 0);
+    hi = slp_loop_carried(l, 1);
+    /* the state times the multiplier, plus the increment, mod 2^128 */
+    slp_mulfull(p, &p0, &p1, lo, ml);
+    t = slp_add(p, p1, slp_add(p, slp_mul(p, lo, mh), slp_mul(p, hi, ml)));
+    slp_adc(p, &next[0], &c, p0, il, zc);
+    slp_adc(p, &next[1], &c, t, ih, c);
+    /* hi ^ lo rotated right by the top 6 bits of hi */
+    slp_store(p, rp, l.index, 0, slp_rotr(p, slp_xor(p, next[1], next[0]),
+                slp_get_z64(p, slp_div_2exp(p, next[1], k58))));
+    slp_loop_end(p, l, next, res);
+    slp_store(p, sp, i0, 0, res[0]);
+    slp_store(p, sp, i0, 1, res[1]);
+}
+
+/* Keccak-f[1600]'s round constants and rotations, of lane x + 5 y */
+static ulong _keccak_rc[24];
+static int _keccak_rot[25];
+
+static void
+_keccak_init(void)
+{
+    unsigned lfsr = 1;
+    int r, j, x = 1, y = 0, t;
+
+    /* (FIPS 202's rc, as XKCP's LFSR86540) */
+    for (r = 0; r < 24; r++)
+    {
+        _keccak_rc[r] = 0;
+        for (j = 0; j < 7; j++)
+        {
+            if (lfsr & 1)
+                _keccak_rc[r] |= UWORD(1) << ((1 << j) - 1);
+            lfsr = (lfsr & 0x80) ? ((lfsr << 1) ^ 0x71) & 0xff : lfsr << 1;
+        }
+    }
+    _keccak_rot[0] = 0;
+    for (t = 0; t < 24; t++)
+    {
+        int nx = y, ny = (2 * x + 3 * y) % 5;
+
+        _keccak_rot[x + 5 * y] = ((t + 1) * (t + 2) / 2) % 64;
+        x = nx;
+        y = ny;
+    }
+}
+
+/* st, n -> st = Keccak-f[1600] of the 25 lanes st, of its first n rounds
+ * (all: 24) */
+static void
+_build_keccak(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr sp;
+    slp_val i0, k1, a[25], b[25], c[5], d[5];
+    slong r, x, y;
+
+    if (_keccak_rc[0] == 0)
+        _keccak_init();
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 64, 8);
+    sp = slp_inplace(p, SLP_MAIN);
+    slp_arr_len(p, sp, slp_const_z64(p, 25));
+    i0 = slp_const_z64(p, 0);
+    k1 = slp_const_z64(p, 1);
+    for (x = 0; x < 25; x++)
+        a[x] = slp_load(p, sp, i0, (int32_t) x);
+
+    for (r = 0; r < n; r++)
+    {
+        slp_fit_length(p, 256, 256, 0);
+        /* theta */
+        for (x = 0; x < 5; x++)
+            c[x] = slp_xor(p, slp_xor(p, slp_xor(p, a[x], a[x + 5]), slp_xor(p, a[x + 10], a[x + 15])), a[x + 20]);
+        for (x = 0; x < 5; x++)
+            d[x] = slp_xor(p, c[(x + 4) % 5], slp_rotl(p, c[(x + 1) % 5], k1));
+        for (x = 0; x < 25; x++)
+            a[x] = slp_xor(p, a[x], d[x % 5]);
+        /* rho and pi: B[y, 2x + 3y] = A[x, y] rotated */
+        for (x = 0; x < 5; x++)
+            for (y = 0; y < 5; y++)
+            {
+                slp_val v = a[x + 5 * y];
+                int k = _keccak_rot[x + 5 * y];
+
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = (k == 0) ? v : slp_rotl(p, v, slp_const_z64(p, k));
+            }
+        /* chi */
+        for (y = 0; y < 5; y++)
+            for (x = 0; x < 5; x++)
+                a[x + 5 * y] = slp_xor(p, b[x + 5 * y],
+                        slp_and(p, slp_not(p, b[(x + 1) % 5 + 5 * y]), b[(x + 2) % 5 + 5 * y]));
+        /* iota */
+        a[0] = slp_xor(p, a[0], _cu(p, _keccak_rc[r]));
+    }
+    for (x = 0; x < 25; x++)
+        slp_store(p, sp, i0, (int32_t) x, a[x]);
+}
+
+/* rp, ap -> rp = the 16 limbs ap sorted, by Batcher's odd-even merge sort
+ * (63 comparators of a min and a max, 10 deep) */
+static void
+_build_sort16(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap;
+    slp_val i0, x[16];
+    slong q, k, j, i;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 256, 256, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, rp, slp_const_z64(p, 16));
+    slp_arr_len(p, ap, slp_const_z64(p, 16));
+    i0 = slp_const_z64(p, 0);
+    for (i = 0; i < 16; i++)
+        x[i] = slp_load(p, ap, i0, (int32_t) i);
+    for (q = 1; q < 16; q *= 2)
+        for (k = q; k >= 1; k /= 2)
+            for (j = k % q; j + k < 16; j += 2 * k)
+                for (i = 0; i < k && i + j + k < 16; i++)
+                    if ((i + j) / (2 * q) == (i + j + k) / (2 * q))
+                    {
+                        slp_val lo = slp_min(p, x[i + j], x[i + j + k]);
+
+                        x[i + j + k] = slp_max(p, x[i + j], x[i + j + k]);
+                        x[i + j] = lo;
+                    }
+    for (i = 0; i < 16; i++)
+        slp_store(p, rp, i0, (int32_t) i, x[i]);
+}
+
+/* rp, ap, n -> rp[i] = ap[i] / 7, by the high product with the magic number
+ * of 7 (of 65 bits: an add and shifts to finish, as compilers and libdivide
+ * do) */
+static void
+_build_udiv7(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap;
+    slp_val nv, mg, k1, k2, a, t;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 32, 64, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, ap, nv);
+    mg = _cu(p, UWORD(0x2492492492492493));
+    k1 = slp_const_z64(p, 1);
+    k2 = slp_const_z64(p, 2);
+
+    l = slp_loop_begin(p, nv, 1, 1, 0, NULL);
+    a = slp_load(p, ap, l.index, 0);
+    t = slp_mulhi(p, a, mg);
+    slp_store(p, rp, l.index, 0,
+            slp_div_2exp(p, slp_add(p, t, slp_div_2exp(p, slp_sub(p, a, t), k1)), k2));
+    slp_loop_end(p, l, NULL, NULL);
+}
+
 /* Floats ********************************************************************/
 
 /* ap, bp, rp -> rp = a b for n x n matrices of floats (n = 4), each entry
@@ -2478,12 +2960,243 @@ static void * _ref_mullo_n(slong n)
     return (void *) _mullo;
 }
 
+/* References of the integer kernels: the same in plain C (each checked first
+ * on a known answer, see _known_answers) */
+static uint32_t _rotl32(uint32_t a, int k) { return (a << k) | (a >> (32 - k)); }
+static uint32_t _rotr32(uint32_t a, int k) { return (a >> k) | (a << (32 - k)); }
+static uint64_t _rotl64(uint64_t a, int k) { return (k == 0) ? a : (a << k) | (a >> (64 - k)); }
+
+#define QR32(a, b, c, d) \
+    (x[a] += x[b], x[d] = _rotl32(x[d] ^ x[a], 16), x[c] += x[d], x[b] = _rotl32(x[b] ^ x[c], 12), \
+     x[a] += x[b], x[d] = _rotl32(x[d] ^ x[a], 8), x[c] += x[d], x[b] = _rotl32(x[b] ^ x[c], 7))
+static void
+_chacha20(uint32_t * out, const uint32_t * in)
+{
+    uint32_t x[16];
+    int i;
+
+    memcpy(x, in, sizeof(x));
+    for (i = 0; i < 10; i++)
+    {
+        QR32(0, 4, 8, 12); QR32(1, 5, 9, 13); QR32(2, 6, 10, 14); QR32(3, 7, 11, 15);
+        QR32(0, 5, 10, 15); QR32(1, 6, 11, 12); QR32(2, 7, 8, 13); QR32(3, 4, 9, 14);
+    }
+    for (i = 0; i < 16; i++)
+        out[i] = x[i] + in[i];
+}
+#undef QR32
+
+static void
+_sha256(uint32_t * st, const uint32_t * blk)
+{
+    uint32_t w[64], v[8];
+    int i;
+
+    for (i = 0; i < 16; i++)
+        w[i] = blk[i];
+    for (i = 16; i < 64; i++)
+        w[i] = (_rotr32(w[i - 2], 17) ^ _rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)) + w[i - 7]
+             + (_rotr32(w[i - 15], 7) ^ _rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)) + w[i - 16];
+    memcpy(v, st, sizeof(v));
+    for (i = 0; i < 64; i++)
+    {
+        uint32_t e = v[4], a = v[0];
+        uint32_t t1 = v[7] + (_rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)) + ((e & v[5]) ^ (~e & v[6]))
+                    + _sha256_k[i] + w[i];
+        uint32_t t2 = (_rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)) + ((a & v[1]) ^ (a & v[2]) ^ (v[1] & v[2]));
+
+        memmove(v + 1, v, 7 * sizeof(uint32_t));
+        v[4] += t1;
+        v[0] = t1 + t2;
+    }
+    for (i = 0; i < 8; i++)
+        st[i] += v[i];
+}
+
+#define SIPROUND \
+    (v0 += v1, v1 = _rotl64(v1, 13), v1 ^= v0, v0 = _rotl64(v0, 32), v2 += v3, v3 = _rotl64(v3, 16), \
+     v3 ^= v2, v0 += v3, v3 = _rotl64(v3, 21), v3 ^= v0, v2 += v1, v1 = _rotl64(v1, 17), v1 ^= v2, \
+     v2 = _rotl64(v2, 32))
+static uint64_t
+_siphash(const uint64_t * ap, slong n, uint64_t k0, uint64_t k1)
+{
+    uint64_t v0 = k0 ^ UWORD(0x736f6d6570736575), v1 = k1 ^ UWORD(0x646f72616e646f6d);
+    uint64_t v2 = k0 ^ UWORD(0x6c7967656e657261), v3 = k1 ^ UWORD(0x7465646279746573);
+    uint64_t b = (uint64_t) (8 * n) << 56;
+    slong i;
+
+    for (i = 0; i < n; i++)
+    {
+        v3 ^= ap[i];
+        SIPROUND;
+        SIPROUND;
+        v0 ^= ap[i];
+    }
+    v3 ^= b;
+    SIPROUND;
+    SIPROUND;
+    v0 ^= b;
+    v2 ^= 0xff;
+    SIPROUND;
+    SIPROUND;
+    SIPROUND;
+    SIPROUND;
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+#undef SIPROUND
+
+static void
+_xoshiro(uint64_t * rp, uint64_t * s, slong n)
+{
+    slong i;
+
+    for (i = 0; i < n; i++)
+    {
+        uint64_t t = s[1] << 17;
+
+        rp[i] = _rotl64(s[1] * 5, 7) * 9;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = _rotl64(s[3], 45);
+    }
+}
+
+static void
+_pcg64(uint64_t * rp, uint64_t * s, slong n)
+{
+    slong i;
+
+    for (i = 0; i < n; i++)
+    {
+        unsigned __int128 st = ((unsigned __int128) s[1] << 64) | s[0];
+        uint64_t x;
+        int k;
+
+        st = st * (((unsigned __int128) PCG_MUL_HI << 64) | PCG_MUL_LO) + (((unsigned __int128) s[3] << 64) | s[2]);
+        s[0] = (uint64_t) st;
+        s[1] = (uint64_t) (st >> 64);
+        x = s[1] ^ s[0];
+        k = (int) (s[1] >> 58);
+        rp[i] = (k == 0) ? x : (x >> k) | (x << (64 - k));
+    }
+}
+
+static slong _keccak_n;
+static void
+_keccak(uint64_t * a)
+{
+    uint64_t b[25], c[5], d[5];
+    int r, x, y;
+
+    for (r = 0; r < _keccak_n; r++)
+    {
+        for (x = 0; x < 5; x++)
+            c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+        for (x = 0; x < 5; x++)
+            d[x] = c[(x + 4) % 5] ^ _rotl64(c[(x + 1) % 5], 1);
+        for (x = 0; x < 25; x++)
+            a[x] ^= d[x % 5];
+        for (x = 0; x < 5; x++)
+            for (y = 0; y < 5; y++)
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(a[x + 5 * y], _keccak_rot[x + 5 * y]);
+        for (y = 0; y < 5; y++)
+            for (x = 0; x < 5; x++)
+                a[x + 5 * y] = b[x + 5 * y] ^ (~b[(x + 1) % 5 + 5 * y] & b[(x + 2) % 5 + 5 * y]);
+        a[0] ^= _keccak_rc[r];
+    }
+}
+
+/* (insertion sort, with branches) */
+static void
+_sort16(uint64_t * rp, const uint64_t * ap)
+{
+    int i, j;
+
+    for (i = 0; i < 16; i++)
+    {
+        uint64_t v = ap[i];
+
+        for (j = i; j > 0 && rp[j - 1] > v; j--)
+            rp[j] = rp[j - 1];
+        rp[j] = v;
+    }
+}
+
+static void
+_udiv7(uint64_t * rp, const uint64_t * ap, slong n)
+{
+    slong i;
+
+    for (i = 0; i < n; i++)
+        rp[i] = ap[i] / 7;
+}
+
+static void * _ref_chacha(slong n) { return (n == 20) ? (void *) _chacha20 : NULL; }
+static void * _ref_sha256(slong n) { (void) n; return (void *) _sha256; }
+static void * _ref_siphash(slong n) { (void) n; return (void *) _siphash; }
+static void * _ref_xoshiro(slong n) { (void) n; return (void *) _xoshiro; }
+static void * _ref_pcg64(slong n) { (void) n; return (void *) _pcg64; }
+static void * _ref_keccak(slong n) { _keccak_n = n; return (void *) _keccak; }
+static void * _ref_sort16(slong n) { (void) n; return (void *) _sort16; }
+static void * _ref_udiv7(slong n) { (void) n; return (void *) _udiv7; }
+
+/* Checks the references of the integer kernels on known answers: RFC 7539's
+ * block (2.3.2), SHA-256 of "abc", SipHash-2-4 of 0 and 8 bytes with the
+ * key 0, 1, ..., 15 (the reference's vectors), Keccak-f[1600] of 0. */
+static void
+_known_answers(void)
+{
+    static const uint32_t cc_in[16] = {
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574, 0x03020100, 0x07060504, 0x0b0a0908, 0x0f0e0d0c,
+        0x13121110, 0x17161514, 0x1b1a1918, 0x1f1e1d1c, 0x00000001, 0x09000000, 0x4a000000, 0x00000000 };
+    static const uint32_t sha_abc[8] = {
+        0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223, 0xb00361a3, 0x96177a9c, 0xb410ff61, 0xf20015ad };
+    uint32_t cc_out[16], st[8], blk[16];
+    uint64_t m = UWORD(0x0706050403020100), k[25];
+    int ok = 1;
+
+    if (_sha256_k[0] == 0)
+        _sha256_init();
+    if (_keccak_rc[0] == 0)
+        _keccak_init();
+
+    _chacha20(cc_out, cc_in);
+    ok &= (cc_out[0] == 0xe4e7f110 && cc_out[15] == 0x4e3c50a2);
+
+    memcpy(st, _sha256_h, sizeof(st));
+    memset(blk, 0, sizeof(blk));
+    blk[0] = 0x61626380;
+    blk[15] = 0x18;
+    _sha256(st, blk);
+    ok &= (memcmp(st, sha_abc, sizeof(st)) == 0);
+
+    ok &= (_siphash(NULL, 0, UWORD(0x0706050403020100), UWORD(0x0f0e0d0c0b0a0908)) == UWORD(0x726fdb47dd0e0e31));
+    ok &= (_siphash(&m, 1, UWORD(0x0706050403020100), UWORD(0x0f0e0d0c0b0a0908)) == UWORD(0x93f5f5799a932462));
+
+    memset(k, 0, sizeof(k));
+    _keccak_n = 24;
+    _keccak(k);
+    ok &= (k[0] == UWORD(0xf1258f7940e1dde7));
+
+    if (!ok)
+    {
+        flint_printf("the references of the integer kernels fail their known answers\n");
+        flint_abort();
+    }
+}
+
 static const slong horner_sizes[] = { 16, 0 };
 static const slong fft_sizes[] = { 8, 16, 0 };
 static const slong four[] = { 4, 0 };
 static const slong six[] = { 6, 0 };
 static const slong bits62[] = { 62, 0 };
 static const slong fq_sizes[] = { 4, 8, 0 };
+static const slong chacha_sizes[] = { 8, 20, 0 };
+static const slong keccak_sizes[] = { 24, 0 };
+static const slong one[] = { 1, 0 };
 
 /* the relaxations of the relaxed float kernels: all */
 #define FP_RELAX (SLP_FP_FINITE | SLP_FP_NO_SIGNED_ZEROS | SLP_FP_REASSOC | SLP_FP_RECIP | SLP_FP_CONTRACT)
@@ -2577,6 +3290,24 @@ static const kernel kernels[] = {
     { "nm_powmod", _build_nmod_powmod, 0, 6, { { ARG_RLIMB, 0 }, { ARG_MOD, NM_PM2 }, { ARG_N, 0 },
         { ARG_MOD, NM_P }, { ARG_MOD, NM_NINV }, { ARG_MOD, NM_NORM } },
         1, "n_powmod2_preinv", _ref_nm_powmod, 1, bits62, 0, 0, _nm62 },
+
+    /* integers and bits */
+    { "chacha", _build_chacha, 1, 2, { { ARG_OUT, -16 }, { ARG_IN, -16 } },
+        0, "chacha20 (C)", _ref_chacha, 0, chacha_sizes, 0, 0, NULL, 32 },
+    { "sha256", _build_sha256, 1, 2, { { ARG_INOUT, -8 }, { ARG_IN, -16 } },
+        0, "sha256 (C)", _ref_sha256, 0, one, 0, 0, NULL, 32 },
+    { "siphash", _build_siphash, 0, 4, { { ARG_IN, 1 }, { ARG_N, 0 }, { ARG_LIMB, 0 }, { ARG_LIMB, 0 } },
+        1, "siphash (C)", _ref_siphash, 1 },
+    { "pcg64", _build_pcg64, 0, 3, { { ARG_OUT, 1 }, { ARG_INOUT, -4 }, { ARG_N, 0 } },
+        0, "pcg64 (C)", _ref_pcg64, 0 },
+    { "xoshiro", _build_xoshiro, 0, 3, { { ARG_OUT, 1 }, { ARG_INOUT, -4 }, { ARG_N, 0 } },
+        0, "xoshiro256** (C)", _ref_xoshiro, 0 },
+    { "keccak", _build_keccak, 1, 1, { { ARG_INOUT, -25 } },
+        0, "keccak-f (C)", _ref_keccak, 0, keccak_sizes },
+    { "sort16", _build_sort16, 1, 2, { { ARG_OUT, -16 }, { ARG_IN, -16 } },
+        0, "insertion (C)", _ref_sort16, 0, one },
+    { "udiv7", _build_udiv7, 0, 3, { { ARG_OUT, 1 }, { ARG_IN, 1 }, { ARG_N, 0 } },
+        0, "a / 7 (C)", _ref_udiv7, 0 },
 
     /* floats: d doubles, s floats; _r relaxed */
 #define FK_DOT(name, build, flt, fp) { name, build, 0, 4, \
@@ -2727,6 +3458,19 @@ _args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
         {
             case ARG_IN: case ARG_OUT: case ARG_INOUT: case ARG_ZIN: case ARG_FIELD:
             case ARG_RED: case ARG_SHOUP: case ARG_MULT:
+                if (K->bits != 0)
+                {
+                    /* (narrow limbs, in words, the last one padded) */
+                    A->len[k] = (s->len < 0) ? -s->len : s->len * n;
+                    A->bytes[k] = A->len[k] * (K->bits / 8);
+                    A->arr[k] = flint_calloc((A->bytes[k] + 7) / 8, sizeof(uint64_t));
+                    A->init[k] = flint_calloc((A->bytes[k] + 7) / 8, sizeof(uint64_t));
+                    for (i = 0; i < A->bytes[k]; i++)
+                        ((unsigned char *) A->init[k])[i] = (unsigned char) n_randlimb(state);
+                    A->word[k] = (uint64_t) (uintptr_t) A->arr[k];
+                    A->ptr[k] = A->arr[k];
+                    break;
+                }
                 A->len[k] = (s->len < 0) ? -s->len : s->len * n * ((s->kind == ARG_SHOUP) ? 2 : 1);
                 A->bytes[k] = A->len[k] * sizeof(uint64_t);
                 A->arr[k] = flint_malloc(A->bytes[k]);
@@ -2770,6 +3514,8 @@ _args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
                 break;
             case ARG_LIMB:
                 A->scalar[k] = n_randtest(state);
+                if (K->bits != 0)
+                    A->scalar[k] &= (UWORD(1) << K->bits) - 1;
                 break;
             case ARG_RLIMB:
                 A->scalar[k] = n_randint(state, K->mod[0]);
@@ -3061,11 +3807,15 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
     compiler cc[MAX_CC];
     int nr_cc = _compilers(cc, MAX_CC), j;
     double ghz = _ghz(), unit = (ghz > 0) ? ghz : 1;
-    gr_ctx_t limb, dbl, flt;
+    gr_ctx_t limb, dbl, flt, uint[3];
     slp_compiler_t comp;
     slong ki, si;
 
     gr_ctx_init_limb(limb);
+    gr_ctx_init_uint(uint[0], 8);
+    gr_ctx_init_uint(uint[1], 16);
+    gr_ctx_init_uint(uint[2], 32);
+    _known_answers();
     GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
     gr_ctx_init_ffloat(flt);
     slp_compiler_init(comp);
@@ -3124,7 +3874,8 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             slp_opts_struct opts[1];
             slong r;
 
-            K->build(p, (K->flt == 64) ? dbl : (K->flt == 32) ? flt : limb, n);
+            K->build(p, (K->flt == 64) ? dbl : (K->flt == 32) ? flt
+                      : (K->bits == 8) ? uint[0] : (K->bits == 16) ? uint[1] : (K->bits == 32) ? uint[2] : limb, n);
             slp_code_init(f);
             _args_init(&A, K, n, state);
 
@@ -3274,6 +4025,9 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
 
     slp_compiler_clear(comp);
     gr_ctx_clear(limb);
+    gr_ctx_clear(uint[0]);
+    gr_ctx_clear(uint[1]);
+    gr_ctx_clear(uint[2]);
     gr_ctx_clear(dbl);
     gr_ctx_clear(flt);
 }
@@ -3313,17 +4067,20 @@ _check(const char * dir, slong nr, flint_rand_t state)
 {
     compiler cc[MAX_CC];
     int nr_cc = _compilers(cc, MAX_CC);
-    gr_ctx_t ctxs[3];
-    slong preset, done, nr_checked = 0, nr_skipped = 0, ri;
+    gr_ctx_t ctxs[6];
+    slong preset, done, nr_checked = 0, nr_skipped = 0, nr_refused = 0, ri;
 
     if (nr_cc == 0)
         flint_abort();
     gr_ctx_init_limb(ctxs[0]);
     GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctxs[1], 1, 0));
     gr_ctx_init_ffloat(ctxs[2]);
+    gr_ctx_init_uint(ctxs[3], 8);
+    gr_ctx_init_uint(ctxs[4], 16);
+    gr_ctx_init_uint(ctxs[5], 32);
 
-    /* over limbs, doubles and floats */
-    for (ri = 0; ri < 3; ri++)
+    /* over limbs, doubles, floats and limbs of 8, 16 and 32 bits */
+    for (ri = 0; ri < 6; ri++)
     for (preset = 0; preset <= SLP_RAND_MIXED; preset++)
     {
         gr_ctx_struct * ctx = ctxs[ri];
@@ -3348,7 +4105,6 @@ _check(const char * dir, slong nr, flint_rand_t state)
                 slp_randtest_opts_struct o;
 
                 slp_randtest_opts_init(&o, ctx, (int) preset);
-                o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
                 o.nr_ins = 10 + n_randint(state, 300);
                 o.nr_ret = (int) n_randint(state, 3);
                 slp_init(p[b], ctx);
@@ -3359,10 +4115,24 @@ _check(const char * dir, slong nr, flint_rand_t state)
             }
             fclose(out);
 
-            if (_cc(cc, src, so, 0) < 0 || (lib = dlopen(so, RTLD_NOW | RTLD_LOCAL)) == NULL)
+            if (_cc(cc, src, so, 0) < 0)
             {
                 flint_printf("check: %s did not compile %s\n", cc[0].label, src);
                 flint_abort();
+            }
+            /* (the system may refuse to load a library: macOS's malware
+               scanner has taken code of random programs for malware) */
+            if ((lib = dlopen(so, RTLD_NOW | RTLD_LOCAL)) == NULL)
+            {
+                flint_printf("check: %s not loaded (%s): %wd random programs not checked\n",
+                        so, dlerror(), nb);
+                nr_refused += nb;
+                for (b = 0; b < nb; b++)
+                {
+                    slp_clear(p[b]);
+                    slp_randtest_spec_clear(spec[b]);
+                }
+                continue;
             }
 
             for (b = 0; b < nb; b++)
@@ -3413,8 +4183,9 @@ _check(const char * dir, slong nr, flint_rand_t state)
         }
     }
 
-    flint_printf("check: %wd programs agree with slp_run (%wd not supported)\n", nr_checked, nr_skipped);
-    for (ri = 0; ri < 3; ri++)
+    flint_printf("check: %wd programs agree with slp_run (%wd not supported, %wd in libraries not loaded)\n",
+            nr_checked, nr_skipped, nr_refused);
+    for (ri = 0; ri < 6; ri++)
         gr_ctx_clear(ctxs[ri]);
 }
 

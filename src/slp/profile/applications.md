@@ -196,15 +196,15 @@ sorting, encoding, game search.
 
 | Kernel | Where it is used | Reference | Bound's dominant term | Status |
 |---|---|---|---|---|
-| SipHash-2-4, xxHash64/XXH3 scalar, wyhash, MurmurHash3 finaliser | hash tables, networking | the same C (wyhash, xxHash) | ARX recurrence per round | now (rotates as two shifts and an or); needs rotate for parity |
-| splitmix64, xoshiro256**, PCG64 (128-bit LCG), Philox4x32-10, Threefry | Monte Carlo | the same C | recurrence of the state update | now |
-| Keccak-f[1600] | SHA-3, SHAKE | XKCP (asm) | ~ 25 lanes x 24 rounds of xor/andn/rotate | now (as above); needs rotate and andn for parity |
-| SHA-512, BLAKE2b (64-bit) | hashing | OpenSSL asm | ARX per round | now (as above) |
-| ChaCha20, SHA-256, BLAKE2s, BLAKE3 (32-bit lanes) | TLS, hashing | OpenSSL asm | ARX per round | needs 32-bit types, rotate, SIMD |
+| SipHash-2-4, xxHash64/XXH3 scalar, wyhash, MurmurHash3 finaliser | hash tables, networking | the same C (wyhash, xxHash) | ARX recurrence per round | in p-bench (SipHash) |
+| splitmix64, xoshiro256**, PCG64 (128-bit LCG), Philox4x32-10, Threefry | Monte Carlo | the same C | recurrence of the state update | in p-bench (xoshiro256**, PCG64) |
+| Keccak-f[1600] | SHA-3, SHAKE | XKCP (asm) | ~ 25 lanes x 24 rounds of xor/andn/rotate | in p-bench |
+| SHA-512, BLAKE2b (64-bit) | hashing | OpenSSL asm | ARX per round | now |
+| ChaCha20, SHA-256, BLAKE2s, BLAKE3 (32-bit lanes) | TLS, hashing | OpenSSL asm | ARX per round | in p-bench (ChaCha20, SHA-256); needs SIMD (and SHA instructions) to compete |
 | AES, GHASH, CRC32 | TLS, storage | OpenSSL, zlib-ng | the instructions | needs AES/PMULL/PCLMUL/CRC instructions |
-| sorting networks of 4..32 elements, median of k (branchless min/max), on Z64 and doubles | sorting, image filters | the same C, vectorised networks | comparators x (min + max) | now |
+| sorting networks of 4..32 elements, median of k (branchless min/max), on Z64 and doubles | sorting, image filters | the same C, vectorised networks | comparators x (min + max) | in p-bench (16 limbs) |
 | prefix sums, delta decoding | databases, compression | the same C | recurrence: 1 add per element | now |
-| division by constants (multiply-high magic numbers) | everywhere | libdivide | 1 high product + shifts | now |
+| division by constants (multiply-high magic numbers) | everywhere | libdivide | 1 high product + shifts | in p-bench (by 7) |
 | magic-bitboard move generation (mul, shift, table load) | chess engines (Stockfish) | the same C | products and loads | now |
 | varint/LEB128 decode, base64 encode/decode | protobuf, serialisation | simdutf, the same C | bytes per cycle | needs byte arrays (and SIMD to compete) |
 | popcount-based kernels (Hamming distance, bit-sliced logic) | similarity search, bioinformatics | the same C | popcount throughput | needs popcount |
@@ -219,8 +219,9 @@ with the kernels each one opens up:
   above: dot, gemv, GEMM, NTT, sd_fft, CMSIS, 32-bit fields, ML.  Without
   it, compare at the scalar bound and say so.
 - **narrow integer types and arrays (8, 16, 32 bits)**: 31-bit fields,
-  Q15/Q31, ChaCha/SHA-256/BLAKE3, byte codecs, GF(2^8).
-- **bit operations**: rotate, ctz, popcount, andn, pdep/pext.
+  Q15/Q31, ChaCha/SHA-256/BLAKE3, byte codecs, GF(2^8).  (Done: limbs of
+  8, 16 and 32 bits, one width a program, and their arrays.)
+- **bit operations**: ctz, popcount, andn, pdep/pext (rotations done).
 - **casts between a float and its bits; round to nearest, floor, ceil**:
   libm functions, sd_fft's mulmod, nextafter.
 - **directed rounding modes**: interval and ball arithmetic.
@@ -269,6 +270,9 @@ Found by the kernels in p-bench, in code the compiler can already make
   times outside loops is still made at each use (the twiddles of the
   FFT codelets; the inverses and moduli of mat_nmod and fq_mul, 176 movk
   in a 4 x 4 product).
+- **andn and bic from not and and**, and **fewer spills of many live
+  values on x86**, the pointers to arrays among them (keccak, see
+  "Integer kernels in p-bench").
 
 ## Float kernels in p-bench
 
@@ -497,6 +501,55 @@ times slower than any of the straight-line versions.  Found:
 - **SIMD**: the C compilers' 4 x 4 products of doubles are vectorised
   (twice as fast); the JIT is at the scalar bound for dmat.
 
+## Integer kernels in p-bench
+
+Per call, or per word for siphash, xoshiro, pcg64 and udiv7.  ChaCha20
+and SHA-256 over limbs of 32 bits, the others of 64; each against the
+same in plain C, which is first checked on a known answer (RFC 7539's
+block, SHA-256 of "abc", SipHash's vectors, Keccak-f of 0; PCG64 has
+none).  The chains count every add, xor, rotation, shift and logical op
+as 1 cycle (from a simulation of the dependencies), products as 3; the
+throughput takes 6 integer ops a cycle on M4 and 4 on Zen 4, products 3
+and 1:
+
+| Kernel | Operations | Bound (M4; Zen 4) |
+|---|---|---|
+| chacha (20 rounds) | 976, chain 241 | 241; 244 |
+| sha256 (a block) | ~2180 (with bic or andn), chain ~320 | 363; 544 (SHA instructions: far less) |
+| siphash (2-4) | 30, chain 9 | 9; 9 |
+| xoshiro (256**) | ~11, chain 2 | 2; 2.75 |
+| pcg64 (XSL RR 128/64) | 4 products, chain a product and an add | 4; 4 |
+| keccak (f[1600]) | ~3120 (with bic or andn), chain 252 | 520; 780 |
+| sort16 (Batcher, 63 comparators, 10 deep) | 3 or 4 a comparator | 32; 63 |
+| udiv7 (a high product and 3 or 4 ops) | | 0.67; 1.25 (to confirm) |
+
+Measured (2026-12-22; M4 / Zen 4, cycles):
+
+| Kernel | JIT | clang | gcc | C reference |
+|---|---|---|---|---|
+| chacha | 253 / 356 | 247 / 353 | 260 / 380 | 249 / 364 |
+| sha256 | 592 / 773 | 469 / 645 | 440 / 671 | 957 / 2112 |
+| siphash | 10.1 / 11.6 | 10.7 / 9.4 | 10.8 / 9.7 | 10.5 / 9.4 |
+| xoshiro | 2.7 / 3.5 | 2.9 / 3.4 | 3.0 / 3.5 | 8.8 / 5.2 |
+| pcg64 | 6.2 / 6.6 | 6.2 / 6.2 | 4.2 / 4.9 | 12.3 / 6.7 |
+| keccak | 579 / 2544 | 545 / 994 | 859 / 1344 | 700 / 1237 |
+| sort16 | 66 / 82 | 50 / 73 | 50 / 64 | 77 / 80 |
+| udiv7 | 0.94 / 2.48 | 0.90 / 2.58 | 1.38 / 2.60 | 1.41 / 2.37 |
+
+ChaCha (on M4), siphash and xoshiro are at their chains.  Found:
+
+- **keccak on x86**: 3.3 times its bound, and 2.6 times clang's time.
+  25 lanes do not fit in 16 registers, but the JIT spills about 1.7
+  times as many accesses as clang (a frame of 7.9 KB, the pointer to the
+  state among the values spilled), and makes chi's not and and two
+  instructions where clang and gcc make one andn (600 of them); it also
+  takes 9.4 ms to compile (2.2 ms on M4).
+- **pcg64**: gcc's code is at the chain of the low half (a product and
+  an add); the JIT's carried chain is about 2 cycles longer.
+- **sha256 and sort16**: 15 to 35% slower than the C compilers on both.
+- **udiv7 on Zen 4**: every version takes twice the bound, which assumes
+  a high product a cycle: to confirm by microbenchmark.
+
 ## Plan
 
 Kernels to add to p-bench first, each with its bounds: one or two from
@@ -521,5 +574,6 @@ to lose or where strict IEEE matters.
 5. (Done, against blst and FLINT.) Extensions: F_p^2 and F_p^12 mul over
    BLS12-381, point doubling, fq_nmod mul of degree 4 and 8, 4x4 matrix
    products over Z/p and doubles.
-6. Integers: SipHash, xoshiro256**, PCG64, Keccak-f, a 16-element sorting
+6. (Done, against plain C.) Integers: ChaCha20 and SHA-256 over limbs of
+   32 bits, SipHash, xoshiro256**, PCG64, Keccak-f, a 16-element sorting
    network, division by a constant.
