@@ -182,8 +182,6 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     slong ix;
     int status;
 
-    if (opts != NULL && opts->nr_bind != 0)
-        return SLP_ERR_UNSUPPORTED;
     if (B == NULL || B->isel == NULL)
         return SLP_ERR_UNSUPPORTED;
     /* (SEAMs are made by unrolling, which the passes before it do not

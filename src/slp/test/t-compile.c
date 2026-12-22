@@ -31,7 +31,7 @@ static slp_opts_srcptr
 _compile_opts(void)
 {
     static slp_target_struct t;
-    static slp_opts_struct opts = { NULL, 0, NULL };
+    static slp_opts_struct opts = { NULL, 0 };
 
     if (_COMPILE_RUNS)
         return NULL;
@@ -667,7 +667,7 @@ _compile_hoisted(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
 static void
 _compile_relaxed(slp_compiler_t c, const _compile_tgt * T)
 {
-    slp_opts_struct o = { NULL, 0, NULL, 0 };
+    slp_opts_struct o = { NULL, 0 };
     _compile_tgt R = *T;
     gr_ctx_t ctx;
     slong nd = _COMPILE_NR_DBL, i, j, k, l, n = 0;
@@ -3066,7 +3066,7 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_code_t f;
         slp_val r;
         slp_target_struct t;
-        slp_opts_struct opts = { NULL, 0, NULL };
+        slp_opts_struct opts = { NULL, 0 };
 
         slp_code_init(f);
 
@@ -3108,7 +3108,7 @@ TEST_FUNCTION_START(slp_compile, state)
     {
         _compile_tgt T;
         slp_target_struct t, host;
-        slp_opts_struct opts = { NULL, 0, NULL };
+        slp_opts_struct opts = { NULL, 0 };
         int evex;
 
         T.opts = _compile_opts();
@@ -3139,7 +3139,7 @@ TEST_FUNCTION_START(slp_compile, state)
     {
         _compile_tgt T;
         slp_target_struct t, host;
-        slp_opts_struct opts = { NULL, 0, NULL };
+        slp_opts_struct opts = { NULL, 0 };
         int evex;
 
         T.opts = _compile_opts();

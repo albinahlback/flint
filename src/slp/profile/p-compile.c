@@ -117,7 +117,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
     static const int presets[] = { SLP_RAND_STRAIGHT, SLP_RAND_MIXED };
     static const slong sizes[] = { 30, 300, 3000 };
     slp_target_struct t;
-    slp_opts_struct opts = { NULL, 0, NULL };
+    slp_opts_struct opts = { NULL, 0 };
     slp_arena_struct a;
     slp_buf_struct b = { NULL, 0, 0 };
     slp_code_t f;

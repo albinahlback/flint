@@ -3887,8 +3887,6 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             _result(&want, &A, ret, K->nr_ret);
 
             /* the JIT */
-            opts->bind = NULL;
-            opts->nr_bind = 0;
             opts->target = NULL;
             opts->fp = K->fp;
             if (slp_compile(f, comp, p, opts) != SLP_SUCCESS)

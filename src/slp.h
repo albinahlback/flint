@@ -51,7 +51,7 @@ slp_type_t;
 #define SLP_ERR_LOOP            4   /* bad loop or if nesting, or loop parameters */
 #define SLP_ERR_ARRAY           5   /* bad array use (length, kind, index) */
 #define SLP_ERR_RANGE           6   /* immediate out of range */
-#define SLP_ERR_ARG             7   /* bad argument declaration or binding */
+#define SLP_ERR_ARG             7   /* bad argument declaration */
 #define SLP_ERR_FORMAT          8   /* malformed instruction record */
 #define SLP_ERR_UNSUPPORTED     9
 #define SLP_ERR_RETURN          10  /* bad return placement or signature */
@@ -434,20 +434,6 @@ void slp_target_print(const slp_target_t t);
 
 /* Compilation options *******************************************************/
 
-/* Binds the scalar argument val to a compile-time constant; value is the bit
- * pattern, as in cst64.  The program itself is not changed, so
- * it may be compiled with different bindings. */
-typedef struct
-{
-    slp_val val;
-    uint32_t _unused;
-    uint64_t value;
-}
-slp_binding_struct;
-
-typedef slp_binding_struct * slp_binding_ptr;
-typedef const slp_binding_struct * slp_binding_srcptr;
-
 /* Relaxations of IEEE 754 semantics for doubles that the compiler may (but
  * need not) apply, in slp_opts_struct.fp.  They are the one exception to
  * options not changing what a program computes: with any of them, results
@@ -465,8 +451,6 @@ typedef const slp_binding_struct * slp_binding_srcptr;
 
 typedef struct
 {
-    slp_binding_srcptr bind;
-    slong nr_bind;
     const slp_target_struct * target;   /* NULL for the host */
     uint32_t fp;                        /* SLP_FP_*: 0 for strict IEEE */
 }

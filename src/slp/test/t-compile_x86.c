@@ -38,8 +38,6 @@ _cx_target(slp_target_struct * t, slp_opts_struct * opts, uint64_t f)
     t->model = SLP_MODEL_GENERIC;
     t->vector_bits = 0;
     opts->target = t;
-    opts->nr_bind = 0;
-    opts->bind = NULL;
     opts->fp = 0;
 }
 
