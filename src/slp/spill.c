@@ -355,9 +355,11 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
 
                     for (j = 0; j < nu && (j == k || o[nd + j] != (uint32_t) v); j++)
                         ;
-                    /* read from memory by the instruction itself, or loaded
-                       (or made, a constant) into a temporary */
+                    /* read from memory by the instruction itself, if it is of
+                       the width of the load, or loaded (or made, a constant)
+                       into a temporary */
                     if (_loads(m, d) && k == 1 && j == nu && op == x->op && x->op >= SLP_MIR_TARGET
+                            && x->width == d->width
                             && B->folded != NULL && B->folded(x->op) != 0
                             && m->vreg[v].reg == SLP_NOREG)
                     {

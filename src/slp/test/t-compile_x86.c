@@ -1109,6 +1109,45 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_clear(p);
     }
 
+    /* many loads of narrow limbs live at once, so made again where they
+       are used: in memory only by ops of their width, not by the ops of 64
+       bits that high products and those of 8 and 16 bits are */
+    for (iter = 0; iter < 12 * flint_test_multiplier(); iter++)
+    {
+        gr_ctx_struct * ctx = uint[iter % 3];
+        slong K = 24 + n_randint(state, 24), sz = ctx->sizeof_elem;
+        ulong in[48];
+        void * args[2];
+        slp_val v[48], t;
+        slp_arr A;
+        slp_t p;
+        uint8_t x[8] = { 0 };
+
+        for (k = 0; k < 48; k++)
+            in[k] = n_randlimb(state);
+        for (k = 0; k < sz; k++)
+            x[k] = 0xff;
+        args[0] = in;
+        args[1] = x;
+
+        slp_init(p, ctx);
+        slp_fit_length(p, 8 * K, 8 * K, 0);
+        A = slp_input(p, SLP_MAIN);
+        slp_arr_len(p, A, slp_const_z64(p, K));
+        t = slp_scalar(p, SLP_MAIN);
+        for (k = 0; k < K; k++)
+            v[k] = slp_load(p, A, slp_const_z64(p, k), 0);
+        for (k = 0; k < K; k++)
+            t = slp_xor(p, slp_mulhi(p, t, v[k]), v[(k + 7) % K]);
+        for (k = K - 1; k >= 0; k--)
+            t = slp_max(p, slp_sub(p, t, v[k]), slp_mulhi(p, t, v[k]));
+        slp_return(p, t);
+
+        if (!_cx_same(c, p, args, _cx_features(state, host)))
+            TEST_FUNCTION_FAIL("many loads live at once, limbs of %wd bits\n", 8 * sz);
+        slp_clear(p);
+    }
+
     slp_compiler_clear(c);
     gr_ctx_clear(limb);
     gr_ctx_clear(uint[0]);
