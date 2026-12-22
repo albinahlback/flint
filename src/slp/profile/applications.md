@@ -268,8 +268,7 @@ Found by the kernels in p-bench, in code the compiler can already make
 - **x86 loop ends by dec and jnz** where no flags live across the back
   edge, and the order of products on Zen 4 (see "nmod kernels in
   p-bench").
-- **UDIVREM_2BY1 on x86-64 by its inverse, not div**, and **a largest
-  count for loops** (see "Programs over Z/nZ in p-bench").
+- **a largest count for loops** (see "Programs over Z/nZ in p-bench").
 - **constants of straight-line code made once**: a constant used several
   times outside loops is still made at each use (the twiddles of the
   FFT codelets; the inverses and moduli of mat_nmod and fq_mul, 176 movk
@@ -284,8 +283,8 @@ No one algorithm for quotients and remainders is the best for every
 divisor, and the compiler should choose by what is known of the divisor
 and by what is asked for.  Now it does so only for powers of 2 (shifts
 and masks); every other DIV, REM and DIVREM is the machine's division, a
-constant divisor's too, and UDIVREM_2BY1 is Moller and Granlund's on arm64
-and div on x86-64.  Candidates, to be measured on each machine:
+constant divisor's too, and UDIVREM_2BY1 is Moller and Granlund's.
+Candidates, to be measured on each machine:
 
 | Divisor | Asked for | Algorithm |
 |---|---|---|
@@ -460,7 +459,7 @@ element, or per call for zmat and zfq; n = 256:
 |---|---|---|---|
 | zmul32: a[i] b[i] | Barrett, one word | 3 | 1; 3 |
 | zmul62 | Barrett, two limbs | 1 full, 2 | 1.33; 3 |
-| zmul64 | UDIVREM_2BY1 | 1 full and the division | 1.67; the division (div) |
+| zmul64 | UDIVREM_2BY1 | 2 full, 1 | 1.67; 3 |
 | zscal32: c a[i] | Lemire's remainder | 2 | 0.67; 2 |
 | zscal62 | Shoup | 3 | 1; 3 |
 | zscal64 | as zmul64 | | |
@@ -477,19 +476,19 @@ Measured (2026-12-22; M4 / Zen 4, cycles):
 |---|---|---|---|---|
 | zmul32 | 1.71 / 4.87 | 2.25 / 3.33 | 2.80 / 3.14 | 1.25 / 0.78 |
 | zmul62 | 2.32 / 5.23 | 2.65 / 5.27 | 3.03 / 5.96 | 3.51 / 2.26 |
-| zmul64 | 2.46 / 12.4 | (13.1 / 12.4) | (6.2 / 12.3) | 3.57 / 5.76 |
+| zmul64 | 2.46 / 5.63 | (13.1 / 12.4) | (6.2 / 12.3) | 3.57 / 5.76 |
 | zscal32 | 0.67 / 2.37 | 1.14 / 1.96 | 1.14 / 2.05 | 1.01 / 0.58 |
 | zscal62 | 1.12 / 4.27 | 1.52 / 3.10 | 2.44 / 3.10 | 1.79 / 1.12 |
-| zscal64 | 2.37 / 11.8 | (13.1 / 11.8) | (6.2 / 11.8) | 2.13 / 4.43 |
+| zscal64 | 2.37 / 5.70 | (13.1 / 11.8) | (6.2 / 11.8) | 2.13 / 4.43 |
 | zaxpy32 | 1.03 / 3.28 | 1.52 / 2.24 | 13.8 / 16.5 | 1.52 / 0.79 |
 | zaxpy62 | 1.76 / 5.85 | 2.14 / 4.18 | 13.9 / 19.2 | 2.44 / 1.32 |
 | zdot32 | 1.07 / 1.56 | 1.12 / 1.18 | 1.28 / 2.07 | 0.92 / 0.48 |
 | zdot50 | 1.38 / 2.24 | 1.51 / 2.34 | 2.36 / 4.07 | 0.92 / 0.47 |
 | zdot62 | 1.40 / 2.26 | 1.53 / 2.32 | 2.41 / 4.05 | 1.01 / 1.07 |
-| zdot64 | 1.36 / 2.23 | 1.68 / 2.31 | 2.45 / 5.05 | 1.45 / 1.09 |
+| zdot64 | 1.36 / 2.27 | 1.68 / 2.31 | 2.45 / 5.05 | 1.45 / 1.09 |
 | zeval32 | 13.3 / 14.9 | 13.3 / 14.3 | 14.4 / 14.2 | 2.07 / 2.54 |
 | zeval62 | 16.5 / 18.4 | 15.5 / 17.8 | 14.8 / 17.2 | 2.41 / 4.64 |
-| zeval64 | 18.6 / 23.2 | (37.6 / 22.4) | (32.4 / 24.7) | 3.80 / 5.54 |
+| zeval64 | 18.6 / 19.1 | (37.6 / 22.4) | (32.4 / 24.7) | 3.80 / 5.54 |
 | zmat50 | 72 / 155 | 64 / 162 | 77 / 178 | 180 / 289 |
 | zfq50, d = 4 | 28.3 / 64 | 24.0 / 59 | 30.4 / 65 | 123 / 207 |
 | zfq50, d = 8 | 78 / 185 | 77 / 186 | 94 / 208 | 244 / 313 |
@@ -509,9 +508,11 @@ of the C compilers.)  Found:
   nearly 2^30 terms: nm_dot2, which takes that for granted, is at 0.86 on M4
   and 1.95 on Zen 4.  A largest count given with the loop, as its least
   one is, would do.
-- **UDIVREM_2BY1 by div on x86**: 12 cycles on Zen 4, where FLINT's
-  preinverse takes 5.8.  The inverse is an operand already; Moller and
-  Granlund's division, as on arm64, should be used there.
+- **UDIVREM_2BY1 by div on x86** (since changed): with div, zmul64 took
+  12.4 cycles on Zen 4, zscal64 11.8 and zeval64 23.2; by the inverse,
+  5.63, 5.70 and 19.1, zmul64 as FLINT's.  Short chains of divisions
+  lost by it, 8 to 15% (against FLINT's times in the same runs): zdot64
+  of 16 terms, with two, and zeval64 of 16 terms; not looked into.
 - **products by a constant for n of 64 bits** go through UDIVREM_2BY1;
   FLINT is faster on both machines (1.8 to 2.1, 4.4).
 - **Horner is one long recurrence**, and FLINT evaluates in blocks

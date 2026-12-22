@@ -769,6 +769,53 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_randtest_spec_clear(spec);
     }
 
+    /* udivrem_2by1, with and without mulx, by the inverse, not div: with
+       quotients and remainders at their ends, and divisors about 2^63, 2^64
+       and 2^63 + 2^32, where both corrections occur; k & 3 the values
+       returned, k & 4 for d and its inverse constants */
+    for (k = 0; k < 400 * flint_test_multiplier(); k++)
+    {
+        ulong top = UWORD(1) << (FLINT_BITS - 1), vd, vq, vr, vhi, vlo, vdinv;
+        void * args[4] = { &vhi, &vlo, &vd, &vdinv };
+        slp_val hi, lo, d, dinv, q, r;
+        slp_t p;
+        slong ix;
+
+        switch (n_randint(state, 4))
+        {
+            case 0: vd = top + n_randint(state, 8); break;
+            case 1: vd = -(1 + n_randint(state, 8)); break;
+            case 2: vd = top + (UWORD(1) << 32) - 4 + n_randint(state, 8); break;
+            default: vd = n_randtest(state) | top; break;
+        }
+        vq = n_randint(state, 2) ? n_randtest(state) : -(1 + n_randint(state, 8));
+        vr = n_randint(state, 2) ? n_randint(state, vd) : n_randint(state, 2) ? vd - 1 : 0;
+        umul_ppmm(vhi, vlo, vq, vd);
+        add_ssaaaa(vhi, vlo, vhi, vlo, 0, vr);
+        vdinv = n_preinvert_limb(vd);
+
+        slp_init(p, limb);
+        slp_fit_length(p, 8, 8, 8);
+        hi = slp_scalar(p, SLP_MAIN);
+        lo = slp_scalar(p, SLP_MAIN);
+        d = (k & 4) ? slp_const_main(p, &vd) : slp_scalar(p, SLP_MAIN);
+        dinv = (k & 4) ? slp_const_main(p, &vdinv) : slp_scalar(p, SLP_MAIN);
+        slp_udivrem_2by1(p, &q, &r, hi, lo, d, dinv);
+        if ((k & 3) == 0)
+            slp_return(p, q);
+        else if ((k & 3) == 1)
+            slp_return(p, r);
+        else
+            slp_return2(p, q, r);
+
+        if (!_cx_same(c, p, args, (k & 8) ? _cx_features(state, host) : 0))
+            TEST_FUNCTION_FAIL("udivrem_2by1 of %wx, %wx by %wx, case %wd\n", vhi, vlo, vd, k);
+        for (ix = 0; ix < c->mir.nr_ins; ix++)
+            if (c->mir.ins[ix].op == X86M_DIV)
+                TEST_FUNCTION_FAIL("udivrem_2by1 by div, case %wd\n", k);
+        slp_clear(p);
+    }
+
     /* K words loaded from an input, all live at once (loaded in order, used
        in reverse by ops of every kind, each changing the result), are
        loaded again where they are used (into the instruction, as mulx

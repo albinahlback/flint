@@ -874,12 +874,45 @@ _mulfull(x86_isel_struct * o, uint32_t * lo, uint32_t * hi, slp_val a, slp_val b
     }
 }
 
-/* (q, r) of hi:lo / d, unsigned (with hi < d), or of lo / d signed (with
- * hi SLP_NONE), by div or idiv. */
+/* (q, r) = (hi 2^64 + lo) / d of p, for d normalised, hi < d and v =
+ * n_preinvert_limb(d): Moller and Granlund, Improved division by invariant
+ * integers, algorithm 4, with cmov and sbb for its two corrections. */
 static void
-_div(x86_isel_struct * o, uint32_t * q, uint32_t * r, uint32_t hi, uint32_t lo, uint32_t d, int sign)
+_udivrem_2by1(x86_isel_struct * o, uint32_t * q, uint32_t * r,
+        slp_val hi, slp_val lo, slp_val d, slp_val v)
 {
-    uint32_t t = _copy(o, lo, X86_RAX), h, qq = _pin(o, X86_RAX), rr = _pin(o, X86_RDX);
+    uint32_t rlo = _get(o, lo), rd = _get(o, d), rhi = _get(o, hi), ones = _make(o, UWORD_MAX);
+    uint32_t p0, p1, q0 = _gpr(o), q1 = _gpr(o), q2 = _gpr(o), q3 = _gpr(o);
+    uint32_t r0, r1, r2 = _gpr(o), r3 = _gpr(o);
+    uint32_t c = _flags(o, X86_B), f = _flags(o, SLP_NOCC), g = _flags(o, X86_B);
+
+    /* (q1, q0) = v hi + (hi, lo) */
+    _mulfull(o, &p0, &p1, v, hi);
+    _op(o, X86M_ADDS, 2, 2, OPS(q0, c, _copy(o, p0, SLP_NOREG), rlo));
+    _op(o, X86M_ADC, 1, 3, OPS(q1, _copy(o, p1, SLP_NOREG), rhi, c));
+
+    /* q1 + 1, unless the remainder it leaves is above q0: then q1 */
+    _op(o, X86M_LEA, 1, 1, OPS(q2, q1))->imm = 1;
+    r0 = _binary(o, X86M_SUB, rlo, _binary(o, X86M_IMUL, q2, rd));
+    r1 = _lea_scaled(o, r0, 0, rd);
+    _op(o, X86M_CMP, 1, 2, OPS(f, r0, q0));
+    _op(o, X86M_CMOV, 1, 3, OPS(q3, _copy(o, q2, SLP_NOREG), q1, f))->cc = X86_A;
+    _op(o, X86M_CMOV, 1, 3, OPS(r2, _copy(o, r0, SLP_NOREG), r1, f))->cc = X86_A;
+
+    /* and one more (rarely) if the remainder is not below d: q3 + 1 - g */
+    _op(o, X86M_SUBS, 2, 2, OPS(r3, g, _copy(o, r2, SLP_NOREG), rd));
+    *q = _gpr(o);
+    *r = _gpr(o);
+    _op(o, X86M_SBB, 1, 3, OPS(*q, _copy(o, q3, SLP_NOREG), ones, g));
+    _op(o, X86M_CMOV, 1, 3, OPS(*r, _copy(o, r3, SLP_NOREG), r2, g))->cc = X86_B;
+}
+
+/* (q, r) of a / d, unsigned or signed, by div or idiv. */
+static void
+_div(x86_isel_struct * o, uint32_t * q, uint32_t * r, uint32_t a, uint32_t d, int sign)
+{
+    uint32_t z = sign ? SLP_NONE : _make(o, 0);
+    uint32_t t = _copy(o, a, X86_RAX), h, qq = _pin(o, X86_RAX), rr = _pin(o, X86_RDX);
 
     if (sign)
     {
@@ -887,7 +920,7 @@ _div(x86_isel_struct * o, uint32_t * q, uint32_t * r, uint32_t hi, uint32_t lo, 
         _op(o, X86M_CQO, 1, 1, OPS(h, t));
     }
     else
-        h = _copy(o, hi, X86_RDX);
+        h = _copy(o, z, X86_RDX);
 
     _op(o, sign ? X86M_IDIV : X86M_DIV, 2, 3, OPS(qq, rr, t, h, d));
     *q = _copy(o, qq, SLP_NOREG);
@@ -2936,7 +2969,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_DIVREM_PREINV:
             a = _get(o, s[0]);
             b = _get(o, s[1]);
-            _div(o, &d, &e, z64 ? SLP_NONE : _make(o, 0), a, b, z64);
+            _div(o, &d, &e, a, b, z64);
             if (op == SLP_OP_DIV)
                 o->map[r] = d;
             else if (op == SLP_OP_REM)
@@ -2949,14 +2982,10 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             return SLP_SUCCESS;
 
         case SLP_OP_UDIVREM_2BY1:
-        {
-            uint32_t hi = _get(o, s[0]), lo = _get(o, s[1]);
-
-            _div(o, &d, &e, hi, lo, _get(o, s[2]), 0);
+            _udivrem_2by1(o, &d, &e, s[0], s[1], s[2], s[3]);
             o->map[r] = d;
             o->map[r + 1] = e;
             return SLP_SUCCESS;
-        }
 
         case SLP_OP_INV:
             o->map[r] = _inv(o, _get(o, s[0]));
@@ -3017,6 +3046,11 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
         {
             o.nr_mul[ins->in[0]]++;
             o.nr_mul[ins->in[1]]++;
+        }
+        else if (ins->op == SLP_OP_UDIVREM_2BY1)
+        {
+            o.nr_mul[ins->in[0]]++;
+            o.nr_mul[ins->in[3]]++;
         }
     }
     _twins(&o);
