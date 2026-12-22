@@ -590,8 +590,9 @@ _same(const slp_mir_struct * m, const slp_mins_struct * x, const slp_mins_struct
  *
  * Of moved instructions with the same op, fields and uses (up to those
  * merged), the first is kept, and the others are removed, their defs
- * replaced by its in the code from top; but for those that a tied op
- * then could not take (see below). */
+ * replaced by its in the code from top; but not one whose def a tied op
+ * takes (and writes) with one whose def none does, nor those that a tied
+ * op then could not take (see below). */
 void
 _slp_isel_hoist(slp_mir_ptr m, slong top, slong vtop, slp_arena_ptr a)
 {
@@ -599,7 +600,7 @@ _slp_isel_hoist(slp_mir_ptr m, slong top, slong vtop, slp_arena_ptr a)
     slong n = m->nr_ins - top, ix, k, v, nr_vreg = m->nr_vreg, mask, nr_moved = 0, i;
     slong * ndef, * table, * cnt, * def;
     uint32_t * rep, * orig;
-    uint8_t * moved, * gone;
+    uint8_t * moved, * gone, * taken;
     slp_mins_struct * buf;
 
     if (n <= 0 || B->constant == NULL)
@@ -690,6 +691,21 @@ _slp_isel_hoist(slp_mir_ptr m, slong top, slong vtop, slp_arena_ptr a)
     if (nr_moved == 0)
         return;
 
+    /* the defs that tied ops write (as the start of a constant that movk
+       makes a longer one of): each has that use alone, so that one that
+       is used otherwise cannot be merged with it, whichever is first */
+    taken = _slp_arena_alloc(a, FLINT_MAX(nr_vreg - vtop, 1));
+    for (v = 0; v < nr_vreg - vtop; v++)
+        taken[v] = 0;
+    for (ix = top; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        uint32_t u;
+
+        if (_tied(m, x) && (u = m->opnd[x->opnd + x->nr_def]) >= vtop)
+            taken[u - vtop] = 1;
+    }
+
     /* the same constants merged, by a table of the first of each */
     for (mask = 1; mask < 2 * nr_moved; mask = 2 * mask + 1)
         ;
@@ -703,7 +719,9 @@ _slp_isel_hoist(slp_mir_ptr m, slong top, slong vtop, slp_arena_ptr a)
         if (!moved[ix - top])
             continue;
         for (i = (slong) (_hash(m, x, rep) & (ulong) mask); table[i] >= 0; i = (i + 1) & mask)
-            if (_same(m, x, m->ins + table[i], rep))
+            if (_same(m, x, m->ins + table[i], rep)
+                    && taken[m->opnd[x->opnd] - vtop]
+                        == taken[m->opnd[m->ins[table[i]].opnd] - vtop])
                 break;
         if (table[i] >= 0)
         {

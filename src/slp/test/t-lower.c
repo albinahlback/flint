@@ -184,10 +184,8 @@ _lower_loop(slp_t p, gr_ctx_t ctx, ulong w)
 
 /* Compiles p for an architecture, with features f; the code is run where
  * it can be, on nr sets of arguments for spec, or else on nr sets of
- * operands for the program of every op.  Returns 1 if p was lowered but the
- * registers could not be assigned, which happens to a few random programs
- * in 10^5 over any ring (on arm64), else 0. */
-static int
+ * operands for the program of every op. */
+static void
 _lower_compile(slp_compiler_t c, const slp_t p, slp_arch_t arch, uint64_t f,
         const slp_randtest_spec_struct * spec, flint_rand_t state, slong nr)
 {
@@ -207,12 +205,7 @@ _lower_compile(slp_compiler_t c, const slp_t p, slp_arch_t arch, uint64_t f,
 
     slp_code_init(code);
     if (slp_compile(code, c, p, &opts) != SLP_SUCCESS)
-    {
-        slp_code_clear(code);
-        if (spec == NULL || c->work.ctx != c->limb)
-            _lower_fail(p, &c->work, n, "not compiled");
-        return 1;
-    }
+        _lower_fail(p, &c->work, n, "not compiled");
 
     if (arch != host.arch || (host.features & f) != f)
         nr = 0;
@@ -244,18 +237,15 @@ _lower_compile(slp_compiler_t c, const slp_t p, slp_arch_t arch, uint64_t f,
     }
 
     slp_code_clear(code);
-    return 0;
 }
 
-/* The same for each architecture; returns how many times it was 1. */
-static slong
+/* The same for each architecture. */
+static void
 _lower_compile_all(slp_compiler_t c, const slp_t p,
         const slp_randtest_spec_struct * spec, flint_rand_t state, slong nr)
 {
-    slong refused = _lower_compile(c, p, SLP_ARCH_ARM64, 0, spec, state, nr);
-
-    return refused + _lower_compile(c, p, SLP_ARCH_X86_64,
-            n_randint(state, 2) ? _LOWER_X86 : 0, spec, state, nr);
+    _lower_compile(c, p, SLP_ARCH_ARM64, 0, spec, state, nr);
+    _lower_compile(c, p, SLP_ARCH_X86_64, n_randint(state, 2) ? _LOWER_X86 : 0, spec, state, nr);
 }
 
 TEST_FUNCTION_START(slp_lower, state)
@@ -263,7 +253,7 @@ TEST_FUNCTION_START(slp_lower, state)
 #if FLINT_BITS == 64
     gr_ctx_t limb;
     slp_compiler_t c;
-    slong iter, refused = 0;
+    slong iter;
 
     gr_ctx_init_limb(limb);
     slp_compiler_init(c);
@@ -376,7 +366,7 @@ TEST_FUNCTION_START(slp_lower, state)
         slp_randtest_spec_init(spec);
         slp_init(p, ctx);
         slp_randtest(p, spec, state, &o);
-        refused += _lower_compile_all(c, p, spec, state, 4);
+        _lower_compile_all(c, p, spec, state, 4);
 
         if (loop)
         {
@@ -438,9 +428,6 @@ TEST_FUNCTION_START(slp_lower, state)
         slp_randtest_spec_clear(spec);
         gr_ctx_clear(ctx);
     }
-
-    if (refused > 2 + flint_test_multiplier())
-        TEST_FUNCTION_FAIL("%wd programs not compiled\n", refused);
 
     /* the reduction chosen, by its ops: of a product, and of one by a
        constant */

@@ -3253,6 +3253,40 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_clear(p);
     }
 
+    /* in a loop, a constant and longer ones that movk makes from it, in every
+       order: moved out of the loop, they cannot share the register of the
+       first, which movk writes */
+    {
+        static const ulong w[4] = { UWORD(0x12345678), UWORD(0x9abc12345678),
+            UWORD(0xdef012345678), UWORD(0x1357def012345678) };
+        int i, j, k;
+
+        for (i = 0; i < 4; i++)
+            for (j = 0; j < 4; j++)
+                for (k = 0; k < 4; k++)
+                {
+                    slp_t p;
+                    slp_loop l;
+                    slp_val n, s, res;
+                    ulong x = n_randlimb(state);
+                    int64_t nn = 5;
+                    void * args[2] = { &x, &nn };
+
+                    slp_init(p, limb);
+                    slp_fit_length(p, 16, 32, 8);
+                    s = slp_scalar(p, SLP_MAIN);
+                    n = slp_scalar(p, SLP_Z64);
+                    l = slp_loop_begin(p, n, 1, 1, 1, &s);
+                    s = slp_loop_carried(l, 0);
+                    s = slp_mul(p, slp_xor(p, s, slp_const_main(p, w + i)), slp_const_main(p, w + j));
+                    s = slp_xor(p, s, slp_const_main(p, w + k));
+                    slp_loop_end(p, l, &s, &res);
+                    slp_return(p, res);
+                    _compile_check_args(c, p, args, "constants sharing chunks");
+                    slp_clear(p);
+                }
+    }
+
     /* not supported: MAIN values over Z */
     {
         slp_t p;
