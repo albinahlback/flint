@@ -600,7 +600,7 @@ TEST_FUNCTION_START(slp_verify, state)
         int k, ok;
 
         GR_MUST_SUCCEED(gr_ctx_init_dfloat(dd, 1, 0));
-        for (k = 0; k < 7; k++)
+        for (k = 0; k < 9; k++)
         {
             slp_init(p, dd);
             slp_fit_length(p, 8, 8, 0);
@@ -615,9 +615,12 @@ TEST_FUNCTION_START(slp_verify, state)
                 case 3: slp_return(p, slp_and(p, x, y)); break;
                 case 4: slp_return(p, slp_rem(p, x, y)); break;
                 case 5: slp_return(p, slp_mullo(p, x, y)); break;
+                case 6: slp_return(p, slp_ctz(p, x)); break;
+                case 7: slp_return(p, slp_round(p, slp_floor(p, slp_ceil(p,
+                                   slp_set_bits(p, slp_get_bits(p, x)))))); break;
                 default: slp_return(p, slp_set_z64(p, x)); break;
             }
-            ok = (k < 3);
+            ok = (k < 3 || k == 7);
             if (_check_verify(p, ok ? SLP_SUCCESS : SLP_ERR_TYPE, ok ? -1 : 0, "ops over doubles"))
                 TEST_FUNCTION_FAIL("case %d\n", k);
             slp_clear(p);
@@ -659,27 +662,36 @@ TEST_FUNCTION_START(slp_verify, state)
     }
 
     /* the ops only for floats, over the limb ring and Z, and the conversions,
-       also for limbs */
+       CTZ and POPCNT, for limbs */
     {
         gr_ctx_struct * rings[2] = { limb, zz };
         slp_val x;
         int k, j;
 
         for (j = 0; j < 2; j++)
-        for (k = 0; k < 4; k++)
+        for (k = 0; k < 11; k++)
         {
+            int ok = (j == 0 && (k == 2 || k == 3 || k >= 9));
+
             slp_init(p, rings[j]);
             slp_fit_length(p, 4, 8, 0);
-            x = slp_scalar(p, (k == 2) ? SLP_Z64 : SLP_MAIN);
+            x = slp_scalar(p, (k == 2 || k == 8) ? SLP_Z64 : SLP_MAIN);
             switch (k)
             {
                 case 0: slp_return(p, slp_abs(p, x)); break;
                 case 1: slp_return(p, slp_sqrt(p, x)); break;
                 case 2: slp_return(p, slp_set_z64(p, x)); break;
-                default: slp_return(p, slp_get_z64(p, x)); break;
+                case 3: slp_return(p, slp_get_z64(p, x)); break;
+                case 4: slp_return(p, slp_round(p, x)); break;
+                case 5: slp_return(p, slp_floor(p, x)); break;
+                case 6: slp_return(p, slp_ceil(p, x)); break;
+                case 7: slp_return(p, slp_get_bits(p, x)); break;
+                case 8: slp_return(p, slp_set_bits(p, x)); break;
+                case 9: slp_return(p, slp_ctz(p, x)); break;
+                default: slp_return(p, slp_popcnt(p, x)); break;
             }
-            if (_check_verify(p, (j == 0 && k >= 2) ? SLP_SUCCESS : SLP_ERR_TYPE,
-                              (j == 0 && k >= 2) ? -1 : 0, "float op over another ring"))
+            if (_check_verify(p, ok ? SLP_SUCCESS : SLP_ERR_TYPE,
+                              ok ? -1 : 0, "float op over another ring"))
                 TEST_FUNCTION_FAIL("ring %d, case %d\n", j, k);
             slp_clear(p);
         }

@@ -999,7 +999,7 @@ _gen_main(slp_gen * g, slp_op_t op)
     int64_t K, ba, bb;
     ulong dc;
 
-    a = _pick(g, (op == SLP_OP_SET_Z64) ? SLP_Z64 : SLP_MAIN);
+    a = _pick(g, (op == SLP_OP_SET_Z64 || op == SLP_OP_SET_BITS) ? SLP_Z64 : SLP_MAIN);
     b = (slp_op_info[op].nr_in >= 2 && op != SLP_OP_MUL_2EXP && op != SLP_OP_DIV_2EXP)
         ? _pick(g, SLP_MAIN) : SLP_NONE;
 
@@ -1018,12 +1018,36 @@ _gen_main(slp_gen * g, slp_op_t op)
 
         case SLP_OP_ABS:
         case SLP_OP_SQRT:
+        case SLP_OP_ROUND:
+        case SLP_OP_FLOOR:
+        case SLP_OP_CEIL:
         case SLP_OP_SET_Z64:
+        case SLP_OP_SET_BITS:
             _room(g);
-            if (op == SLP_OP_ABS) r = slp_abs(p, a);
-            else if (op == SLP_OP_SQRT) r = slp_sqrt(p, a);
-            else r = slp_set_z64(p, a);
+            switch (op)
+            {
+                case SLP_OP_ABS:     r = slp_abs(p, a); break;
+                case SLP_OP_SQRT:    r = slp_sqrt(p, a); break;
+                case SLP_OP_ROUND:   r = slp_round(p, a); break;
+                case SLP_OP_FLOOR:   r = slp_floor(p, a); break;
+                case SLP_OP_CEIL:    r = slp_ceil(p, a); break;
+                case SLP_OP_SET_Z64: r = slp_set_z64(p, a); break;
+                default:             r = slp_set_bits(p, a); break;
+            }
             _res(g, r, 0, 0);
+            break;
+
+        case SLP_OP_GET_BITS:
+            /* of a, or of 0 if a is a NaN */
+            _room(g);
+            c = _res(g, slp_eq(p, a, a), 0, 1);
+            _room(g);
+            a = _res(g, slp_sel(p, c, a, _float_const(g, 0.0)), 0, 0);
+            _room(g);
+            if (_slp_ctx_float(g->ctx) == 64)
+                _res(g, slp_get_bits(p, a), INT64_MIN, INT64_MAX);
+            else
+                _res(g, slp_get_bits(p, a), 0, UINT32_MAX);
             break;
 
         case SLP_OP_GET_Z64:
@@ -1058,9 +1082,13 @@ _gen_main(slp_gen * g, slp_op_t op)
         case SLP_OP_NEG:
         case SLP_OP_NOT:
         case SLP_OP_CLZ:
+        case SLP_OP_CTZ:
+        case SLP_OP_POPCNT:
             _room(g);
             if (op == SLP_OP_NEG) r = slp_neg(p, a);
             else if (op == SLP_OP_NOT) r = slp_not(p, a);
+            else if (op == SLP_OP_CTZ) r = slp_ctz(p, a);
+            else if (op == SLP_OP_POPCNT) r = slp_popcnt(p, a);
             else r = slp_clz(p, a);
             _res(g, r, 0, g->hi[a]);
             break;

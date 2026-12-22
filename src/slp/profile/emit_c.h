@@ -62,6 +62,7 @@ slp_emit_c_prelude(FILE * out)
         "typedef struct { uint64_t r0, r1; } slp_c_ret;\n"
         "\n"
         "static inline uint64_t slp_c_clz(uint64_t a) { return a ? (uint64_t) __builtin_clzll(a) : 64; }\n"
+        "static inline uint64_t slp_c_ctz(uint64_t a, int w) { return a ? (uint64_t) __builtin_ctzll(a) : (uint64_t) w; }\n"
         "\n"
         "/* a + b + c and a - b - c with their carries, for c 0 or 1 (by the\n"
         "   builtins of clang and GCC 14 where there are) */\n"
@@ -218,6 +219,11 @@ _c_expr_flt(char * s, size_t n, slp_op_t op, int flt, const char * a, const char
         case SLP_OP_FMA: snprintf(s, n, "fma%s(%s, %s, %s)", f, a, b, c); break;
         case SLP_OP_SQRT: snprintf(s, n, "sqrt%s(%s)", f, a); break;
         case SLP_OP_ABS: snprintf(s, n, "fabs%s(%s)", f, a); break;
+        case SLP_OP_ROUND: snprintf(s, n, "rint%s(%s)", f, a); break;
+        case SLP_OP_FLOOR: snprintf(s, n, "floor%s(%s)", f, a); break;
+        case SLP_OP_CEIL: snprintf(s, n, "ceil%s(%s)", f, a); break;
+        case SLP_OP_GET_BITS: snprintf(s, n, "(int64_t) slp_c_b%s(%s)", (flt == 64) ? "d" : "f", a); break;
+        case SLP_OP_SET_BITS: snprintf(s, n, "slp_c_%s((uint64_t) %s)", (flt == 64) ? "d" : "f", a); break;
         case SLP_OP_MIN: snprintf(s, n, "slp_c_min%s(%s, %s)", (flt == 64) ? "d" : "f", a, b); break;
         case SLP_OP_MAX: snprintf(s, n, "slp_c_max%s(%s, %s)", (flt == 64) ? "d" : "f", a, b); break;
         case SLP_OP_MUL_2EXP: snprintf(s, n, "ldexp%s(%s, slp_c_2exp(%s))", f, a, b); break;
@@ -292,6 +298,8 @@ _c_expr(char * s, size_t n, slp_op_t op, int type, int w, const char * a, const 
         case SLP_OP_MIN: snprintf(s, n, "%s < %s ? %s : %s", a, b, a, b); break;
         case SLP_OP_MAX: snprintf(s, n, "%s > %s ? %s : %s", a, b, a, b); break;
         case SLP_OP_CLZ: snprintf(s, n, "slp_c_clz(%s)", a); break;
+        case SLP_OP_CTZ: snprintf(s, n, "slp_c_ctz(%s, %d)", a, w); break;
+        case SLP_OP_POPCNT: snprintf(s, n, "(uint64_t) __builtin_popcountll(%s)", a); break;
         case SLP_OP_EQ: snprintf(s, n, "(uint64_t) (%s == %s)", a, b); break;
         case SLP_OP_NE: snprintf(s, n, "(uint64_t) (%s != %s)", a, b); break;
         case SLP_OP_LT: snprintf(s, n, "(uint64_t) (%s < %s)", a, b); break;
@@ -581,7 +589,7 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
                 snprintf(a, sizeof(a), "v%u", (unsigned) s[0]);
                 snprintf(b, sizeof(b), "v%u", (unsigned) ((nin >= 2) ? s[1] : 0));
                 snprintf(c, sizeof(c), "v%u", (unsigned) ((nin >= 3) ? s[2] : 0));
-                if (_c_flt(p) != 0 && (type == SLP_MAIN || op == SLP_OP_SET_Z64)
+                if (_c_flt(p) != 0 && (type == SLP_MAIN || op == SLP_OP_SET_Z64 || op == SLP_OP_SET_BITS)
                         && op != SLP_OP_MULLO && op != SLP_OP_MULHI)
                 {
                     if (!_c_expr_flt(e, sizeof(e), op, _c_flt(p), a, b, c))

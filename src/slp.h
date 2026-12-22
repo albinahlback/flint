@@ -72,7 +72,8 @@ slp_type_t;
  * rotate a limb by a Z64 count k taken mod w (any k).
  *
  * DIV, REM and DIVREM on MAIN are Euclidean division (gr_euclidean_div and
- * so on); over the limb ring, unsigned division.  CLZ of 0 is w.
+ * so on); over the limb ring, unsigned division.  CLZ and CTZ count the
+ * leading and the trailing zeros of a limb (of 0, w), and POPCNT its ones.
  *
  * Over the limb rings, SET_Z64 is k mod 2^w, and GET_Z64 the bits of a limb
  * as a Z64 (of 64 bits, two's complement: a limb >= 2^63 is negative); over
@@ -126,8 +127,13 @@ slp_type_t;
  * if either operand is one, and -0 < +0.  ABS clears the sign, and SQRT is
  * the rounded square root (of -0, -0; of x < 0, a NaN).  SET_Z64 rounds a
  * Z64 to the nearest double, and GET_Z64 rounds a double toward zero to a
- * Z64: undefined for a NaN or a result outside [-2^63, 2^63).  Which NaN a
- * result is (sign and payload) is unspecified.  Values are stored as
+ * Z64: undefined for a NaN or a result outside [-2^63, 2^63).  ROUND, FLOOR
+ * and CEIL give an integer as a double: the nearest, ties to even, that
+ * below and that above, with the sign of the operand if it is 0.  GET_BITS
+ * is the representation of a double as a Z64 (of a float, in [0, 2^32)), and
+ * SET_BITS the double of the representation a (the float of a mod 2^32).
+ * Which NaN a result is (sign and payload) is unspecified, and so are the
+ * GET_BITS of a NaN.  Values are stored as
  * doubles (floats), in arrays too.  Ops flagged SLP_OP_FLOAT_ONLY act on MAIN only
  * over a float ring. */
 typedef enum
@@ -191,6 +197,13 @@ typedef enum
     SLP_OP_GET_Z64,         /* (a) -> a as Z64 */
     SLP_OP_ROTL,            /* (a, k) -> a rotated left by k mod w */
     SLP_OP_ROTR,            /* (a, k) -> a rotated right by k mod w */
+    SLP_OP_CTZ,
+    SLP_OP_POPCNT,
+    SLP_OP_ROUND,           /* (a) -> a to the nearest integer, ties to even */
+    SLP_OP_FLOOR,
+    SLP_OP_CEIL,
+    SLP_OP_GET_BITS,        /* (a) -> the bits of the float a as Z64 */
+    SLP_OP_SET_BITS,        /* (Z64 a) -> the float of bits a */
 
     SLP_OP_COUNT
 }
@@ -676,7 +689,7 @@ int slp_verify(slong * where, const slp_t p);
  * instruction. */
 int slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags);
 
-/* Evaluates op (MOVE to GET_Z64) as slp_run does.  type gives the types of its
+/* Evaluates op (MOVE to SET_BITS) as slp_run does.  type gives the types of its
  * operands, then of its outputs.  in[k] points to operand k, and out[k] to
  * where output k is written: a uint64_t for Z64 (as two's complement),
  * CARRY (0 or 1) and limbs, else an initialised element of ctx.  Returns
@@ -935,7 +948,7 @@ int slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr o
 #define SLP_RAND_MIXED      4
 
 /* Weights are relative; a weight of 0 disables.  w_op weights the
- * instructions MOVE to GET_Z64, and the constructs LOAD, STORE, LOOP_BEGIN (a
+ * instructions MOVE to SET_BITS, and the constructs LOAD, STORE, LOOP_BEGIN (a
  * for loop), DO_BEGIN (a do loop), IF (an if), ELSE (an if with an else
  * arm) and RETURN (an early return).  w_type weights the type of the first
  * operand.  Ops that may fail or whose results may grow without bound over
@@ -958,7 +971,7 @@ typedef struct
                                    recent values instead of from all */
     uint16_t edge;              /* per mille of constants and inputs taken
                                    from a set of edge values */
-    uint16_t exact;             /* per mille of instructions MOVE to GET_Z64
+    uint16_t exact;             /* per mille of instructions MOVE to SET_BITS
                                    with SLP_INS_EXACT */
 }
 slp_randtest_opts_struct;
@@ -1183,11 +1196,18 @@ SLP_INLINE slp_val slp_neg (slp_t p, slp_val a) { SLP_OP1(SLP_OP_NEG,  p->vals[a
 SLP_INLINE slp_val slp_sqr (slp_t p, slp_val a) { SLP_OP1(SLP_OP_SQR,  p->vals[a].type); }
 SLP_INLINE slp_val slp_not (slp_t p, slp_val a) { SLP_OP1(SLP_OP_NOT,  p->vals[a].type); }
 SLP_INLINE slp_val slp_clz (slp_t p, slp_val a) { SLP_OP1(SLP_OP_CLZ,  p->vals[a].type); }
+SLP_INLINE slp_val slp_ctz (slp_t p, slp_val a) { SLP_OP1(SLP_OP_CTZ,  p->vals[a].type); }
+SLP_INLINE slp_val slp_popcnt(slp_t p, slp_val a) { SLP_OP1(SLP_OP_POPCNT, p->vals[a].type); }
 SLP_INLINE slp_val slp_inv (slp_t p, slp_val a) { SLP_OP1(SLP_OP_INV,  p->vals[a].type); }
 SLP_INLINE slp_val slp_abs (slp_t p, slp_val a) { SLP_OP1(SLP_OP_ABS,  p->vals[a].type); }
 SLP_INLINE slp_val slp_sqrt(slp_t p, slp_val a) { SLP_OP1(SLP_OP_SQRT, p->vals[a].type); }
+SLP_INLINE slp_val slp_round(slp_t p, slp_val a) { SLP_OP1(SLP_OP_ROUND, p->vals[a].type); }
+SLP_INLINE slp_val slp_floor(slp_t p, slp_val a) { SLP_OP1(SLP_OP_FLOOR, p->vals[a].type); }
+SLP_INLINE slp_val slp_ceil(slp_t p, slp_val a) { SLP_OP1(SLP_OP_CEIL, p->vals[a].type); }
 SLP_INLINE slp_val slp_set_z64(slp_t p, slp_val a) { SLP_OP1(SLP_OP_SET_Z64, SLP_MAIN); }
 SLP_INLINE slp_val slp_get_z64(slp_t p, slp_val a) { SLP_OP1(SLP_OP_GET_Z64, SLP_Z64); }
+SLP_INLINE slp_val slp_get_bits(slp_t p, slp_val a) { SLP_OP1(SLP_OP_GET_BITS, SLP_Z64); }
+SLP_INLINE slp_val slp_set_bits(slp_t p, slp_val a) { SLP_OP1(SLP_OP_SET_BITS, SLP_MAIN); }
 
 SLP_INLINE slp_val slp_add  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_ADD,   p->vals[a].type); }
 SLP_INLINE slp_val slp_sub  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_SUB,   p->vals[a].type); }
@@ -1315,7 +1335,7 @@ SLP_INLINE void slp_assume(slp_t p, slp_val c)
     p->nr_ins++;
 }
 
-/* The ops MOVE to GET_Z64 appended after slp_exact_begin(p) and before
+/* The ops MOVE to SET_BITS appended after slp_exact_begin(p) and before
  * slp_exact_end(p) get SLP_INS_EXACT. */
 SLP_INLINE void slp_exact_begin(slp_t p) { p->ins_flags |= SLP_INS_EXACT; }
 SLP_INLINE void slp_exact_end(slp_t p) { p->ins_flags &= ~SLP_INS_EXACT; }

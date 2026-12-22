@@ -338,6 +338,7 @@ _decode(slp_runner * R, int64_t * stack)
                 cls = _is_word(R, ins->out0) ? CLS_WORD : CLS_MAIN;
                 break;
             case SLP_OP_SET_Z64:
+            case SLP_OP_SET_BITS:
                 cls = _cls(R, SLP_MAIN);
                 break;
             default:
@@ -507,7 +508,7 @@ _op_carry(slp_runner * R, slp_op_t op, const uint32_t * s, slp_val r)
     X(ADD) X(SUB) X(NEG) X(MUL) X(MULLO) X(SQR) X(FMA) X(MULHI) X(MULFULL) \
     X(MUL_2EXP) X(DIV_2EXP) X(NOT) X(AND) X(OR) X(XOR) X(MIN) X(MAX) X(CLZ) \
     X(EQ) X(NE) X(LT) X(LE) X(ADC) X(SBB) X(DIV) X(REM) X(DIVREM) X(INV) \
-    X(ROTL) X(ROTR) X(SET_Z64) X(GET_Z64)
+    X(ROTL) X(ROTR) X(SET_Z64) X(GET_Z64) X(CTZ) X(POPCNT)
 
 #define LIMB_OPS(X) UINT_OPS(X) X(DIVREM_PREINV) X(UDIVREM_2BY1)
 
@@ -518,6 +519,16 @@ _rotl(ulong a, int64_t k, int w, ulong mask)
     int j = (int) ((uint64_t) k % (uint64_t) w);
 
     return (j == 0) ? a : ((a << j) | (a >> (w - j))) & mask;
+}
+
+/* the number of ones of a, by sums of 2, 4, 8 and then all bits */
+static ulong
+_popcnt(ulong a)
+{
+    a = a - ((a >> 1) & UWORD_MAX / 3);
+    a = (a & UWORD_MAX / 5) + ((a >> 2) & UWORD_MAX / 5);
+    a = (a + (a >> 4)) & UWORD_MAX / 17;
+    return (a * (UWORD_MAX / 255)) >> (FLINT_BITS - 8);
 }
 
 /* As _op_limb, over the limb ring of width w = R->limb < 64: values below
@@ -568,6 +579,8 @@ _op_uint(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, i
         case SLP_OP_MIN: W(r) = FLINT_MIN(a, b); break;
         case SLP_OP_MAX: W(r) = FLINT_MAX(a, b); break;
         case SLP_OP_CLZ: W(r) = (a == 0) ? (ulong) w : (ulong) (flint_clz(a) - (FLINT_BITS - w)); break;
+        case SLP_OP_CTZ: W(r) = (a == 0) ? (ulong) w : (ulong) flint_ctz(a); break;
+        case SLP_OP_POPCNT: W(r) = _popcnt(a); break;
         case SLP_OP_EQ:  W(r) = (a == b); break;
         case SLP_OP_NE:  W(r) = (a != b); break;
         case SLP_OP_LT:  W(r) = (a < b); break;
@@ -646,6 +659,8 @@ _op_limb(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, i
         case SLP_OP_MIN: W(r) = FLINT_MIN(a, b); break;
         case SLP_OP_MAX: W(r) = FLINT_MAX(a, b); break;
         case SLP_OP_CLZ: W(r) = (a == 0) ? FLINT_BITS : flint_clz(a); break;
+        case SLP_OP_CTZ: W(r) = (a == 0) ? FLINT_BITS : flint_ctz(a); break;
+        case SLP_OP_POPCNT: W(r) = _popcnt(a); break;
         case SLP_OP_EQ:  W(r) = (a == b); break;
         case SLP_OP_NE:  W(r) = (a != b); break;
         case SLP_OP_LT:  W(r) = (a < b); break;
@@ -739,7 +754,7 @@ _fmax(double a, double b)
 #define FLOAT_OPS(X) \
     X(ADD) X(SUB) X(NEG) X(MUL) X(SQR) X(FMA) X(MUL_2EXP) X(DIV_2EXP) X(MIN) \
     X(MAX) X(EQ) X(NE) X(LT) X(LE) X(DIV) X(INV) X(ABS) X(SQRT) X(SET_Z64) \
-    X(GET_Z64)
+    X(GET_Z64) X(ROUND) X(FLOOR) X(CEIL) X(GET_BITS) X(SET_BITS)
 
 /* Whether GET_Z64 is defined on a: it rounds toward zero into
  * [-2^63, 2^63), with no NaN.  (-2^63 - 1 is no double.) */
@@ -806,6 +821,11 @@ _op_float32(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r
         case SLP_OP_INV: W(r) = _bits32((float) (1.0 / a)); break;
         case SLP_OP_ABS: W(r) = W(s[0]) & UINT32_C(0x7fffffff); break;
         case SLP_OP_SQRT: W(r) = _bits32((float) sqrt(a)); break;
+        case SLP_OP_ROUND: W(r) = _bits32((float) rint(a)); break;
+        case SLP_OP_FLOOR: W(r) = _bits32((float) floor(a)); break;
+        case SLP_OP_CEIL: W(r) = _bits32((float) ceil(a)); break;
+        case SLP_OP_GET_BITS:
+        case SLP_OP_SET_BITS: W(r) = (uint32_t) W(s[0]); break;
         case SLP_OP_SET_Z64: W(r) = _bits32((float) (int64_t) W(s[0])); break;
         case SLP_OP_GET_Z64:
             CHECK(_float_z64_ok(a), "float not in the range of Z64");
@@ -850,6 +870,12 @@ _op_double(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r,
         case SLP_OP_INV: W(r) = _bits(1.0 / a); break;
         case SLP_OP_ABS: W(r) = W(s[0]) & ~(UINT64_C(1) << 63); break;
         case SLP_OP_SQRT: W(r) = _bits(sqrt(a)); break;
+        /* (rint rounds as the mode is, to nearest) */
+        case SLP_OP_ROUND: W(r) = _bits(rint(a)); break;
+        case SLP_OP_FLOOR: W(r) = _bits(floor(a)); break;
+        case SLP_OP_CEIL: W(r) = _bits(ceil(a)); break;
+        case SLP_OP_GET_BITS:
+        case SLP_OP_SET_BITS: W(r) = W(s[0]); break;
         case SLP_OP_SET_Z64: W(r) = _bits((double) (int64_t) W(s[0])); break;
         case SLP_OP_GET_Z64:
             CHECK(_float_z64_ok(a), "double not in the range of Z64");
@@ -1499,7 +1525,7 @@ _slp_eval(void * const * out, slp_op_t op, const uint8_t * type,
 
     if (op == SLP_OP_MOVE || op == SLP_OP_SEL)
         cls = IS_WORD(type[nr_in]) ? CLS_WORD : CLS_MAIN;
-    else if (op == SLP_OP_SET_Z64)
+    else if (op == SLP_OP_SET_Z64 || op == SLP_OP_SET_BITS)
         cls = _cls(R, SLP_MAIN);
     else
         cls = _cls(R, (slp_type_t) type[0]);

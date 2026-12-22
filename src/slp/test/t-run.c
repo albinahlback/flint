@@ -545,7 +545,7 @@ static const slp_op_t _limb_ops[] = {
     SLP_OP_ROTL, SLP_OP_ROTR, SLP_OP_NOT, SLP_OP_AND, SLP_OP_OR, SLP_OP_XOR,
     SLP_OP_MIN, SLP_OP_MAX, SLP_OP_CLZ, SLP_OP_EQ, SLP_OP_NE, SLP_OP_LT, SLP_OP_LE,
     SLP_OP_ADC, SLP_OP_SBB, SLP_OP_DIV, SLP_OP_REM, SLP_OP_DIVREM, SLP_OP_INV,
-    SLP_OP_SET_Z64, SLP_OP_GET_Z64 };
+    SLP_OP_SET_Z64, SLP_OP_GET_Z64, SLP_OP_CTZ, SLP_OP_POPCNT };
 
 static int
 _is_count(slp_op_t op)
@@ -592,6 +592,8 @@ _run_limb_prog(slp_t p, slp_op_t op)
         case SLP_OP_MIN:      r = slp_min(p, x, y); break;
         case SLP_OP_MAX:      r = slp_max(p, x, y); break;
         case SLP_OP_CLZ:      r = slp_clz(p, x); break;
+        case SLP_OP_CTZ:      r = slp_ctz(p, x); break;
+        case SLP_OP_POPCNT:   r = slp_popcnt(p, x); break;
         case SLP_OP_EQ:       r = slp_eq(p, x, y); break;
         case SLP_OP_NE:       r = slp_ne(p, x, y); break;
         case SLP_OP_LT:       r = slp_lt(p, x, y); break;
@@ -675,6 +677,15 @@ _run_limb_ref(uint64_t * r, slp_op_t op, ulong x, ulong y, ulong z, int w)
             for (i = w - 1; i >= 0 && !((x >> i) & 1); i--)
                 ;
             r[0] = (ulong) (w - 1 - i);
+            break;
+        case SLP_OP_CTZ:
+            for (i = 0; i < w && !((x >> i) & 1); i++)
+                ;
+            r[0] = (ulong) i;
+            break;
+        case SLP_OP_POPCNT:
+            for (r[0] = 0, i = 0; i < w; i++)
+                r[0] += (x >> i) & 1;
             break;
         case SLP_OP_EQ: r[0] = fmpz_equal(a, b); break;
         case SLP_OP_NE: r[0] = !fmpz_equal(a, b); break;
@@ -1694,6 +1705,111 @@ TEST_FUNCTION_START(slp_run, state)
         }
 
         gr_ctx_clear(ctx);
+    }
+
+    /* rounding to integers, of doubles, and of floats where they are the
+       same number; and the bits of both */
+    {
+#define R(x, r, f, c) { UINT64_C(x), { UINT64_C(r), UINT64_C(f), UINT64_C(c) } }
+        static const struct { uint64_t x, r[3]; } t[] = {
+            R(0x3fe0000000000000, 0, 0, 0x3ff0000000000000),                /* 1/2 */
+            R(0xbfe0000000000000, 0x8000000000000000, 0xbff0000000000000, 0x8000000000000000),
+            R(0x3ff8000000000000, 0x4000000000000000, 0x3ff0000000000000, 0x4000000000000000), /* 3/2 */
+            R(0x4004000000000000, 0x4000000000000000, 0x4000000000000000, 0x4008000000000000), /* 5/2 */
+            R(0xc004000000000000, 0xc000000000000000, 0xc008000000000000, 0xc000000000000000),
+            R(0x4004000020000000, 0x4008000000000000, 0x4000000000000000, 0x4008000000000000), /* above 5/2 */
+            R(0x3fdfffffe0000000, 0, 0, 0x3ff0000000000000),                /* below 1/2 */
+            R(0, 0, 0, 0),
+            R(0x8000000000000000, 0x8000000000000000, 0x8000000000000000, 0x8000000000000000),
+            R(0x36a0000000000000, 0, 0, 0x3ff0000000000000),                /* 2^-149 */
+            R(0xb6a0000000000000, 0x8000000000000000, 0xbff0000000000000, 0x8000000000000000),
+            R(0x415fffffe0000000, 0x4160000000000000, 0x415fffffc0000000, 0x4160000000000000), /* 2^23 - 1/2 */
+            R(0x7ff0000000000000, 0x7ff0000000000000, 0x7ff0000000000000, 0x7ff0000000000000),
+            R(0xfff0000000000000, 0xfff0000000000000, 0xfff0000000000000, 0xfff0000000000000),
+            R(0x7ff8000000000000, 0x7ff8000000000000, 0x7ff8000000000000, 0x7ff8000000000000),
+            /* doubles alone: 2^52 - 1/2, 2^52 + 1, 2^63, 2^-1074, above 1/2 */
+            R(0x432fffffffffffff, 0x4330000000000000, 0x432ffffffffffffe, 0x4330000000000000),
+            R(0x4330000000000001, 0x4330000000000001, 0x4330000000000001, 0x4330000000000001),
+            R(0x43e0000000000000, 0x43e0000000000000, 0x43e0000000000000, 0x43e0000000000000),
+            R(0x0000000000000001, 0, 0, 0x3ff0000000000000),
+            R(0x3fe0000000000001, 0x3ff0000000000000, 0, 0x3ff0000000000000) };
+#undef R
+        slong k, nr = sizeof(t) / sizeof(t[0]);
+        int j, single;
+
+        for (single = 0; single < 2; single++)
+        {
+            gr_ctx_t ctx;
+            slp_val x;
+            uint64_t ret[2];
+            void * args[1];
+
+            if (single)
+                gr_ctx_init_ffloat(ctx);
+            else
+                GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+
+            for (j = 0; j < 3; j++)
+            {
+                slp_init(p, ctx);
+                slp_fit_length(p, 2, 4, 0);
+                x = slp_scalar(p, SLP_MAIN);
+                slp_return(p, (j == 0) ? slp_round(p, x) : (j == 1) ? slp_floor(p, x) : slp_ceil(p, x));
+                for (k = 0; k < nr; k++)
+                {
+                    uint64_t want = t[k].r[j];
+                    double d, e;
+                    float s, v;
+                    uint32_t u;
+
+                    memcpy(&d, &t[k].x, sizeof(d));
+                    memcpy(&e, &want, sizeof(e));
+                    s = (float) d;
+                    v = (float) e;
+                    if (single && d == d && (double) s != d)
+                        continue;
+                    if (single)
+                    {
+                        memcpy(&u, &v, sizeof(u));
+                        want = u;
+                    }
+                    args[0] = single ? (void *) &s : (void *) &d;
+                    if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                            || !_slp_float_same_n(ret[0], want, single ? 32 : 64))
+                        TEST_FUNCTION_FAIL("%s of %d bits, of the double %016llx: %016llx\n",
+                                (j == 0) ? "round" : (j == 1) ? "floor" : "ceil", single ? 32 : 64,
+                                (unsigned long long) t[k].x, (unsigned long long) ret[0]);
+                }
+                slp_clear(p);
+            }
+
+            /* the bits, those of a float zero-extended, and only the low
+               half taken */
+            for (j = 0; j < 2; j++)
+            {
+                slp_init(p, ctx);
+                slp_fit_length(p, 2, 4, 0);
+                x = slp_scalar(p, j ? SLP_Z64 : SLP_MAIN);
+                slp_return(p, j ? slp_set_bits(p, x) : slp_get_bits(p, x));
+                for (k = 0; k < 100 * flint_test_multiplier(); k++)
+                {
+                    uint64_t b = n_randtest(state), want;
+                    uint32_t u;
+
+                    if (single ? (b & 0x7f800000) == 0x7f800000
+                               : ((b >> 52) & 0x7ff) == 0x7ff)
+                        continue;       /* (a NaN or an infinity) */
+                    u = (uint32_t) b;
+                    want = single ? u : b;
+                    args[0] = (single && j == 0) ? (void *) &u : (void *) &b;
+                    if (slp_run(ret, p, args, SLP_RUN_DEBUG) != GR_SUCCESS || ret[0] != want)
+                        TEST_FUNCTION_FAIL("%s_bits of %d bits: %016llx for %016llx\n", j ? "set" : "get",
+                                single ? 32 : 64, (unsigned long long) ret[0], (unsigned long long) b);
+                }
+                slp_clear(p);
+            }
+            gr_ctx_clear(ctx);
+        }
     }
 
     {

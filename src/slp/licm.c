@@ -92,7 +92,7 @@ _safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int flt)
     int word = (type != SLP_MAIN || limb);
     uint64_t w;
 
-    if (flt && ins->op == SLP_OP_SET_Z64)
+    if (flt && (ins->op == SLP_OP_SET_Z64 || ins->op == SLP_OP_SET_BITS))
         return 1;
 
     if (type == SLP_MAIN && flt)
@@ -123,6 +123,8 @@ _safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int flt)
         case SLP_OP_MIN:
         case SLP_OP_MAX:
         case SLP_OP_CLZ:
+        case SLP_OP_CTZ:
+        case SLP_OP_POPCNT:
         case SLP_OP_EQ:
         case SLP_OP_NE:
         case SLP_OP_LT:

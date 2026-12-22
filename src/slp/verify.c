@@ -465,6 +465,7 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
             return SLP_SUCCESS;
 
         case SLP_OP_SET_Z64:
+        case SLP_OP_SET_BITS:
             if (t[0] != SLP_Z64)
                 return SLP_ERR_TYPE;
             TRY(_check_type(V, op, SLP_MAIN));
@@ -472,6 +473,7 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
             return SLP_SUCCESS;
 
         case SLP_OP_GET_Z64:
+        case SLP_OP_GET_BITS:
             TRY(_check_type(V, op, t[0]));
             res[0] = SLP_Z64;
             return SLP_SUCCESS;

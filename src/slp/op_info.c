@@ -82,6 +82,13 @@ const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
     [SLP_OP_GET_Z64]       = {"get_z64",       0, 1, 1, M,         L | F},
     [SLP_OP_ROTL]          = {"rotl",          0, 2, 1, M,         L},
     [SLP_OP_ROTR]          = {"rotr",          0, 2, 1, M,         L},
+    [SLP_OP_CTZ]           = {"ctz",           0, 1, 1, M,         L},
+    [SLP_OP_POPCNT]        = {"popcnt",        0, 1, 1, M,         L},
+    [SLP_OP_ROUND]         = {"round",         0, 1, 1, M,         FO},
+    [SLP_OP_FLOOR]         = {"floor",         0, 1, 1, M,         FO},
+    [SLP_OP_CEIL]          = {"ceil",          0, 1, 1, M,         FO},
+    [SLP_OP_GET_BITS]      = {"get_bits",      0, 1, 1, M,         FO},
+    [SLP_OP_SET_BITS]      = {"set_bits",      0, 1, 1, M,         FO},
 };
 
 int
