@@ -207,6 +207,7 @@ _fold_all(slp_mir_ptr m, slong ix, const slong * nr_def, const slong * at)
                     y->op = X86M_LOAD;
                     y->imm = x->imm;
                     y->aux = x->aux;
+                    y->width = x->width;
                     op[1] = b;
                 }
                 continue;
@@ -214,7 +215,7 @@ _fold_all(slp_mir_ptr m, slong ix, const slong * nr_def, const slong * at)
             if (pass == 0)
             {
                 if (n != 1 || y->op < SLP_MIR_TARGET || _slp_x86_folded(y->op) == 0
-                        || y->nr_use < 2 || op[y->nr_def + 1] != t)
+                        || y->nr_use < 2 || op[y->nr_def + 1] != t || y->width != x->width)
                     return 0;
                 continue;
             }
@@ -270,7 +271,7 @@ _adcx(slp_mir_ptr m)
 
                 w[0] = o[0]; w[1] = f; w[2] = o[1]; w[3] = o[2]; w[4] = o[3];
                 m->vreg[f].cc = X86_B;
-                _slp_mir_add(m, X86M_ADCX, 2, 3, w);
+                _slp_mir_add(m, X86M_ADCX, 2, 3, w)->width = m->ins[j].width;
                 m->ins[j] = m->ins[--m->nr_ins];
             }
         }
@@ -563,6 +564,7 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
             y->op = X86M_LOAD;
             y->imm = x->imm;
             y->aux = x->aux;
+            y->width = x->width;
             m->opnd[y->opnd + 1] = b;
             dead[ix] = 1;
             any = 1;
@@ -571,7 +573,7 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
         if (y->op < SLP_MIR_TARGET || (f = _slp_x86_folded(y->op)) == 0)
             continue;
         op = m->opnd + y->opnd + y->nr_def;
-        if (op[1] != t || !_may_move(m, ix, u, b, x->imm))
+        if (op[1] != t || y->width != x->width || !_may_move(m, ix, u, b, x->imm))
             continue;
 
         y->op = f;
@@ -610,11 +612,14 @@ _slp_x86_peep(slp_mir_ptr m, slp_arena_ptr a)
         if (dead[ix] || x->op != X86M_MOVI)
             continue;
         t = m->opnd[x->opnd];
-        if (nr_use[t] != 1 || m->vreg[t].reg != SLP_NOREG || at[t] <= ix
-                || x->imm < INT32_MIN || x->imm > INT32_MAX)
+        if (nr_use[t] != 1 || m->vreg[t].reg != SLP_NOREG || at[t] <= ix)
             continue;
         y = m->ins + at[t];
         if (y->op < SLP_MIR_TARGET || (f = _immediate(y->op)) == 0)
+            continue;
+        /* (an op of 32 bits takes any 32-bit immediate) */
+        if (y->width == 32 ? (uint64_t) x->imm > UINT32_MAX
+                           : x->imm < INT32_MIN || x->imm > INT32_MAX)
             continue;
         op = m->opnd + y->opnd + y->nr_def;
         if (op[1] != t)
@@ -625,7 +630,7 @@ _slp_x86_peep(slp_mir_ptr m, slp_arena_ptr a)
             op[j] = op[j + 1];
         y->nr_use--;
         y->op = f;
-        y->imm = x->imm;
+        y->imm = (y->width == 32) ? (int32_t) (uint32_t) x->imm : x->imm;
         dead[ix] = 1;
         any = 1;
     }

@@ -686,7 +686,9 @@ size_t _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry);
  * flags, which those named with an S define, as on arm64, and the others
  * clobber.  Operands that must be in a certain register (pinned by isel)
  * are named after it.  imm holds an immediate (sign-extended from 32 bits
- * but for MOVI), or a displacement. */
+ * but for MOVI), or a displacement.  An op of a width (see slp_mins_struct)
+ * is of that operand size: 32 bits for any op of 64, 8 or 16 bits for the
+ * rotations; a load of a width zero-extends. */
 typedef enum
 {
     /* rd; rd, rs */
@@ -707,7 +709,9 @@ typedef enum
                                                OF = 0), from _slp_x86_peep */
     X86M_IMULI,                             /* rd; rs, imm (not tied) */
     X86M_SHLI, X86M_SHRI, X86M_SARI,        /* rd; rd, imm the count */
+    X86M_ROLI, X86M_RORI,
     X86M_SHL, X86M_SHR, X86M_SAR,           /* rd; rd, rcx */
+    X86M_ROL, X86M_ROR,
     X86M_SHLDI, X86M_SHRDI,                 /* rd; rd, rs, imm the count */
     X86M_NEG, X86M_NOT,                     /* rd; rd (not writes no flags) */
     X86M_NEGS,                              /* rd, f; rd (CF = rd != 0) */
@@ -719,8 +723,12 @@ typedef enum
     X86M_MULX,                              /* rd, rd2; rdx, rs: (hi, lo), no flags */
     X86M_SHLX, X86M_SHRX, X86M_SARX,        /* rd; rs, rc: rs shifted by rc, no flags */
     X86M_ANDN,                              /* rd; ra, rb: ~ra & rb */
+    X86M_RORX,                              /* rd; rs, imm: rs rotated right by
+                                               imm, no flags (BMI2) */
     /* no flags written */
     X86M_MOVI,                              /* rd; imm (any 64 bits) */
+    X86M_MOVZX,                             /* rd; rs: the low width bits of rs
+                                               (movzx, or mov of 32 bits) */
     X86M_LEA,                               /* rd; rb, imm: rb + imm */
     X86M_LEAX,                              /* rd; rb, ri, imm: rb + 2^aux ri + imm */
     X86M_LEAS,                              /* rd; ri, imm: 2^aux ri + imm */

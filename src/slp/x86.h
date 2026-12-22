@@ -20,7 +20,8 @@
  *
  * Registers are numbered 0 to 15, rax to r15 (and xmm0 to xmm15 where an
  * operand is an xmm register).  An op is given by a descriptor (X86_OP),
- * with the extension of the ModRM byte for ops that have one (X86_EXT). */
+ * with the extension of the ModRM byte for ops that have one (X86_EXT);
+ * x86_sized gives it at operand sizes below 64 bits. */
 
 #include <stdint.h>
 #include "flint.h"
@@ -65,6 +66,7 @@ x86_cond_t;
 #define X86_EXT(n)      ((uint32_t) (n) << 16)  /* the reg field of ModRM */
 #define X86_SINGLE      (UINT32_C(1) << 19)     /* of floats (x86_single): EVEX.W is
                                                    VEX.W, operands in memory 4 bytes */
+#define X86_BREG        (UINT32_C(1) << 20)     /* reg is a byte register */
 
 #define _X86_OPC(op)    ((op) & 0xff)
 #define _X86_MAP(op)    (((op) >> 8) & 3)
@@ -109,6 +111,7 @@ x86_cond_t;
 #define X86_ADCX    X86_OP(1, 2, 0xf6, 1)   /* ADX: reg += rm + CF, only CF */
 #define X86_ADOX    X86_OP(2, 2, 0xf6, 1)   /* ADX: reg += rm + OF, only OF */
 #define X86_MOVZX8  (X86_OP(0, 1, 0xb6, 0) | X86_BYTE)  /* reg (32 bits) = rm (8 bits) */
+#define X86_MOVZX16 X86_OP(0, 1, 0xb7, 0)   /* reg (32 bits) = rm (16 bits) */
 #define X86_MOVQ_XR X86_OP(1, 1, 0x6e, 1)   /* movq xmm reg, rm (register rm) */
 #define X86_MOVQ_RX X86_OP(1, 1, 0x7e, 1)   /* movq rm, xmm reg (register rm) */
 
@@ -330,20 +333,22 @@ x86_rr(uint8_t * s, uint32_t op, unsigned reg, unsigned rm)
     unsigned n;
 
     FLINT_ASSERT(reg < 16 && rm < 16 && !(op & X86_VEX));
-    n = _x86_head(s, op, reg, 0, rm, (op & X86_BYTE) && rm >= 4 && rm < 8);
+    n = _x86_head(s, op, reg, 0, rm, ((op & X86_BYTE) && rm >= 4 && rm < 8)
+                                     || ((op & X86_BREG) && reg >= 4 && reg < 8));
     s[n++] = 0xc0 | (reg & 7) << 3 | (rm & 7);
     return n;
 }
 
-/* op with ModRM fields reg and the memory operand m. */
+/* op with ModRM fields reg and the memory operand m (a byte, for an op of
+ * a byte rm). */
 static inline unsigned
 x86_rm(uint8_t * s, uint32_t op, unsigned reg, x86_mem m)
 {
     unsigned n;
 
-    FLINT_ASSERT(reg < 16 && !(op & X86_VEX) && !(op & X86_BYTE));
+    FLINT_ASSERT(reg < 16 && !(op & X86_VEX));
     n = _x86_head(s, op, reg, (m.index == X86_NOREG) ? 0 : m.index,
-                  (m.base == X86_NOREG) ? 0 : m.base, 0);
+                  (m.base == X86_NOREG) ? 0 : m.base, (op & X86_BREG) && reg >= 4 && reg < 8);
     return n + _x86_modmem(s + n, reg, &m);
 }
 
@@ -385,8 +390,8 @@ x86_ri8(uint8_t * s, uint32_t op, unsigned rm, unsigned imm)
     unsigned n;
 
     FLINT_ASSERT(imm < 64);
-    if (_X86_OPC(op) == 0xc1 && imm == 1)
-        return x86_r(s, (op & ~UINT32_C(0xff)) | 0xd1, rm);
+    if ((_X86_OPC(op) == 0xc1 || _X86_OPC(op) == 0xc0) && imm == 1)
+        return x86_r(s, op + 0x10, rm);
 
     n = x86_r(s, op, rm);
     s[n++] = (uint8_t) imm;
@@ -406,21 +411,28 @@ x86_rri8(uint8_t * s, uint32_t op, unsigned rm, unsigned reg, unsigned imm)
     return n;
 }
 
-/* imul reg, rm, imm: the low half of rm imm, sign-extended imm. */
+/* imul reg, rm, imm: the low half of rm imm, sign-extended imm (of 64-bit
+ * operands, or with w 0, of 32). */
 static inline unsigned
-x86_imul_ri(uint8_t * s, unsigned reg, unsigned rm, int32_t imm)
+x86_imul_ri_w(uint8_t * s, unsigned reg, unsigned rm, int32_t imm, unsigned w)
 {
     unsigned n;
 
     if (_x86_fits8(imm))
     {
-        n = x86_rr(s, X86_OP(0, 0, 0x6b, 1), reg, rm);
+        n = x86_rr(s, X86_OP(0, 0, 0x6b, w), reg, rm);
         s[n++] = (uint8_t) imm;
         return n;
     }
 
-    n = x86_rr(s, X86_OP(0, 0, 0x69, 1), reg, rm);
+    n = x86_rr(s, X86_OP(0, 0, 0x69, w), reg, rm);
     return n + _x86_put32(s + n, (uint32_t) imm);
+}
+
+static inline unsigned
+x86_imul_ri(uint8_t * s, unsigned reg, unsigned rm, int32_t imm)
+{
+    return x86_imul_ri_w(s, reg, rm, imm, 1);
 }
 
 /* The two-byte VEX of op, if it has one with the high bits of index and
@@ -553,6 +565,35 @@ x86_single(uint32_t op)
         return (op & ~w) | X86_SINGLE;
     FLINT_ASSERT(map == 1 && pp == 0);
     return op | X86_SINGLE;
+}
+
+/* The op, of 64-bit operands (REX.W or VEX.W 1), at an operand size of
+ * bits: 32 (W 0); 16 (and the prefix 66), for an op with no prefix and no
+ * VEX; 8, for the shifts c1 and d3 and the store 89, by their byte forms
+ * (c0, d2, 88). */
+static inline uint32_t
+x86_sized(uint32_t op, unsigned bits)
+{
+    const uint32_t w = X86_OP(0, 0, 0, 1);
+    unsigned opc = _X86_OPC(op);
+
+    FLINT_ASSERT(bits == 8 || bits == 16 || bits == 32 || bits == 64);
+    FLINT_ASSERT(bits == 64 || _X86_W(op));
+    if (bits == 64)
+        return op;
+    op &= ~w;
+    if (bits == 16)
+    {
+        FLINT_ASSERT(_X86_PP(op) == 0 && !(op & (X86_VEX | X86_EVEX)));
+        return op | X86_OP(1, 0, 0, 0);
+    }
+    if (bits == 8)
+    {
+        FLINT_ASSERT(_X86_MAP(op) == 0 && !(op & (X86_VEX | X86_EVEX))
+                     && (opc == 0xc1 || opc == 0xd3 || opc == 0x89));
+        return (op - 1) | ((opc == 0x89) ? X86_BREG : X86_BYTE);
+    }
+    return op;
 }
 
 /* The EVEX op of a VEX op of the doubles above: W 1 but for those of

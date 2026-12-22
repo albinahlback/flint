@@ -366,6 +366,51 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 6, { 0x62, 0xc2, 0x55, 0x00, 0x2d, 0xe1 }, "vscalefss xmm20, xmm21, xmm9" },
     { 7, { 0x62, 0xb1, 0x7d, 0x00, 0x72, 0xf0, 0x1f }, "vpslld xmm16, xmm16, 31" },
     { 7, { 0x62, 0xb1, 0x55, 0x00, 0x72, 0xd6, 0x01 }, "vpsrld xmm21, xmm22, 1" },
+    /* of narrow limbs: 32-bit operands, rotations of 16 and 8 bits, movzx,
+       stores of bytes and words */
+    { 2, { 0x01, 0xd8 }, "add eax, ebx" },
+    { 3, { 0x45, 0x29, 0xca }, "sub r10d, r9d" },
+    { 2, { 0x11, 0xca }, "adc edx, ecx" },
+    { 3, { 0x44, 0x19, 0xfe }, "sbb esi, r15d" },
+    { 4, { 0x41, 0x0f, 0xaf, 0xc0 }, "imul eax, r8d" },
+    { 6, { 0x66, 0x44, 0x0f, 0x38, 0xf6, 0xdb }, "adcx r11d, ebx" },
+    { 6, { 0xf3, 0x41, 0x0f, 0x38, 0xf6, 0xd4 }, "adox edx, r12d" },
+    { 3, { 0x03, 0x47, 0x08 }, "add eax, dword ptr [rdi + 8]" },
+    { 5, { 0x44, 0x13, 0x4c, 0x8e, 0xfc }, "adc r9d, dword ptr [rsi + 4*rcx - 4]" },
+    { 3, { 0x83, 0xc1, 0xff }, "add ecx, -1" },
+    { 7, { 0x41, 0x81, 0xe5, 0x00, 0x00, 0x00, 0x80 }, "and r13d, 2147483648" },
+    { 3, { 0xc1, 0xe0, 0x07 }, "shl eax, 7" },
+    { 3, { 0x41, 0xd1, 0xc6 }, "rol r14d" },
+    { 4, { 0x66, 0xc1, 0xce, 0x09 }, "ror si, 9" },
+    { 4, { 0x66, 0x41, 0xd1, 0xc0 }, "rol r8w" },
+    { 3, { 0xc0, 0xc0, 0x03 }, "rol al, 3" },
+    { 4, { 0x40, 0xc0, 0xcf, 0x05 }, "ror dil, 5" },
+    { 3, { 0x41, 0xd0, 0xc4 }, "rol r12b" },
+    { 4, { 0x48, 0xc1, 0xc3, 0x0d }, "rol rbx, 13" },
+    { 2, { 0xd3, 0xc5 }, "rol ebp, cl" },
+    { 3, { 0x66, 0xd3, 0xca }, "ror dx, cl" },
+    { 3, { 0x40, 0xd2, 0xc4 }, "rol spl, cl" },
+    { 3, { 0x49, 0xd3, 0xc9 }, "ror r9, cl" },
+    { 3, { 0x41, 0xd3, 0xe9 }, "shr r9d, cl" },
+    { 2, { 0xf7, 0xdb }, "neg ebx" },
+    { 3, { 0x41, 0xf7, 0xd2 }, "not r10d" },
+    { 3, { 0x6b, 0xca, 0x64 }, "imul ecx, edx, 100" },
+    { 7, { 0x44, 0x69, 0xc0, 0x60, 0x79, 0xfe, 0xff }, "imul r8d, eax, 4294867296" },
+    { 3, { 0x8d, 0x04, 0x37 }, "lea eax, [rdi + rsi]" },
+    { 4, { 0x44, 0x8d, 0x5b, 0xf9 }, "lea r11d, [rbx - 7]" },
+    { 2, { 0x89, 0xf0 }, "mov eax, esi" },
+    { 4, { 0x40, 0x0f, 0xb6, 0xc7 }, "movzx eax, dil" },
+    { 4, { 0x44, 0x0f, 0xb7, 0xd3 }, "movzx r10d, bx" },
+    { 4, { 0x0f, 0xb6, 0x77, 0x03 }, "movzx esi, byte ptr [rdi + 3]" },
+    { 5, { 0x45, 0x0f, 0xb7, 0x0c, 0x4c }, "movzx r9d, word ptr [r12 + 2*rcx]" },
+    { 3, { 0x40, 0x88, 0x30 }, "mov byte ptr [rax], sil" },
+    { 4, { 0x41, 0x88, 0x48, 0x01 }, "mov byte ptr [r8 + 1], cl" },
+    { 6, { 0x66, 0x44, 0x89, 0x5c, 0x24, 0x10 }, "mov word ptr [rsp + 16], r11w" },
+    { 5, { 0xf3, 0x41, 0x0f, 0xbd, 0xc7 }, "lzcnt eax, r15d" },
+    { 5, { 0xc4, 0xe2, 0x71, 0xf7, 0xc2 }, "shlx eax, edx, ecx" },
+    { 5, { 0xc4, 0x42, 0x2b, 0xf7, 0xcb }, "shrx r9d, r11d, r10d" },
+    { 6, { 0xc4, 0xc3, 0x7b, 0xf0, 0xdd, 0x19 }, "rorx ebx, r13d, 25" },
+    { 6, { 0xc4, 0xe3, 0xfb, 0xf0, 0xc1, 0x03 }, "rorx rax, rcx, 3" },
 };
 
 static void
@@ -1051,18 +1096,104 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_vx_shift(s, x86_single(X86_VPSLLQ), 16, 16, 31);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx_shift(s, x86_single(X86_VPSRLQ), 21, 22, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, x86_sized(X86_ADD, 32), X86_RBX, X86_RAX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, x86_sized(X86_SUB, 32), X86_R9, X86_R10);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, x86_sized(X86_ADC, 32), X86_RCX, X86_RDX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, x86_sized(X86_SBB, 32), X86_R15, X86_RSI);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, x86_sized(X86_IMUL, 32), X86_RAX, X86_R8);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, x86_sized(X86_ADCX, 32), X86_R11, X86_RBX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, x86_sized(X86_ADOX, 32), X86_RDX, X86_R12);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, x86_sized(X86_ADD_RM, 32), X86_RAX, x86_addr(X86_RDI, X86_NOREG, 0, 8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, x86_sized(X86_ADC_RM, 32), X86_R9, x86_addr(X86_RSI, X86_RCX, 2, -4));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri(s, x86_sized(X86_ADDI, 32), X86_RCX, -1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri(s, x86_sized(X86_ANDI, 32), X86_R13, INT32_MIN);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, x86_sized(X86_SHLI, 32), X86_RAX, 7);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, x86_sized(X86_ROLI, 32), X86_R14, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, x86_sized(X86_RORI, 16), X86_RSI, 9);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, x86_sized(X86_ROLI, 16), X86_R8, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, x86_sized(X86_ROLI, 8), X86_RAX, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, x86_sized(X86_RORI, 8), X86_RDI, 5);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, x86_sized(X86_ROLI, 8), X86_R12, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_ri8(s, X86_ROLI, X86_RBX, 13);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, x86_sized(X86_ROL_CL, 32), X86_RBP);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, x86_sized(X86_ROR_CL, 16), X86_RDX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, x86_sized(X86_ROL_CL, 8), X86_RSP);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, X86_ROR_CL, X86_R9);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, x86_sized(X86_SHR_CL, 32), X86_R9);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, x86_sized(X86_NEG, 32), X86_RBX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_r(s, x86_sized(X86_NOT, 32), X86_R10);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_imul_ri_w(s, X86_RCX, X86_RDX, 100, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_imul_ri_w(s, X86_R8, X86_RAX, -100000, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, x86_sized(X86_LEA, 32), X86_RAX, x86_addr(X86_RDI, X86_RSI, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, x86_sized(X86_LEA, 32), X86_R11, x86_addr(X86_RBX, X86_NOREG, 0, -7));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_OP(0, 0, 0x89, 0), X86_RSI, X86_RAX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_MOVZX8, X86_RAX, X86_RDI);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, X86_MOVZX16, X86_R10, X86_RBX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOVZX8, X86_RSI, x86_addr(X86_RDI, X86_NOREG, 0, 3));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, X86_MOVZX16, X86_R9, x86_addr(X86_R12, X86_RCX, 1, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, x86_sized(X86_MOV, 8), X86_RSI, x86_addr(X86_RAX, X86_NOREG, 0, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, x86_sized(X86_MOV, 8), X86_RCX, x86_addr(X86_R8, X86_NOREG, 0, 1));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rm(s, x86_sized(X86_MOV, 16), X86_R11, x86_addr(X86_RSP, X86_NOREG, 0, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, x86_sized(X86_LZCNT, 32), X86_RAX, X86_R15);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, x86_sized(X86_SHLX, 32), X86_RAX, X86_RCX, X86_RDX);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, x86_sized(X86_SHRX, 32), X86_R9, X86_R10, X86_R11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_i8(s, x86_sized(X86_RORX, 32), X86_RBX, X86_R13, 25);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex_i8(s, X86_RORX, X86_RAX, X86_RCX, 3);
 }
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))
 
 /* Bytes the disassembler must not take, as the encoder does not make them:
- * other operand sizes, other forms of what it makes (longer immediates
+ * other operand sizes (16 bits but for shifts and stores, 8 but for those,
+ * movzx and setcc), byte registers named with a REX they do not need, other forms of what it makes (longer immediates
  * but for imul, a shift by 1 with an imm8, xchg rax), ops outside the subset (rcl, bts,
  * shlx from memory), rip-relative addresses but of lea, riz addresses, ah, extra prefixes,
  * and a few LLVM rejects (lea of a register, bad VEX fields); and of the
  * doubles and floats, other widths, memory forms and fields. */
 static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
-    { 2, { 0x01, 0xd8 } },
     { 2, { 0x8b, 0xc1 } },                          /* mov eax, ecx */
     { 4, { 0xf3, 0x0f, 0x7e, 0xc1 } },              /* movq xmm0, xmm1 */
     { 4, { 0x66, 0x0f, 0xd6, 0xc1 } },              /* movq xmm1, xmm0 */
@@ -1099,7 +1230,6 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 3, { 0x48, 0xff, 0x20 } },
     { 3, { 0x0f, 0x92, 0xc8 } },
     { 4, { 0x48, 0x0f, 0x92, 0xc0 } },
-    { 4, { 0x41, 0x0f, 0xaf, 0xc0 } },
     { 8, { 0x48, 0x0f, 0xaf, 0x05, 0x00, 0x00, 0x00, 0x00 } },
     { 5, { 0xf2, 0x48, 0x0f, 0xbd, 0xc0 } },
     { 4, { 0x48, 0x0f, 0xb6, 0xc0 } },
@@ -1141,6 +1271,22 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 10, { 0x62, 0xe1, 0xff, 0x08, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00 } },  /* vmovsd [rip] */
     { 6, { 0x62, 0xe1, 0xf5, 0x08, 0x54, 0x02 } },  /* vandpd from memory */
     { 5, { 0xc4, 0xe1, 0xf8, 0x92, 0xc8 } },      /* kmovq k1, rax */
+    /* (near the forms of narrow limbs) */
+    { 3, { 0x66, 0x89, 0xd8 } },                    /* mov ax, bx */
+    { 2, { 0x88, 0xd8 } },                          /* mov al, bl */
+    { 3, { 0x40, 0x88, 0x00 } },                    /* (REX not needed) */
+    { 2, { 0x88, 0x20 } },                          /* mov byte ptr [rax], ah */
+    { 3, { 0xc0, 0xc4, 0x03 } },                    /* rol ah, 3 */
+    { 4, { 0x66, 0xc0, 0xc0, 0x03 } },
+    { 3, { 0xc0, 0xc0, 0x08 } },                    /* rol al, 8 */
+    { 3, { 0xc1, 0xc0, 0x20 } },                    /* rol eax, 32 */
+    { 6, { 0xc4, 0xe3, 0x7b, 0xf0, 0xc1, 0x00 } },  /* rorx eax, ecx, 0 */
+    { 4, { 0x40, 0x0f, 0xb6, 0x00 } },
+    { 4, { 0x66, 0x0f, 0xb7, 0xc0 } },              /* movzx ax, ax */
+    { 7, { 0x0f, 0xb7, 0x05, 0x00, 0x00, 0x00, 0x00 } },    /* [rip] */
+    { 4, { 0x48, 0x0f, 0xb7, 0xc0 } },              /* movzx rax, ax */
+    { 3, { 0x66, 0xf7, 0xd8 } },                    /* neg ax */
+    { 3, { 0x40, 0x88, 0xc0 } },                    /* mov al, al */
 };
 
 TEST_FUNCTION_START(slp_x86, state)

@@ -230,12 +230,13 @@ _reads(const slp_mir_struct * m, slong ix, uint32_t v, int * w)
 /* An op of the body whose tied use is the copy t = copy c at MIR
  * instruction cp, of the carried register c (as x86-64 makes a
  * two-address op on a value), made in c instead, if c is not read again
- * before it is written (by the next value made in it, or by the copy at
- * the end of the loop, if its next value vc is not c), nor is the def of
- * the op read after that: t = copy c; d = op t, ...  becomes c = op c,
- * ..., and d is c after.  The nr next values v must not include d. */
+ * before it is written (by the next value made in it, or else by the copy
+ * at the end of the loop, which must then not read it, as a next value of
+ * any of the nr in v), nor is the def of the op read after that: t = copy
+ * c; d = op t, ...  becomes c = op c, ..., and d is c after.  The next
+ * values v must not include d. */
 static void
-_coalesce_tied(slp_mir_ptr m, slong cp, uint32_t c, uint32_t vc, const uint32_t * v, slong nr)
+_coalesce_tied(slp_mir_ptr m, slong cp, uint32_t c, const uint32_t * v, slong nr)
 {
     slong ix, y = -1, nd, j, n;
     uint32_t t, d;
@@ -284,8 +285,11 @@ _coalesce_tied(slp_mir_ptr m, slong cp, uint32_t c, uint32_t vc, const uint32_t 
         if (w)
             break;
     }
-    if (nd <= y || (nd == m->nr_ins && vc == c))
+    if (nd <= y)
         return;
+    for (j = 0; j < nr && nd == m->nr_ins; j++)
+        if (v[j] == c)
+            return;
     for (ix = y + 1; ix < m->nr_ins; ix++)
     {
         n = _reads(m, ix, d, &w);
@@ -390,7 +394,7 @@ _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * in, const uint32_t
 
             if (m->opnd[x->opnd + 1] == r && m->vreg[r].cls == SLP_RC_GPR
                     && m->vreg[r].reg == SLP_NOREG)
-                _coalesce_tied(m, ix, r, (r == c[k]) ? v[k] : SLP_NONE, v, nr);
+                _coalesce_tied(m, ix, r, v, nr);
         }
     }
 }

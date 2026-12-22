@@ -38,6 +38,8 @@ enum
     F_MULX,                     /* rd, rd2; rdx, rs */
     F_SHX,                      /* rd; rs, rc */
     F_ANDN,                     /* rd; ra, rb */
+    F_RORX,                     /* rd; rs, imm */
+    F_MOVZX,                    /* rd; rs, of a width */
     F_MOVI,                     /* rd; imm */
     F_LEA,                      /* rd; rb, imm */
     F_LEAX,                     /* rd; rb, ri, imm, aux the scale */
@@ -125,9 +127,13 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "shli",  X86_SHLI,  F_SHI,   1, 1, TI | CL },
     { "shri",  X86_SHRI,  F_SHI,   1, 1, TI | CL },
     { "sari",  X86_SARI,  F_SHI,   1, 1, TI | CL },
+    { "roli",  X86_ROLI,  F_SHI,   1, 1, TI | CL },
+    { "rori",  X86_RORI,  F_SHI,   1, 1, TI | CL },
     { "shl",   X86_SHL_CL, F_SHCL, 1, 2, TI | CL },
     { "shr",   X86_SHR_CL, F_SHCL, 1, 2, TI | CL },
     { "sar",   X86_SAR_CL, F_SHCL, 1, 2, TI | CL },
+    { "rol",   X86_ROL_CL, F_SHCL, 1, 2, TI | CL },
+    { "ror",   X86_ROR_CL, F_SHCL, 1, 2, TI | CL },
     { "shldi", X86_SHLD,  F_SHD,   1, 2, TI | CL },
     { "shrdi", X86_SHRD,  F_SHD,   1, 2, TI | CL },
     { "neg",   X86_NEG,   F_UNARY, 1, 1, TI | CL },
@@ -146,7 +152,9 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "shrx",  X86_SHRX,  F_SHX,   1, 2, 0 },
     { "sarx",  X86_SARX,  F_SHX,   1, 2, 0 },
     { "andn",  X86_ANDN,  F_ANDN,  1, 2, CL },
+    { "rorx",  X86_RORX,  F_RORX,  1, 1, 0 },
     { "movi",  0,         F_MOVI,  1, 0, 0 },
+    { "movzx", 0,         F_MOVZX, 1, 1, 0 },
     { "lea",   X86_LEA,   F_LEA,   1, 1, 0 },
     { "leax",  X86_LEA,   F_LEAX,  1, 2, 0 },
     { "leas",  X86_LEA,   F_LEAS,  1, 1, 0 },
@@ -392,7 +400,8 @@ static int
 _remake(unsigned op)
 {
     return op == X86M_LEA || op == X86M_LEAX || op == X86M_LEAS
-        || op == X86M_SHLX || op == X86M_SHRX || op == X86M_SARX;
+        || op == X86M_SHLX || op == X86M_SHRX || op == X86M_SARX
+        || op == X86M_RORX || op == X86M_MOVZX;
 }
 
 const slp_backend_struct _slp_x86_backend = {
@@ -948,9 +957,19 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         s = AT(b);
 
         /* (an op on floats, and the scale of their index, from those of
-           doubles) */
+           doubles; of a width, at its operand size, or a load of it
+           zero-extended, and the scale of its index) */
         op = x->single ? x86_single(info->base) : info->base;
         sc = x->single ? 2 : 3;
+        if (x->width != 0)
+        {
+            FLINT_ASSERT(!x->single);
+            sc = (x->width == 8) ? 0 : (x->width == 16) ? 1 : 2;
+            if (info->fmt == F_LOAD || info->fmt == F_LOADX)
+                op = (x->width == 8) ? X86_MOVZX8 : (x->width == 16) ? X86_MOVZX16 : X86_LOAD32;
+            else if (info->fmt != F_MOVZX)
+                op = x86_sized(op, x->width);
+        }
 
         switch (info->fmt)
         {
@@ -962,7 +981,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_BT:    b->len += x86_ri8(s, op, U(0), (unsigned) x->imm); break;
             case F_CLC:   b->len += x86_clc(s); break;
             case F_ZERO:  b->len += x86_rr(s, op, D(0), D(0)); break;
-            case F_IMULI: b->len += x86_imul_ri(s, D(0), U(0), IMM32); break;
+            case F_IMULI: b->len += x86_imul_ri_w(s, D(0), U(0), IMM32, x->width != 32); break;
             case F_SHI:   b->len += x86_ri8(s, op, D(0), (unsigned) x->imm); break;
             case F_SHCL:
                 FLINT_ASSERT(U(1) == X86_RCX);
@@ -989,6 +1008,14 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 break;
             case F_SHX:   b->len += x86_vex(s, op, D(0), U(1), U(0)); break;
             case F_ANDN:  b->len += x86_vex(s, op, D(0), U(0), U(1)); break;
+            case F_RORX:  b->len += x86_vex_i8(s, op, D(0), U(0), (unsigned) x->imm); break;
+            case F_MOVZX:
+                /* (mov r32 as LLVM takes it, op rm, reg) */
+                if (x->width == 32)
+                    b->len += x86_rr(s, X86_OP(0, 0, 0x89, 0), U(0), D(0));
+                else
+                    b->len += x86_rr(s, (x->width == 8) ? X86_MOVZX8 : X86_MOVZX16, D(0), U(0));
+                break;
             case F_MOVI:
                 if (x->imm == 0 && calm[ix])
                     b->len += x86_rr(s, X86_OP(0, 0, 0x31, 0), D(0), D(0));
@@ -1153,14 +1180,15 @@ _nr_ret(const slp_t p, int * fl)
  * order), calls it, and stores what it returns at ret (words from rax and
  * rdx, doubles from xmm0 and xmm1, each in order).  A CARRY argument is an
  * int, taken as 1 if not 0, as by slp_run.  Floats are as doubles, of 4
- * bytes, and returned as words, zero-extended. */
+ * bytes, and returned as words, zero-extended, and so are limbs of fewer
+ * than 64 bits, of their size. */
 size_t
 _slp_x86_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
 {
     slong k, n = p->nr_args, nx = 0, nd = 0, nst = 0;
     int32_t stack;
     int fl[2], nr_ret = _nr_ret(p, fl), fp = (_slp_ctx_float(p->ctx) != 0);
-    int single = (_slp_ctx_float(p->ctx) == 32);
+    int single = (_slp_ctx_float(p->ctx) == 32), limb = _slp_ctx_limb(p->ctx);
     int32_t * loc = flint_malloc(FLINT_MAX(n, 1) * sizeof(int32_t));
     size_t start;
 
@@ -1219,6 +1247,9 @@ _slp_x86_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
                         loc[k] - SLP_FPR0, 0, v);
             else if (single && p->vals[g->idx].type == SLP_MAIN)
                 b->len += x86_rm(AT(b), X86_LOAD32, r, v);
+            else if (limb != 0 && limb < 64 && p->vals[g->idx].type == SLP_MAIN)
+                b->len += x86_rm(AT(b), (limb == 8) ? X86_MOVZX8 : (limb == 16) ? X86_MOVZX16
+                                        : X86_LOAD32, r, v);
             else
                 b->len += x86_rm(AT(b), X86_LOAD, r, v);
         }

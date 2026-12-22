@@ -15,8 +15,9 @@
 #include "x86.h"
 
 /* A disassembler for the x86-64 instructions the encoder (x86.h) makes, in
- * the forms it makes them: 64-bit operands (32 bits for mov of an
- * immediate, movzx and loads and stores of a dword, 8 for setcc), of
+ * the forms it makes them: 64-bit operands, or 32 bits (for the ALU ops,
+ * shifts, unary ops, imul, lea, adcx and adox, lzcnt, mov, the BMI ops),
+ * 16 or 8 (for shifts and rotations, stores, and movzx; 8 for setcc), of
  * doubles or floats (single precision), at most one legacy
  * prefix, a VEX (of two bytes or three) or EVEX, and rip-relative
  * addresses for lea alone.  The text is LLVM's in Intel syntax (as llvm-mc
@@ -32,6 +33,11 @@ static const char * _r64[16] = {
 static const char * _r32[16] = {
     "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
     "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"
+};
+
+static const char * _r16[16] = {
+    "ax", "cx", "dx", "bx", "sp", "bp", "si", "di",
+    "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"
 };
 
 /* with a REX prefix */
@@ -173,14 +179,40 @@ _modrm(_dis * d, unsigned rx, unsigned xx, unsigned bx)
     snprintf(s + k, n - k, "]");
 }
 
+/* Register r of sz bits (a byte register as with a REX prefix). */
+static const char *
+_reg(unsigned r, unsigned sz)
+{
+    return (sz == 64) ? _r64[r] : (sz == 32) ? _r32[r] : (sz == 16) ? _r16[r] : _r8[r];
+}
+
+/* The rm operand of sz bits: a register, or memory. */
+static const char *
+_rms(_dis * d, char * buf, size_t n, unsigned sz)
+{
+    if (d->mod == 3)
+        return _reg(d->rm, sz);
+    snprintf(buf, n, "%s ptr %s", (sz == 64) ? "qword" : (sz == 32) ? "dword"
+                                  : (sz == 16) ? "word" : "byte", d->mem);
+    return buf;
+}
+
 /* The rm operand: a 64-bit register, or a qword in memory. */
 static const char *
 _rm(_dis * d, char * buf, size_t n)
 {
-    if (d->mod == 3)
-        return _r64[d->rm];
-    snprintf(buf, n, "qword ptr %s", d->mem);
-    return buf;
+    return _rms(d, buf, n, 64);
+}
+
+/* Whether the byte registers r (of reg) and q (of rm), either 16 for none, are
+ * named as the encoder makes them: with a REX prefix only if one of them
+ * needs it (spl to dil, r8b on). */
+static int
+_byte_regs(const _dis * d, unsigned r, unsigned q)
+{
+    int low = (r >= 4 && r < 8) || (q >= 4 && q < 8);
+
+    return d->rex == 0 ? ((r < 4 || r == 16) && (q < 4 || q == 16)) : (d->rex != 0x40 || low);
 }
 
 static void
@@ -199,38 +231,83 @@ _map0(_dis * d, char * s, size_t n, unsigned op)
 {
     char b[80];
     unsigned rx = (d->rex >> 2) & 1, xx = (d->rex >> 1) & 1, bx = d->rex & 1, r;
+    unsigned sz = d->w ? 64 : (d->pp == 1) ? 16 : 32;
 
-    /* op rm, reg and op reg, rm */
-    if (op < 0x40 && ((op & 7) == 1 || (op & 7) == 3) && d->w && d->pp == 0)
+    /* op rm, reg and op reg, rm (of 64 or 32 bits) */
+    if (op < 0x40 && ((op & 7) == 1 || (op & 7) == 3) && d->pp == 0)
     {
         _modrm(d, rx, xx, bx);
-        if (op & 2) _out(s, n, "%s %s, %s", _alu[op >> 3], _r64[d->reg], _rm(d, b, sizeof(b)));
-        else _out(s, n, "%s %s, %s", _alu[op >> 3], _rm(d, b, sizeof(b)), _r64[d->reg]);
+        if (op & 2) _out(s, n, "%s %s, %s", _alu[op >> 3], _reg(d->reg, sz), _rms(d, b, sizeof(b), sz));
+        else _out(s, n, "%s %s, %s", _alu[op >> 3], _rms(d, b, sizeof(b), sz), _reg(d->reg, sz));
         return 1;
     }
 
-    /* xor r32, r32 (as zeroing is), with no REX.W or REX.X */
-    if (op == 0x31 && !d->w && d->pp == 0 && (d->rex == 0 || (d->rex & 0xfa) == 0x40))
+    /* mov byte ptr m, r8 */
+    if (op == 0x88 && !d->w && d->pp == 0)
     {
         _modrm(d, rx, xx, bx);
-        if (d->mod != 3)
-            return 0;
-        _out(s, n, "xor %s, %s", _r32[d->rm], _r32[d->reg]);
+        if (d->mod == 3 || !_byte_regs(d, d->reg, 16))
+            d->ok = 0;
+        _out(s, n, "mov byte ptr %s, %s", d->mem, _r8[d->reg]);
         return 1;
     }
+
+    /* mov word ptr m, r16 */
+    if (op == 0x89 && !d->w && d->pp == 1)
+    {
+        _modrm(d, rx, xx, bx);
+        if (d->mod == 3)
+            d->ok = 0;
+        _out(s, n, "mov word ptr %s, %s", d->mem, _r16[d->reg]);
+        return 1;
+    }
+
+    /* shifts and rotations, of 64, 32, 16 or 8 bits (c0, d0, d2) */
+    if ((op == 0xc1 || op == 0xd1 || op == 0xd3 || op == 0xc0 || op == 0xd0 || op == 0xd2)
+            && d->pp <= 1 && !(d->pp == 1 && (d->w || !(op & 1))))
+    {
+        static const char * sh[8] = { "rol", "ror", NULL, NULL, "shl", "shr", NULL, "sar" };
+        unsigned c, z = (op & 1) ? sz : 8;
+        const char * name;
+
+        _modrm(d, 0, xx, bx);
+        name = sh[d->reg & 7] ? sh[d->reg & 7] : "?";
+        if (sh[d->reg & 7] == NULL || d->mod != 3 || (z == 8 && (d->w || !_byte_regs(d, 16, d->rm))))
+            d->ok = 0;
+        if ((op & 0xfe) == 0xd0)
+            _out(s, n, "%s %s", name, _reg(d->rm, z));
+        else if ((op & 0xfe) == 0xd2)
+            _out(s, n, "%s %s, cl", name, _reg(d->rm, z));
+        else
+        {
+            c = _byte(d);
+            if (c == 1 || c >= z)
+                d->ok = 0;
+            _out(s, n, "%s %s, %u", name, _reg(d->rm, z), c);
+        }
+        return 1;
+    }
+
+    /* (of 16 bits, only the above, and none of the ops below has a prefix) */
+    if (d->pp != 0)
+        return 0;
 
     switch (op)
     {
         case 0x85: case 0x89: case 0x8b: case 0x87: case 0x8d:
-            if ((op == 0x8b || op == 0x89) && !d->w && d->pp == 0)
+            if ((op == 0x8b || op == 0x89 || op == 0x8d) && !d->w && d->pp == 0)
             {
+                /* (of 32 bits: mov from memory or a register, to memory, lea) */
                 _modrm(d, rx, xx, bx);
-                if (d->mod == 3)
+                if (d->mod == 3 && op != 0x89)
                     d->ok = 0;
                 if (op == 0x8b)
                     _out(s, n, "mov %s, dword ptr %s", _r32[d->reg], d->mem);
+                else if (op == 0x89)
+                    _out(s, n, "mov %s, %s", _rms(d, b, sizeof(b), 32), _r32[d->reg]);
                 else
-                    _out(s, n, "mov dword ptr %s, %s", d->mem, _r32[d->reg]);
+                    _out(s, n, "lea %s, %s", _r32[d->reg], d->mem);
+                d->lea = (op == 0x8d);
                 return 1;
             }
             if (!d->w || d->pp != 0)
@@ -255,40 +332,18 @@ _map0(_dis * d, char * s, size_t n, unsigned op)
             return 1;
 
         case 0x81: case 0x83:
-            if (!d->w || d->pp != 0)
-                return 0;
             _modrm(d, 0, xx, bx);
         {
             int32_t x = (op == 0x83) ? _imm8(d) : _imm32(d);
 
-            /* (the encoder takes imm8 when it fits) */
+            /* (the encoder takes imm8 when it fits; LLVM prints an imm32 of
+               32 bits unsigned) */
             if (op == 0x81 && x >= -128 && x <= 127)
                 d->ok = 0;
-            _out(s, n, "%s %s, %d", _alu[d->reg], _rm(d, b, sizeof(b)), (int) x);
-            return 1;
-        }
-
-        case 0xc1: case 0xd1: case 0xd3:
-        {
-            static const char * sh[8] = { "rol", "ror", NULL, NULL, "shl", "shr", NULL, "sar" };
-            unsigned c;
-
-            if (!d->w || d->pp != 0)
-                return 0;
-            _modrm(d, 0, xx, bx);
-            if (sh[d->reg & 7] == NULL || d->mod != 3)
-                d->ok = 0;
-            if (op == 0xd1)
-                _out(s, n, "%s %s", sh[d->reg & 7] ? sh[d->reg & 7] : "?", _r64[d->rm]);
-            else if (op == 0xd3)
-                _out(s, n, "%s %s, cl", sh[d->reg & 7] ? sh[d->reg & 7] : "?", _r64[d->rm]);
+            if (op == 0x81 && sz == 32)
+                _out(s, n, "%s %s, %u", _alu[d->reg], _rms(d, b, sizeof(b), sz), (unsigned) x);
             else
-            {
-                c = _byte(d);
-                if (c == 1 || c >= 64)
-                    d->ok = 0;
-                _out(s, n, "%s %s, %u", sh[d->reg & 7] ? sh[d->reg & 7] : "?", _r64[d->rm], c);
-            }
+                _out(s, n, "%s %s, %d", _alu[d->reg], _rms(d, b, sizeof(b), sz), (int) x);
             return 1;
         }
 
@@ -296,15 +351,15 @@ _map0(_dis * d, char * s, size_t n, unsigned op)
         {
             static const char * g3[8] = { "test", NULL, "not", "neg", "mul", "imul", "div", "idiv" };
 
-            if (!d->w || d->pp != 0)
-                return 0;
             _modrm(d, 0, xx, bx);
             if (g3[d->reg & 7] == NULL)
                 d->ok = 0;
+            else if ((d->reg & 7) == 0 && sz == 32)
+                _out(s, n, "test %s, %u", _rms(d, b, sizeof(b), sz), (unsigned) _imm32(d));
             else if ((d->reg & 7) == 0)
-                _out(s, n, "test %s, %d", _rm(d, b, sizeof(b)), (int) _imm32(d));
+                _out(s, n, "test %s, %d", _rms(d, b, sizeof(b), sz), (int) _imm32(d));
             else
-                _out(s, n, "%s %s", g3[d->reg & 7], _rm(d, b, sizeof(b)));
+                _out(s, n, "%s %s", g3[d->reg & 7], _rms(d, b, sizeof(b), sz));
             return 1;
         }
 
@@ -321,8 +376,6 @@ _map0(_dis * d, char * s, size_t n, unsigned op)
             return 1;
 
         case 0x69: case 0x6b:
-            if (!d->w || d->pp != 0)
-                return 0;
             _modrm(d, rx, xx, bx);
             if (d->mod != 3)
                 d->ok = 0;
@@ -331,7 +384,10 @@ _map0(_dis * d, char * s, size_t n, unsigned op)
                set after) */
             int32_t x = (op == 0x6b) ? _imm8(d) : _imm32(d);
 
-            _out(s, n, "imul %s, %s, %d", _r64[d->reg], _r64[d->rm], (int) x);
+            if (op == 0x69 && sz == 32)
+                _out(s, n, "imul %s, %s, %u", _reg(d->reg, sz), _reg(d->rm, sz), (unsigned) x);
+            else
+                _out(s, n, "imul %s, %s, %d", _reg(d->reg, sz), _reg(d->rm, sz), (int) x);
             return 1;
         }
 
@@ -453,11 +509,13 @@ _map1(_dis * d, char * s, size_t n, unsigned op)
 
     if (op == 0x38)
     {
+        unsigned sz = d->w ? 64 : 32;
+
         op = _byte(d);
-        if (op != 0xf6 || !d->w || (d->pp != 1 && d->pp != 2))
+        if (op != 0xf6 || (d->pp != 1 && d->pp != 2))
             return 0;
         _modrm(d, rx, xx, bx);
-        _out(s, n, "%s %s, %s", (d->pp == 1) ? "adcx" : "adox", _r64[d->reg], _rm(d, b, sizeof(b)));
+        _out(s, n, "%s %s, %s", (d->pp == 1) ? "adcx" : "adox", _reg(d->reg, sz), _rms(d, b, sizeof(b), sz));
         return 1;
     }
 
@@ -499,9 +557,8 @@ _map1(_dis * d, char * s, size_t n, unsigned op)
         case 0xaf: case 0xbd: case 0xbc: case 0xb8:
         {
             const char * name;
+            unsigned sz = d->w ? 64 : 32;
 
-            if (!d->w)
-                return 0;
             if (op == 0xaf && d->pp == 0) name = "imul";
             else if (op == 0xbd) name = (d->pp == 0) ? "bsr" : (d->pp == 2) ? "lzcnt" : NULL;
             else if (op == 0xbc) name = (d->pp == 0) ? "bsf" : (d->pp == 2) ? "tzcnt" : NULL;
@@ -509,18 +566,20 @@ _map1(_dis * d, char * s, size_t n, unsigned op)
             if (name == NULL)
                 return 0;
             _modrm(d, rx, xx, bx);
-            _out(s, n, "%s %s, %s", name, _r64[d->reg], _rm(d, b, sizeof(b)));
+            _out(s, n, "%s %s, %s", name, _reg(d->reg, sz), _rms(d, b, sizeof(b), sz));
             return 1;
         }
 
-        case 0xb6:
+        case 0xb6: case 0xb7:
+            /* movzx r32 of a register, or memory, of 8 or 16 bits */
             if (d->w || d->pp != 0)
                 return 0;
             _modrm(d, rx, xx, bx);
-            if (d->mod != 3 || (d->rm >= 4 && d->rm < 8 && d->rex == 0)
-                    || (d->rex == 0x40 && !(d->rm >= 4 && d->rm < 8)))
+            if (op == 0xb6 && d->mod == 3 && !_byte_regs(d, 16, d->rm))
                 d->ok = 0;
-            _out(s, n, "movzx %s, %s", _r32[d->reg], _r8[d->rm]);
+            if (d->mod != 3 && d->rex == 0x40)
+                d->ok = 0;
+            _out(s, n, "movzx %s, %s", _r32[d->reg], _rms(d, b, sizeof(b), (op == 0xb6) ? 8 : 16));
             return 1;
 
         case 0xa4: case 0xac: case 0xa5: case 0xad:
@@ -642,24 +701,25 @@ _vex(_dis * d, char * s, size_t n, int two)
         return 0;
     mem = (d->mod != 3);
 
-    /* the general registers (BMI1, BMI2), all with W 1 */
+    /* the general registers (BMI1, BMI2), of 64 bits (W 1) or 32 */
     if (map == 2 && op == 0xf6 && pp == 3 && w)
         _out(s, n, "mulx %s, %s, %s", _r64[d->reg], _r64[vvvv], _rm(d, b, sizeof(b)));
     else if (mem && !(sc && (op == 0x10 || op == 0x11 || op == 0x51
                 || (op >= 0x58 && op <= 0x5f && op != 0x5a && op != 0x5b)) && !w)
             && !(map == 2 && pp == 1 && (op & 0xf9) == 0xb9))
         return 0;
-    else if (map == 2 && op == 0xf7 && pp != 0 && w)
+    else if (map == 2 && op == 0xf7 && pp != 0)
         _out(s, n, "%s %s, %s, %s", (pp == 1) ? "shlx" : (pp == 3) ? "shrx" : "sarx",
-                _r64[d->reg], _r64[d->rm], _r64[vvvv]);
-    else if (map == 2 && op == 0xf2 && pp == 0 && w)
-        _out(s, n, "andn %s, %s, %s", _r64[d->reg], _r64[vvvv], _r64[d->rm]);
-    else if (map == 3 && op == 0xf0 && pp == 3 && vvvv == 0 && w)
+                _reg(d->reg, w ? 64 : 32), _reg(d->rm, w ? 64 : 32), _reg(vvvv, w ? 64 : 32));
+    else if (map == 2 && op == 0xf2 && pp == 0)
+        _out(s, n, "andn %s, %s, %s", _reg(d->reg, w ? 64 : 32), _reg(vvvv, w ? 64 : 32),
+                _reg(d->rm, w ? 64 : 32));
+    else if (map == 3 && op == 0xf0 && pp == 3 && vvvv == 0)
     {
         imm = _byte(d);
-        if (imm >= 64)
+        if (imm == 0 || imm >= (w ? 64u : 32u))
             d->ok = 0;
-        _out(s, n, "rorx %s, %s, %u", _r64[d->reg], _r64[d->rm], imm);
+        _out(s, n, "rorx %s, %s, %u", _reg(d->reg, w ? 64 : 32), _reg(d->rm, w ? 64 : 32), imm);
     }
     /* scalar floats */
     else if (sc && !w && op >= 0x58 && op <= 0x5f && op != 0x5a && op != 0x5b)

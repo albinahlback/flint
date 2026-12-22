@@ -215,22 +215,75 @@ _cx_check(slp_compiler_t c, const slp_t p, const slp_randtest_spec_t spec, uint6
     return ok;
 }
 
+/* Compiles p for x86-64 with features f (it must be supported), and checks
+ * the code: that it is readable, and where it runs, that it returns what
+ * slp_run does with p on the arguments args.  Returns 1, or 0 after
+ * printing why not. */
+static int
+_cx_same(slp_compiler_t c, const slp_t p, void * const * args, uint64_t f)
+{
+    slp_target_struct t;
+    slp_opts_struct opts;
+    slp_code_t code;
+    uint64_t ra[2] = { 0, 0 }, rb[2] = { 0, 0 };
+    int status, ok = 1;
+
+    _cx_target(&t, &opts, f);
+    slp_code_init(code);
+    status = slp_compile(code, c, p, &opts);
+    if (status != SLP_SUCCESS)
+    {
+        flint_printf("status %d\n", status);
+        ok = 0;
+    }
+    else if (!_cx_readable(c))
+        ok = 0;
+    else if (_CX_RUNS)
+    {
+        if (slp_run(ra, p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+            flint_throw(FLINT_ERROR, "slp_run failed\n");
+        ((_cx_boxed_fn) code->boxed)(rb, args);
+        if (!_cx_ret_same(p, ra, rb))
+        {
+            flint_printf("returned %wx, %wx, expected %wx, %wx\n", (ulong) rb[0], (ulong) rb[1],
+                    (ulong) ra[0], (ulong) ra[1]);
+            ok = 0;
+        }
+    }
+
+    if (!ok)
+    {
+        slp_print(p);
+        flint_printf("\nfeatures %wx\n", (ulong) f);
+        if (status == SLP_SUCCESS)
+            _slp_code_print(c->code.data, c->code.len, SLP_ARCH_X86_64);
+    }
+
+    slp_code_clear(code);
+    return ok;
+}
+
 TEST_FUNCTION_START(slp_compile_x86, state)
 {
     slp_compiler_t c;
     slp_target_t host;
-    gr_ctx_t limb;
-    slong iter, k, nr_compiled = 0;
+    gr_ctx_t limb, uint[3];
+    slong iter, k, nr_compiled = 0, nr_uint = 0;
 
     slp_compiler_init(c);
     slp_target_host(host);
     gr_ctx_init_limb(limb);
+    gr_ctx_init_uint(uint[0], 8);
+    gr_ctx_init_uint(uint[1], 16);
+    gr_ctx_init_uint(uint[2], 32);
 
-    /* random programs of every preset, large ones needing spills (a few
-       may need more stack slots than there may be) */
+    /* random programs of every preset, over limbs of 64 bits, or of 8, 16
+       or 32, large ones needing spills (a few may need more stack slots
+       than there may be) */
     for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
     {
         int preset = (int) n_randint(state, SLP_RAND_MIXED + 1);
+        gr_ctx_struct * ctx = n_randint(state, 2) ? limb : uint[n_randint(state, 3)];
         slp_randtest_opts_struct o;
         slp_randtest_spec_t spec;
         slp_target_struct t;
@@ -239,8 +292,7 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_t p;
         int status;
 
-        slp_randtest_opts_init(&o, limb, preset);
-        o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
+        slp_randtest_opts_init(&o, ctx, preset);
         o.nr_ins = 1 + n_randint(state, n_randint(state, 8) ? 80 : 600);
         o.nr_ret = (int) n_randint(state, 4) - 1;
         o.nr_scalars = n_randint(state, 12);
@@ -248,7 +300,7 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         o.locality = n_randint(state, 1001);
         o.w_op[SLP_OP_INV] = 0;
 
-        slp_init(p, limb);
+        slp_init(p, ctx);
         slp_randtest_spec_init(spec);
         slp_randtest(p, spec, state, &o);
 
@@ -260,8 +312,10 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         if (status == SLP_SUCCESS)
         {
             nr_compiled++;
+            nr_uint += (ctx != limb);
             if (!_cx_check(c, p, spec, _cx_features(state, host), state, 4))
-                TEST_FUNCTION_FAIL("random program, preset %d\n", preset);
+                TEST_FUNCTION_FAIL("random program, preset %d, limbs of %d bits\n", preset,
+                        8 * (int) ctx->sizeof_elem);
         }
         else if (status != SLP_ERR_UNSUPPORTED)
         {
@@ -273,8 +327,8 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_randtest_spec_clear(spec);
     }
 
-    if (nr_compiled < 280 * flint_test_multiplier())
-        TEST_FUNCTION_FAIL("only %wd programs compiled\n", nr_compiled);
+    if (nr_compiled < 280 * flint_test_multiplier() || nr_uint < 100 * flint_test_multiplier())
+        TEST_FUNCTION_FAIL("only %wd programs compiled, %wd over narrow limbs\n", nr_compiled, nr_uint);
 
     /* random programs of every preset over doubles and floats, with AVX2
        and FMA (where the code runs, if the host has them) */
@@ -299,7 +353,6 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             int status;
 
             slp_randtest_opts_init(&o, ctx, preset);
-            o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
             o.nr_ins = 1 + n_randint(state, n_randint(state, 8) ? 80 : 400);
             o.nr_ret = (int) n_randint(state, 4) - 1;
             o.nr_scalars = n_randint(state, 12);
@@ -349,15 +402,16 @@ TEST_FUNCTION_START(slp_compile_x86, state)
     }
 
     /* each op on few values (so constants, flags and pinned registers
-       meet), with many arguments (from 6 on on the stack) */
+       meet), with many arguments (from 6 on on the stack), over limbs of
+       64 bits, or of 8, 16 or 32 */
     for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
     {
+        gr_ctx_struct * ctx = n_randint(state, 3) ? limb : uint[n_randint(state, 3)];
         slp_randtest_opts_struct o;
         slp_randtest_spec_t spec;
         slp_t p;
 
-        slp_randtest_opts_init(&o, limb, SLP_RAND_STRAIGHT);
-        o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
+        slp_randtest_opts_init(&o, ctx, SLP_RAND_STRAIGHT);
         o.nr_ins = 1 + n_randint(state, 12);
         o.nr_ret = (int) n_randint(state, 4) - 1;
         o.nr_scalars = n_randint(state, 12);
@@ -373,15 +427,95 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             o.w_op[op] = 10000;
         }
 
-        slp_init(p, limb);
+        slp_init(p, ctx);
         slp_randtest_spec_init(spec);
         slp_randtest(p, spec, state, &o);
 
         if (!_cx_check(c, p, spec, _cx_features(state, host), state, 8))
-            TEST_FUNCTION_FAIL("small program\n");
+            TEST_FUNCTION_FAIL("small program, limbs of %d bits\n", 8 * (int) ctx->sizeof_elem);
 
         slp_clear(p);
         slp_randtest_spec_clear(spec);
+    }
+
+    /* shifts and rotations of limbs of each width, of values with their
+       top and bottom bits set, by counts about the width and 64, constant
+       or passed, with and without BMI2 */
+    for (k = 0; k < 8; k++)
+    {
+        static const uint64_t cnt[] = { 0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65,
+            127, 128, UINT64_C(0x100000001), UINT64_C(0x7fffffffffffffff) };
+        gr_ctx_struct * ctx = (k % 4 < 3) ? uint[k % 4] : limb;
+        uint64_t mask = (k % 4 < 3) ? (UINT64_C(1) << (8 << (k % 4))) - 1 : UINT64_MAX;
+        uint64_t f = (k < 4) ? 0 : _CX_RUNS ? host->features : _CX_ALL;
+        slong j;
+        int op, var;
+
+        for (op = 0; op < 4; op++)
+            for (j = 0; j < (slong) (sizeof(cnt) / sizeof(cnt[0])); j++)
+                for (var = 0; var < 2; var++)
+                {
+                    uint64_t va = (UINT64_C(0x8123456789abcdef) & mask) | (mask ^ (mask >> 1)) | 1;
+                    uint64_t vn = cnt[j];
+                    void * args[2];
+                    slp_val x, n, r;
+                    slp_t p;
+
+                    slp_init(p, ctx);
+                    slp_fit_length(p, 8, 8, 0);
+                    x = slp_scalar(p, SLP_MAIN);
+                    n = var ? slp_scalar(p, SLP_Z64) : slp_const_z64(p, (int64_t) vn);
+                    r = (op == 0) ? slp_mul_2exp(p, x, n) : (op == 1) ? slp_div_2exp(p, x, n)
+                      : (op == 2) ? slp_rotl(p, x, n) : slp_rotr(p, x, n);
+                    slp_return(p, r);
+                    args[0] = &va;
+                    args[1] = &vn;
+
+                    if (!_cx_same(c, p, args, f))
+                        TEST_FUNCTION_FAIL("op %d by %wu, %s, limbs of %d bits\n", op, (ulong) vn,
+                                var ? "passed" : "constant", 8 * (int) ctx->sizeof_elem);
+                    slp_clear(p);
+                }
+    }
+
+    /* a loop carrying a carry in CF (into SBB) and one in OF (into ADC,
+       with ADX), starting as constants, which are made in the flags (the
+       one in CF writing CF alone, after the other), over limbs of each
+       width */
+    for (k = 0; k < 16; k++)
+    {
+        gr_ctx_struct * ctx = (k % 4 < 3) ? uint[k % 4] : limb;
+        uint64_t mask = (k % 4 < 3) ? (UINT64_C(1) << (8 << (k % 4))) - 1 : UINT64_MAX;
+        uint64_t va = UINT64_C(0xfedcba9876543210) & mask, vb = UINT64_C(0x8f0e1d2c3b4a5968) & mask;
+        uint64_t vn = 3, f = _CX_RUNS ? host->features : _CX_ALL;
+        slp_val x, y, init[3], next[3], res[3], sum, co, dif, bo;
+        void * args[3];
+        slp_loop l;
+        slp_t p;
+
+        slp_init(p, ctx);
+        slp_fit_length(p, 32, 32, 32);
+        x = slp_scalar(p, SLP_MAIN);
+        y = slp_scalar(p, SLP_MAIN);
+        init[0] = x;
+        init[1] = slp_const_carry(p, (k >> 2) & 1);
+        init[2] = slp_const_carry(p, (k >> 3) & 1);
+        l = slp_loop_begin(p, slp_scalar(p, SLP_Z64), 1, 1, 3, init);
+        slp_adc(p, &sum, &co, slp_loop_carried(l, 0), y, slp_loop_carried(l, 2));
+        slp_sbb(p, &dif, &bo, sum, y, slp_loop_carried(l, 1));
+        next[0] = dif;
+        next[1] = bo;
+        next[2] = co;
+        slp_loop_end(p, l, next, res);
+        slp_return2(p, res[0], res[1]);
+        args[0] = &va;
+        args[1] = &vb;
+        args[2] = &vn;
+
+        if (!_cx_same(c, p, args, f))
+            TEST_FUNCTION_FAIL("carries in CF and OF from %d, %d, limbs of %d bits\n",
+                    (int) ((k >> 2) & 1), (int) ((k >> 3) & 1), 8 * (int) ctx->sizeof_elem);
+        slp_clear(p);
     }
 
     /* returned words moved to rax and rdx in every way: (a, b), (b, a),
@@ -979,6 +1113,9 @@ TEST_FUNCTION_START(slp_compile_x86, state)
 
     slp_compiler_clear(c);
     gr_ctx_clear(limb);
+    gr_ctx_clear(uint[0]);
+    gr_ctx_clear(uint[1]);
+    gr_ctx_clear(uint[2]);
 
     TEST_FUNCTION_END(state);
 }
