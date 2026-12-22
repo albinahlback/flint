@@ -662,8 +662,7 @@ unsigned _slp_arm64_no_flags(unsigned op);
 
 /* Appends to m, which must be empty, the machine code of p on virtual
  * registers, with arguments 0 to 7 in x0 to x7, for the target t (of arm64).
- * For now p must have no UDIVREM_2BY1 (nor INV but on floats), and its
- * MAIN values must be limbs or floats (doubles or floats).  Returns
+ * The MAIN values of p must be limbs or floats (doubles or floats).  Returns
  * SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p has what is not supported.
  * Scratch memory comes from a. */
 int _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_arena_ptr a);
@@ -821,11 +820,10 @@ unsigned _slp_x86_arg_reg(slong k);
 
 /* Appends to m, which must be empty, the machine code of p on virtual
  * registers, with arguments 0 to 5 in their registers, for the target t
- * of x86-64, whose features it may use (none if t is NULL).  For now p
- * must have no INV but on floats, and its MAIN values must be limbs, or
- * floats (doubles or floats) with AVX2 and FMA.  Returns SLP_SUCCESS, or
- * SLP_ERR_UNSUPPORTED if p has what is not supported.  Scratch memory
- * comes from a. */
+ * of x86-64, whose features it may use (none if t is NULL).  The MAIN
+ * values of p must be limbs, or floats (doubles or floats) with AVX2 and
+ * FMA.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if p has what is not
+ * supported.  Scratch memory comes from a. */
 int _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_arena_ptr a);
 
 /* Appends the machine code of m, whose registers are assigned, to b, as a

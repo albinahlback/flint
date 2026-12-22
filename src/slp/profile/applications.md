@@ -234,8 +234,6 @@ with the kernels each one opens up:
 - **a modular ring as MAIN** (Z/pZ, with mulmod and lazy reduction built
   in): section 2 written as ring arithmetic, and extensions of it.
 - **calls**: kernels that use libm or each other.
-- **arm64 UDIVREM_2BY1, INV of limbs**: divrem_1 and n_invmod as single
-  ops.
 
 Found by the kernels in p-bench, in code the compiler can already make
 (not yet done):

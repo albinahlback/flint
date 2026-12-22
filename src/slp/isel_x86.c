@@ -568,6 +568,30 @@ _lea_scaled(x86_isel_struct * o, uint32_t a, unsigned s, uint32_t b)
     return d;
 }
 
+/* The inverse of a, odd, modulo 2^w for limbs of width w (of any): x = 3a
+ * xor 2 is right modulo 2^5, and with a x = 1 - y, x (1 + y) is right to
+ * twice as many bits, and leaves y^2 for y. */
+static uint32_t
+_inv(x86_isel_struct * o, uint32_t a)
+{
+    uint32_t x = _unary_imm(o, X86M_XORI, _lea_scaled(o, a, 1, a), 2), y, t;
+    int bits;
+
+    t = _unary(o, X86M_NEG, _binary(o, X86M_IMUL, x, a));
+    y = _gpr(o);
+    _op(o, X86M_LEA, 1, 1, OPS(y, t))->imm = 1;
+
+    for (bits = 5; bits < o->limb; bits *= 2)
+    {
+        if (bits > 5)
+            y = _binary(o, X86M_IMUL, y, y);
+        t = _binary(o, X86M_IMUL, y, x);
+        x = _lea_scaled(o, t, 0, x);
+        _w32(o, o->limb);
+    }
+    return _wrap(o, x);
+}
+
 /* r = a << n or a >> n (arithmetic for a signed shift down) of p, for a
  * limb of w bits (counts from w on give 0) or a Z64 (w 0, counts below 64).
  * A limb of 32 bits is shifted up by ops of 32 bits, one of 8 or 16 by
@@ -2820,8 +2844,11 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             return SLP_SUCCESS;
         }
 
+        case SLP_OP_INV:
+            o->map[r] = _inv(o, _get(o, s[0]));
+            return SLP_SUCCESS;
+
         default:
-            /* INV, for now */
             return SLP_ERR_UNSUPPORTED;
     }
 }

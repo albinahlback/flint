@@ -296,7 +296,6 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         o.nr_scalars = n_randint(state, 12);
         o.edge = n_randint(state, 1001);
         o.locality = n_randint(state, 1001);
-        o.w_op[SLP_OP_INV] = 0;
 
         slp_init(p, ctx);
         slp_randtest_spec_init(spec);
@@ -416,11 +415,10 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         o.nr_arrays = n_randint(state, 4);
         o.edge = n_randint(state, 1001);
         o.locality = 1000;
-        o.w_op[SLP_OP_INV] = 0;
         if (n_randint(state, 2))
         {
             /* mostly one op */
-            int op = SLP_OP_LOAD + n_randint(state, SLP_OP_INV - SLP_OP_LOAD);
+            int op = SLP_OP_LOAD + n_randint(state, SLP_OP_INV + 1 - SLP_OP_LOAD);
 
             o.w_op[op] = 10000;
         }

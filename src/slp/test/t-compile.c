@@ -1706,9 +1706,6 @@ TEST_FUNCTION_START(slp_compile, state)
         o.nr_scalars = n_randint(state, 12);
         o.edge = n_randint(state, 1001);
         o.locality = n_randint(state, 1001);
-        if (!over_d && !over_f)
-            o.w_op[SLP_OP_INV] = 0;
-        o.w_op[SLP_OP_UDIVREM_2BY1] = 0;
         if (over_z)
             o.w_type[SLP_MAIN] = 0;
 
@@ -2270,7 +2267,8 @@ TEST_FUNCTION_START(slp_compile, state)
     {
         slong nr_spilled = 0;
 
-        for (iter = 0; iter < 10 * flint_test_multiplier(); iter++)
+        /* (about one in five spills) */
+        for (iter = 0; iter < 30 * flint_test_multiplier(); iter++)
         {
             slp_randtest_opts_struct o;
             slp_randtest_spec_t spec;
@@ -2282,8 +2280,6 @@ TEST_FUNCTION_START(slp_compile, state)
             o.nr_ins = 100 + n_randint(state, 400);
             o.nr_ret = (int) n_randint(state, 3);
             o.locality = n_randint(state, 200);
-            o.w_op[SLP_OP_INV] = 0;
-            o.w_op[SLP_OP_UDIVREM_2BY1] = 0;
 
             slp_init(p, ctx);
             slp_randtest_spec_init(spec);
@@ -3060,24 +3056,70 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_clear(p);
     }
 
-    /* not supported (yet): INV (also on x86-64), MAIN values over Z */
+    /* the inverses of odd limbs of each width, of 8 bits all of them */
+    for (iter = 0; iter < 4 * (128 + 100 * flint_test_multiplier()); iter++)
+    {
+        gr_ctx_struct * ctx = (iter % 4 < 3) ? uint[iter % 4] : limb;
+        ulong x = (iter < 4 * 128) ? 2 * (iter / 4) + 1 : n_randtest(state) | 1;
+        uint8_t x8 = (uint8_t) x;
+        uint16_t x16 = (uint16_t) x;
+        uint32_t x32 = (uint32_t) x;
+        void * args[1];
+        slp_t p;
+
+        args[0] = (ctx->sizeof_elem == 1) ? (void *) &x8 : (ctx->sizeof_elem == 2) ? (void *) &x16
+                : (ctx->sizeof_elem == 4) ? (void *) &x32 : (void *) &x;
+        slp_init(p, ctx);
+        slp_fit_length(p, 8, 8, 8);
+        slp_return(p, slp_inv(p, slp_scalar(p, SLP_MAIN)));
+        _compile_check_args(c, p, args, "inv");
+        slp_clear(p);
+    }
+
+    /* udivrem_2by1, of a divisor and its inverse that are arguments: with
+       quotients and remainders at their ends, and of divisors about 2^63,
+       2^64 and 2^63 + 2^32, where both corrections of the quotient occur */
+    {
+        slp_t p;
+        slp_val hi, lo, d, dinv, q, r;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 8, 8, 8);
+        hi = slp_scalar(p, SLP_MAIN);
+        lo = slp_scalar(p, SLP_MAIN);
+        d = slp_scalar(p, SLP_MAIN);
+        dinv = slp_scalar(p, SLP_MAIN);
+        slp_udivrem_2by1(p, &q, &r, hi, lo, d, dinv);
+        slp_return2(p, q, r);
+        for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
+        {
+            ulong top = UWORD(1) << (FLINT_BITS - 1), vd, vq, vr, vhi, vlo, vdinv;
+            void * args[4] = { &vhi, &vlo, &vd, &vdinv };
+
+            switch (n_randint(state, 4))
+            {
+                case 0: vd = top + n_randint(state, 8); break;
+                case 1: vd = -(1 + n_randint(state, 8)); break;
+                case 2: vd = top + (UWORD(1) << 32) - 4 + n_randint(state, 8); break;
+                default: vd = n_randtest(state) | top; break;
+            }
+            vq = n_randint(state, 2) ? n_randtest(state) : -(1 + n_randint(state, 8));
+            vr = n_randint(state, 2) ? n_randint(state, vd) : n_randint(state, 2) ? vd - 1 : 0;
+            umul_ppmm(vhi, vlo, vq, vd);
+            add_ssaaaa(vhi, vlo, vhi, vlo, 0, vr);
+            vdinv = n_preinvert_limb(vd);
+            _compile_check_args(c, p, args, "udivrem_2by1");
+        }
+        slp_clear(p);
+    }
+
+    /* not supported: MAIN values over Z */
     {
         slp_t p;
         slp_code_t f;
         slp_val r;
-        slp_target_struct t;
-        slp_opts_struct opts = { NULL, 0 };
 
         slp_code_init(f);
-
-        slp_init(p, limb);
-        slp_fit_length(p, 8, 8, 8);
-        r = slp_scalar(p, SLP_MAIN);
-        slp_return(p, slp_inv(p, r));
-        if (slp_compile(f, c, p, _compile_opts()) != SLP_ERR_UNSUPPORTED || f->entry != NULL)
-            TEST_FUNCTION_FAIL("inv compiled\n");
-        slp_clear(p);
-
         slp_init(p, zz);
         slp_fit_length(p, 4, 4, 0);
         r = slp_scalar(p, SLP_MAIN);
@@ -3086,20 +3128,6 @@ TEST_FUNCTION_START(slp_compile, state)
         if (slp_compile(f, c, p, _compile_opts()) != SLP_ERR_UNSUPPORTED || f->entry != NULL)
             TEST_FUNCTION_FAIL("fmpz compiled\n");
         slp_clear(p);
-
-        slp_init(p, limb);
-        slp_fit_length(p, 8, 8, 8);
-        r = slp_scalar(p, SLP_MAIN);
-        slp_return(p, slp_inv(p, r));
-        t.arch = SLP_ARCH_X86_64;
-        t.features = 0;
-        t.model = SLP_MODEL_GENERIC;
-        t.vector_bits = 0;
-        opts.target = &t;
-        if (slp_compile(f, c, p, &opts) != SLP_ERR_UNSUPPORTED || f->entry != NULL)
-            TEST_FUNCTION_FAIL("inv compiled for x86-64\n");
-        slp_clear(p);
-
         slp_code_clear(f);
     }
 

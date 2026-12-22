@@ -81,6 +81,10 @@ slp_type_t;
  * UDIVREM_2BY1 divides the two-limb hi * 2^64 + lo by d, where d is
  * normalised (its top bit is set), hi < d and dinv = n_preinvert_limb(d).
  *
+ * INV over the limb ring is the inverse modulo 2^w of an odd limb.  slp_run
+ * fails with GR_DOMAIN on an even one, for which compiled code, that has no
+ * way to fail, gives an unspecified limb.
+ *
  * ASSUME states that its CARRY operand is 1 whenever it is reached: it is
  * undefined behaviour otherwise.  It computes nothing, but passes may use
  * the fact after it, in its block and the blocks inside (in a loop, for

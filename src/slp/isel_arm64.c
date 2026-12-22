@@ -657,6 +657,68 @@ _wrap(a64_isel_struct * o, uint32_t d)
     return t;
 }
 
+/* The inverse of a, odd, modulo 2^w for limbs of width w (of any): x = 3a
+ * xor 2 is right modulo 2^5, and with a x = 1 - y, x (1 + y) is right to
+ * twice as many bits, and leaves y^2 for y. */
+static uint32_t
+_inv(a64_isel_struct * o, uint32_t a)
+{
+    uint32_t t = _gpr(o), u = _gpr(o), x = _gpr(o), y = _gpr(o);
+    int bits;
+
+    _op(o, A64M_ADD, 1, 2, OPS(t, a, a));
+    _op(o, A64M_ADD, 1, 2, OPS(u, t, a));
+    _op(o, A64M_EORI, 1, 1, OPS(x, u))->imm = 2;
+    _op(o, A64M_MSUB, 1, 3, OPS(y, a, x, _make(o, 1)));
+
+    for (bits = 5; bits < o->limb; bits *= 2)
+    {
+        if (bits > 5)
+        {
+            t = _gpr(o);
+            _op(o, A64M_MUL, 1, 2, OPS(t, y, y));
+            y = t;
+        }
+        t = _gpr(o);
+        _w32(o, _op(o, A64M_MADD, 1, 3, OPS(t, x, y, x)), SLP_MAIN);
+        x = t;
+    }
+    return _wrap(o, x);
+}
+
+/* (q, r) = (hi 2^64 + lo) / d, for d normalised, hi < d and v =
+ * n_preinvert_limb(d): Moller and Granlund, Improved division by invariant
+ * integers, algorithm 4, with selects for its two corrections. */
+static void
+_udivrem_2by1(a64_isel_struct * o, uint32_t * q, uint32_t * r,
+        uint32_t hi, uint32_t lo, uint32_t d, uint32_t v)
+{
+    uint32_t p0 = _gpr(o), p1 = _gpr(o), q0 = _gpr(o), q1 = _gpr(o), q2 = _gpr(o), q3 = _gpr(o);
+    uint32_t r0 = _gpr(o), r1 = _gpr(o), r2 = _gpr(o), r3 = _gpr(o);
+    uint32_t c = _flags(o, A64_HS), f = _flags(o, SLP_NOCC), g = _flags(o, SLP_NOCC);
+
+    /* (q1, q0) = v hi + (hi, lo) */
+    _op(o, A64M_MUL, 1, 2, OPS(p0, v, hi));
+    _op(o, A64M_UMULH, 1, 2, OPS(p1, v, hi));
+    _op(o, A64M_ADDS, 2, 2, OPS(q0, c, p0, lo));
+    _op(o, A64M_ADC, 1, 3, OPS(q1, p1, hi, c));
+
+    /* q1 + 1, unless the remainder it leaves is above q0: then q1 */
+    _op(o, A64M_ADDI, 1, 1, OPS(q2, q1))->imm = 1;
+    _op(o, A64M_MSUB, 1, 3, OPS(r0, q2, d, lo));
+    _op(o, A64M_ADD, 1, 2, OPS(r1, r0, d));
+    _op(o, A64M_CMP, 1, 2, OPS(f, r0, q0));
+    _op(o, A64M_CSEL, 1, 3, OPS(q3, q1, q2, f))->cc = A64_HI;
+    _op(o, A64M_CSEL, 1, 3, OPS(r2, r1, r0, f))->cc = A64_HI;
+
+    /* and one more (rarely) if the remainder is not below d */
+    _op(o, A64M_SUBS, 2, 2, OPS(r3, g, r2, d));
+    *q = _gpr(o);
+    *r = _gpr(o);
+    _op(o, A64M_CSINC, 1, 3, OPS(*q, q3, q3, g))->cc = A64_LO;
+    _op(o, A64M_CSEL, 1, 3, OPS(*r, r2, r3, g))->cc = A64_LO;
+}
+
 /* An arithmetic instruction ins of p (operands s) on limbs of width w <
  * 64 that may leave 2^w (or of which another form is better); those that
  * keep below it are as on words.  Products of limbs below 2^w are exact
@@ -1677,15 +1739,25 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             }
             return SLP_SUCCESS;
 
+        case SLP_OP_UDIVREM_2BY1:
+            a = _get(o, s[0]);
+            b = _get(o, s[1]);
+            _udivrem_2by1(o, &d, &e, a, b, _get(o, s[2]), _get(o, s[3]));
+            o->map[r] = d;
+            o->map[r + 1] = e;
+            return SLP_SUCCESS;
+
         case SLP_OP_INV:
         case SLP_OP_ABS:
         case SLP_OP_SQRT:
             if (o->fl && type == SLP_MAIN)
                 return _float(o, ins, s);
-            return SLP_ERR_UNSUPPORTED;
+            if (op != SLP_OP_INV)
+                return SLP_ERR_UNSUPPORTED;
+            o->map[r] = _inv(o, _get(o, s[0]));
+            return SLP_SUCCESS;
 
         default:
-            /* UDIVREM_2BY1 and INV, for now */
             return SLP_ERR_UNSUPPORTED;
     }
 }
