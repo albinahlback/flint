@@ -1884,7 +1884,7 @@ _pointers(a64_isel_struct * o, slong ix)
         {
             e->reg = _gpr(o);
             _op(o, A64M_ADD, 1, 2, OPS(e->reg, base, _get(o, xv)))->imm
-                = (_slp_elem_size(o->p, e->arr) == 4) ? 2 : 3;
+                = _slp_elem_shift(o->p, e->arr);
         }
         else
         {

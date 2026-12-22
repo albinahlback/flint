@@ -1197,6 +1197,27 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_clear(p);
     }
 
+    /* a pointer starting at a variable element, of every size */
+    {
+        unsigned char x[64 * 8];
+        int64_t at = 17;
+        void * args[2] = { x, &at };
+        slong k;
+
+        for (k = 0; k < 64 * 8; k++)
+            x[k] = n_randint(state, 256);
+        for (k = 0; k < 4; k++)
+        {
+            slp_t p;
+
+            slp_init(p, (k < 3) ? uint[k] : limb);
+            _compile_from_x(p);
+            if (!_cx_same(c, p, args, _cx_features(state, host)))
+                TEST_FUNCTION_FAIL("pointer from x\n");
+            slp_clear(p);
+        }
+    }
+
     slp_compiler_clear(c);
     gr_ctx_clear(limb);
     gr_ctx_clear(uint[0]);

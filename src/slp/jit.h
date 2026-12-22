@@ -320,6 +320,15 @@ _slp_elem_size(const slp_t p, slong arr)
          : (_slp_ctx_limb(p->ctx) != 0) ? _slp_ctx_limb(p->ctx) / 8 : 8;
 }
 
+/* The s with 2^s that size. */
+static inline int
+_slp_elem_shift(const slp_t p, slong arr)
+{
+    int sz = _slp_elem_size(p, arr);
+
+    return (sz == 8) ? 3 : (sz == 4) ? 2 : sz - 1;
+}
+
 /* The size in bytes of what the load or store x moves (each, if a pair). */
 #define _SLP_MINS_SIZE(x) ((x)->width ? (x)->width / 8 : (x)->single ? 4 : 8)
 

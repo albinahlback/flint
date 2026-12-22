@@ -146,6 +146,27 @@ _compile_check_args(slp_compiler_t c, const slp_t p, void * const * args, const 
     slp_code_clear(f);
 }
 
+/* Sets p to the program (a[64], x) -> t, for t = 3 t + a[x + i] with i in
+ * 0..5, from t = 0: a loop by a pointer that starts at a variable element. */
+static void
+_compile_from_x(slp_t p)
+{
+    slp_arr a = slp_input(p, SLP_MAIN);
+    slp_val x = slp_scalar(p, SLP_Z64), t, u, k;
+    slp_loop l;
+
+    slp_arr_len(p, a, slp_const_z64(p, 64));
+    k = slp_const_z64(p, 5);
+    slp_fit_length(p, 10, 10, 10);
+    t = slp_set_z64(p, slp_sub(p, x, x));
+    l = slp_loop_begin(p, k, 5, 5, 1, &t);
+    t = slp_loop_carried(l, 0);
+    u = slp_add(p, slp_add(p, t, t), t);
+    u = slp_add(p, u, slp_load(p, a, slp_add(p, x, slp_loop_index(l)), 0));
+    slp_loop_end(p, l, &u, &t);
+    slp_return(p, t);
+}
+
 /* Random code on carries: chains of ADC and SBB, with compares, selects,
  * min and max (which write the flags) between, and loops carrying carries
  * and ifs choosing them, nested; the values are drawn from the pools. */
@@ -1891,6 +1912,26 @@ TEST_FUNCTION_START(slp_compile, state)
             || nr_uint < 10 * flint_test_multiplier())
         TEST_FUNCTION_FAIL("only %wd programs compiled, %wd over floats, %wd over narrow limbs\n",
                 nr_compiled, nr_flt, nr_uint);
+
+    /* a pointer starting at a variable element, of every size */
+    {
+        unsigned char x[64 * 8];
+        int64_t at = 17;
+        void * args[2] = { x, &at };
+        slong k;
+
+        for (k = 0; k < 64 * 8; k++)
+            x[k] = n_randint(state, 256);
+        for (k = 0; k < 4; k++)
+        {
+            slp_t p;
+
+            slp_init(p, (k < 3) ? uint[k] : limb);
+            _compile_from_x(p);
+            _compile_check_args(c, p, args, "pointer from x");
+            slp_clear(p);
+        }
+    }
 
     /* constants of every shape, returned */
     {

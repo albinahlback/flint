@@ -1330,7 +1330,7 @@ _pointers(x86_isel_struct * o, slong ix, slong u)
                             _make(o, w * _slp_elem_size(o->p, e->arr))));
         }
         else if (xv != SLP_NONE && !_const(o, xv, &w))
-            e->reg = _lea_scaled(o, _get(o, xv), (_slp_elem_size(o->p, e->arr) == 4) ? 2 : 3, base);
+            e->reg = _lea_scaled(o, _get(o, xv), _slp_elem_shift(o->p, e->arr), base);
         else
             e->reg = _copy(o, base, SLP_NOREG);
     }
