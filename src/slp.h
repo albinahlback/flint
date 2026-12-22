@@ -67,13 +67,14 @@ slp_type_t;
  *
  * MUL_2EXP and DIV_2EXP take a Z64 count k >= 0.  For Z64, k < 64 and
  * DIV_2EXP rounds towards minus infinity (an arithmetic right shift).  Over
- * the limb ring they are logical shifts, giving 0 for k >= FLINT_BITS; for
- * other MAIN, they act as gr_mul_2exp_si with k and -k.
+ * the limb ring they are logical shifts, giving 0 for k >= w (its width);
+ * for other MAIN, they act as gr_mul_2exp_si with k and -k.  ROTL and ROTR
+ * rotate a limb by a Z64 count k taken mod w (any k).
  *
  * DIV, REM and DIVREM on MAIN are Euclidean division (gr_euclidean_div and
- * so on); over the limb ring, unsigned division.  CLZ of 0 is FLINT_BITS.
+ * so on); over the limb ring, unsigned division.  CLZ of 0 is w.
  *
- * UDIVREM_2BY1 divides the two-limb hi * 2^FLINT_BITS + lo by d, where d is
+ * UDIVREM_2BY1 divides the two-limb hi * 2^64 + lo by d, where d is
  * normalised (its top bit is set), hi < d and dinv = n_preinvert_limb(d).
  *
  * ASSUME states that its CARRY operand is 1 whenever it is reached: it is
@@ -95,9 +96,13 @@ slp_type_t;
  * made in a copy is only seen in that copy (as from one arm of an if to
  * the next).  min and mult are of n.
  *
- * Limbs are MAIN values over the limb ring (gr_ctx_init_limb).  Ops flagged
- * SLP_OP_LIMB in slp_op_info act on MAIN values only over the limb ring;
- * ops flagged SLP_OP_ORDERED (comparing unsigned over the limb ring) only
+ * Limbs are MAIN values over the limb ring: Z/2^w Z of width w = 64
+ * (gr_ctx_init_limb) or 8, 16 or 32 (gr_ctx_init_uint), all called the
+ * limb ring here, their ops (products, carries, shifts, CLZ) taken at
+ * width w, the high half of a product being its bits from w on.  Ops
+ * flagged SLP_OP_LIMB in slp_op_info act on MAIN values only over the
+ * limb ring, those flagged SLP_OP_LIMB64 only over that of width 64; ops
+ * flagged SLP_OP_ORDERED (comparing unsigned over the limb ring) only
  * over the limb ring or an ordered ring.
  *
  * Doubles are MAIN values over a float ring: dfloat with n = 1, real and
@@ -176,6 +181,8 @@ typedef enum
     SLP_OP_SQRT,            /* (a) -> square root of a */
     SLP_OP_SET_Z64,         /* (Z64 a) -> a as MAIN */
     SLP_OP_GET_Z64,         /* (a) -> Z64: a rounded toward zero */
+    SLP_OP_ROTL,            /* (a, k) -> a rotated left by k mod w */
+    SLP_OP_ROTR,            /* (a, k) -> a rotated right by k mod w */
 
     SLP_OP_COUNT
 }
@@ -186,7 +193,7 @@ slp_op_t;
 /* A 24-byte record.  The outputs are out0, ..., out0 + nr_out - 1.  If the
  * operand slots fit in in[], they are stored there; otherwise all of them
  * are stored contiguously in the program's ext array, starting at
- * ext[in[0]].  flags are 0 but for ops MOVE to GET_Z64, which may have
+ * ext[in[0]].  flags are 0 but for ops from MOVE on, which may have
  * SLP_INS_EXACT or relaxations (SLP_INS_RELAX). */
 typedef struct
 {
@@ -348,6 +355,7 @@ typedef struct
     gr_ptr cst;                 /* MAIN constants, a gr vector */
     slong nr_cst;
     slong alloc_cst;
+    slong sz_cst;               /* the element size cst was allocated for */
 
     gr_ctx_struct * ctx;
 
@@ -474,10 +482,14 @@ typedef const slp_opts_struct * slp_opts_srcptr;
 #define SLP_OP_FLOAT    4   /* on MAIN, also over a float ring (others are
                                not, whatever their other flags) */
 #define SLP_OP_FLOAT_ONLY 8 /* on MAIN, only over a float ring */
+#define SLP_OP_LIMB64   16  /* on MAIN, only over the limb ring of width 64 */
 
 /* The width in bits of the floats of ctx if it is a float ring (see the
  * semantics above), else 0. */
 int _slp_ctx_float(gr_ctx_t ctx);
+
+/* The width w of ctx if it is the limb ring (Z/2^w Z), else 0. */
+int _slp_ctx_limb(const gr_ctx_t ctx);
 
 /* Whether the doubles with bits x and y are the same result: equal bits, or
  * both NaN (whose sign and payload are unspecified). */
@@ -497,18 +509,27 @@ SLP_INLINE int _slp_float_same_n(uint64_t x, uint64_t y, int bits)
     return x == y || ((x & 0x7fffffff) > 0x7f800000 && (y & 0x7fffffff) > 0x7f800000);
 }
 
-/* A MAIN value held in a word, from an element of sz bytes (8, or 4 for a
- * float, in the low half), and back. */
+/* A MAIN value held in a word, from an element of sz bytes (8; 4 for a
+ * float, in the low half; 1, 2 or 4 for a narrow limb, zero-extended), and
+ * back. */
 SLP_INLINE uint64_t _slp_word_get(const void * x, slong sz)
 {
     uint64_t w;
     uint32_t u;
+    uint16_t h;
 
     if (sz == 4)
     {
         memcpy(&u, x, 4);
         return u;
     }
+    if (sz == 2)
+    {
+        memcpy(&h, x, 2);
+        return h;
+    }
+    if (sz == 1)
+        return *(const unsigned char *) x;
     memcpy(&w, x, 8);
     return w;
 }
@@ -516,9 +537,14 @@ SLP_INLINE uint64_t _slp_word_get(const void * x, slong sz)
 SLP_INLINE void _slp_word_set(void * x, uint64_t w, slong sz)
 {
     uint32_t u = (uint32_t) w;
+    uint16_t h = (uint16_t) w;
 
     if (sz == 4)
         memcpy(x, &u, 4);
+    else if (sz == 2)
+        memcpy(x, &h, 2);
+    else if (sz == 1)
+        *(unsigned char *) x = (unsigned char) w;
     else
         memcpy(x, &w, 8);
 }
@@ -1188,6 +1214,8 @@ SLP_INLINE slp_val slp_div  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_DIV
 SLP_INLINE slp_val slp_rem  (slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_REM,   p->vals[a].type); }
 
 SLP_INLINE slp_val slp_mul_2exp(slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_MUL_2EXP, p->vals[a].type); }
+SLP_INLINE slp_val slp_rotl(slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_ROTL, p->vals[a].type); }
+SLP_INLINE slp_val slp_rotr(slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_ROTR, p->vals[a].type); }
 SLP_INLINE slp_val slp_div_2exp(slp_t p, slp_val a, slp_val b) { SLP_OP2(SLP_OP_DIV_2EXP, p->vals[a].type); }
 
 SLP_INLINE slp_val slp_sel(slp_t p, slp_val a, slp_val b, slp_val c) { SLP_OP3(SLP_OP_SEL, p->vals[b].type); }

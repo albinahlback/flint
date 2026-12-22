@@ -3348,6 +3348,7 @@ _check(const char * dir, slong nr, flint_rand_t state)
                 slp_randtest_opts_struct o;
 
                 slp_randtest_opts_init(&o, ctx, (int) preset);
+                o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
                 o.nr_ins = 10 + n_randint(state, 300);
                 o.nr_ret = (int) n_randint(state, 3);
                 slp_init(p[b], ctx);

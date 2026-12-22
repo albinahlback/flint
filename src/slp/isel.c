@@ -43,8 +43,9 @@ _const(slp_srcptr p, slp_val v, uint64_t * w)
     if (info->kind != SLP_VAL_CONST)
         return 0;
 
-    *w = (info->type == SLP_MAIN) ? ((const ulong *) p->cst)[info->aux]
-                                  : p->cst64[info->aux];
+    *w = (info->type == SLP_MAIN)
+        ? _slp_word_get(GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem), p->ctx->sizeof_elem)
+        : p->cst64[info->aux];
     return 1;
 }
 

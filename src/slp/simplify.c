@@ -122,7 +122,9 @@ typedef struct
     slp_srcptr p;
     slp_ptr q;
     gr_ctx_struct * ctx;
-    int limb;
+    int limb;                   /* over the limb ring, its width w, else 0 */
+    uint64_t mask;              /* the MAIN words: 2^w - 1 over the limb
+                                   ring, else all ones */
     int flt;                    /* over a float ring, its width (32 or
                                    64), else 0 */
     uint64_t fone, fsign;       /* the bits of 1 and of -0 there */
@@ -266,9 +268,10 @@ _word_const(const slp_simplify_struct * o, slp_val v, uint64_t * w)
 
 /* A constant of q of a type held in a word. */
 static slp_val
-_const_word(slp_simplify_struct * o, uint8_t type, uint64_t w)
+_const_word(slp_simplify_struct * o, uint8_t type, uint64_t w0)
 {
     slp_ptr q = o->q;
+    uint64_t w = (type == SLP_MAIN) ? w0 & o->mask : w0;
     uint32_t key[2] = { (uint32_t) w, (uint32_t) (w >> 32) };
     uint32_t h = _hash(SLP_OP_COUNT, type, 2, key);
     slp_val v = _find(&o->cst, h, SLP_OP_COUNT, type, 2, key);
@@ -331,7 +334,7 @@ _is(const slp_simplify_struct * o, slp_val v, int c)
     if (_word_const(o, v, &w))
     {
         if (c == -1)
-            return w == ((info->type == SLP_CARRY) ? 1 : UINT64_MAX);
+            return w == ((info->type == SLP_CARRY) ? 1 : (info->type == SLP_MAIN) ? o->mask : UINT64_MAX);
         return w == (uint64_t) c;
     }
 
@@ -1582,7 +1585,8 @@ _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a)
     o.p = p;
     o.q = q;
     o.ctx = p->ctx;
-    o.limb = (p->ctx->which_ring == GR_CTX_LIMB);
+    o.limb = _slp_ctx_limb(p->ctx);
+    o.mask = (o.limb != 0 && o.limb < 64) ? (UWORD(1) << o.limb) - 1 : UWORD_MAX;
     o.flt = _slp_ctx_float(p->ctx);
     o.fone = (o.flt == 32) ? UINT32_C(0x3f800000) : UINT64_C(0x3ff0000000000000);
     o.fsign = (o.flt == 32) ? UINT32_C(0x80000000) : UINT64_C(0x8000000000000000);

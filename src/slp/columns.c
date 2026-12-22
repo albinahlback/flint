@@ -166,7 +166,7 @@ _is_const(slp_srcptr p, slp_val v, uint64_t c)
     return p->vals[v].kind == SLP_VAL_CONST && p->vals[v].type != SLP_MAIN
         ? p->cst64[p->vals[v].aux] == c
         : p->vals[v].kind == SLP_VAL_CONST && p->vals[v].type == SLP_MAIN
-          && *(const ulong *) GR_ENTRY(p->cst, p->vals[v].aux, p->ctx->sizeof_elem) == c;
+          && _slp_word_get(GR_ENTRY(p->cst, p->vals[v].aux, p->ctx->sizeof_elem), p->ctx->sizeof_elem) == c;
 }
 
 /* An ADC of p over words of the limb ring. */
@@ -174,7 +174,7 @@ static int
 _adc(slp_srcptr p, slong ix)
 {
     return p->ins[ix].op == SLP_OP_ADC && p->vals[p->ins[ix].out0].type == SLP_MAIN
-        && p->ctx->which_ring == GR_CTX_LIMB;
+        && _slp_ctx_limb(p->ctx) == 64;
 }
 
 /* Analysis *******************************************************************/
@@ -420,7 +420,7 @@ _operand_bound(const slp_col_struct * o, slong x, slong k)
 
     if (info->kind == SLP_VAL_CONST)
         return (k == 2) ? p->cst64[info->aux]
-            : *(const ulong *) GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem);
+            : _slp_word_get(GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem), p->ctx->sizeof_elem);
     if (k == 2)
         return 1;
     if (d != SLP_NONE && o->net[d] != o->net[x]

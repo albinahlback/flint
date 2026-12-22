@@ -63,8 +63,8 @@ _randtest_ctx(gr_ctx_t ctx, flint_rand_t state)
 {
     switch (n_randint(state, 5))
     {
-        case 0:
-        case 1: gr_ctx_init_limb(ctx); break;
+        case 0: gr_ctx_init_limb(ctx); break;
+        case 1: gr_ctx_init_uint(ctx, 8 << n_randint(state, 4)); break;
         case 2: gr_ctx_init_fmpz(ctx); break;
         case 3:
             if (n_randint(state, 2))

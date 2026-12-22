@@ -165,8 +165,8 @@ _is_zero(slp_srcptr p, slp_val v)
     if (v == SLP_NONE || info->kind != SLP_VAL_CONST)
         return 0;
     if (info->type == SLP_MAIN)
-        return p->ctx->which_ring == GR_CTX_LIMB
-            && *(const ulong *) GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem) == 0;
+        return _slp_ctx_limb(p->ctx) != 0
+            && _slp_word_get(GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem), p->ctx->sizeof_elem) == 0;
     return p->cst64[info->aux] == 0;
 }
 
@@ -353,7 +353,7 @@ _defer(slp_srcptr p, slong ix, slong end, slong j, slong * dix, slong * eix)
     slp_val h = B->out0 + 1 + (slp_val) j, v = _slots(p, p->ins + end)[j], w, cy;
     slong d, e = -1, x, k, nh = 0, nf = 0;
 
-    if (p->ctx->which_ring != GR_CTX_LIMB || p->vals[v].kind != SLP_VAL_INS)
+    if (_slp_ctx_limb(p->ctx) != 64 || p->vals[v].kind != SLP_VAL_INS)
         return 0;
     d = p->vals[v].aux;
     if (d <= ix || d >= end || p->ins[d].op != SLP_OP_ADC || p->ins[d].out0 != v)
@@ -458,7 +458,7 @@ _word_bound(slp_srcptr p, slp_val v)
     slp_val_info_srcptr info = p->vals + v;
 
     if (info->kind == SLP_VAL_CONST && info->type == SLP_MAIN)
-        return *(const ulong *) GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem);
+        return _slp_word_get(GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem), p->ctx->sizeof_elem);
     return UWORD_MAX;
 }
 
@@ -478,7 +478,7 @@ _merge(slp_srcptr p, slong ix, slong end, unsigned char * mc, slong * kh,
     unsigned char * in;
     int ok = 0;
 
-    if (p->ctx->which_ring != GR_CTX_LIMB || nr < 3)
+    if (_slp_ctx_limb(p->ctx) != 64 || nr < 3)
         return 0;
     in = flint_malloc(len + 1);
 
@@ -707,7 +707,7 @@ _split(slp_srcptr p, slong ix, slong end, slong j, slong * dix, slong * eix)
     ulong acc[3] = { 0, 0, 0 };
     int paired = 0;
 
-    if (p->ctx->which_ring != GR_CTX_LIMB || p->vals[h].type != SLP_MAIN)
+    if (_slp_ctx_limb(p->ctx) != 64 || p->vals[h].type != SLP_MAIN)
         return 0;
 
     /* D_k, ..., D_1, down to w */

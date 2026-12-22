@@ -240,6 +240,7 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         int status;
 
         slp_randtest_opts_init(&o, limb, preset);
+        o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
         o.nr_ins = 1 + n_randint(state, n_randint(state, 8) ? 80 : 600);
         o.nr_ret = (int) n_randint(state, 4) - 1;
         o.nr_scalars = n_randint(state, 12);
@@ -298,6 +299,7 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             int status;
 
             slp_randtest_opts_init(&o, ctx, preset);
+            o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
             o.nr_ins = 1 + n_randint(state, n_randint(state, 8) ? 80 : 400);
             o.nr_ret = (int) n_randint(state, 4) - 1;
             o.nr_scalars = n_randint(state, 12);
@@ -355,6 +357,7 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_t p;
 
         slp_randtest_opts_init(&o, limb, SLP_RAND_STRAIGHT);
+        o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
         o.nr_ins = 1 + n_randint(state, 12);
         o.nr_ret = (int) n_randint(state, 4) - 1;
         o.nr_scalars = n_randint(state, 12);

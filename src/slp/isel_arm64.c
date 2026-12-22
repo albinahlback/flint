@@ -1697,7 +1697,7 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_a
     /* MAIN values must be limbs or floats */
     o.fl = (_slp_ctx_float(p->ctx) != 0);
     o.single = (_slp_ctx_float(p->ctx) == 32);
-    if (p->ctx->which_ring != GR_CTX_LIMB && !o.fl)
+    if (_slp_ctx_limb(p->ctx) != 64 && !o.fl)
         for (k = 0; k < p->nr_vals; k++)
             if (p->vals[k].type == SLP_MAIN)
                 return SLP_ERR_UNSUPPORTED;

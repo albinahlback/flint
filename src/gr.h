@@ -1657,6 +1657,9 @@ int gr_ctx_init_nmod8(gr_ctx_t ctx, ulong n);
 int gr_ctx_init_nmod32(gr_ctx_t ctx, ulong n);
 
 void gr_ctx_init_limb(gr_ctx_t ctx);
+void gr_ctx_init_uint(gr_ctx_t ctx, int bits);
+/* The width w of Z/2^w Z made by gr_ctx_init_uint or gr_ctx_init_limb */
+GR_INLINE int gr_ctx_uint_bits(const gr_ctx_t ctx) { return 8 * (int) ctx->sizeof_elem; }
 void gr_ctx_init_ffloat(gr_ctx_t ctx);
 
 int gr_ctx_init_mpn_mod(gr_ctx_t ctx, const fmpz_t n);

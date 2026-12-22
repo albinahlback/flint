@@ -1696,6 +1696,7 @@ TEST_FUNCTION_START(slp_compile, state)
         int status;
 
         slp_randtest_opts_init(&o, ctx, n_randint(state, SLP_RAND_MIXED + 1));
+        o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
         o.nr_ins = 1 + n_randint(state, 80);
         o.nr_ret = (int) n_randint(state, 4) - 1;
         o.nr_scalars = n_randint(state, 12);
@@ -2270,6 +2271,7 @@ TEST_FUNCTION_START(slp_compile, state)
             slp_code_t f;
 
             slp_randtest_opts_init(&o, limb, n_randint(state, SLP_RAND_MIXED + 1));
+            o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
             o.nr_ins = 100 + n_randint(state, 400);
             o.nr_ret = (int) n_randint(state, 3);
             o.locality = n_randint(state, 200);

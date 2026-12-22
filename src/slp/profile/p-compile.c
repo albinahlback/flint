@@ -176,6 +176,7 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
 
             slp_randtest_spec_init(spec);
             slp_randtest_opts_init(&o, ctx, presets[FLINT_MIN(i, 1)]);
+            o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
             o.nr_ins = sizes[j];
             o.nr_ret = -1;
             o.w_op[SLP_OP_INV] = 0;
@@ -579,6 +580,7 @@ main(int argc, char ** argv)
             if (i < 3)
             {
                 slp_randtest_opts_init(&o, ctx, presets[i]);
+                o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
                 o.nr_ins = sizes[j];
                 o.nr_ret = -1;
             }

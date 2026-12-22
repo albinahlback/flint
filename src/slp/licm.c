@@ -73,7 +73,7 @@ _word_const(slp_srcptr p, slp_val v, int limb, uint64_t * w)
     if (info->type != SLP_MAIN)
         *w = p->cst64[info->aux];
     else if (limb)
-        *w = ((const ulong *) p->cst)[info->aux];
+        *w = _slp_word_get(GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem), p->ctx->sizeof_elem);
     else
         return 0;
 
@@ -108,6 +108,9 @@ _safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int flt)
     {
         case SLP_OP_MOVE:
         case SLP_OP_SEL:
+            return 1;
+        case SLP_OP_ROTL:
+        case SLP_OP_ROTR:
             return 1;
         case SLP_OP_NOT:
         case SLP_OP_AND:

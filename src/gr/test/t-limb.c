@@ -13,6 +13,18 @@
 #include "fmpz.h"
 #include "gr.h"
 
+/* an element of width bits, read from the start of a uint32_t (little or
+   big endian) */
+static ulong
+_gr_uint_test_get(const uint32_t * x, int bits)
+{
+    if (bits == 8)
+        return *(const uint8_t *) x;
+    if (bits == 16)
+        return *(const uint16_t *) x;
+    return *x;
+}
+
 TEST_FUNCTION_START(gr_limb, state)
 {
     gr_ctx_t R;
@@ -72,6 +84,44 @@ TEST_FUNCTION_START(gr_limb, state)
     }
 
     gr_ctx_clear(R);
+
+    /* the narrow widths: the ring axioms, and agreement with limbs mod 2^w */
+    {
+        int bits[3] = { 8, 16, 32 }, k;
+
+        for (k = 0; k < 3; k++)
+        {
+            ulong m = (UWORD(1) << bits[k]) - 1, u, v;
+            uint32_t a, b, c;
+
+            gr_ctx_init_uint(R, bits[k]);
+            if (gr_ctx_uint_bits(R) != bits[k] || R->which_ring != GR_CTX_LIMB)
+                TEST_FUNCTION_FAIL("width %d\n", bits[k]);
+            gr_test_ring(R, 1000, GR_TEST_ALWAYS_ABLE);
+
+            for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
+            {
+                u = n_randtest(state);
+                v = n_randtest(state);
+                a = b = c = 0;
+                GR_MUST_SUCCEED(gr_set_ui(&a, u, R));
+                GR_MUST_SUCCEED(gr_set_ui(&b, v, R));
+                GR_MUST_SUCCEED(gr_mul(&c, &a, &b, R));
+                if (_gr_uint_test_get(&c, bits[k]) != ((u * v) & m))
+                    TEST_FUNCTION_FAIL("mul at width %d\n", bits[k]);
+                GR_MUST_SUCCEED(gr_sub(&c, &a, &b, R));
+                if (_gr_uint_test_get(&c, bits[k]) != ((u - v) & m))
+                    TEST_FUNCTION_FAIL("sub at width %d\n", bits[k]);
+                if ((gr_inv(&c, &a, R) == GR_SUCCESS) != (u & 1)
+                    || ((u & 1) && ((u * _gr_uint_test_get(&c, bits[k])) & m) != 1))
+                    TEST_FUNCTION_FAIL("inv at width %d\n", bits[k]);
+                /* the bytes beyond the element are untouched */
+                if (bits[k] < 32 && (c >> bits[k]) != 0)
+                    TEST_FUNCTION_FAIL("wrote past the element at width %d\n", bits[k]);
+            }
+            gr_ctx_clear(R);
+        }
+    }
 
     TEST_FUNCTION_END(state);
 }

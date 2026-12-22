@@ -534,6 +534,191 @@ _run_float32_ref(slp_op_t op, uint64_t xb, uint64_t yb, uint64_t zb)
     return u;
 }
 
+/* Limbs of width w (8, 16, 32, 64): the program r = op(x, y, z) (a Z64
+ * count y for the shifts and rotations; a carry z for ADC and SBB),
+ * returning its results, and their reference by fmpz and bit loops,
+ * written independently of the interpreter; 0 if op fails (INV of an
+ * even limb). */
+static const slp_op_t _limb_ops[] = {
+    SLP_OP_ADD, SLP_OP_SUB, SLP_OP_NEG, SLP_OP_MUL, SLP_OP_MULLO, SLP_OP_MULHI,
+    SLP_OP_MULFULL, SLP_OP_FMA, SLP_OP_SQR, SLP_OP_MUL_2EXP, SLP_OP_DIV_2EXP,
+    SLP_OP_ROTL, SLP_OP_ROTR, SLP_OP_NOT, SLP_OP_AND, SLP_OP_OR, SLP_OP_XOR,
+    SLP_OP_MIN, SLP_OP_MAX, SLP_OP_CLZ, SLP_OP_EQ, SLP_OP_NE, SLP_OP_LT, SLP_OP_LE,
+    SLP_OP_ADC, SLP_OP_SBB, SLP_OP_DIV, SLP_OP_REM, SLP_OP_DIVREM, SLP_OP_INV };
+
+static int
+_is_count(slp_op_t op)
+{
+    return op == SLP_OP_MUL_2EXP || op == SLP_OP_DIV_2EXP || op == SLP_OP_ROTL || op == SLP_OP_ROTR;
+}
+
+static void
+_run_limb_prog(slp_t p, slp_op_t op)
+{
+    slp_val x, y, z, r, r2 = SLP_NONE;
+
+    slp_fit_length(p, 4, 8, 0);
+    x = slp_scalar(p, SLP_MAIN);
+    y = slp_scalar(p, _is_count(op) ? SLP_Z64 : SLP_MAIN);
+    z = slp_scalar(p, (op == SLP_OP_ADC || op == SLP_OP_SBB) ? SLP_CARRY : SLP_MAIN);
+    switch (op)
+    {
+        case SLP_OP_ADD:      r = slp_add(p, x, y); break;
+        case SLP_OP_SUB:      r = slp_sub(p, x, y); break;
+        case SLP_OP_NEG:      r = slp_neg(p, x); break;
+        case SLP_OP_MUL:      r = slp_mul(p, x, y); break;
+        case SLP_OP_MULLO:    r = slp_mullo(p, x, y); break;
+        case SLP_OP_MULHI:    r = slp_mulhi(p, x, y); break;
+        case SLP_OP_MULFULL:  slp_mulfull(p, &r, &r2, x, y); break;
+        case SLP_OP_FMA:      r = slp_fma(p, x, y, z); break;
+        case SLP_OP_SQR:      r = slp_sqr(p, x); break;
+        case SLP_OP_MUL_2EXP: r = slp_mul_2exp(p, x, y); break;
+        case SLP_OP_DIV_2EXP: r = slp_div_2exp(p, x, y); break;
+        case SLP_OP_ROTL:     r = slp_rotl(p, x, y); break;
+        case SLP_OP_ROTR:     r = slp_rotr(p, x, y); break;
+        case SLP_OP_NOT:      r = slp_not(p, x); break;
+        case SLP_OP_AND:      r = slp_and(p, x, y); break;
+        case SLP_OP_OR:       r = slp_or(p, x, y); break;
+        case SLP_OP_XOR:      r = slp_xor(p, x, y); break;
+        case SLP_OP_MIN:      r = slp_min(p, x, y); break;
+        case SLP_OP_MAX:      r = slp_max(p, x, y); break;
+        case SLP_OP_CLZ:      r = slp_clz(p, x); break;
+        case SLP_OP_EQ:       r = slp_eq(p, x, y); break;
+        case SLP_OP_NE:       r = slp_ne(p, x, y); break;
+        case SLP_OP_LT:       r = slp_lt(p, x, y); break;
+        case SLP_OP_LE:       r = slp_le(p, x, y); break;
+        case SLP_OP_ADC:      slp_adc(p, &r, &r2, x, y, z); break;
+        case SLP_OP_SBB:      slp_sbb(p, &r, &r2, x, y, z); break;
+        case SLP_OP_DIV:      r = slp_div(p, x, y); break;
+        case SLP_OP_REM:      r = slp_rem(p, x, y); break;
+        case SLP_OP_DIVREM:   slp_divrem(p, &r, &r2, x, y); break;
+        default:              r = slp_inv(p, x); break;
+    }
+    if (r2 != SLP_NONE)
+        slp_return2(p, r, r2);
+    else
+        slp_return(p, r);
+}
+
+static int
+_run_limb_ref(uint64_t * r, slp_op_t op, ulong x, ulong y, ulong z, int w)
+{
+    fmpz_t a, b, c, t, m;
+    ulong mask = (w == FLINT_BITS) ? UWORD_MAX : (UWORD(1) << w) - 1;
+    int64_t k = (int64_t) y;
+    int i, ok = 1;
+
+    fmpz_init_set_ui(a, x);
+    fmpz_init_set_ui(b, y);
+    fmpz_init_set_ui(c, z);
+    fmpz_init(t);
+    fmpz_init(m);
+    fmpz_one_2exp(m, w);
+    r[1] = 0;
+
+#define LOW(f) (fmpz_fdiv_r_2exp(t, f, w), fmpz_get_ui(t))
+    switch (op)
+    {
+        case SLP_OP_ADD: fmpz_add(t, a, b); r[0] = LOW(t); break;
+        case SLP_OP_SUB: fmpz_sub(t, a, b); r[0] = LOW(t); break;
+        case SLP_OP_NEG: fmpz_neg(t, a); r[0] = LOW(t); break;
+        case SLP_OP_MUL:
+        case SLP_OP_MULLO: fmpz_mul(t, a, b); r[0] = LOW(t); break;
+        case SLP_OP_SQR: fmpz_mul(t, a, a); r[0] = LOW(t); break;
+        case SLP_OP_FMA: fmpz_mul(t, a, b); fmpz_add(t, t, c); r[0] = LOW(t); break;
+        case SLP_OP_MULHI: fmpz_mul(t, a, b); fmpz_fdiv_q_2exp(t, t, w); r[0] = fmpz_get_ui(t); break;
+        case SLP_OP_MULFULL:
+            fmpz_mul(t, a, b);
+            r[0] = LOW(t);
+            fmpz_mul(t, a, b);
+            fmpz_fdiv_q_2exp(t, t, w);
+            r[1] = fmpz_get_ui(t);
+            break;
+        case SLP_OP_MUL_2EXP:
+            fmpz_mul_2exp(t, a, FLINT_MIN(k, 200));
+            r[0] = LOW(t);
+            break;
+        case SLP_OP_DIV_2EXP:
+            fmpz_fdiv_q_2exp(t, a, FLINT_MIN(k, 200));
+            r[0] = fmpz_get_ui(t);
+            break;
+        case SLP_OP_ROTL:
+        case SLP_OP_ROTR:
+            /* bit i goes to bit i + k (left) or i - k, mod w */
+            r[0] = 0;
+            for (i = 0; i < w; i++)
+            {
+                int64_t j = (op == SLP_OP_ROTL) ? i + (k % w) : i - (k % w);
+
+                j = ((j % w) + w) % w;
+                r[0] |= ((x >> i) & 1) << j;
+            }
+            break;
+        case SLP_OP_NOT: r[0] = ~x & mask; break;
+        case SLP_OP_AND: r[0] = x & y; break;
+        case SLP_OP_OR: r[0] = x | y; break;
+        case SLP_OP_XOR: r[0] = x ^ y; break;
+        case SLP_OP_MIN: r[0] = (fmpz_cmp(a, b) <= 0) ? x : y; break;
+        case SLP_OP_MAX: r[0] = (fmpz_cmp(a, b) >= 0) ? x : y; break;
+        case SLP_OP_CLZ:
+            for (i = w - 1; i >= 0 && !((x >> i) & 1); i--)
+                ;
+            r[0] = (ulong) (w - 1 - i);
+            break;
+        case SLP_OP_EQ: r[0] = fmpz_equal(a, b); break;
+        case SLP_OP_NE: r[0] = !fmpz_equal(a, b); break;
+        case SLP_OP_LT: r[0] = (fmpz_cmp(a, b) < 0); break;
+        case SLP_OP_LE: r[0] = (fmpz_cmp(a, b) <= 0); break;
+        case SLP_OP_ADC:
+            fmpz_add(t, a, b);
+            fmpz_add(t, t, c);
+            r[1] = (fmpz_cmp(t, m) >= 0);
+            r[0] = LOW(t);
+            break;
+        case SLP_OP_SBB:
+            fmpz_sub(t, a, b);
+            fmpz_sub(t, t, c);
+            r[1] = (fmpz_sgn(t) < 0);
+            r[0] = LOW(t);
+            break;
+        case SLP_OP_DIV: fmpz_fdiv_q(t, a, b); r[0] = fmpz_get_ui(t); break;
+        case SLP_OP_REM: fmpz_fdiv_r(t, a, b); r[0] = fmpz_get_ui(t); break;
+        case SLP_OP_DIVREM:
+            fmpz_fdiv_q(t, a, b);
+            r[0] = fmpz_get_ui(t);
+            fmpz_fdiv_r(t, a, b);
+            r[1] = fmpz_get_ui(t);
+            break;
+        default:
+            ok = fmpz_invmod(t, a, m);
+            r[0] = ok ? fmpz_get_ui(t) : 0;
+            break;
+    }
+#undef LOW
+
+    fmpz_clear(a);
+    fmpz_clear(b);
+    fmpz_clear(c);
+    fmpz_clear(t);
+    fmpz_clear(m);
+    return ok;
+}
+
+/* a limb of width w, mostly near the edges */
+static ulong
+_run_limb_rand(flint_rand_t state, int w)
+{
+    ulong mask = (w == FLINT_BITS) ? UWORD_MAX : (UWORD(1) << w) - 1, h = UWORD(1) << (w - 1);
+
+    switch (n_randint(state, 6))
+    {
+        case 0: return n_randint(state, 4);
+        case 1: return mask - n_randint(state, 4);
+        case 2: return (h + n_randint(state, 4) - 2) & mask;
+        default: return n_randtest(state) & mask;
+    }
+}
+
 TEST_FUNCTION_START(slp_run, state)
 {
     gr_ctx_t limb, zz;
@@ -1500,6 +1685,74 @@ TEST_FUNCTION_START(slp_run, state)
 #undef INF
 #undef NINF
 #undef NAN_
+    }
+
+    /* every limb op at every width against its reference */
+    {
+        static const int widths[4] = { 8, 16, 32, 64 };
+        slong i, j, n;
+        gr_ctx_t u;
+
+        for (j = 0; j < 4; j++)
+        {
+            int w = widths[j];
+
+            gr_ctx_init_uint(u, w);
+            for (i = 0; i < (slong) (sizeof(_limb_ops) / sizeof(_limb_ops[0])); i++)
+            {
+                slp_op_t op = _limb_ops[i];
+
+                slp_init(p, u);
+                _run_limb_prog(p, op);
+                for (n = 0; n < 200 * flint_test_multiplier(); n++)
+                {
+                    uint64_t x = _run_limb_rand(state, w), y, z, ret[2] = { 0, 0 }, want[2];
+                    uint64_t xe[1], ye[1], ze[1];
+                    void * args[3];
+                    int ok;
+
+                    if (_is_count(op))
+                        y = (n_randint(state, 4) == 0) ? (uint64_t) ((int64_t) n_randint(state, 400) - 200)
+                                                       : n_randint(state, 2 * w + 2);
+                    else
+                        y = _run_limb_rand(state, w);
+                    if ((op == SLP_OP_MUL_2EXP || op == SLP_OP_DIV_2EXP) && (int64_t) y < 0)
+                        y = -y;
+                    if ((op == SLP_OP_DIV || op == SLP_OP_REM || op == SLP_OP_DIVREM) && y == 0)
+                        y = 1;
+                    z = (op == SLP_OP_ADC || op == SLP_OP_SBB) ? n_randint(state, 2) : _run_limb_rand(state, w);
+
+                    /* the elements as the ring stores them, the rest as words */
+                    _slp_word_set(xe, x, w / 8);
+                    if (_is_count(op)) ye[0] = y; else _slp_word_set(ye, y, w / 8);
+                    if (op == SLP_OP_ADC || op == SLP_OP_SBB) ze[0] = z; else _slp_word_set(ze, z, w / 8);
+                    args[0] = xe;
+                    args[1] = ye;
+                    args[2] = ze;
+
+                    ok = _run_limb_ref(want, op, x, y, z, w);
+                    if ((slp_run(ret, p, args, SLP_RUN_DEBUG) == GR_SUCCESS) != ok
+                            || (ok && (ret[0] != want[0] || ret[1] != want[1])))
+                        TEST_FUNCTION_FAIL("%s at width %d of %wu, %wu, %wu: %wu %wu, want %wu %wu (%d)\n",
+                            slp_op_info[op].name, w, x, y, z, ret[0], ret[1], want[0], want[1], ok);
+                }
+                slp_clear(p);
+            }
+
+            /* what is only at width 64 */
+            slp_init(p, u);
+            slp_fit_length(p, 2, 4, 0);
+            {
+                slp_val a = slp_scalar(p, SLP_MAIN), q, r;
+
+                slp_divrem_preinv(p, &q, &r, a, a, a);
+                slp_return2(p, q, r);
+            }
+            if (slp_verify(NULL, p) != ((w == 64) ? SLP_SUCCESS : SLP_ERR_TYPE))
+                TEST_FUNCTION_FAIL("divrem_preinv at width %d\n", w);
+            slp_clear(p);
+            gr_ctx_clear(u);
+        }
     }
 
     gr_ctx_clear(limb);

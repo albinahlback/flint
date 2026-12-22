@@ -149,6 +149,9 @@ _check_type(const slp_verifier * V, slp_op_t op, uint8_t t)
     if (t == SLP_MAIN && (info->flags & SLP_OP_LIMB) && !V->limb)
         return SLP_ERR_TYPE;
 
+    if (t == SLP_MAIN && (info->flags & SLP_OP_LIMB64) && V->limb != 64)
+        return SLP_ERR_TYPE;
+
     if (t == SLP_MAIN && (info->flags & SLP_OP_ORDERED) && !V->limb && !V->ordered)
         return SLP_ERR_TYPE;
 
@@ -453,6 +456,8 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
 
         case SLP_OP_MUL_2EXP:
         case SLP_OP_DIV_2EXP:
+        case SLP_OP_ROTL:
+        case SLP_OP_ROTR:
             if (t[1] != SLP_Z64)
                 return SLP_ERR_TYPE;
             TRY(_check_type(V, op, t[0]));
@@ -512,7 +517,7 @@ _verify_format(const uint32_t ** s, slp_srcptr p, slp_ins_srcptr ins)
     if (ins->op >= SLP_OP_COUNT)
         return SLP_ERR_FORMAT;
 
-    /* SLP_INS_EXACT or relaxations only on ops MOVE to GET_Z64, not both */
+    /* SLP_INS_EXACT or relaxations only on ops from MOVE on, not both */
     if ((ins->flags & ~(SLP_INS_EXACT | SLP_INS_RELAX)) != 0
             || (ins->flags != 0 && ins->op < SLP_OP_MOVE)
             || ((ins->flags & SLP_INS_EXACT) && (ins->flags & SLP_INS_RELAX)))
@@ -656,7 +661,7 @@ slp_verify(slong * where, const slp_t p)
     V.done[0] = 0;
     V.depth = 0;
     V.loop_depth = 0;
-    V.limb = (p->ctx->which_ring == GR_CTX_LIMB);
+    V.limb = _slp_ctx_limb(p->ctx);
     V.flt = (_slp_ctx_float(p->ctx) != 0);
     V.ordered = (gr_ctx_is_ordered_ring(p->ctx) == T_TRUE);
     V.nr_ret = -1;

@@ -42,6 +42,7 @@ slp_init(slp_t p, gr_ctx_t ctx)
     p->cst = NULL;
     p->nr_cst = 0;
     p->alloc_cst = 0;
+    p->sz_cst = 0;
 
     p->ctx = ctx;
     p->ins_flags = 0;
@@ -111,6 +112,7 @@ _slp_fit_tables(slp_t p, slong nr_args, slong nr_arrs, slong nr_cst64, slong nr_
     {
         p->alloc_cst = _slp_grow(p->alloc_cst, p->nr_cst + nr_cst, "constants");
         p->cst = flint_realloc(p->cst, p->alloc_cst * p->ctx->sizeof_elem);
+        p->sz_cst = p->ctx->sizeof_elem;
     }
 }
 
@@ -121,8 +123,8 @@ _slp_reset(slp_t p, gr_ctx_t ctx)
         _gr_vec_clear(p->cst, p->nr_cst, p->ctx);
 
     /* the MAIN constants are sized by the context, and the old context may
-       be gone if there are none */
-    if (p->ctx != ctx)
+       be gone if there are none (or another one made in its place) */
+    if (p->ctx != ctx || p->sz_cst != ctx->sizeof_elem)
     {
         flint_free(p->cst);
         p->cst = NULL;

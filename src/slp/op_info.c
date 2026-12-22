@@ -21,6 +21,7 @@
 #define O SLP_OP_ORDERED
 #define F SLP_OP_FLOAT
 #define FO (SLP_OP_FLOAT | SLP_OP_FLOAT_ONLY)
+#define L64 (SLP_OP_LIMB | SLP_OP_LIMB64)
 
 /* (ops are a byte of the record) */
 STATIC_ASSERT(SLP_OP_COUNT <= 256);
@@ -72,14 +73,22 @@ const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
     [SLP_OP_DIV]           = {"div",           0, 2, 1, Z | M,     F},
     [SLP_OP_REM]           = {"rem",           0, 2, 1, Z | M,     0},
     [SLP_OP_DIVREM]        = {"divrem",        0, 2, 2, Z | M,     0},
-    [SLP_OP_DIVREM_PREINV] = {"divrem_preinv", 0, 3, 2, M,         L},
-    [SLP_OP_UDIVREM_2BY1]  = {"udivrem_2by1",  0, 4, 2, M,         L},
+    [SLP_OP_DIVREM_PREINV] = {"divrem_preinv", 0, 3, 2, M,         L64},
+    [SLP_OP_UDIVREM_2BY1]  = {"udivrem_2by1",  0, 4, 2, M,         L64},
     [SLP_OP_INV]           = {"inv",           0, 1, 1, M,         F},
     [SLP_OP_ABS]           = {"abs",           0, 1, 1, M,         FO},
     [SLP_OP_SQRT]          = {"sqrt",          0, 1, 1, M,         FO},
     [SLP_OP_SET_Z64]       = {"set_z64",       0, 1, 1, M,         FO},
     [SLP_OP_GET_Z64]       = {"get_z64",       0, 1, 1, M,         FO},
+    [SLP_OP_ROTL]          = {"rotl",          0, 2, 1, M,         L},
+    [SLP_OP_ROTR]          = {"rotr",          0, 2, 1, M,         L},
 };
+
+int
+_slp_ctx_limb(const gr_ctx_t ctx)
+{
+    return (ctx->which_ring == GR_CTX_LIMB) ? 8 * (int) ctx->sizeof_elem : 0;
+}
 
 int
 _slp_ctx_float(gr_ctx_t ctx)

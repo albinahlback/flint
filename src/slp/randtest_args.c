@@ -80,11 +80,9 @@ _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, int e
 
     if (ctx->which_ring == GR_CTX_LIMB)
     {
-        static const ulong c[8] = {
-            0, 1, 2, UWORD_MAX, UWORD_MAX - 1,
-            UWORD(1) << (FLINT_BITS - 1),
-            (UWORD(1) << (FLINT_BITS - 1)) - 1,
-            (UWORD(1) << (FLINT_BITS - 1)) + 1 };
+        /* (of the width w: 0, 1, 2, -1, -2, 2^(w - 1) and its neighbours) */
+        ulong h = UWORD(1) << (_slp_ctx_limb(ctx) - 1);
+        ulong c[8] = { 0, 1, 2, UWORD_MAX, UWORD_MAX - 1, h, h - 1, h + 1 };
         ulong y;
 
         if (use_edge) y = c[n_randint(state, 8)];

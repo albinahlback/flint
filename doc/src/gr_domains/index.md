@@ -121,6 +121,23 @@ with `GR_DOMAIN` for a non-unit divisor; `gr_div_nonunique` and
 exponent fails with `GR_DOMAIN`, as 2 is not a unit.
 :::
 
+::: function
+void gr_ctx_init_uint(gr_ctx_t ctx, int bits)
+
+Initialises `ctx` to $\Z/2^w\Z$ for $w$ = `bits`, one of 8, 16, 32 and
+`FLINT_BITS`, with elements of type `uint8_t`, `uint16_t`, `uint32_t`
+or (for `FLINT_BITS`, as `gr_ctx_init_limb`) `ulong`, and the same
+methods as `gr_ctx_init_limb` at that width.  All are of the kind
+`GR_CTX_LIMB`.
+:::
+
+::: function
+int gr_ctx_uint_bits(const gr_ctx_t ctx)
+
+The width $w$ of a ring made by `gr_ctx_init_uint` or
+`gr_ctx_init_limb`.
+:::
+
 ## Finite fields {#finite-fields}
 
 ::: function

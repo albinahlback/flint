@@ -2523,7 +2523,7 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
                       == (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA);
     o.evex = o.fl && (o.features & SLP_X86_EVEX) == SLP_X86_EVEX;
     o.single = o.fl && _slp_ctx_float(p->ctx) == 32;
-    if (p->ctx->which_ring != GR_CTX_LIMB && !o.fl)
+    if (_slp_ctx_limb(p->ctx) != 64 && !o.fl)
         for (k = 0; k < p->nr_vals; k++)
             if (p->vals[k].type == SLP_MAIN)
                 return SLP_ERR_UNSUPPORTED;

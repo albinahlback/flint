@@ -77,11 +77,14 @@ _ring(gr_ctx_t ctx)
 
 /* Whether the generator can emit op on operands of type t over the ring. */
 static int
-_op_ok(slp_op_t op, int t, int ring, int field)
+_op_ok(slp_op_t op, int t, int ring, int field, int limb)
 {
     slp_op_info_srcptr info = slp_op_info + op;
 
     if (op < SLP_OP_MOVE)
+        return 0;
+
+    if (t == SLP_MAIN && (info->flags & SLP_OP_LIMB64) && limb != 64)
         return 0;
 
     if (!(SLP_TYPE_MASK(t) & info->types))
@@ -148,7 +151,7 @@ slp_randtest_opts_init(slp_randtest_opts_ptr o, gr_ctx_t ctx, int preset)
 
     for (op = SLP_OP_MOVE; op < SLP_OP_COUNT; op++)
         for (t = 0; t < SLP_TYPE_COUNT; t++)
-            if (_op_ok(op, t, ring, field))
+            if (_op_ok(op, t, ring, field, _slp_ctx_limb(ctx)))
                 o->w_op[op] = 10;
 
     o->w_op[SLP_OP_MOVE] = 2;
@@ -558,7 +561,7 @@ _rand_const(slp_gen * g, int t)
             facts = (fmpz_is_zero(x) ? 0 : MAIN_NZ) | (fmpz_is_odd(x) ? MAIN_ODD : 0);
         }
         else if (g->ring == RING_LIMB)
-            facts = _facts(*(ulong *) x);
+            facts = _facts(_slp_word_get(x, g->ctx->sizeof_elem));
         v = slp_const_main(g->p, x);
         GR_TMP_CLEAR(x, g->ctx);
 
@@ -1143,6 +1146,14 @@ _gen_main(slp_gen * g, slp_op_t op)
             _res(g, r, 0, g->hi[a] + K);
             break;
 
+        case SLP_OP_ROTL:
+        case SLP_OP_ROTR:
+            /* (any count, negative ones too) */
+            b = _pick(g, SLP_Z64);
+            _room(g);
+            _res(g, (op == SLP_OP_ROTL) ? slp_rotl(p, a, b) : slp_rotr(p, a, b), 0, 0);
+            break;
+
         case SLP_OP_EQ:
         case SLP_OP_NE:
         case SLP_OP_LT:
@@ -1600,7 +1611,8 @@ _cand_init(slp_gen * g)
     {
         any = 0;
         for (t = 0; t < SLP_TYPE_COUNT; t++)
-            if (_op_ok(op, t, g->ring, g->field) && w[op] != 0 && g->o->w_type[t] != 0)
+            if (_op_ok(op, t, g->ring, g->field, _slp_ctx_limb(g->ctx)) && w[op] != 0
+                    && g->o->w_type[t] != 0)
             {
                 g->cand_op[nr] = op;
                 g->cand_type[nr] = t;
