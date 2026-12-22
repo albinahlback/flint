@@ -1040,6 +1040,67 @@ int _slp_code_set(slp_code_t f, const void * code, size_t len, slong boxed);
  * it does where slp_run in debug mode would fail. */
 int slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts);
 
+/* Plans *********************************************************************/
+
+/* How a program is to be compiled, for one instance or for a batch of many,
+ * and the layouts of its data that this takes.  The caller says what it
+ * wants by slp_plan_share and slp_plan_fix, slp_plan chooses the rest, and
+ * the data is laid out as args and ret then say.
+ *
+ * Of a batch, a scalar that varies is an array of one element an instance,
+ * and so is a returned value; a shared one is passed as it is, whatever its
+ * layout.  A CARRY that varies or is returned is laid out as the Z64 0 or
+ * 1. */
+typedef struct
+{
+    slp_layout_ptr args;        /* by argument, in the order declared */
+    uint8_t * fixed;            /* ... whether the caller chose its layout */
+    slong nr_args;
+    slp_layout_struct ret[2];   /* of the returned values */
+    int nr_ret;
+    int batch;
+    int lanes;                  /* the instances computed at once; the
+                                   number of a batch must be a multiple */
+    uint32_t fp;                /* as in the options, */
+    slp_objective_t objective;  /* but never DEFAULT, */
+    slp_target_struct target;   /* and never NULL */
+}
+slp_plan_struct;
+
+typedef slp_plan_struct slp_plan_t[1];
+typedef slp_plan_struct * slp_plan_ptr;
+typedef const slp_plan_struct * slp_plan_srcptr;
+
+/* Inits plan for p, for a batch if batch is not 0.  Of a batch, the Z64
+ * scalars start as shared, and all else as varying. */
+void slp_plan_init(slp_plan_t plan, const slp_t p, int batch);
+void slp_plan_clear(slp_plan_t plan);
+
+/* Says whether argument k is the same for all instances of the batch.  An
+ * array that is written cannot be.  Undoes slp_plan_fix. */
+void slp_plan_share(slp_plan_t plan, slong k, int shared);
+
+/* Fixes the layout of argument k to l, shared or not as l is; or to that of
+ * the ring, with the instances one after the other, shared or not as it
+ * was. */
+void slp_plan_fix(slp_plan_t plan, slong k, const slp_layout_t l);
+void slp_plan_fix_native(slp_plan_t plan, slong k);
+
+/* Chooses what is not fixed in plan, which must be of p, for the options
+ * opts (which may be NULL).  May be called again, for other options.  For
+ * now, the lanes are those of the layouts fixed that are not shared, which
+ * must agree, and 1 if there are none.  Returns SLP_SUCCESS, or
+ *
+ *   - SLP_ERR_ARG if plan is not of p, or a layout is not valid for its
+ *     argument (0 lanes, of other words, shared with more than one lane, or
+ *     shared though written);
+ *   - SLP_ERR_UNSUPPORTED if there is no JIT for the target, the ring is
+ *     not one of words, a length varies, layouts fixed have different
+ *     lanes, or one has digits;
+ *
+ * and then the layouts are unspecified, but what was asked for is kept. */
+int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts);
+
 /* Random programs ***********************************************************/
 
 /* Presets for slp_randtest_opts_init. */

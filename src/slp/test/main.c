@@ -29,6 +29,7 @@
 #include "t-mir.c"
 #include "t-mir_x86.c"
 #include "t-op_info.c"
+#include "t-plan.c"
 #include "t-randtest.c"
 #include "t-run.c"
 #include "t-sched.c"
@@ -62,6 +63,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_mir),
     TEST_FUNCTION(slp_mir_x86),
     TEST_FUNCTION(slp_op_info),
+    TEST_FUNCTION(slp_plan),
     TEST_FUNCTION(slp_randtest),
     TEST_FUNCTION(slp_run),
     TEST_FUNCTION(slp_sched),
