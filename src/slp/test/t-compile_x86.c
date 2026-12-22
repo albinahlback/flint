@@ -39,6 +39,7 @@ _cx_target(slp_target_struct * t, slp_opts_struct * opts, uint64_t f)
     t->vector_bits = 0;
     opts->target = t;
     opts->fp = 0;
+    opts->objective = SLP_OBJECTIVE_DEFAULT;
 }
 
 /* Sets spec to any values for the arguments of p, made by hand. */

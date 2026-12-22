@@ -4178,6 +4178,7 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             /* the JIT */
             opts->target = NULL;
             opts->fp = K->fp;
+            opts->objective = SLP_OBJECTIVE_DEFAULT;
             if (slp_compile(f, comp, p, opts) != SLP_SUCCESS)
             {
                 flint_printf("%s: not compiled\n", K->name);

@@ -278,6 +278,19 @@ Found by the kernels in p-bench, in code the compiler can already make
   values on x86**, the pointers to arrays among them (keccak, see
   "Integer kernels in p-bench").
 
+For choosing between ways of doing the same (radices, SIMD or general
+registers, the divisions below), for an objective of latency or of
+throughput:
+
+- **costs measured at run time**: the latencies and throughputs of the few
+  instructions that decide are to come from tables by model, but we cannot
+  measure every model, nor those to come.  On a model without a table, the
+  JIT is to measure them on the host, by short loops that it makes itself,
+  so that such machines get the best parameters too.  To settle: when it
+  measures (on request, or at the first compilation that needs it), where
+  the results are kept, how noise and cores of different kinds are dealt
+  with, and what other targets than the host get (the generic table).
+
 ## Division by divisor
 
 No one algorithm for quotients and remainders is the best for every

@@ -1,0 +1,135 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include <string.h>
+#include "test_helpers.h"
+#include "dfloat.h"
+#include "gr.h"
+#include "slp.h"
+
+#define LAYOUT_GUARD 16
+
+/* Packing and unpacking against the formula of slp_layout_struct, byte by
+ * byte, with guards around what is written. */
+TEST_FUNCTION_START(slp_layout, state)
+{
+    slong iter;
+
+    for (iter = 0; iter < 5000 * flint_test_multiplier(); iter++)
+    {
+        gr_ctx_t ring;
+        gr_ctx_struct * ctx = ring;
+        slp_layout_t l, l2;
+        slp_type_t type = SLP_MAIN;
+        int kind = SLP_WORD_UINT, word = 64, lanes, shared;
+        slong len, m, mm, stride, sz, w, nx, i, j, k, blocks;
+        unsigned char * x, * y, * r, * e;
+        size_t nr;
+
+        switch (n_randint(state, 7))
+        {
+            case 0: gr_ctx_init_limb(ring); break;
+            case 1: word = 8;  gr_ctx_init_uint(ring, 8);  break;
+            case 2: word = 16; gr_ctx_init_uint(ring, 16); break;
+            case 3: word = 32; gr_ctx_init_uint(ring, 32); break;
+            case 4: kind = SLP_WORD_FLOAT; GR_MUST_SUCCEED(gr_ctx_init_dfloat(ring, 1, 0)); break;
+            case 5: kind = SLP_WORD_FLOAT; word = 32; gr_ctx_init_ffloat(ring); break;
+            default: gr_ctx_init_limb(ring); type = SLP_Z64; ctx = NULL;
+        }
+
+        shared = (n_randint(state, 5) == 0);
+        lanes = shared ? 1 : 1 + n_randint(state, 17);
+        len = n_randint(state, 10);
+        m = n_randint(state, 50);
+        stride = len + n_randint(state, 4);
+        mm = shared ? 1 : m;            /* the instances stored */
+        sz = word / 8;
+        w = lanes;
+
+        if (slp_layout_native(l, type, ctx, lanes) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("native layout refused\n");
+        l->shared = shared;
+        if (l->kind != kind || l->word != word || l->lanes != lanes || l->nr_words != 1 || l->radix != 0)
+            TEST_FUNCTION_FAIL("native layout wrong (word %d)\n", word);
+
+        *l2 = *l;
+        if (!slp_layout_equal(l, l2))
+            TEST_FUNCTION_FAIL("equal layouts differ\n");
+        l2->lanes++;
+        if (slp_layout_equal(l, l2))
+            TEST_FUNCTION_FAIL("different layouts equal\n");
+
+        blocks = (mm + w - 1) / w;
+        nr = slp_layout_size(l, len, m);
+        if (nr != (size_t) (blocks * w * len * sz))
+            TEST_FUNCTION_FAIL("size %wu (len %wd, m %wd, lanes %d)\n", (ulong) nr, len, m, lanes);
+
+        nx = (mm * stride + 1) * sz;
+        x = flint_malloc(nx);
+        y = flint_malloc(nx);
+        r = flint_malloc(nr + 2 * LAYOUT_GUARD);
+        e = flint_malloc(nr + 2 * LAYOUT_GUARD);
+        for (k = 0; k < nx; k++)
+            x[k] = n_randint(state, 256);
+        memset(r, 0xa5, nr + 2 * LAYOUT_GUARD);
+        memset(e, 0xa5, nr + 2 * LAYOUT_GUARD);
+
+        /* what is expected, by the formula, with the last instance as
+           padding */
+        for (j = 0; j < blocks * w; j++)
+            for (i = 0; i < len; i++)
+                memcpy(e + LAYOUT_GUARD + (((j / w) * len + i) * w + j % w) * sz,
+                        x + (FLINT_MIN(j, mm - 1) * stride + i) * sz, sz);
+
+        slp_pack(r + LAYOUT_GUARD, l, x, stride, len, m, ctx);
+        if (memcmp(r, e, nr + 2 * LAYOUT_GUARD) != 0)
+            TEST_FUNCTION_FAIL("pack (word %d, lanes %d, shared %d, len %wd, m %wd, stride %wd)\n",
+                    word, lanes, shared, len, m, stride);
+
+        /* back, over a y that must stay between the instances; what is in
+           the padding must not matter */
+        for (j = mm; j < blocks * w; j++)
+            for (i = 0; i < len; i++)
+                memset(r + LAYOUT_GUARD + (((j / w) * len + i) * w + j % w) * sz, 0x77, sz);
+        memset(y, 0x3c, nx);
+        slp_unpack(y, stride, r + LAYOUT_GUARD, l, len, m, ctx);
+        for (k = 0; k < nx; k++)
+        {
+            int in = (k / sz < mm * stride && (k / sz) % stride < len);
+
+            if (y[k] != (in ? x[k] : 0x3c))
+                TEST_FUNCTION_FAIL("unpack (word %d, lanes %d, shared %d, len %wd, m %wd, stride %wd)\n",
+                        word, lanes, shared, len, m, stride);
+        }
+
+        flint_free(x);
+        flint_free(y);
+        flint_free(r);
+        flint_free(e);
+        gr_ctx_clear(ring);
+    }
+
+    /* elements that are not words */
+    {
+        gr_ctx_t ring;
+        slp_layout_t l;
+
+        gr_ctx_init_fmpz(ring);
+        if (slp_layout_native(l, SLP_MAIN, ring, 4) != SLP_ERR_UNSUPPORTED
+                || slp_layout_native(l, SLP_CARRY, ring, 4) != SLP_ERR_UNSUPPORTED)
+            TEST_FUNCTION_FAIL("layout of elements that are not words\n");
+        gr_ctx_clear(ring);
+    }
+
+    TEST_FUNCTION_END(state);
+}
+
+#undef LAYOUT_GUARD

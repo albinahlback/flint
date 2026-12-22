@@ -23,6 +23,7 @@
 #include "t-fit_length.c"
 #include "t-fold_x86.c"
 #include "t-if.c"
+#include "t-layout.c"
 #include "t-loop.c"
 #include "t-lower.c"
 #include "t-mir.c"
@@ -55,6 +56,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_fit_length),
     TEST_FUNCTION(slp_fold_x86),
     TEST_FUNCTION(slp_if),
+    TEST_FUNCTION(slp_layout),
     TEST_FUNCTION(slp_loop),
     TEST_FUNCTION(slp_lower),
     TEST_FUNCTION(slp_mir),

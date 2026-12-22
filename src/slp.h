@@ -473,14 +473,94 @@ void slp_target_print(const slp_target_t t);
 #define SLP_FP_RECIP        8   /* x / y as x * (1 / y) */
 #define SLP_FP_CONTRACT     16  /* a * b + c as one FMA */
 
+/* What the code is to be best at.  A single instance is computed at least
+ * latency on general registers in many cases where many instances take the
+ * least time each by SIMD, maybe by another algorithm, on data laid out for
+ * it (see slp_layout_struct).  (Not read yet.) */
+typedef enum
+{
+    SLP_OBJECTIVE_DEFAULT,      /* throughput for a batch, else latency */
+    SLP_OBJECTIVE_LATENCY,      /* the time of one call */
+    SLP_OBJECTIVE_THROUGHPUT    /* the time per instance, over many (many
+                                   more than there are lanes) */
+}
+slp_objective_t;
+
 typedef struct
 {
     const slp_target_struct * target;   /* NULL for the host */
     uint32_t fp;                        /* SLP_FP_*: 0 for strict IEEE */
+    slp_objective_t objective;
 }
 slp_opts_struct;
 
 typedef const slp_opts_struct * slp_opts_srcptr;
+
+/* Layouts *******************************************************************/
+
+typedef enum
+{
+    SLP_WORD_UINT,
+    SLP_WORD_FLOAT
+}
+slp_word_t;
+
+/* How an array of a batch, of len elements for each of m instances, lies in
+ * memory: in blocks of W = lanes instances, interleaved word by word.  An
+ * element is D = nr_words words, and word d of element i of instance j is
+ * word
+ *
+ *     (((j / W) * len + i) * D + d) * W + j % W
+ *
+ * of the array.  The last block is whole too, its lanes from m on being
+ * padding: slp_pack fills them with copies of the last instance, on which
+ * the program is defined as it is on that, and they are unspecified in
+ * outputs.
+ * If shared, there is one copy, which all instances read, and W = 1.
+ *
+ * If radix is 0, an element is one word, as the ring has it (an int64_t for
+ * Z64).  Otherwise it is the sum of its words, the digits, times 2^(radix
+ * d), where the digits are below 2^digit, and need not be below 2^radix.
+ * (Not supported yet.) */
+typedef struct
+{
+    uint8_t kind;           /* slp_word_t */
+    uint8_t word;           /* bits of a word in memory: 8, 16, 32 or 64 */
+    uint8_t radix;          /* bits of a digit, or 0 */
+    uint8_t digit;          /* bits a digit may take (>= radix), or 0 */
+    uint16_t lanes;         /* W >= 1 */
+    uint8_t shared;
+    uint8_t _unused;
+    uint32_t nr_words;      /* D >= 1 */
+}
+slp_layout_struct;
+
+typedef slp_layout_struct slp_layout_t[1];
+typedef slp_layout_struct * slp_layout_ptr;
+typedef const slp_layout_struct * slp_layout_srcptr;
+
+/* Sets l to the layout with the given lanes, not shared, whose elements are
+ * as the ring has them (type MAIN), or int64_t (type Z64; ctx may then be
+ * NULL).  With 1 lane, the instances are consecutive.  Returns SLP_SUCCESS,
+ * or SLP_ERR_UNSUPPORTED if the elements are not single words. */
+int slp_layout_native(slp_layout_t l, slp_type_t type, gr_ctx_struct * ctx, int lanes);
+
+int slp_layout_equal(const slp_layout_t l1, const slp_layout_t l2);
+
+/* The size in bytes of an array of len elements for m instances. */
+size_t slp_layout_size(const slp_layout_t l, slong len, slong m);
+
+/* Sets the array r, of layout l, to that whose element i of instance j is
+ * element j * stride + i of x, for i < len and j < m, and its padding to
+ * instance m - 1.  If l is shared, only instance 0 is read.  ctx is the ring of the
+ * elements, or NULL for Z64.  r and x must not overlap. */
+void slp_pack(void * r, const slp_layout_t l, gr_srcptr x, slong stride, slong len, slong m,
+        gr_ctx_struct * ctx);
+
+/* The other way, leaving the other elements of x as they are.  If l is
+ * shared, only instance 0 is written. */
+void slp_unpack(gr_ptr x, slong stride, const void * r, const slp_layout_t l, slong len, slong m,
+        gr_ctx_struct * ctx);
 
 /* Op information ************************************************************/
 
