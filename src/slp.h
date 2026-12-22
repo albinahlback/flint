@@ -727,8 +727,10 @@ void slp_simplify(slp_t q, const slp_t p);
  * target; cc is a condition code, imm an immediate and aux a label, as the
  * op says.  single marks an op on floats, or a load or store of one, of
  * single precision (4 bytes); else ops on floats are on doubles, and loads
- * and stores move words.  A virtual register gets a register of its class
- * (reg) from register assignment, or before. */
+ * and stores move words.  width, if not 0, is the bits of a load or store
+ * of an integer (8, 16 or 32), or of an op on words done in its 32-bit
+ * form (32, where the target has one).  A virtual register gets a register
+ * of its class (reg) from register assignment, or before. */
 typedef struct
 {
     uint16_t op;
@@ -736,7 +738,8 @@ typedef struct
     uint8_t nr_use;
     uint8_t cc;
     uint8_t single;
-    uint8_t _unused[2];
+    uint8_t width;
+    uint8_t _unused;
     uint32_t opnd;
     uint32_t aux;
     int64_t imm;

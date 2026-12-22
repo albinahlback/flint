@@ -12,7 +12,9 @@
 #ifndef SLP_ARM64_H
 #define SLP_ARM64_H
 
-/* Encoding of arm64 instructions, all on 64-bit registers.  Each function
+/* Encoding of arm64 instructions, on 64-bit registers (and the 32-bit
+ * forms of a few, by A64_SF, and loads and stores of bytes, halves and
+ * words, by a64_ldst_size).  Each function
  * returns the instruction word; operands must be in range (asserted).
  * Offsets, which are exact multiples of their unit, are taken modulo the
  * field through unsigned shifts, which is what dividing would give.
@@ -47,6 +49,12 @@ a64_cond_t;
 typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 
 /* Base words *****************************************************************/
+
+/* sf: the 64-bit form of a data-processing op, clear for the 32-bit form
+   (on w registers, which zeroes the upper half of rd); for bitfield moves
+   and extr N must be clear with it, and the fields below 32 */
+#define A64_SF      (UINT32_C(1) << 31)
+#define A64_N       (UINT32_C(1) << 22)
 
 /* three registers: op rd, rn, rm (with a shift for the first eight) */
 #define A64_ADD     UINT32_C(0x8b000000)
@@ -359,6 +367,14 @@ a64_extr(unsigned rd, unsigned rn, unsigned rm, unsigned lsb)
     return a64_rrr(A64_EXTR, rd, rn, rm) | lsb << 10;
 }
 
+/* wd = (wn:wm) >> lsb, the low 32 bits */
+static inline uint32_t
+a64_extr_w(unsigned rd, unsigned rn, unsigned rm, unsigned lsb)
+{
+    FLINT_ASSERT(lsb < 32);
+    return a64_rrr(A64_EXTR & ~(A64_SF | A64_N), rd, rn, rm) | lsb << 10;
+}
+
 static inline uint32_t
 a64_csel(uint32_t op, unsigned rd, unsigned rn, unsigned rm, a64_cond_t c)
 {
@@ -372,6 +388,18 @@ a64_ldst(uint32_t op, unsigned rt, unsigned rn, unsigned off)
 {
     FLINT_ASSERT(off % 8 == 0 && off < 32768);
     return a64_rr(op, rt, rn) | (off / 8) << 10;
+}
+
+/* The load or store w of one register of 64 bits (in any addressing form)
+ * made one of sz bytes (1, 2, 4 or 8), of a w register for sz < 8: bytes
+ * and halves are zero-extended when loaded. */
+static inline uint32_t
+a64_ldst_size(uint32_t w, int sz)
+{
+    unsigned k = (sz == 1) ? 0 : (sz == 2) ? 1 : (sz == 4) ? 2 : 3;
+
+    FLINT_ASSERT(sz == 1 || sz == 2 || sz == 4 || sz == 8);
+    return (w & ~UINT32_C(0xc0000000)) | (uint32_t) k << 30;
 }
 
 /* ldr wt, [rn + off], off a multiple of 4 below 16384 */
@@ -490,6 +518,10 @@ static inline uint32_t a64_csetm(unsigned rd, a64_cond_t c) { return a64_csel(A6
 static inline uint32_t a64_lsl(unsigned rd, unsigned rn, unsigned s) { return a64_bfm(A64_UBFM, rd, rn, (64 - s) % 64, 63 - s); }
 static inline uint32_t a64_lsr(unsigned rd, unsigned rn, unsigned s) { return a64_bfm(A64_UBFM, rd, rn, s, 63); }
 static inline uint32_t a64_asr(unsigned rd, unsigned rn, unsigned s) { return a64_bfm(A64_SBFM, rd, rn, s, 63); }
+
+/* ... of w registers, 0 <= s < 32 */
+static inline uint32_t a64_lsl_w(unsigned rd, unsigned rn, unsigned s) { FLINT_ASSERT(s < 32); return a64_bfm(A64_UBFM & ~(A64_SF | A64_N), rd, rn, (32 - s) % 32, 31 - s); }
+static inline uint32_t a64_lsr_w(unsigned rd, unsigned rn, unsigned s) { FLINT_ASSERT(s < 32); return a64_bfm(A64_UBFM & ~(A64_SF | A64_N), rd, rn, s, 31); }
 
 static inline uint32_t a64_mul(unsigned rd, unsigned rn, unsigned rm) { return a64_rrrr(A64_MADD, rd, rn, rm, A64_ZR); }
 static inline uint32_t a64_ret(void) { return a64_br(A64_RET, A64_LR); }

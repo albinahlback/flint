@@ -312,15 +312,16 @@ typedef struct
 slp_ptr_scan_struct;
 
 /* The size in bytes of an element of array arr of p in memory: 4 for
- * floats, else 8. */
+ * floats, w / 8 for limbs of width w, else 8. */
 static inline int
 _slp_elem_size(const slp_t p, slong arr)
 {
-    return (p->arrs[arr].type == SLP_MAIN && _slp_ctx_float(p->ctx) == 32) ? 4 : 8;
+    return (p->arrs[arr].type != SLP_MAIN) ? 8 : (_slp_ctx_float(p->ctx) == 32) ? 4
+         : (_slp_ctx_limb(p->ctx) != 0) ? _slp_ctx_limb(p->ctx) / 8 : 8;
 }
 
 /* The size in bytes of what the load or store x moves (each, if a pair). */
-#define _SLP_MINS_SIZE(x) ((x)->single ? 4 : 8)
+#define _SLP_MINS_SIZE(x) ((x)->width ? (x)->width / 8 : (x)->single ? 4 : 8)
 
 void _slp_isel_scan_init(slp_ptr_scan_struct * S, const slp_t p, slp_arena_ptr a);
 
@@ -600,6 +601,7 @@ typedef enum
     A64M_MOVK,                              /* rd; rd (tied) */
     A64M_LSLI, A64M_LSRI, A64M_ASRI,        /* rd; rn, imm the count */
     A64M_EXTR,                              /* rd; rn, rm, imm the lsb */
+    A64M_UBFX,                              /* rd; rn, imm = lsb | bits << 8 */
     A64M_CSEL, A64M_CSINC, A64M_CSINV, A64M_CSNEG,  /* rd; rn, rm, f, cc */
     A64M_CSET, A64M_CSETM,                  /* rd; f, cc */
     A64M_LDR,                               /* rt; rn, imm the offset */

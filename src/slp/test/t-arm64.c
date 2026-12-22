@@ -132,6 +132,28 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0xbd3ffe51, "str s17, [x18, #16380]" },
     { 0x1e270020, "fmov s0, w1" },
     { 0x1e260062, "fmov w2, s3" },
+    { 0x0b020020, "add w0, w1, w2" },
+    { 0x3a050083, "adcs w3, w4, w5" },
+    { 0x6b0800e6, "subs w6, w7, w8" },
+    { 0x1b0b3149, "madd w9, w10, w11, w12" },
+    { 0x5ac011cd, "clz w13, w14" },
+    { 0x1ad12e0f, "ror w15, w16, w17" },
+    { 0x113ffe72, "add w18, w19, #4095" },
+    { 0x531b6ab4, "lsl w20, w21, #5" },
+    { 0x531f7ef6, "lsr w22, w23, #31" },
+    { 0x13991f38, "ror w24, w25, #7" },
+    { 0x397fff7a, "ldrb w26, [x27, #4095]" },
+    { 0x3900001c, "strb w28, [x0]" },
+    { 0x797ffc41, "ldrh w1, [x2, #8190]" },
+    { 0x79000483, "strh w3, [x4, #2]" },
+    { 0x385ff0c5, "ldurb w5, [x6, #-1]" },
+    { 0x781fd107, "sturh w7, [x8, #-3]" },
+    { 0x38401549, "ldrb w9, [x10], #1" },
+    { 0x781fe58b, "strh w11, [x12], #-2" },
+    { 0x386f79cd, "ldrb w13, [x14, x15, lsl #0]" },
+    { 0x78327a30, "strh w16, [x17, x18, lsl #1]" },
+    { 0xb9400693, "ldr w19, [x20, #4]" },
+    { 0xb9000ad5, "str w21, [x22, #8]" },
 };
 
 static void
@@ -254,6 +276,28 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_rr(A64_STRS, 17, 18) | (16380 / 4) << 10;
     w[n++] = a64_rr(A64_FMOV_SW, 0, 1);
     w[n++] = a64_rr(A64_FMOV_WS, 2, 3);
+    w[n++] = a64_rrr(A64_ADD, 0, 1, 2) & ~A64_SF;
+    w[n++] = a64_rrr(A64_ADCS, 3, 4, 5) & ~A64_SF;
+    w[n++] = a64_rrr(A64_SUBS, 6, 7, 8) & ~A64_SF;
+    w[n++] = a64_rrrr(A64_MADD, 9, 10, 11, 12) & ~A64_SF;
+    w[n++] = a64_rr(A64_CLZ, 13, 14) & ~A64_SF;
+    w[n++] = a64_rrr(A64_RORV, 15, 16, 17) & ~A64_SF;
+    w[n++] = a64_addsub_imm(A64_ADDI, 18, 19, 4095, 0) & ~A64_SF;
+    w[n++] = a64_lsl_w(20, 21, 5);
+    w[n++] = a64_lsr_w(22, 23, 31);
+    w[n++] = a64_extr_w(24, 25, 25, 7);
+    w[n++] = a64_ldst_size(a64_rr(A64_LDR, 26, 27) | 4095 << 10, 1);
+    w[n++] = a64_ldst_size(a64_rr(A64_STR, 28, 0), 1);
+    w[n++] = a64_ldst_size(a64_rr(A64_LDR, 1, 2) | 4095 << 10, 2);
+    w[n++] = a64_ldst_size(a64_rr(A64_STR, 3, 4) | 1 << 10, 2);
+    w[n++] = a64_ldst_size(a64_ldst_unscaled(A64_LDUR, 5, 6, -1), 1);
+    w[n++] = a64_ldst_size(a64_ldst_unscaled(A64_STUR, 7, 8, -3), 2);
+    w[n++] = a64_ldst_size(a64_ldst_post(A64_LDR_POST, 9, 10, 1), 1);
+    w[n++] = a64_ldst_size(a64_ldst_post(A64_STR_POST, 11, 12, -2), 2);
+    w[n++] = a64_ldst_size(a64_ldst_reg(A64_LDRR, 13, 14, 15, 1), 1);
+    w[n++] = a64_ldst_size(a64_ldst_reg(A64_STRR, 16, 17, 18, 1), 2);
+    w[n++] = a64_ldst_size(a64_rr(A64_LDR, 19, 20) | 1 << 10, 4);
+    w[n++] = a64_ldst_size(a64_rr(A64_STR, 21, 22) | 2 << 10, 4);
 }
 
 /* The value of the bitmask immediate with fields f = N:immr:imms, as the

@@ -415,6 +415,83 @@ static const struct { uint32_t w; const char * s; } _disasm_golden[] = {
         { UINT32_C(0xb81fc1ac), "stur w12, [x13, #-4]" },
         { UINT32_C(0xb80045ee), "str w14, [x15], #4" },
         { UINT32_C(0x1e601000), "fmov d0, #2.00000000" },
+        /* 32-bit forms, bytes and halves */
+        { UINT32_C(0x1a1d0005), "adc w5, w0, w29" },
+        { UINT32_C(0x3a1e0105), "adcs w5, w8, w30" },
+        { UINT32_C(0x0b81192e), "add w14, w9, w1, asr #6" },
+        { UINT32_C(0x11763138), "add w24, w9, #3468, lsl #12" },
+        { UINT32_C(0x0b9601fc), "add w28, w15, w22, asr #0" },
+        { UINT32_C(0x0b880bdf), "add wzr, w30, w8, asr #2" },
+        { UINT32_C(0x31208d6d), "adds w13, w11, #2083" },
+        { UINT32_C(0x1adc28af), "asr w15, w5, w28" },
+        { UINT32_C(0x0a7e7292), "bic w18, w20, w30, lsr #28" },
+        { UINT32_C(0x6a686281), "bics w1, w20, w8, lsr #24" },
+        { UINT32_C(0x5ac01015), "clz w21, w0" },
+        { UINT32_C(0x6b19007f), "cmp w3, w25" },
+        { UINT32_C(0x4af617d8), "eon w24, w30, w22, ror #5" },
+        { UINT32_C(0x4ac44fd6), "eor w22, w30, w4, ror #19" },
+        { UINT32_C(0x13917d0b), "extr w11, w8, w17, #31" },
+        { UINT32_C(0x138a65d0), "extr w16, w14, w10, #25" },
+        { UINT32_C(0x13835f75), "extr w21, w27, w3, #23" },
+        { UINT32_C(0x13971684), "extr w4, w20, w23, #5" },
+        { UINT32_C(0x3945336b), "ldrb w11, [x27, #332]" },
+        { UINT32_C(0x386569b2), "ldrb w18, [x13, x5]" },
+        { UINT32_C(0x39491e23), "ldrb w3, [x17, #583]" },
+        { UINT32_C(0x38666989), "ldrb w9, [x12, x6]" },
+        { UINT32_C(0x786c7aaa), "ldrh w10, [x21, x12, lsl #1]" },
+        { UINT32_C(0x79407a2f), "ldrh w15, [x17, #60]" },
+        { UINT32_C(0x794d8474), "ldrh w20, [x3, #1730]" },
+        { UINT32_C(0x3841d2df), "ldurb wzr, [x22, #29]" },
+        { UINT32_C(0x1acb2011), "lsl w17, w0, w11" },
+        { UINT32_C(0x1ad32546), "lsr w6, w10, w19" },
+        { UINT32_C(0x1b113ef3), "madd w19, w23, w17, w15" },
+        { UINT32_C(0x1b11fc4e), "mneg w14, w2, w17" },
+        { UINT32_C(0x1b09e105), "msub w5, w8, w9, w24" },
+        { UINT32_C(0x1b117c0f), "mul w15, w0, w17" },
+        { UINT32_C(0x2af067fe), "mvn w30, w16, ror #25" },
+        { UINT32_C(0x4b9077f7), "neg w23, w16, asr #29" },
+        { UINT32_C(0x6b4b4bf7), "negs w23, w11, lsr #18" },
+        { UINT32_C(0x5a1f03fc), "ngc w28, wzr" },
+        { UINT32_C(0x7a1e03fd), "ngcs w29, w30" },
+        { UINT32_C(0x2af52dd2), "orn w18, w14, w21, ror #11" },
+        { UINT32_C(0x2a650372), "orn w18, w27, w5, lsr #0" },
+        { UINT32_C(0x2ab00a54), "orn w20, w18, w16, asr #2" },
+        { UINT32_C(0x2a511608), "orr w8, w16, w17, lsr #5" },
+        { UINT32_C(0x5ac0029a), "rbit w26, w20" },
+        { UINT32_C(0x1ad32db6), "ror w22, w13, w19" },
+        { UINT32_C(0x5a15025b), "sbc w27, w18, w21" },
+        { UINT32_C(0x7a0002ce), "sbcs w14, w22, w0" },
+        { UINT32_C(0x131d6b79), "sbfiz w25, w27, #3, #27" },
+        { UINT32_C(0x13050d64), "sbfiz w4, w11, #27, #4" },
+        { UINT32_C(0x130c71c2), "sbfx w2, w14, #12, #17" },
+        { UINT32_C(0x131a7139), "sbfx w25, w9, #26, #3" },
+        { UINT32_C(0x130c6929), "sbfx w9, w9, #12, #15" },
+        { UINT32_C(0x1ad20c09), "sdiv w9, w0, w18" },
+        { UINT32_C(0x39321cc0), "strb w0, [x6, #3207]" },
+        { UINT32_C(0x392b2b8f), "strb w15, [x28, #2762]" },
+        { UINT32_C(0x39016950), "strb w16, [x10, #90]" },
+        { UINT32_C(0x383f69da), "strb w26, [x14, xzr]" },
+        { UINT32_C(0x790094ea), "strh w10, [x7, #74]" },
+        { UINT32_C(0x78011490), "strh w16, [x4], #17" },
+        { UINT32_C(0x7802a6b2), "strh w18, [x21], #42" },
+        { UINT32_C(0x783879da), "strh w26, [x14, x24, lsl #1]" },
+        { UINT32_C(0x7815a71c), "strh w28, [x24], #-166" },
+        { UINT32_C(0x792d0ea6), "strh w6, [x21, #5766]" },
+        { UINT32_C(0x7822683f), "strh wzr, [x1, x2]" },
+        { UINT32_C(0x78237b1f), "strh wzr, [x24, x3, lsl #1]" },
+        { UINT32_C(0x381642ef), "sturb w15, [x23, #-156]" },
+        { UINT32_C(0x38139237), "sturb w23, [x17, #-199]" },
+        { UINT32_C(0x4b804666), "sub w6, w19, w0, asr #17" },
+        { UINT32_C(0x7134d7c1), "subs w1, w30, #3381" },
+        { UINT32_C(0x714f256d), "subs w13, w11, #969, lsl #12" },
+        { UINT32_C(0x712b4876), "subs w22, w3, #2770" },
+        { UINT32_C(0x710e243b), "subs w27, w1, #905" },
+        { UINT32_C(0x530303c9), "ubfiz w9, w30, #29, #1" },
+        { UINT32_C(0x5307296a), "ubfx w10, w11, #7, #4" },
+        { UINT32_C(0x53187993), "ubfx w19, w12, #24, #7" },
+        { UINT32_C(0x530558a6), "ubfx w6, w5, #5, #18" },
+        { UINT32_C(0x53052f27), "ubfx w7, w25, #5, #7" },
+        { UINT32_C(0x1adc0aa3), "udiv w3, w21, w28" },
 };
 
 /* A random bitmask immediate. */
@@ -460,7 +537,7 @@ TEST_FUNCTION_START(slp_disasm, state)
         unsigned d = n_randint(state, 32), a = n_randint(state, 32), b = n_randint(state, 32);
         unsigned c = n_randint(state, 32), k = n_randint(state, 64);
         int64_t off = (int64_t) n_randint(state, 1 << 20) - (1 << 19);
-        uint32_t w[48];
+        uint32_t w[64];
         slong j, nw = 0;
 
         w[nw++] = a64_rrrs(rrrs[n_randint(state, 11)], d, a, b, (a64_shift_t) n_randint(state, 3), k);
@@ -505,6 +582,31 @@ TEST_FUNCTION_START(slp_disasm, state)
             w[nw++] = a64_ldst_pair(fp[n_randint(state, 4)], d, b, a, 8 * ((int) n_randint(state, 128) - 64));
         }
 
+        /* the 32-bit forms, and loads and stores of bytes and halves */
+        {
+            static const uint32_t rrr32[] = { A64_ADC, A64_ADCS, A64_SBC, A64_SBCS, A64_UDIV,
+                A64_LSLV, A64_LSRV, A64_RORV };
+            static const uint32_t ldst[] = { A64_LDR, A64_STR };
+            int sz = n_randint(state, 2) ? 1 : 2;
+
+            w[nw++] = a64_rrrs(rrrs[n_randint(state, 11)], d, a, b, (a64_shift_t) n_randint(state, 3), k % 32)
+                      & ~A64_SF;
+            w[nw++] = a64_rrr(rrr32[n_randint(state, 8)], d, a, b) & ~A64_SF;
+            w[nw++] = a64_rrrr(n_randint(state, 2) ? A64_MADD : A64_MSUB, d, a, b, c) & ~A64_SF;
+            w[nw++] = a64_rr(A64_CLZ, d, a) & ~A64_SF;
+            w[nw++] = a64_addsub_imm(addi[n_randint(state, 4)], d, a, n_randint(state, 4096), n_randint(state, 2))
+                      & ~A64_SF;
+            w[nw++] = n_randint(state, 2) ? a64_lsl_w(d, a, k % 32) : a64_lsr_w(d, a, k % 32);
+            w[nw++] = a64_extr_w(d, a, b, k % 32);
+            w[nw++] = a64_ldst_size(a64_rr(ldst[n_randint(state, 2)], d, a) | (uint32_t) n_randint(state, 4096) << 10, sz);
+            w[nw++] = a64_ldst_size(a64_ldst_unscaled(n_randint(state, 2) ? A64_LDUR : A64_STUR, d, a,
+                                    (int) n_randint(state, 512) - 256), sz);
+            w[nw++] = a64_ldst_size(a64_ldst_post(n_randint(state, 2) ? A64_LDR_POST : A64_STR_POST, d, a,
+                                    (int) n_randint(state, 512) - 256), sz);
+            w[nw++] = a64_ldst_size(a64_ldst_reg(n_randint(state, 2) ? A64_LDRR : A64_STRR, d, a, b,
+                                    n_randint(state, 2)), sz);
+        }
+
         for (j = 0; j < nw; j++)
             if (_slp_arm64_disasm(s, sizeof(s), w[j]) != 1)
                 TEST_FUNCTION_FAIL("%08x (encoder word %wd) not known: %s\n", (unsigned) w[j], j, s);
@@ -528,34 +630,25 @@ TEST_FUNCTION_START(slp_disasm, state)
     /* others are shown as words, and short buffers are not overrun */
     {
         /* words llvm-mc decodes as instructions outside the subset (32-bit
-           forms, bfm, ccmp, other loads and so on), and a few that are not
-           instructions */
+           logical immediates and moves, bfm, ccmp, other loads and so on),
+           and a few that are not instructions */
         static const uint32_t bad[] = {
-            UINT32_C(0x1a1d0005),   /* adc w5, w0, w29 */
             UINT32_C(0x9eaf0020),   /* fmov v0.d[1], x1 */
             UINT32_C(0x9eae0041),   /* fmov x1, v2.d[1] */
             UINT32_C(0x3dc00400),   /* ldr q0, [x0, #16] */
-            UINT32_C(0x3a1e0105),   /* adcs w5, w8, w30 */
-            UINT32_C(0x11763138),   /* add w24, w9, #3468, lsl #12 */
-            UINT32_C(0x31208d6d),   /* adds w13, w11, #2083 */
             UINT32_C(0x50c721ec),   /* adr x12, #-465858 */
             UINT32_C(0xb02429bf),   /* adrp xzr, #1213419520 */
             UINT32_C(0x12156cb8),   /* and w24, w5, #0xfffff87f */
             UINT32_C(0x7203e053),   /* ands w19, w2, #0x22222222 */
-            UINT32_C(0x1adc28af),   /* asr w15, w5, w28 */
             UINT32_C(0xb3540de6),   /* bfi x6, x15, #44, #4 */
             UINT32_C(0xb36bfde7),   /* bfxil x7, x15, #43, #21 */
-            UINT32_C(0x0a7e7292),   /* bic w18, w20, w30, lsr #28 */
-            UINT32_C(0x6a686281),   /* bics w1, w20, w8, lsr #24 */
             UINT32_C(0x353b96c7),   /* cbnz w7, #488152 */
             UINT32_C(0x34dea599),   /* cbz w25, #-273232 */
             UINT32_C(0xba468b4c),   /* ccmn x26, #6, #12, hi */
             UINT32_C(0x7a45e02d),   /* ccmp w1, w5, #13, al */
             UINT32_C(0x1a939663),   /* cinc w3, w19, hi */
             UINT32_C(0x5a9b0363),   /* cinv w3, w27, ne */
-            UINT32_C(0x5ac01015),   /* clz w21, w0 */
             UINT32_C(0xab20e17f),   /* cmn x11, x0, sxtx */
-            UINT32_C(0x6b19007f),   /* cmp w3, w25 */
             UINT32_C(0x5a9f27ec),   /* cneg w12, wzr, lo */
             UINT32_C(0x1a8f9242),   /* csel w2, w18, w15, ls */
             UINT32_C(0x1a9f17fe),   /* cset w30, eq */
@@ -563,58 +656,27 @@ TEST_FUNCTION_START(slp_disasm, state)
             UINT32_C(0x1a9ce7ca),   /* csinc w10, w30, w28, al */
             UINT32_C(0x5a914070),   /* csinv w16, w3, w17, mi */
             UINT32_C(0x5a85e757),   /* csneg w23, w26, w5, al */
-            UINT32_C(0x4af617d8),   /* eon w24, w30, w22, ror #5 */
-            UINT32_C(0x4ac44fd6),   /* eor w22, w30, w4, ror #19 */
             UINT32_C(0xd69f03e0),   /* eret */
-            UINT32_C(0x13835f75),   /* extr w21, w27, w3, #23 */
             UINT32_C(0xd503241f),   /* hint #32 */
             UINT32_C(0x2876ab60),   /* ldnp w0, w10, [x27, #-76] */
             UINT32_C(0xaddacfac),   /* ldp q12, q19, [x29, #848]! */
             UINT32_C(0x68d29f43),   /* ldpsw x3, x7, [x26], #148 */
             UINT32_C(0x1831ca26),   /* ldr w6, #407876 */
-            UINT32_C(0x3945336b),   /* ldrb w11, [x27, #332] */
-            UINT32_C(0x79407a2f),   /* ldrh w15, [x17, #60] */
             UINT32_C(0x989d181c),   /* ldrsw x28, #-810240 */
             UINT32_C(0xb8903037),   /* ldursw x23, [x1, #-253] */
             UINT32_C(0xc84d111d),   /* ldxr x29, [x8] */
-            UINT32_C(0x1acb2011),   /* lsl w17, w0, w11 */
-            UINT32_C(0x1ad32546),   /* lsr w6, w10, w19 */
-            UINT32_C(0x1b113ef3),   /* madd w19, w23, w17, w15 */
-            UINT32_C(0x1b11fc4e),   /* mneg w14, w2, w17 */
             UINT32_C(0x52b36d40),   /* mov w0, #-1687552000 */
             UINT32_C(0x729d3f92),   /* movk w18, #59900 */
-            UINT32_C(0x1b09e105),   /* msub w5, w8, w9, w24 */
-            UINT32_C(0x1b117c0f),   /* mul w15, w0, w17 */
-            UINT32_C(0x2af067fe),   /* mvn w30, w16, ror #25 */
-            UINT32_C(0x4b9077f7),   /* neg w23, w16, asr #29 */
-            UINT32_C(0x6b4b4bf7),   /* negs w23, w11, lsr #18 */
-            UINT32_C(0x5a1f03fc),   /* ngc w28, wzr */
-            UINT32_C(0x7a1e03fd),   /* ngcs w29, w30 */
-            UINT32_C(0x2af52dd2),   /* orn w18, w14, w21, ror #11 */
             UINT32_C(0x32201d5c),   /* orr w28, w10, #0xff */
             UINT32_C(0xd8461c7b),   /* prfm #27, #574348 */
-            UINT32_C(0x5ac0029a),   /* rbit w26, w20 */
-            UINT32_C(0x1ad32db6),   /* ror w22, w13, w19 */
-            UINT32_C(0x5a15025b),   /* sbc w27, w18, w21 */
-            UINT32_C(0x7a0002ce),   /* sbcs w14, w22, w0 */
-            UINT32_C(0x13050d64),   /* sbfiz w4, w11, #27, #4 */
-            UINT32_C(0x131a7139),   /* sbfx w25, w9, #26, #3 */
-            UINT32_C(0x1ad20c09),   /* sdiv w9, w0, w18 */
             UINT32_C(0x9b28149c),   /* smaddl x28, w4, w8, x5 */
             UINT32_C(0x9b26df27),   /* smsubl x7, w25, w6, x23 */
             UINT32_C(0x9b42767e),   /* smulh x30, x19, x2 */
             UINT32_C(0x6c01cf29),   /* stnp d9, d19, [x25, #24] */
             UINT32_C(0xad907ee5),   /* stp q5, q31, [x23, #512]! */
-            UINT32_C(0x39016950),   /* strb w16, [x10, #90] */
-            UINT32_C(0x78237b1f),   /* strh wzr, [x24, x3, lsl #1] */
             UINT32_C(0x7c04b18f),   /* stur h15, [x12, #75] */
             UINT32_C(0x88066649),   /* stxr w6, w9, [x18] */
-            UINT32_C(0x4b804666),   /* sub w6, w19, w0, asr #17 */
-            UINT32_C(0x710e243b),   /* subs w27, w1, #905 */
             UINT32_C(0x722f64ff),   /* tst w7, #0xfffe07ff */
-            UINT32_C(0x530303c9),   /* ubfiz w9, w30, #29, #1 */
-            UINT32_C(0x5307296a),   /* ubfx w10, w11, #7, #4 */
-            UINT32_C(0x1adc0aa3),   /* udiv w3, w21, w28 */
             UINT32_C(0x9ba145db),   /* umaddl x27, w14, w1, x17 */
             UINT32_C(0x9ba2c1c1),   /* umsubl x1, w14, w2, x16 */
             UINT32_C(0x9bd86f75),   /* umulh x21, x27, x24 */

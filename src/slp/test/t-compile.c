@@ -1672,23 +1672,28 @@ _compile_floats(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
 TEST_FUNCTION_START(slp_compile, state)
 {
     slp_compiler_t c;
-    gr_ctx_t limb, zz, dbl, flt;
-    slong iter, nr_compiled = 0, nr_flt = 0;
+    gr_ctx_t limb, zz, dbl, flt, uint[3];
+    slong iter, nr_compiled = 0, nr_flt = 0, nr_uint = 0;
 
     slp_compiler_init(c);
     gr_ctx_init_limb(limb);
+    gr_ctx_init_uint(uint[0], 8);
+    gr_ctx_init_uint(uint[1], 16);
+    gr_ctx_init_uint(uint[2], 32);
     gr_ctx_init_fmpz(zz);
     GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
     gr_ctx_init_ffloat(flt);
 
-    /* random programs of every preset, over limbs, Z (with no MAIN values),
-       doubles and floats (for arm64; t-compile_x86 has those of x86-64):
-       what compiles agrees with slp_run */
+    /* random programs of every preset, over limbs (of 64, 8, 16 and 32
+       bits), Z (with no MAIN values), doubles and floats (for arm64;
+       t-compile_x86 has those of x86-64): what compiles agrees with
+       slp_run */
     for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
     {
-        int which = n_randint(state, 5), over_z = (which == 0), over_d = (which == 1),
-            over_f = (which == 2);
-        gr_ctx_struct * ctx = over_z ? zz : over_d ? dbl : over_f ? flt : limb;
+        int which = n_randint(state, 6), over_z = (which == 0), over_d = (which == 1),
+            over_f = (which == 2), over_u = (which == 3);
+        gr_ctx_struct * ctx = over_z ? zz : over_d ? dbl : over_f ? flt
+                            : over_u ? uint[n_randint(state, 3)] : limb;
         slp_randtest_opts_struct o;
         slp_randtest_spec_t spec;
         slp_t p;
@@ -1696,7 +1701,6 @@ TEST_FUNCTION_START(slp_compile, state)
         int status;
 
         slp_randtest_opts_init(&o, ctx, n_randint(state, SLP_RAND_MIXED + 1));
-        o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
         o.nr_ins = 1 + n_randint(state, 80);
         o.nr_ret = (int) n_randint(state, 4) - 1;
         o.nr_scalars = n_randint(state, 12);
@@ -1718,6 +1722,7 @@ TEST_FUNCTION_START(slp_compile, state)
         {
             nr_compiled++;
             nr_flt += over_f;
+            nr_uint += over_u;
             if (!_compile_a64_readable(c))
             {
                 _slp_code_print(c->code.data, c->code.len, SLP_ARCH_ARM64);
@@ -1745,8 +1750,10 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_randtest_spec_clear(spec);
     }
 
-    if (nr_compiled < 100 * flint_test_multiplier() || nr_flt < 10 * flint_test_multiplier())
-        TEST_FUNCTION_FAIL("only %wd programs compiled, %wd over floats\n", nr_compiled, nr_flt);
+    if (nr_compiled < 100 * flint_test_multiplier() || nr_flt < 10 * flint_test_multiplier()
+            || nr_uint < 10 * flint_test_multiplier())
+        TEST_FUNCTION_FAIL("only %wd programs compiled, %wd over floats, %wd over narrow limbs\n",
+                nr_compiled, nr_flt, nr_uint);
 
     /* constants of every shape, returned */
     {
@@ -2269,16 +2276,16 @@ TEST_FUNCTION_START(slp_compile, state)
             slp_randtest_spec_t spec;
             slp_t p;
             slp_code_t f;
+            gr_ctx_struct * ctx = n_randint(state, 2) ? limb : uint[n_randint(state, 3)];
 
-            slp_randtest_opts_init(&o, limb, n_randint(state, SLP_RAND_MIXED + 1));
-            o.w_op[SLP_OP_ROTL] = o.w_op[SLP_OP_ROTR] = 0;   /* (not yet in the backends and emit_c.h) */
+            slp_randtest_opts_init(&o, ctx, n_randint(state, SLP_RAND_MIXED + 1));
             o.nr_ins = 100 + n_randint(state, 400);
             o.nr_ret = (int) n_randint(state, 3);
             o.locality = n_randint(state, 200);
             o.w_op[SLP_OP_INV] = 0;
             o.w_op[SLP_OP_UDIVREM_2BY1] = 0;
 
-            slp_init(p, limb);
+            slp_init(p, ctx);
             slp_randtest_spec_init(spec);
             slp_code_init(f);
             slp_randtest(p, spec, state, &o);
@@ -3158,6 +3165,9 @@ TEST_FUNCTION_START(slp_compile, state)
     slp_compiler_clear(c);
 
     gr_ctx_clear(limb);
+    gr_ctx_clear(uint[0]);
+    gr_ctx_clear(uint[1]);
+    gr_ctx_clear(uint[2]);
     gr_ctx_clear(zz);
     gr_ctx_clear(dbl);
     gr_ctx_clear(flt);

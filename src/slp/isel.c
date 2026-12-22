@@ -544,6 +544,7 @@ _hash(const slp_mir_struct * m, const slp_mins_struct * x, const uint32_t * rep)
 
     h = h * 1000003 + x->cc;
     h = h * 1000003 + x->single;
+    h = h * 1000003 + x->width;
     h = h * 1000003 + x->aux;
     h = h * 1000003 + (ulong) x->imm;
     for (k = 0; k < x->nr_use; k++)
@@ -559,6 +560,7 @@ _same(const slp_mir_struct * m, const slp_mins_struct * x, const slp_mins_struct
     slong k;
 
     if (x->op != y->op || x->nr_use != y->nr_use || x->cc != y->cc || x->single != y->single
+            || x->width != y->width
             || x->aux != y->aux || x->imm != y->imm)
         return 0;
     for (k = 0; k < x->nr_use; k++)

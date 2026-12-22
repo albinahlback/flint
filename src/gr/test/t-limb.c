@@ -9,6 +9,7 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <stdint.h>
 #include "test_helpers.h"
 #include "fmpz.h"
 #include "gr.h"

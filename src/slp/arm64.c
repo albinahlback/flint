@@ -28,6 +28,7 @@ enum
     F_MOVW,                     /* rd; imm = value | hw << 16 */
     F_LSLI, F_LSRI, F_ASRI,     /* rd; rn, imm the count */
     F_EXTR,                     /* rd; rn, rm, imm the lsb */
+    F_UBFX,                     /* rd; rn, imm = lsb | bits << 8 */
     F_CSEL,                     /* rd; rn, rm, f, cc */
     F_CSET,                     /* rd; f, cc */
     F_LD,                       /* rt; rn, imm */
@@ -105,6 +106,7 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "lsri",  A64_UBFM,  F_LSRI, 1, 1, 0 },
     { "asri",  A64_SBFM,  F_ASRI, 1, 1, 0 },
     { "extr",  A64_EXTR,  F_EXTR, 1, 2, 0 },
+    { "ubfx",  A64_UBFM,  F_UBFX, 1, 1, 0 },
     { "csel",  A64_CSEL,  F_CSEL, 1, 3, FL | CC },
     { "csinc", A64_CSINC, F_CSEL, 1, 3, FL | CC },
     { "csinv", A64_CSINV, F_CSEL, 1, 3, FL | CC },
@@ -278,7 +280,7 @@ _remake(unsigned op)
         case A64M_LSLV: case A64M_LSRV: case A64M_ASRV: case A64M_RORV:
         case A64M_CLZ: case A64M_RBIT:
         case A64M_ADDI: case A64M_SUBI: case A64M_ANDI: case A64M_ORRI: case A64M_EORI:
-        case A64M_LSLI: case A64M_LSRI: case A64M_ASRI: case A64M_EXTR:
+        case A64M_LSLI: case A64M_LSRI: case A64M_ASRI: case A64M_EXTR: case A64M_UBFX:
         case A64M_NEG: case A64M_MVN:
             return 1;
         default:
@@ -591,8 +593,8 @@ _addi(uint32_t op, unsigned rd, unsigned rn, int64_t imm)
                         : a64_addsub_imm(op, rd, rn, imm / 4096, 1);
 }
 
-/* ldr or str rt, [rn + off], of sz bytes (8, or 4 to be made so by
- * _ldst_form) */
+/* ldr or str rt, [rn + off], of sz bytes (8, or fewer to be made so by
+ * _ldst_form or a64_ldst_size) */
 static uint32_t
 _ldst(uint32_t scaled, uint32_t unscaled, unsigned rt, unsigned rn, int64_t off, int sz)
 {
@@ -608,6 +610,26 @@ _pair(uint32_t op, unsigned rt, unsigned rt2, unsigned rn, int64_t off, int sz)
     FLINT_ASSERT(off % sz == 0 && off >= -64 * sz && off < 64 * sz);
     return a64_rr(op, rt, rn) | a64_reg(rt2) << 10 | ((uint32_t) (off / sz) & 0x7f) << 15;
 }
+
+#if FLINT_WANT_ASSERT
+/* Whether op has a 32-bit form that the emitter makes (for width 32). */
+static int
+_w_form(unsigned op)
+{
+    switch (op)
+    {
+        case A64M_ADD: case A64M_SUB: case A64M_ADDS: case A64M_SUBS: case A64M_CMP:
+        case A64M_LSLV: case A64M_LSRV: case A64M_RORV: case A64M_MUL:
+        case A64M_ADC: case A64M_SBC: case A64M_ADCS: case A64M_SBCS:
+        case A64M_MADD: case A64M_MSUB: case A64M_CLZ:
+        case A64M_ADDI: case A64M_SUBI: case A64M_ADDSI: case A64M_SUBSI: case A64M_CMPI:
+        case A64M_LSLI: case A64M_LSRI: case A64M_EXTR: case A64M_NEG: case A64M_MVN:
+            return 1;
+        default:
+            return 0;
+    }
+}
+#endif
 
 /* The word of the branch x at offset at, to offset to. */
 static uint32_t
@@ -756,10 +778,14 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 FLINT_ASSERT(!(info->flags & SLP_MOP_TIED) || D == U(0));
                 w = a64_mov_imm(info->base, D, x->imm & 0xffff, (x->imm >> 16) & 3);
                 break;
-            case F_LSLI: w = a64_lsl(D, U(0), x->imm); break;
-            case F_LSRI: w = a64_lsr(D, U(0), x->imm); break;
+            case F_LSLI: w = (x->width == 32) ? a64_lsl_w(D, U(0), x->imm) : a64_lsl(D, U(0), x->imm); break;
+            case F_LSRI: w = (x->width == 32) ? a64_lsr_w(D, U(0), x->imm) : a64_lsr(D, U(0), x->imm); break;
             case F_ASRI: w = a64_asr(D, U(0), x->imm); break;
-            case F_EXTR: w = a64_extr(D, U(0), U(1), x->imm); break;
+            case F_UBFX:
+                FLINT_ASSERT((x->imm & 0xff) + (x->imm >> 8) <= 64 && (x->imm >> 8) >= 1);
+                w = a64_bfm(A64_UBFM, D, U(0), x->imm & 0xff, (x->imm & 0xff) + (x->imm >> 8) - 1);
+                break;
+            case F_EXTR: w = (x->width == 32) ? a64_extr_w(D, U(0), U(1), x->imm) : a64_extr(D, U(0), U(1), x->imm); break;
             case F_CSEL: w = a64_csel(info->base, D, U(0), U(1), (a64_cond_t) x->cc); break;
             case F_FCMP: w = a64_rrr(info->base, 0, U(0), U(1)); break;
             case F_FMOVI: w = a64_fmov_imm(D, (int) x->imm); break;
@@ -802,7 +828,8 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 w = A64_NOP;
         }
 
-        /* (a load or store of FPRs, or of 32 bits) */
+        /* (a load or store of FPRs, or of 32 bits, or of a byte or half
+           of a GPR) */
         if ((info->flags & (SLP_MOP_LOAD | SLP_MOP_STORE)) != 0)
         {
             slong k0 = (info->flags & SLP_MOP_LOAD) ? ((info->flags & SLP_MOP_TIED) ? 1 : 0)
@@ -810,7 +837,19 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
 
             FLINT_ASSERT(!(info->flags & SLP_MOP_PAIR)
                          || _IS_F(_reg(&e, x, k0)) == _IS_F(_reg(&e, x, k0 + 1)));
-            w = _ldst_form(w, _reg(&e, x, k0), x->single);
+            if (x->width == 8 || x->width == 16)
+            {
+                FLINT_ASSERT(!(info->flags & SLP_MOP_PAIR) && !_IS_F(_reg(&e, x, k0)));
+                w = a64_ldst_size(w, x->width / 8);
+            }
+            else
+                w = _ldst_form(w, _reg(&e, x, k0), x->single || x->width == 32);
+        }
+        /* (the 32-bit form of an op on words) */
+        else if (x->width == 32)
+        {
+            FLINT_ASSERT(_w_form(x->op));
+            w &= ~A64_SF;
         }
         /* (an op on floats: the single-precision form, which for fmov
            between registers moves a w register) */
@@ -869,7 +908,7 @@ _nr_ret(const slp_t p, int * fl)
  * doubles in d0 to d7 (floats in s0 to s7), and the others in an area at
  * sp, a word each), calls it, and stores what it returns at ret (a float
  * as its bits, zero-extended).  A CARRY argument is an int, taken as 1 if
- * not 0, as by slp_run. */
+ * not 0, as by slp_run; a narrow limb is loaded at its size. */
 size_t
 _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
 {
@@ -877,6 +916,7 @@ _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
     unsigned stack;
     int fl, nr_ret = _nr_ret(p, &fl);
     int fp = (_slp_ctx_float(p->ctx) != 0), single = (_slp_ctx_float(p->ctx) == 32);
+    int limb = _slp_ctx_limb(p->ctx);
     unsigned * loc;
     size_t start;
 
@@ -929,6 +969,8 @@ _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
                 _slp_put32(b, a64_ldst(single ? A64_LDRS : A64_LDRD, l - 32, 10, 0));
             else if (single && p->vals[g->idx].type == SLP_MAIN)
                 _slp_put32(b, a64_ldr_w(r, 10, 0));
+            else if (limb != 0 && limb < 64 && p->vals[g->idx].type == SLP_MAIN)
+                _slp_put32(b, a64_ldst_size(a64_ldst(A64_LDR, r, 10, 0), limb / 8));
             else
                 _slp_put32(b, a64_ldst(A64_LDR, r, 10, 0));
         }
