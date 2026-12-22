@@ -197,6 +197,9 @@ x86_cond_t;
 /* with an imm8: vcmpsd reg, vvvv, rm, predicate (x86_vex_rri8); shifts of
    both words of rm into vvvv (x86_vex_shift) */
 #define X86_VCMPSD  (X86_OP(3, 1, 0xc2, 0) | X86_VEX)
+#define X86_VROUNDSD (X86_OP(1, 3, 0x0b, 0) | X86_VEX)    /* of rm, to an integer by imm8;
+                                                             in EVEX vrndscalesd, the same
+                                                             for imm8 < 16 */
 #define X86_VPSLLQ  (X86_OP(1, 1, 0x73, 0) | X86_VEX | X86_EXT(6))
 #define X86_VPSRLQ  (X86_OP(1, 1, 0x73, 0) | X86_VEX | X86_EXT(2))
 
@@ -218,6 +221,11 @@ x86_cond_t;
 #define X86_CMP_EQ_OQ   0
 #define X86_CMP_UNORD_Q 3
 #define X86_CMP_NEQ_UQ  4
+
+/* how vroundsd rounds (raising no inexact exception) */
+#define X86_ROUND_NEAREST 8     /* ties to even */
+#define X86_ROUND_DOWN    9
+#define X86_ROUND_UP      10
 
 /* A memory operand [base + 2^scale index + disp]; base and index may be
  * X86_NOREG, index may not be rsp. */
@@ -538,7 +546,7 @@ x86_vmovaps(uint8_t * s, unsigned d, unsigned a)
 
 /* The op on floats of an op on doubles above (a 32-bit mov of a 64-bit
  * one): vaddss of vaddsd, vandps of vandpd, vmovd of vmovq, vpslld of
- * vpsllq, the W 0 forms of FMA and vscalefsd; vcvtsi2ss and vcvttss2si keep
+ * vpsllq, vroundss of vroundsd, the W 0 forms of FMA and vscalefsd; vcvtsi2ss and vcvttss2si keep
  * W 1, for 64-bit GPRs.  Those of neither (vxorps, vmovaps) are kept. */
 static inline uint32_t
 x86_single(uint32_t op)
@@ -563,6 +571,11 @@ x86_single(uint32_t op)
     }
     if (map == 2)                                       /* FMA, vscalef */
         return (op & ~w) | X86_SINGLE;
+    if (map == 3)                                       /* vroundsd */
+    {
+        FLINT_ASSERT(opc == 0x0b);
+        return ((op & ~0xffu) | 0x0a) | X86_SINGLE;
+    }
     FLINT_ASSERT(map == 1 && pp == 0);
     return op | X86_SINGLE;
 }

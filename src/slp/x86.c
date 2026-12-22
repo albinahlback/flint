@@ -62,6 +62,7 @@ enum
     /* doubles: fd, fa, fb are xmm registers */
     F_VRRR,                     /* fd; fa, fb: op fd, fa, fb */
     F_VSQRT,                    /* fd; fa: op fd, fa, fa */
+    F_VROUND,                   /* fd; fa, imm: op fd, fa, fa, imm */
     F_VFMA,                     /* fd; fd, fa, fb: op fd, fa, fb */
     F_VCMP,                     /* fd; fa, fb, imm */
     F_VUCOM,                    /* f; fa, fb */
@@ -146,7 +147,9 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "cqo",   0,         F_CQO,   1, 1, 0 },
     { "lzcnt", X86_LZCNT, F_BIT,   1, 1, CL },
     { "tzcnt", X86_TZCNT, F_BIT,   1, 1, CL },
+    { "popcnt", X86_POPCNT, F_BIT, 1, 1, CL },
     { "bsr",   X86_BSR,   F_BIT,   1, 1, CL },
+    { "bsf",   X86_BSF,   F_BIT,   1, 1, CL },
     { "mulx",  X86_MULX,  F_MULX,  2, 2, 0 },
     { "shlx",  X86_SHLX,  F_SHX,   1, 2, 0 },
     { "shrx",  X86_SHRX,  F_SHX,   1, 2, 0 },
@@ -200,6 +203,7 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vorpd",  X86_VORPD,  F_VRRR, 1, 2, 0 },
     { "vxorpd", X86_VXORPD, F_VRRR, 1, 2, 0 },
     { "vsqrtsd", X86_VSQRTSD, F_VSQRT, 1, 1, 0 },
+    { "vroundsd", X86_VROUNDSD, F_VROUND, 1, 1, 0 },
     { "vfmadd", X86_VFMADD231SD, F_VFMA, 1, 3, TI },
     { "vfmsub", X86_VFMSUB231SD, F_VFMA, 1, 3, TI },
     { "vfnmadd", X86_VFNMADD231SD, F_VFMA, 1, 3, TI },
@@ -967,7 +971,8 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             sc = (x->width == 8) ? 0 : (x->width == 16) ? 1 : 2;
             if (info->fmt == F_LOAD || info->fmt == F_LOADX)
                 op = (x->width == 8) ? X86_MOVZX8 : (x->width == 16) ? X86_MOVZX16 : X86_LOAD32;
-            else if (info->fmt != F_MOVZX)
+            /* (movzx and imul by an immediate make theirs) */
+            else if (info->fmt != F_MOVZX && info->fmt != F_IMULI)
                 op = x86_sized(op, x->width);
         }
 
@@ -1073,6 +1078,9 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_JMPR:  b->len += x86_jmp_r(s, U(0)); break;
             case F_VRRR:  b->len += x86_vx(s, op, D(0), U(0), U(1)); break;
             case F_VSQRT: b->len += x86_vx(s, op, D(0), U(0), U(0)); break;
+            case F_VROUND:
+                b->len += x86_vx_i8(s, op, D(0), U(0), U(0), (unsigned) x->imm);
+                break;
             case F_VFMA:  b->len += x86_vx(s, op, D(0), U(1), U(2)); break;
             case F_VCMP:
                 b->len += x86_vx_i8(s, op, D(0), U(0), U(1), (unsigned) x->imm);

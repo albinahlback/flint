@@ -411,6 +411,15 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 5, { 0xc4, 0x42, 0x2b, 0xf7, 0xcb }, "shrx r9d, r11d, r10d" },
     { 6, { 0xc4, 0xc3, 0x7b, 0xf0, 0xdd, 0x19 }, "rorx ebx, r13d, 25" },
     { 6, { 0xc4, 0xe3, 0xfb, 0xf0, 0xc1, 0x03 }, "rorx rax, rcx, 3" },
+    { 6, { 0xc4, 0xe3, 0x69, 0x0b, 0xca, 0x08 }, "vroundsd xmm1, xmm2, xmm2, 8" },
+    { 6, { 0xc4, 0x43, 0x19, 0x0b, 0xcc, 0x09 }, "vroundsd xmm9, xmm12, xmm12, 9" },
+    { 7, { 0x62, 0xe3, 0xe5, 0x08, 0x0b, 0xc3, 0x0a }, "vrndscalesd xmm16, xmm3, xmm3, 10" },
+    { 7, { 0x62, 0xa3, 0xd5, 0x00, 0x0b, 0xe5, 0x08 }, "vrndscalesd xmm20, xmm21, xmm21, 8" },
+    { 6, { 0xc4, 0xe3, 0x69, 0x0a, 0xca, 0x08 }, "vroundss xmm1, xmm2, xmm2, 8" },
+    { 6, { 0xc4, 0x43, 0x19, 0x0a, 0xcc, 0x09 }, "vroundss xmm9, xmm12, xmm12, 9" },
+    { 7, { 0x62, 0xe3, 0x65, 0x08, 0x0a, 0xc3, 0x0a }, "vrndscaless xmm16, xmm3, xmm3, 10" },
+    { 7, { 0x62, 0xa3, 0x55, 0x00, 0x0a, 0xe5, 0x08 }, "vrndscaless xmm20, xmm21, xmm21, 8" },
+    { 5, { 0xf3, 0x41, 0x0f, 0xbc, 0xc7 }, "tzcnt eax, r15d" },
 };
 
 static void
@@ -1182,6 +1191,24 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_vex_i8(s, x86_sized(X86_RORX, 32), X86_RBX, X86_R13, 25);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vex_i8(s, X86_RORX, X86_RAX, X86_RCX, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VROUNDSD, 1, 2, 2, X86_ROUND_NEAREST);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VROUNDSD, 9, 12, 12, X86_ROUND_DOWN);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VROUNDSD, 16, 3, 3, X86_ROUND_UP);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VROUNDSD, 20, 21, 21, X86_ROUND_NEAREST);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_single(X86_VROUNDSD), 1, 2, 2, X86_ROUND_NEAREST);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_single(X86_VROUNDSD), 9, 12, 12, X86_ROUND_DOWN);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_single(X86_VROUNDSD), 16, 3, 3, X86_ROUND_UP);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_single(X86_VROUNDSD), 20, 21, 21, X86_ROUND_NEAREST);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_rr(s, x86_sized(X86_TZCNT, 32), X86_RAX, X86_R15);
 }
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))
@@ -1238,6 +1265,8 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 2, { 0x48, 0xc3 } },
     { 2, { 0x41, 0x90 } },
     { 4, { 0xc5, 0xf7, 0x58, 0xc2 } },            /* L 1 */
+    { 6, { 0xc4, 0xe3, 0x69, 0x0b, 0x08, 0x08 } }, /* vroundsd from memory */
+    { 6, { 0xc4, 0xe3, 0x69, 0x0b, 0xca, 0x18 } }, /* ... by an imm8 past 15 */
     { 4, { 0xc5, 0xe8, 0x54, 0x0b } },            /* vandps from memory */
     { 4, { 0xc5, 0xe9, 0x54, 0x0b } },            /* vandpd from memory */
     { 4, { 0xc5, 0xfb, 0x10, 0xc1 } },            /* vmovsd of registers */

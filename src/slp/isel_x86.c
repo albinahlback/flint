@@ -1560,6 +1560,88 @@ _clz(x86_isel_struct * o, uint32_t a)
     return d;
 }
 
+/* The count of trailing zeros of the limb in a, its width for 0: past a
+ * narrow limb by a one put there; by tzcnt, or else bsf (which leaves its
+ * result undefined for 0). */
+static uint32_t
+_ctz(x86_isel_struct * o, uint32_t a)
+{
+    int w = o->limb, bmi = (o->features & SLP_X86_BMI1) != 0;
+    uint32_t d, t, z, f;
+
+    if (w < 32)
+        a = _unary_imm(o, X86M_ORI, a, WORD(1) << w);
+    else if (w == 32 && !bmi)
+        a = _binary(o, X86M_OR, _make(o, UINT64_C(1) << 32), a);
+
+    d = _gpr(o);
+    if (bmi)
+    {
+        _op(o, X86M_TZCNT, 1, 1, OPS(d, a));
+        _w32(o, w);
+        return d;
+    }
+    if (w < 64)
+    {
+        _op(o, X86M_BSF, 1, 1, OPS(d, a));
+        return d;
+    }
+    t = _gpr(o);
+    z = _make(o, 64);
+    _op(o, X86M_BSF, 1, 1, OPS(t, a));
+    f = _flags(o, SLP_NOCC);
+    _op(o, X86M_TEST, 1, 2, OPS(f, a, a));
+    _op(o, X86M_CMOV, 1, 3, OPS(d, t, z, f))->cc = X86_E;
+    return d;
+}
+
+/* a & m, for a mask m in the register r, or if that is SLP_NONE, of 31
+ * bits */
+static uint32_t
+_and_mask(x86_isel_struct * o, uint32_t a, uint64_t m, uint32_t r)
+{
+    return (r == SLP_NONE) ? _unary_imm(o, X86M_ANDI, a, (int64_t) m) : _binary(o, X86M_AND, a, r);
+}
+
+/* The number of ones of the limb in a (zero-extended): by popcnt, or else
+ * by sums of 2, 4 and 8 bits, and by a product then of all bytes. */
+static uint32_t
+_popcnt(x86_isel_struct * o, uint32_t a)
+{
+    /* (the low 31 bits of the masks and of the factor suffice below 64) */
+    int w = o->limb, nar = (w < 64);
+    uint64_t all = nar ? UINT64_C(0x7fffffff) : UINT64_MAX;
+    uint64_t m1 = all & UINT64_C(0x5555555555555555), m2 = all & UINT64_C(0x3333333333333333),
+             m4 = all & UINT64_C(0x0f0f0f0f0f0f0f0f), ones = all & UINT64_C(0x0101010101010101);
+    uint32_t d, t, r;
+
+    if (o->features & SLP_X86_POPCNT)
+    {
+        d = _gpr(o);
+        _op(o, X86M_POPCNT, 1, 1, OPS(d, a));
+        return d;
+    }
+
+    t = _and_mask(o, _unary_imm(o, X86M_SHRI, a, 1), m1, nar ? SLP_NONE : _make(o, m1));
+    a = _binary(o, X86M_SUB, a, t);
+    r = nar ? SLP_NONE : _make(o, m2);
+    t = _and_mask(o, _unary_imm(o, X86M_SHRI, a, 2), m2, r);
+    a = _binary(o, X86M_ADD, _and_mask(o, a, m2, r), t);
+    a = _binary(o, X86M_ADD, a, _unary_imm(o, X86M_SHRI, a, 4));
+    a = _and_mask(o, a, m4, nar ? SLP_NONE : _make(o, m4));
+    if (w == 8)
+        return a;
+    if (nar)
+    {
+        /* (modulo 2^32, zero-extended) */
+        d = _gpr(o);
+        _op(o, X86M_IMULI, 1, 1, OPS(d, a))->imm = (int64_t) ones;
+        _w32(o, 32);
+        return _unary_imm(o, X86M_SHRI, d, 24);
+    }
+    return _unary_imm(o, X86M_SHRI, _binary(o, X86M_IMUL, a, _make(o, ones)), 56);
+}
+
 /* a of p rotated left (or right) by n of p, a limb of o->limb bits, by n
  * mod o->limb: by rorx (with BMI2, for 32 or 64 bits), or rol or ror (by
  * an immediate or by cl), of the operand size of the limb, which for 8
@@ -1913,6 +1995,7 @@ _float_op(slp_op_t op)
         case SLP_OP_ADD: case SLP_OP_SUB: case SLP_OP_MUL: case SLP_OP_DIV:
         case SLP_OP_MIN: case SLP_OP_MAX: case SLP_OP_SQR: case SLP_OP_INV:
         case SLP_OP_NEG: case SLP_OP_ABS: case SLP_OP_SQRT: case SLP_OP_FMA:
+        case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
         case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP:
         case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
             return 1;
@@ -2004,6 +2087,14 @@ _float(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_SQRT:
             d = _fpr(o);
             _op(o, X86M_VSQRTSD, 1, 1, OPS(d, _get(o, s[0])));
+            break;
+
+        case SLP_OP_ROUND:
+        case SLP_OP_FLOOR:
+        case SLP_OP_CEIL:
+            d = _fpr(o);
+            _op(o, X86M_VROUNDSD, 1, 1, OPS(d, _get(o, s[0])))->imm = (op == SLP_OP_ROUND)
+                ? X86_ROUND_NEAREST : (op == SLP_OP_FLOOR) ? X86_ROUND_DOWN : X86_ROUND_UP;
             break;
 
         case SLP_OP_FMA:
@@ -2556,6 +2647,21 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             o->map[r] = d;
             return SLP_SUCCESS;
 
+        /* (of floats of 32 bits by vmovd, which zero-extends) */
+        case SLP_OP_GET_BITS:
+        case SLP_OP_SET_BITS:
+            if (!o->fl)
+                return SLP_ERR_UNSUPPORTED;
+            if (op == SLP_OP_GET_BITS)
+                d = _bits(o, s[0]);
+            else
+            {
+                d = _fpr(o);
+                _op(o, X86M_VMOVQ_XR, 1, 1, OPS(d, _get(o, s[0])));
+            }
+            o->map[r] = d;
+            return SLP_SUCCESS;
+
         case SLP_OP_SEL:
         {
             int cc;
@@ -2636,6 +2742,14 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_CLZ:
             o->map[r] = _clz(o, _get(o, s[0]));
+            return SLP_SUCCESS;
+
+        case SLP_OP_CTZ:
+            o->map[r] = _ctz(o, _get(o, s[0]));
+            return SLP_SUCCESS;
+
+        case SLP_OP_POPCNT:
+            o->map[r] = _popcnt(o, _get(o, s[0]));
             return SLP_SUCCESS;
 
         case SLP_OP_MUL:

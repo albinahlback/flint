@@ -723,7 +723,8 @@ typedef enum
     X86M_MUL,                               /* rax, rdx; rax, rs: the full product */
     X86M_DIV, X86M_IDIV,                    /* rax, rdx; rax, rdx, rs: q, r of rdx:rax / rs */
     X86M_CQO,                               /* rdx; rax: the sign of rax (no flags) */
-    X86M_LZCNT, X86M_TZCNT, X86M_BSR,       /* rd; rs */
+    X86M_LZCNT, X86M_TZCNT, X86M_POPCNT,    /* rd; rs */
+    X86M_BSR, X86M_BSF,                     /* rd; rs (undefined for 0) */
     X86M_MULX,                              /* rd, rd2; rdx, rs: (hi, lo), no flags */
     X86M_SHLX, X86M_SHRX, X86M_SARX,        /* rd; rs, rc: rs shifted by rc, no flags */
     X86M_ANDN,                              /* rd; ra, rb: ~ra & rb */
@@ -773,6 +774,8 @@ typedef enum
     X86M_VDIVSD, X86M_VMINSD, X86M_VMAXSD,  /* (fb if unordered or both 0) */
     X86M_VANDPD, X86M_VORPD, X86M_VXORPD,   /* fd; fa, fb: of the bits */
     X86M_VSQRTSD,                           /* fd; fa */
+    X86M_VROUNDSD,                          /* fd; fa: to an integer, imm how
+                                               (X86_ROUND_...) */
     X86M_VFMADD,                            /* fd; fd, fa, fb: fd + fa fb, rounded
                                                once (vfmadd231sd) */
     X86M_VFMSUB, X86M_VFNMADD, X86M_VFNMSUB, /* fa fb - fd, -fa fb + fd, -fa fb - fd */

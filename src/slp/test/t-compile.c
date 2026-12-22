@@ -1677,7 +1677,8 @@ _compile_floats(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
 static void
 _compile_bits(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
 {
-    int cssc = T->arch == SLP_ARCH_ARM64 && (T->opts->target->features & SLP_ARM64_CSSC);
+    uint64_t feat = T->opts->target->features;
+    int arm = (T->arch == SLP_ARCH_ARM64), cssc = arm && (feat & SLP_ARM64_CSSC);
     uint64_t v[400];
     void * args[400];
     slong n, k, j;
@@ -1715,13 +1716,16 @@ _compile_bits(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
             slp_return(p, op ? slp_popcnt(p, x) : slp_ctz(p, x));
             _compile_check_many(c, T, p, args, 1, n, op ? "popcnt" : "ctz");
 
-            /* with CSSC, by its instructions and in general registers */
+            /* by one instruction where the target has it, and for arm64
+               then in general registers */
             for (k = 0; k < c->mir.nr_vreg; k++)
                 nr_f += (c->mir.vreg[k].cls == SLP_RC_FPR);
             for (k = 0; k < c->mir.nr_ins; k++)
-                nr_c += (c->mir.ins[k].op == (op ? A64M_CNT : A64M_CTZ));
-            if (T->arch == SLP_ARCH_ARM64 && (nr_c != cssc || (nr_f != 0) != (op && !cssc)))
-                flint_throw(FLINT_ERROR, "%s of %d bits: %wd of CSSC, %wd in FPRs\n",
+                nr_c += (c->mir.ins[k].op == (arm ? (op ? A64M_CNT : A64M_CTZ)
+                                                  : (op ? X86M_POPCNT : X86M_TZCNT)));
+            if (nr_c != (arm ? cssc : (feat & (op ? SLP_X86_POPCNT : SLP_X86_BMI1)) != 0)
+                    || (nr_f != 0) != (arm && op && !cssc))
+                flint_throw(FLINT_ERROR, "%s of %d bits: %wd single instructions, %wd in FPRs\n",
                         op ? "popcnt" : "ctz", w, nr_c, nr_f);
             slp_clear(p);
         }
@@ -3268,23 +3272,30 @@ TEST_FUNCTION_START(slp_compile, state)
     }
 
     /* bit counts, rounding and the bits of floats, for arm64 without CSSC
-       and with it (run on a host that has it) */
+       and with it, and for x86-64 without popcnt and tzcnt, with them, and
+       with AVX-512 (run on a host that has the features) */
     {
+        static const struct { slp_arch_t arch; uint64_t features; } tg[5] = {
+            { SLP_ARCH_ARM64, 0 }, { SLP_ARCH_ARM64, SLP_ARM64_CSSC },
+            { SLP_ARCH_X86_64, _COMPILE_X86_FP },
+            { SLP_ARCH_X86_64, _COMPILE_X86_FP | SLP_X86_POPCNT | SLP_X86_BMI1 },
+            { SLP_ARCH_X86_64, _COMPILE_X86_FP | SLP_X86_EVEX } };
         _compile_tgt T;
         slp_target_struct t, host;
         slp_opts_struct opts = { NULL, 0 };
-        int cssc;
+        int k;
 
         slp_target_host(&host);
-        for (cssc = 0; cssc < 2; cssc++)
+        for (k = 0; k < 5; k++)
         {
             memset(&t, 0, sizeof(t));
-            t.arch = SLP_ARCH_ARM64;
-            t.features = cssc ? SLP_ARM64_CSSC : 0;
+            t.arch = tg[k].arch;
+            t.features = tg[k].features;
+            t.model = SLP_MODEL_GENERIC;
             opts.target = &t;
             T.opts = &opts;
-            T.arch = SLP_ARCH_ARM64;
-            T.runs = _COMPILE_RUNS && (host.features & t.features) == t.features;
+            T.arch = t.arch;
+            T.runs = (host.arch == t.arch) && (host.features & t.features) == t.features;
             _compile_bits(c, &T, state);
         }
     }

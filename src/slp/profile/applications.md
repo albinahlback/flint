@@ -91,7 +91,7 @@ throughout, and C compilers are typically well behind it.
 | P-256 Solinas reduction | ECDSA | OpenSSL ecp_nistz256 asm | adds/carries | now |
 | Poly1305 block (130 bits mod 2^130 - 5) | TLS, WireGuard | OpenSSL scalar asm | ~6 products per 16 bytes | in p-bench (one block at a time) |
 | sumdiff_n; butterflies mod 2^(64n) + 1 | Schönhage–Strassen (FLINT fft) | FLINT | carry chains | now |
-| gcd_11, gcd_22 (binary), hgcd2 / Lehmer step | gcd, gcdext, rational reconstruction | GMP, FLINT hgcd2 | recurrence of a data-dependent loop | now (ctz as 63 - clz(x & -x)); needs ctz for parity |
+| gcd_11, gcd_22 (binary), hgcd2 / Lehmer step | gcd, gcdext, rational reconstruction | GMP, FLINT hgcd2 | recurrence of a data-dependent loop | now |
 | get_str basecase (divide by 10^19 per limb) | printing | GMP | as mod_1 | now |
 | n_sqrt, n_cbrt, isqrt of 2 limbs | perfect powers, factoring | FLINT | sqrt latency + correction | now |
 | nfixed dot products (signed fixed point of n limbs) | nfloat/arb matrix products | FLINT nfloat | n products per term | now |
@@ -125,7 +125,7 @@ algebra over small primes, the floating-point side of modular arithmetic.
 
 | Kernel | Where it is used | Reference | Bound's dominant term | Status |
 |---|---|---|---|---|
-| sd_fft butterflies: doubles mod p ~ 2^50, mulmod by FMA (q = round(a b p^-1), r = fma(a, b, -q p)) | fft_small: fmpz/nmod_poly/mpn mul | FLINT fft_small (hand-vectorised, machine_vectors) | FMAs per butterfly | now except rounding: needs round to nearest; needs SIMD to match |
+| sd_fft butterflies: doubles mod p ~ 2^50, mulmod by FMA (q = round(a b p^-1), r = fma(a, b, -q p)) | fft_small: fmpz/nmod_poly/mpn mul | FLINT fft_small (hand-vectorised, machine_vectors) | FMAs per butterfly | now; needs SIMD to match |
 | dot mod p in doubles (p < 2^26, exact sums, then one reduction) | FFLAS-FFPACK, nmod_vec dot_u52 | FLINT dot_u52, FFLAS | 1 FMA per element | now (scalar) |
 | complex double FFT for integer multiplication | mpn_mul_complex | FLINT mpn_extras | FFT flop count | now |
 | exact integer matrix products in doubles | fmpz_mat via d_mat | FLINT | n^3 FMAs | now (scalar) |
@@ -142,7 +142,7 @@ finance, graphics, machine learning.
 | dot, axpy, scaled nrm2, gemv | BLAS 1/2 | OpenBLAS, BLIS | FMA throughput (scalar) or memory | dot in p-bench; needs SIMD |
 | GEMM micro-kernel (mr x nr block of FMAs) | BLAS 3, ML | BLIS/OpenBLAS asm micro-kernels | FMA throughput | now (scalar); needs SIMD |
 | polynomial evaluation: Horner vs Estrin, degree 6..20 | libm kernels (CORE-MATH, SLEEF, musl) | clang/gcc of the same C | strict: d FMA latencies; relaxed: ~log2 d of them | in p-bench (degree 15) |
-| exp, log, sin/cos in full: range reduction, table, polynomial | libm | CORE-MATH, glibc | ~a few FMA latencies + table load | needs double <-> bits casts and round to nearest/floor |
+| exp, log, sin/cos in full: range reduction, table, polynomial | libm | CORE-MATH, glibc | ~a few FMA latencies + table load | now |
 | TwoSum, FastTwoSum, TwoProd (FMA); Kahan and Neumaier sums; Sum2, Dot2 (Ogita–Rump–Oishi); compensated Horner | accurate numerics; a test of the exact bit, since -ffast-math breaks them | the same C under clang/gcc -O3 | flops; recurrence of the running sum | Dot2, compensated Horner in p-bench |
 | double-double and quad-double add/mul/div/sqrt, dd dot and Horner | high-precision numerics | QD, CAMPARY | flops per operation | dd mul in p-bench |
 | orient2d/3d, incircle, insphere (filter, then exact expansions) | CGAL, Delaunay meshing | Shewchuk's predicates.c | flops of the filter | orient2d's filter in p-bench (IF for the exact stage) |
@@ -152,7 +152,7 @@ finance, graphics, machine learning.
 | N-body forces (1/sqrt r^2), with relaxed approximate reciprocal sqrt | astrophysics, molecular dynamics | the same C | sqrt/div throughput | now (strict); needs an approximate rsqrt op relaxed |
 | SpMV in CSR (indirect loads) | sparse linear algebra | MKL, the same C | memory | now |
 | Black–Scholes | finance | the same C with libm | exp/log/erf | needs the libm items above |
-| interval and ball arithmetic (radius updates rounded up) | arb/mag, validated numerics | FLINT mag, arb | flops + rounding | needs directed rounding (or casts for nextafter) |
+| interval and ball arithmetic (radius updates rounded up) | arb/mag, validated numerics | FLINT mag, arb | flops + rounding | now by nextafter on the bits; needs directed rounding to match |
 | fixed ODE steps (RK4 on Lorenz etc.), forward-mode AD (dual numbers, Taylor jets) of a fixed expression | ODEs, optimisation | the same C | flops | now |
 | small MLP layer (gemv + ReLU = max) in floats | ML inference | the same C, oneDNN | FMAs | now (scalar); needs SIMD, float16/bfloat16 |
 | 4x4 transforms, quaternions, 3x3 SVD by Jacobi rotations | graphics, robotics | the same C | flops | now |
@@ -207,7 +207,7 @@ sorting, encoding, game search.
 | division by constants (multiply-high magic numbers) | everywhere | libdivide | 1 high product + shifts | in p-bench (by 7) |
 | magic-bitboard move generation (mul, shift, table load) | chess engines (Stockfish) | the same C | products and loads | now |
 | varint/LEB128 decode, base64 encode/decode | protobuf, serialisation | simdutf, the same C | bytes per cycle | needs byte arrays (and SIMD to compete) |
-| popcount-based kernels (Hamming distance, bit-sliced logic) | similarity search, bioinformatics | the same C | popcount throughput | needs popcount |
+| popcount-based kernels (Hamming distance, bit-sliced logic) | similarity search, bioinformatics | the same C | popcount throughput | now |
 | Morton (Z-order) encoding | spatial indexing | the same C with pdep | pdep | needs pdep/pext (or slow shift networks now) |
 
 ## Compiler features these need
@@ -221,9 +221,10 @@ with the kernels each one opens up:
 - **narrow integer types and arrays (8, 16, 32 bits)**: 31-bit fields,
   Q15/Q31, ChaCha/SHA-256/BLAKE3, byte codecs, GF(2^8).  (Done: limbs of
   8, 16 and 32 bits, one width a program, and their arrays.)
-- **bit operations**: ctz, popcount, andn, pdep/pext (rotations done).
+- **bit operations**: andn, pdep/pext (rotations, ctz and popcount
+  done).
 - **casts between a float and its bits; round to nearest, floor, ceil**:
-  libm functions, sd_fft's mulmod, nextafter.
+  libm functions, sd_fft's mulmod, nextafter.  (Done.)
 - **directed rounding modes**: interval and ball arithmetic.
 - **fixed-point ops**: saturating add/sub, rounding doubling high
   multiply, rounding shifts.
@@ -605,8 +606,8 @@ to lose or where strict IEEE matters.
    Poly1305 blocks (they would be taken from its source).
 3. (Done, against FLINT.) nmod: Shoup scalar times vector,
    delayed-reduction dot, a lazy NTT butterfly loop, Goldilocks mul,
-   n_powmod (latency); sd_fft butterflies once rounding exists (not
-   yet).
+   n_powmod (latency); sd_fft butterflies, which rounding now allows,
+   are still to do.
 4. (Done, against GMP and FLINT.) divrem_1 by a preinverse, divexact_1,
    submul_1, addmul_2, lshift.
 5. (Done, against blst and FLINT.) Extensions: F_p^2 and F_p^12 mul over

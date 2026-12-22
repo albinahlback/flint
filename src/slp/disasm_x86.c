@@ -721,6 +721,15 @@ _vex(_dis * d, char * s, size_t n, int two)
             d->ok = 0;
         _out(s, n, "rorx %s, %s, %u", _reg(d->reg, w ? 64 : 32), _reg(d->rm, w ? 64 : 32), imm);
     }
+    /* (vvvv the same register, as the encoder has it, or another) */
+    else if (map == 3 && (op == 0x0a || op == 0x0b) && pp == 1 && !w)
+    {
+        imm = _byte(d);
+        if (imm >= 16)
+            d->ok = 0;
+        _out(s, n, "vrounds%s %s, %s, %s, %u", (op == 0x0b) ? "d" : "s", _xmm[d->reg], _xmm[vvvv],
+             _xmm[d->rm], imm);
+    }
     /* scalar floats */
     else if (sc && !w && op >= 0x58 && op <= 0x5f && op != 0x5a && op != 0x5b)
         _out(s, n, "%s%s %s, %s, %s", _arith_name[op - 0x58], _SX(f), _xmm[d->reg], _xmm[vvvv],
@@ -863,6 +872,13 @@ _evex(_dis * d, char * s, size_t n)
         _out(s, n, "vcvtsi2%s %s, %s, %s", _SX(pp == 2), _xmm[reg], _xmm[vvvv], _r64[rm]);
     else if (map == 2 && pp == 1 && op == 0x2d)
         _out(s, n, "vscalef%s %s, %s, %s", _SX(!w), _xmm[reg], _xmm[vvvv], _xmm[rm]);
+    else if (map == 3 && pp == 1 && op == (w ? 0x0bu : 0x0au))
+    {
+        imm = _byte(d);
+        if (imm >= 16)
+            d->ok = 0;
+        _out(s, n, "vrndscales%s %s, %s, %s, %u", w ? "d" : "s", _xmm[reg], _xmm[vvvv], _xmm[rm], imm);
+    }
     else if (map == 3 && pp == 1 && !w && op == 0x25)
     {
         imm = _byte(d);

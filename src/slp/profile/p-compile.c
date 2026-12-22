@@ -176,9 +176,6 @@ _back_end(flint_rand_t state, gr_ctx_t ctx, slp_compiler_t c, slp_arch_t arch)
 
             slp_randtest_spec_init(spec);
             slp_randtest_opts_init(&o, ctx, presets[FLINT_MIN(i, 1)]);
-            /* (not in the backends yet) */
-            for (int op = SLP_OP_CTZ; op <= SLP_OP_SET_BITS; op++)
-                o.w_op[op] = 0;
             o.nr_ins = sizes[j];
             o.nr_ret = -1;
             o.w_op[SLP_OP_INV] = 0;

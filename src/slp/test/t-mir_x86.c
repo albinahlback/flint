@@ -232,7 +232,7 @@ enum
     C_SHLI, C_SHRI, C_SARI, C_SHL, C_SHR, C_SAR, C_SHLDI, C_SHRDI,
     C_NEG, C_NOT, C_NEGS,
     C_MUL, C_DIV, C_IDIV,
-    C_LZCNT, C_TZCNT, C_BSR,
+    C_LZCNT, C_TZCNT, C_BSR, C_BSF, C_POPCNT,
     C_MULX, C_SHLX, C_SHRX, C_SARX, C_ANDN,
     C_MOVI, C_LEA, C_LEAX, C_LEAS, C_CMOV,
     C_LOOP, C_DECS, C_ARGS, C_SPILL, C_ADX, C_JRCX,
@@ -351,9 +351,10 @@ _xbuild(slp_mir_ptr m, const uint32_t * x, int c, int cc, int64_t imm, uint32_t 
                 r[1] = _xcp(m, rr, SLP_NOREG);
             }
             break;
-        case C_LZCNT: case C_TZCNT: case C_BSR:
+        case C_LZCNT: case C_TZCNT: case C_BSR: case C_BSF: case C_POPCNT:
             r[0] = _xg(m);
-            _xop(m, (c == C_LZCNT) ? X86M_LZCNT : (c == C_TZCNT) ? X86M_TZCNT : X86M_BSR,
+            _xop(m, (c == C_LZCNT) ? X86M_LZCNT : (c == C_TZCNT) ? X86M_TZCNT
+                        : (c == C_POPCNT) ? X86M_POPCNT : (c == C_BSF) ? X86M_BSF : X86M_BSR,
                     1, 1, OPS(r[0], a));
             break;
         case C_MULX:
@@ -582,6 +583,7 @@ _xneeds(int c)
     switch (c)
     {
         case C_LZCNT: return SLP_X86_LZCNT;
+        case C_POPCNT: return SLP_X86_POPCNT;
         case C_TZCNT: case C_ANDN: return SLP_X86_BMI1;
         case C_MULX: case C_SHLX: case C_SHRX: case C_SARX: return SLP_X86_BMI2;
         case C_ADX: case C_JRCX: return SLP_X86_ADX;
@@ -609,7 +611,7 @@ _xinputs(uint64_t * x, int c, flint_rand_t state)
             if (x[1] == 0 || (x[1] == UWORD_MAX && x[0] == UWORD(1) << 63))
                 x[1] = 3;
             break;
-        case C_BSR:
+        case C_BSR: case C_BSF:
             x[0] |= UWORD(1) << n_randint(state, 64);
             break;
         default:
@@ -700,6 +702,11 @@ _xref(uint64_t * r, const uint64_t * x, int c, int cc, int64_t imm)
         case C_LZCNT: r[0] = _xclz(a); break;
         case C_TZCNT: r[0] = _xctz(a); break;
         case C_BSR: r[0] = 63 - _xclz(a); break;
+        case C_BSF: r[0] = _xctz(a); break;
+        case C_POPCNT:
+            for (r[0] = 0; a != 0; a &= a - 1)
+                r[0]++;
+            break;
         case C_MULX: umul_ppmm(r[1], r[0], a, b); break;
         case C_ANDN: r[0] = ~a & b; break;
         case C_MOVI: r[0] = i; break;
