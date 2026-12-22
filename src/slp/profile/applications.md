@@ -179,12 +179,12 @@ and scheduling.
 
 | Kernel | Where it is used | Reference | Bound's dominant term | Status |
 |---|---|---|---|---|
-| F_p^2, F_p^6, F_p^12 mul/sqr, cyclotomic squaring, Frobenius over 4- and 6-limb Montgomery fields | BN254, BLS12-381 pairings | blst, mcl | base-field products (Karatsuba counts) x Montgomery bound | now |
-| elliptic-curve point add/double (Jacobian, projective; EFD formulas), Montgomery ladder | ECDSA, X25519, MSM in ZK, ECM factoring | blst, OpenSSL, FLINT ECM | field products per EFD counts | now |
-| fq_nmod multiply (polynomial mul + reduction mod the defining polynomial), degree 2..16 | finite fields of prime power order | FLINT fq_nmod | d^2 (or Karatsuba) word products + reduction | now |
+| F_p^2, F_p^6, F_p^12 mul/sqr, cyclotomic squaring, Frobenius over 4- and 6-limb Montgomery fields | BN254, BLS12-381 pairings | blst, mcl | base-field products (Karatsuba counts) x Montgomery bound | in p-bench (F_p^2 and F_p^12 mul of BLS12-381, against blst) |
+| elliptic-curve point add/double (Jacobian, projective; EFD formulas), Montgomery ladder | ECDSA, X25519, MSM in ZK, ECM factoring | blst, OpenSSL, FLINT ECM | field products per EFD counts | in p-bench (G1 doubling, against blst) |
+| fq_nmod multiply (polynomial mul + reduction mod the defining polynomial), degree 2..16 | finite fields of prime power order | FLINT fq_nmod | d^2 (or Karatsuba) word products + reduction | in p-bench (d = 4, 8, against FLINT) |
 | GF(2^8) arithmetic by tables (Reed–Solomon encoding) | storage, coding theory | ISA-L | table loads | needs byte arrays; needs SIMD (pshufb/tbl) to compete |
 | polynomial mul of fixed degree (schoolbook, Karatsuba d = 4..32) over Z/p, doubles, limbs; division by a monic polynomial; Taylor shift | nmod_poly, fmpz_poly, arb_poly basecases | FLINT | products | now |
-| fixed n x n matrix products (n = 2..8), determinants (Bareiss over Z, LU over floats), 4x4 inverse, 3x3 symmetric eigenvalues | linear algebra, graphics | FLINT, Eigen fixed-size | n^3 products | now |
+| fixed n x n matrix products (n = 2..8), determinants (Bareiss over Z, LU over floats), 4x4 inverse, 3x3 symmetric eigenvalues | linear algebra, graphics | FLINT, Eigen fixed-size | n^3 products | in p-bench (4 x 4 products over Z/p and doubles) |
 | truncated power series inverse, exp, log by Newton, fixed length | gr_series, nmod_poly | FLINT | products | now |
 | quadratic fields, Gaussian integers of a word | nf_elem, fmpzi | FLINT | products | now |
 | Hensel lifting mod p^k of a word | padic, factoring | FLINT | products | now |
@@ -248,6 +248,17 @@ Found by the kernels in p-bench, in code the compiler can already make
 - **several accumulators for a relaxed reduction**: under SLP_FP_REASSOC
   a sum carried by a loop stays one chain; ddot_r takes 1.7 cycles an
   element on M4 against 0.37 for clang.
+- **delayed reduction recognised**: knowing the ranges of values (how far
+  above p a sum or a Montgomery product may be), reductions that the
+  next ops tolerate can be left out: sums of products in F_p^2 and F_p^12
+  kept below 2p or 4p, or summed unreduced in more limbs and reduced once
+  (blst's F_p^12 is 1.5 to 2.3 times as fast so), the final subtraction of
+  a Montgomery product skipped when its result feeds another, Harvey's
+  lazy butterflies and the dots' accumulators derived rather than
+  written by hand.  Needs range analysis of limb values (with layout
+  switching, below).
+- **reassociation that weighs throughput** (dmat_r, see "Extension
+  kernels in p-bench").
 - **variable shift counts tested once**, **subtractions in product carry
   chains**, **selects or branches for rare corrections** (see "Limb loops
   of step 4 in p-bench").
@@ -256,7 +267,8 @@ Found by the kernels in p-bench, in code the compiler can already make
   p-bench").
 - **constants of straight-line code made once**: a constant used several
   times outside loops is still made at each use (the twiddles of the
-  FFT codelets).
+  FFT codelets; the inverses and moduli of mat_nmod and fq_mul, 176 movk
+  in a 4 x 4 product).
 
 ## Float kernels in p-bench
 
@@ -438,6 +450,53 @@ GMP's and FLINT's; addmul_2 beats two addmul_1 on Zen 4.  Found:
   The kernel could choose by target with slp's ifs, or the JIT turn
   selects on a recurrence into branches where a target's selects cost.
 
+## Extension kernels in p-bench
+
+Per call.  The fields of BLS12-381 in blst's tower and Montgomery form,
+products by Karatsuba at each level and every sum reduced; F_p^d by
+FLINT's modulus for p of 50 bits, the product's coefficients and the
+reduction's multiples summed in two limbs, reduced once each; matrices
+row by row, sums from k = 0:
+
+| Kernel | Products | Bound, scalar (M4; Zen 4) |
+|---|---|---|
+| fp2_mul | 3 products of F_p (6 limbs) | 150; 260 (multiplier) |
+| fp12_mul | 54 products of F_p, ~130 sums | 2700; 4650 (blst reduces lazily: fewer reductions) |
+| g1_dbl (dbl-2009-l) | 2 products, 5 squares of F_p | 350; 600 (squares as products) |
+| fq_mul, d = 4 and 8 | d^2 + the modulus's terms x (d - 1) full products, 2d - 1 reductions | ~20, ~65; ~33, ~100 |
+| mat_nmod (4 x 4) | 64 full products, 16 reductions | 59; 112 |
+| dmat, dmat_r (4 x 4) | 64 mul and 48 add; 64 fma relaxed | 28, 16; 32, 32 (SIMD: 2 or 4 lanes less) |
+
+Measured (2026-12-22; M4 / Zen 4, cycles):
+
+| Kernel | JIT | clang | gcc | blst or FLINT |
+|---|---|---|---|---|
+| fp2_mul | 297 / 542 | 278 / 485 | 275 / 581 | 211 / 350 |
+| fp12_mul | 7019 / 15479 | 6071 / 12187 | 5917 / 16024 | 3941 / 6832 |
+| g1_dbl | 739 / 1209 | 692 / 1087 | 690 / 1352 | 628 / 1042 |
+| fq_mul, d = 4 | 46.8 / 91 | 36.8 / 100 | 36.6 / 79 | 119 / 200 |
+| fq_mul, d = 8 | 117 / 257 | 99 / 352 | 101 / 266 | 251 / 295 |
+| mat_nmod | 104 / 218 | 87 / 371 | 87 / 191 | |
+| dmat | 29.5 / 38.2 | 15.5 / 21.8 | 14.4 / 17.2 | |
+| dmat_r | 24.4 / 33.8 | 9.4 / 15.9 | 10.1 / 15.1 | |
+
+Compiling fp12_mul (some 60000 instructions) takes the JIT 0.19 s on M4
+(0.44 s on Zen 4), the C compilers 6 to 8 s (21 s).  The fields'
+kernels are within 5 to 25% of the C compilers; blst is 1.5 to 2.3 times
+as fast at F_p^12, by lazy reduction (an algorithm the kernel could
+use), and 1.1 to 1.4 times elsewhere.  FLINT's fq_nmod_mul is 1.2 to 2.5
+times slower than any of the straight-line versions.  Found:
+
+- **constants of straight-line code**: mat_nmod's code makes 64-bit
+  constants (the inverse, p shifted) at each use, 176 movk for 16
+  entries on M4; fq_mul likewise.  This, not the FFT codelets, makes the
+  item of making them once (above) matter.
+- **reassociation against throughput**: under SLP_FP_REASSOC each 4-term
+  sum of dmat_r becomes a tree (2 fmul, 2 fmadd, 1 fadd) where a chain of
+  fmadd is 4 ops; with 16 independent sums there is no latency to win.
+- **SIMD**: the C compilers' 4 x 4 products of doubles are vectorised
+  (twice as fast); the JIT is at the scalar bound for dmat.
+
 ## Plan
 
 Kernels to add to p-bench first, each with its bounds: one or two from
@@ -459,8 +518,8 @@ to lose or where strict IEEE matters.
    yet).
 4. (Done, against GMP and FLINT.) divrem_1 by a preinverse, divexact_1,
    submul_1, addmul_2, lshift.
-5. Extensions: F_p^2 and F_p^12 mul over BLS12-381, point doubling,
-   fq_nmod mul of degree 4 and 8, 4x4 matrix products over Z/p and
-   doubles.
+5. (Done, against blst and FLINT.) Extensions: F_p^2 and F_p^12 mul over
+   BLS12-381, point doubling, fq_nmod mul of degree 4 and 8, 4x4 matrix
+   products over Z/p and doubles.
 6. Integers: SipHash, xoshiro256**, PCG64, Keccak-f, a 16-element sorting
    network, division by a constant.

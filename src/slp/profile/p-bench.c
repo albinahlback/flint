@@ -76,6 +76,8 @@
 #include "ulong_extras.h"
 #include "mpn_extras.h"
 #include "nmod_vec.h"
+#include "nmod_poly.h"
+#include "fq_nmod.h"
 #include "gr.h"
 #include "dfloat.h"
 #include "slp.h"
@@ -995,22 +997,102 @@ _madd(slp_t p, slp_val * hi, slp_val * lo, slp_val x, slp_val y, slp_val t, slp_
     slp_adc(p, hi, &u, h, zl, c2);
 }
 
-/* rp, ap, bp -> rp = a b / 2^(64 n) mod q, for a, b < q, the modulus of n
- * limbs q (of BLS12-381): Montgomery multiplication by CIOS without
- * the carry word (gnark's; q's top limb is below 2^63 - 1), then q
- * subtracted if that leaves no borrow */
-static void
-_build_montmul(slp_t p, gr_ctx_t ctx, slong n, const ulong * q)
+/* The field of a modulus q of n limbs (BLS12-381's), its elements below q
+ * in Montgomery's form: q's limbs, -1/q mod 2^64 and 0 as values */
+typedef struct
 {
-    slp_arr rp, ap, bp;
-    slp_val i0, zl, zc, a[8], b[8], qv[8], t[8], d[8], A, C, m, t0, bw, u, mv;
+    slong n;
+    slp_val q[8], mv, zl, zc;
+}
+fp_args;
+
+static void
+_fp_init(slp_t p, fp_args * F, const ulong * q, slong n)
+{
     ulong inv = q[0];
-    slong i, j;
+    slong i;
 
     /* -1/q mod 2^64, by Newton's iteration */
     for (i = 0; i < 6; i++)
         inv *= 2 - q[0] * inv;
     inv = -inv;
+
+    F->n = n;
+    for (i = 0; i < n; i++)
+        F->q[i] = slp_const_main(p, q + i);
+    F->mv = slp_const_main(p, &inv);
+    F->zl = slp_const_main(p, (ulong []) { 0 });
+    F->zc = slp_const_carry(p, 0);
+}
+
+/* r = a b / 2^(64 n) mod q: CIOS without the carry word (gnark's; q's top
+ * limb is below 2^63 - 1), then q subtracted if that leaves no borrow */
+static void
+_fp_mul(slp_t p, const fp_args * F, slp_val * r, const slp_val * a, const slp_val * b)
+{
+    slong n = F->n, i, j;
+    slp_val t[8], d[8], A, C, m, t0, bw, u, zl = F->zl;
+
+    for (i = 0; i < n; i++)
+        t[i] = zl;
+    for (i = 0; i < n; i++)
+    {
+        _madd(p, &A, &t0, a[0], b[i], t[0], zl);
+        m = slp_mul(p, t0, F->mv);
+        _madd(p, &C, &u, m, F->q[0], t0, zl);
+        for (j = 1; j < n; j++)
+        {
+            _madd(p, &A, &t[j], a[j], b[i], t[j], A);
+            _madd(p, &C, &t[j - 1], m, F->q[j], t[j], C);
+        }
+        t[n - 1] = slp_add(p, C, A);
+    }
+
+    /* t - q, unless it borrows */
+    bw = F->zc;
+    for (i = 0; i < n; i++)
+        slp_sbb(p, &d[i], &bw, t[i], F->q[i], bw);
+    for (i = 0; i < n; i++)
+        r[i] = slp_sel(p, bw, t[i], d[i]);
+}
+
+/* r = a + b mod q (q below 2^(64 n - 1)) */
+static void
+_fp_add(slp_t p, const fp_args * F, slp_val * r, const slp_val * a, const slp_val * b)
+{
+    slp_val s[8], d[8], c = F->zc, bw = F->zc;
+    slong i;
+
+    for (i = 0; i < F->n; i++)
+        slp_adc(p, &s[i], &c, a[i], b[i], c);
+    for (i = 0; i < F->n; i++)
+        slp_sbb(p, &d[i], &bw, s[i], F->q[i], bw);
+    for (i = 0; i < F->n; i++)
+        r[i] = slp_sel(p, bw, s[i], d[i]);
+}
+
+/* r = a - b mod q */
+static void
+_fp_sub(slp_t p, const fp_args * F, slp_val * r, const slp_val * a, const slp_val * b)
+{
+    slp_val d[8], c = F->zc, bw = F->zc;
+    slong i;
+
+    for (i = 0; i < F->n; i++)
+        slp_sbb(p, &d[i], &bw, a[i], b[i], bw);
+    for (i = 0; i < F->n; i++)
+        slp_adc(p, &r[i], &c, d[i], slp_sel(p, bw, F->q[i], F->zl), c);
+}
+
+/* rp, ap, bp -> rp = a b / 2^(64 n) mod q, for a, b < q, the modulus of n
+ * limbs q (of BLS12-381) */
+static void
+_build_montmul(slp_t p, gr_ctx_t ctx, slong n, const ulong * q)
+{
+    slp_arr rp, ap, bp;
+    slp_val i0, a[8], b[8], r[8];
+    fp_args F[1];
+    slong i;
 
     slp_init(p, ctx);
     slp_fit_length(p, 32 * n * n + 64, 64 * n * n + 64, 8);
@@ -1021,40 +1103,229 @@ _build_montmul(slp_t p, gr_ctx_t ctx, slong n, const ulong * q)
     slp_arr_len(p, ap, slp_const_z64(p, n));
     slp_arr_len(p, bp, slp_const_z64(p, n));
     i0 = slp_const_z64(p, 0);
-    zl = slp_const_main(p, (ulong []) { 0 });
-    zc = slp_const_carry(p, 0);
-    mv = slp_const_main(p, &inv);
+    _fp_init(p, F, q, n);
 
     for (i = 0; i < n; i++)
     {
         a[i] = slp_load(p, ap, i0, (int32_t) i);
         b[i] = slp_load(p, bp, i0, (int32_t) i);
-        qv[i] = slp_const_main(p, q + i);
-        t[i] = zl;
     }
+    _fp_mul(p, F, r, a, b);
     for (i = 0; i < n; i++)
-    {
-        _madd(p, &A, &t0, a[0], b[i], t[0], zl);
-        m = slp_mul(p, t0, mv);
-        _madd(p, &C, &u, m, qv[0], t0, zl);
-        for (j = 1; j < n; j++)
-        {
-            _madd(p, &A, &t[j], a[j], b[i], t[j], A);
-            _madd(p, &C, &t[j - 1], m, qv[j], t[j], C);
-        }
-        t[n - 1] = slp_add(p, C, A);
-    }
-
-    /* t - q, unless it borrows */
-    bw = zc;
-    for (i = 0; i < n; i++)
-        slp_sbb(p, &d[i], &bw, t[i], qv[i], bw);
-    for (i = 0; i < n; i++)
-        slp_store(p, rp, i0, (int32_t) i, slp_sel(p, bw, t[i], d[i]));
+        slp_store(p, rp, i0, (int32_t) i, r[i]);
 }
 
 static void _build_mont_fr(slp_t p, gr_ctx_t ctx, slong n) { _build_montmul(p, ctx, n, _bls381_r); }
 static void _build_mont_fp(slp_t p, gr_ctx_t ctx, slong n) { _build_montmul(p, ctx, n, _bls381_p); }
+
+/* BLS12-381's tower, as blst's: F_p^2 = F_p[u] / (u^2 + 1), F_p^6 =
+ * F_p^2[v] / (v^3 - (u + 1)), F_p^12 = F_p^6[w] / (w^2 - v), elements as
+ * their coefficients from the lowest, of 6 limbs each (FP = 6) */
+#define FP 6
+
+/* r = a b in F_p^2, by Karatsuba: (a0 b0 - a1 b1, (a0 + a1)(b0 + b1) -
+ * a0 b0 - a1 b1) */
+static void
+_fp2_mul(slp_t p, const fp_args * F, slp_val * r, const slp_val * a, const slp_val * b)
+{
+    slp_val t0[FP], t1[FP], sa[FP], sb[FP], t2[FP];
+
+    _fp_mul(p, F, t0, a, b);
+    _fp_mul(p, F, t1, a + FP, b + FP);
+    _fp_add(p, F, sa, a, a + FP);
+    _fp_add(p, F, sb, b, b + FP);
+    _fp_mul(p, F, t2, sa, sb);
+    _fp_sub(p, F, r, t0, t1);
+    _fp_sub(p, F, t2, t2, t0);
+    _fp_sub(p, F, r + FP, t2, t1);
+}
+
+static void
+_fp2_add(slp_t p, const fp_args * F, slp_val * r, const slp_val * a, const slp_val * b)
+{
+    _fp_add(p, F, r, a, b);
+    _fp_add(p, F, r + FP, a + FP, b + FP);
+}
+
+static void
+_fp2_sub(slp_t p, const fp_args * F, slp_val * r, const slp_val * a, const slp_val * b)
+{
+    _fp_sub(p, F, r, a, b);
+    _fp_sub(p, F, r + FP, a + FP, b + FP);
+}
+
+/* r = (u + 1) a = (a0 - a1, a0 + a1) */
+static void
+_fp2_mul_xi(slp_t p, const fp_args * F, slp_val * r, const slp_val * a)
+{
+    slp_val t[FP];
+
+    _fp_sub(p, F, t, a, a + FP);
+    _fp_add(p, F, r + FP, a, a + FP);
+    memcpy(r, t, sizeof(t));
+}
+
+/* r = a b in F_p^6, by Karatsuba (6 products in F_p^2) */
+static void
+_fp6_mul(slp_t p, const fp_args * F, slp_val * r, const slp_val * a, const slp_val * b)
+{
+    slp_val t0[2 * FP], t1[2 * FP], t2[2 * FP], x[2 * FP], y[2 * FP], z[2 * FP];
+    const slp_val * a0 = a, * a1 = a + 2 * FP, * a2 = a + 4 * FP;
+    const slp_val * b0 = b, * b1 = b + 2 * FP, * b2 = b + 4 * FP;
+
+    _fp2_mul(p, F, t0, a0, b0);
+    _fp2_mul(p, F, t1, a1, b1);
+    _fp2_mul(p, F, t2, a2, b2);
+
+    /* r0 = t0 + xi ((a1 + a2)(b1 + b2) - t1 - t2) */
+    _fp2_add(p, F, x, a1, a2);
+    _fp2_add(p, F, y, b1, b2);
+    _fp2_mul(p, F, z, x, y);
+    _fp2_sub(p, F, z, z, t1);
+    _fp2_sub(p, F, z, z, t2);
+    _fp2_mul_xi(p, F, z, z);
+    _fp2_add(p, F, r, t0, z);
+
+    /* r1 = (a0 + a1)(b0 + b1) - t0 - t1 + xi t2 */
+    _fp2_add(p, F, x, a0, a1);
+    _fp2_add(p, F, y, b0, b1);
+    _fp2_mul(p, F, z, x, y);
+    _fp2_sub(p, F, z, z, t0);
+    _fp2_sub(p, F, z, z, t1);
+    _fp2_mul_xi(p, F, x, t2);
+    _fp2_add(p, F, r + 2 * FP, z, x);
+
+    /* r2 = (a0 + a2)(b0 + b2) - t0 - t2 + t1 */
+    _fp2_add(p, F, x, a0, a2);
+    _fp2_add(p, F, y, b0, b2);
+    _fp2_mul(p, F, z, x, y);
+    _fp2_sub(p, F, z, z, t0);
+    _fp2_sub(p, F, z, z, t2);
+    _fp2_add(p, F, r + 4 * FP, z, t1);
+}
+
+/* r = a b in F_p^12, by Karatsuba: (a0 b0 + v a1 b1, (a0 + a1)(b0 + b1) -
+ * a0 b0 - a1 b1), with v (c0, c1, c2) = (xi c2, c0, c1) */
+static void
+_fp12_mul(slp_t p, const fp_args * F, slp_val * r, const slp_val * a, const slp_val * b)
+{
+    slp_val t0[6 * FP], t1[6 * FP], x[6 * FP], y[6 * FP], z[6 * FP], vt[6 * FP];
+    slong k;
+
+    _fp6_mul(p, F, t0, a, b);
+    _fp6_mul(p, F, t1, a + 6 * FP, b + 6 * FP);
+    for (k = 0; k < 3; k++)
+    {
+        _fp2_add(p, F, x + 2 * FP * k, a + 2 * FP * k, a + 6 * FP + 2 * FP * k);
+        _fp2_add(p, F, y + 2 * FP * k, b + 2 * FP * k, b + 6 * FP + 2 * FP * k);
+    }
+    _fp6_mul(p, F, z, x, y);
+    for (k = 0; k < 3; k++)
+    {
+        _fp2_sub(p, F, z + 2 * FP * k, z + 2 * FP * k, t0 + 2 * FP * k);
+        _fp2_sub(p, F, r + 6 * FP + 2 * FP * k, z + 2 * FP * k, t1 + 2 * FP * k);
+    }
+    _fp2_mul_xi(p, F, vt, t1 + 4 * FP);
+    memcpy(vt + 2 * FP, t1, 4 * FP * sizeof(slp_val));
+    for (k = 0; k < 3; k++)
+        _fp2_add(p, F, r + 2 * FP * k, t0 + 2 * FP * k, vt + 2 * FP * k);
+}
+
+/* rp, ap, bp -> rp = a b in F_p^d of BLS12-381, d = 2 or 12 (deg); arrays of
+ * 6 d limbs */
+static void
+_build_fpk_mul(slp_t p, gr_ctx_t ctx, slong deg)
+{
+    slp_arr rp, ap, bp;
+    slp_val i0, len, a[12 * FP], b[12 * FP], r[12 * FP];
+    fp_args F[1];
+    slong i, nl = FP * deg;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 1200 * deg * deg + 4000, 2400 * deg * deg + 8000, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    len = slp_const_z64(p, nl);
+    slp_arr_len(p, rp, len);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, bp, len);
+    i0 = slp_const_z64(p, 0);
+    _fp_init(p, F, _bls381_p, FP);
+
+    for (i = 0; i < nl; i++)
+    {
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+        b[i] = slp_load(p, bp, i0, (int32_t) i);
+    }
+    if (deg == 2)
+        _fp2_mul(p, F, r, a, b);
+    else
+        _fp12_mul(p, F, r, a, b);
+    for (i = 0; i < nl; i++)
+        slp_store(p, rp, i0, (int32_t) i, r[i]);
+}
+
+static void _build_fp2_mul(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_fpk_mul(p, ctx, 2); }
+static void _build_fp12_mul(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_fpk_mul(p, ctx, 12); }
+
+/* rp, ap -> rp = 2 a for a point a of BLS12-381's G1 in Jacobian
+ * coordinates (X, Y, Z), by dbl-2009-l (y^2 = x^3 + b), as blst's
+ * POINTonE1_double: 2 products and 5 squares */
+static void
+_build_g1_dbl(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap;
+    slp_val i0, len, x[FP], y[FP], z[FP], A[FP], B[FP], C[FP], E[FP], X3[FP], Y3[FP], Z3[FP], t[FP];
+    fp_args F[1];
+    slong i;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 12000, 24000, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    len = slp_const_z64(p, 3 * FP);
+    slp_arr_len(p, rp, len);
+    slp_arr_len(p, ap, len);
+    i0 = slp_const_z64(p, 0);
+    _fp_init(p, F, _bls381_p, FP);
+    for (i = 0; i < FP; i++)
+    {
+        x[i] = slp_load(p, ap, i0, (int32_t) i);
+        y[i] = slp_load(p, ap, i0, (int32_t) (FP + i));
+        z[i] = slp_load(p, ap, i0, (int32_t) (2 * FP + i));
+    }
+
+    _fp_mul(p, F, A, x, x);             /* A = X^2 */
+    _fp_mul(p, F, B, y, y);             /* B = Y^2 */
+    _fp_mul(p, F, C, B, B);             /* C = B^2 */
+    _fp_add(p, F, B, B, x);
+    _fp_mul(p, F, B, B, B);
+    _fp_sub(p, F, B, B, A);
+    _fp_sub(p, F, B, B, C);
+    _fp_add(p, F, B, B, B);             /* D = 2 ((X + B)^2 - A - C) */
+    _fp_add(p, F, E, A, A);
+    _fp_add(p, F, E, E, A);             /* E = 3 A */
+    _fp_mul(p, F, X3, E, E);
+    _fp_sub(p, F, X3, X3, B);
+    _fp_sub(p, F, X3, X3, B);           /* X3 = E^2 - 2 D */
+    _fp_add(p, F, Z3, z, z);
+    _fp_mul(p, F, Z3, Z3, y);           /* Z3 = 2 Z Y */
+    _fp_add(p, F, C, C, C);
+    _fp_add(p, F, C, C, C);
+    _fp_add(p, F, C, C, C);             /* 8 C */
+    _fp_sub(p, F, t, B, X3);
+    _fp_mul(p, F, Y3, t, E);
+    _fp_sub(p, F, Y3, Y3, C);           /* Y3 = E (D - X3) - 8 C */
+
+    for (i = 0; i < FP; i++)
+    {
+        slp_store(p, rp, i0, (int32_t) i, X3[i]);
+        slp_store(p, rp, i0, (int32_t) (FP + i), Y3[i]);
+        slp_store(p, rp, i0, (int32_t) (2 * FP + i), Z3[i]);
+    }
+}
 
 /* rp, ap, bp -> rp = a b mod 2^255 - 19, below 2^256 (not reduced
  * further, as in the 4-limb code of curve25519 libraries): the product of
@@ -1460,6 +1731,147 @@ _build_nmod_powmod(slp_t p, gr_ctx_t ctx, slong n)
     slp_return(p, slp_div_2exp(p, res[0], m->norm));
 }
 
+/* p, ninv and norm of a table as constants (else as _nm_args) */
+static void
+_nm_consts(slp_t p, nm_args * m, const ulong * t)
+{
+    ulong d = t[NM_P] << t[NM_NORM];
+
+    m->p = slp_const_main(p, t + NM_P);
+    m->ninv = slp_const_main(p, t + NM_NINV);
+    m->norm = slp_const_z64(p, (int64_t) t[NM_NORM]);
+    m->d = slp_const_main(p, &d);
+    m->rnorm = slp_const_z64(p, FLINT_BITS - (int64_t) t[NM_NORM]);
+    m->zl = slp_const_main(p, (ulong []) { 0 });
+    m->zc = slp_const_carry(p, 0);
+}
+
+/* (h, l) += x y */
+static void
+_acc2(slp_t p, const nm_args * m, slp_val * h, slp_val * l, slp_val x, slp_val y)
+{
+    slp_val lo, hi, c, u;
+
+    slp_mulfull(p, &lo, &hi, x, y);
+    if (*l == SLP_NONE)
+    {
+        *l = lo;
+        *h = hi;
+        return;
+    }
+    slp_adc(p, l, &c, *l, lo, m->zc);
+    slp_adc(p, h, &u, *h, hi, c);
+}
+
+/* F_p^d for p = _nm50's, as FLINT's fq_nmod_ctx_init_ui makes it (its
+ * modulus sparse, x^d + sum a_k x^(j_k)), for d = 4 and 8 */
+static fq_nmod_ctx_t _fq_ctx[2];
+static int _fq_ready[2];
+
+static fq_nmod_ctx_struct *
+_fq(slong d)
+{
+    int k = (d == 8);
+
+    if (!_fq_ready[k])
+    {
+        fq_nmod_ctx_init_ui(_fq_ctx[k], _nm50[NM_P], d, "x");
+        _fq_ready[k] = 1;
+    }
+    return _fq_ctx[k];
+}
+
+/* rp, ap, bp -> rp = a b in F_p^d (arrays of d coefficients, d = n): the
+ * product's 2d - 1 coefficients summed in two limbs; from the top, each
+ * of those of degree d and above reduced and its multiples by the modulus
+ * added (as sums of two limbs) to those below; the d lowest reduced */
+static void
+_build_fq_mul(slp_t p, gr_ctx_t ctx, slong d)
+{
+    const fq_nmod_ctx_struct * Q = _fq(d);
+    slp_arr rp, ap, bp;
+    slp_val i0, len, a[8], b[8], h[16], l[16], c, ak;
+    nm_args m[1];
+    slong i, j, k;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 200 * d * d + 400, 400 * d * d + 800, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    len = slp_const_z64(p, d);
+    slp_arr_len(p, rp, len);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, bp, len);
+    i0 = slp_const_z64(p, 0);
+    _nm_consts(p, m, _nm50);
+
+    for (i = 0; i < d; i++)
+    {
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+        b[i] = slp_load(p, bp, i0, (int32_t) i);
+    }
+    for (k = 0; k < 2 * d - 1; k++)
+        h[k] = l[k] = SLP_NONE;
+    for (i = 0; i < d; i++)
+        for (j = 0; j < d; j++)
+            _acc2(p, m, &h[i + j], &l[i + j], a[i], b[j]);
+
+    for (i = 2 * d - 2; i >= d; i--)
+    {
+        c = _mod2(p, m, h[i], l[i]);
+        for (k = Q->len - 2; k >= 0; k--)
+        {
+            ulong w = (Q->a[k] == 0) ? 0 : Q->mod.n - Q->a[k];
+
+            if (w == 0)
+                continue;
+            ak = slp_const_main(p, &w);
+            _acc2(p, m, &h[Q->j[k] + i - d], &l[Q->j[k] + i - d], c, ak);
+        }
+    }
+    for (i = 0; i < d; i++)
+        slp_store(p, rp, i0, (int32_t) i, _mod2(p, m, h[i], l[i]));
+}
+
+/* rp, ap, bp -> rp = a b for n x n matrices (n = 4) over Z/p (p =
+ * _nm50's), row by row: each entry summed in two limbs, reduced once */
+static void
+_build_mat_nmod(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap, bp;
+    slp_val i0, len, a[64], b[64], h, l;
+    nm_args m[1];
+    slong i, j, k;
+
+    FLINT_ASSERT(n <= 8);
+    slp_init(p, ctx);
+    slp_fit_length(p, 40 * n * n * n + 400, 80 * n * n * n + 800, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    len = slp_const_z64(p, n * n);
+    slp_arr_len(p, rp, len);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, bp, len);
+    i0 = slp_const_z64(p, 0);
+    _nm_consts(p, m, _nm50);
+
+    for (i = 0; i < n * n; i++)
+    {
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+        b[i] = slp_load(p, bp, i0, (int32_t) i);
+    }
+    for (i = 0; i < n; i++)
+        for (j = 0; j < n; j++)
+        {
+            h = l = SLP_NONE;
+            for (k = 0; k < n; k++)
+                _acc2(p, m, &h, &l, a[n * i + k], b[n * k + j]);
+            slp_store(p, rp, i0, (int32_t) (n * i + j), _mod2(p, m, h, l));
+        }
+}
+
 /* Division by a limb ********************************************************/
 
 /* (q, r) = (nh 2^64 + nl) / d, for d normalised, nh < d and di its
@@ -1559,6 +1971,42 @@ _build_divexact1(slp_t p, gr_ctx_t ctx, slong n)
 }
 
 /* Floats ********************************************************************/
+
+/* ap, bp, rp -> rp = a b for n x n matrices of floats (n = 4), each entry
+ * summed from k = 0 up */
+static void
+_build_mat_flt(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap, bp;
+    slp_val i0, len, a[64], b[64], s;
+    slong i, j, k;
+
+    FLINT_ASSERT(n <= 8);
+    slp_init(p, ctx);
+    slp_fit_length(p, 4 * n * n * n + 400, 8 * n * n * n + 800, 8);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    rp = slp_output(p, SLP_MAIN);
+    len = slp_const_z64(p, n * n);
+    slp_arr_len(p, rp, len);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, bp, len);
+    i0 = slp_const_z64(p, 0);
+
+    for (i = 0; i < n * n; i++)
+    {
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+        b[i] = slp_load(p, bp, i0, (int32_t) i);
+    }
+    for (i = 0; i < n; i++)
+        for (j = 0; j < n; j++)
+        {
+            s = slp_mul(p, a[n * i], b[j]);
+            for (k = 1; k < n; k++)
+                s = slp_add(p, s, slp_mul(p, a[n * i + k], b[n * k + j]));
+            slp_store(p, rp, i0, (int32_t) (n * i + j), s);
+        }
+}
 
 /* The float of p's ring (double or float) nearest to v, as a constant. */
 static slp_val
@@ -1912,6 +2360,9 @@ _blst(const char * name)
 }
 
 static void * _ref_blst_fr(slong n) { (void) n; return _blst("blst_fr_mul"); }
+static void * _ref_blst_fp2(slong n) { (void) n; return _blst("blst_fp2_mul"); }
+static void * _ref_blst_fp12(slong n) { (void) n; return _blst("blst_fp12_mul"); }
+static void * _ref_blst_dbl(slong n) { (void) n; return _blst("blst_p1_double"); }
 static void * _ref_blst_fp(slong n) { (void) n; return _blst("blst_fp_mul"); }
 
 /* FLINT's nmod functions, called as the kernels (n after their arguments) */
@@ -1952,6 +2403,21 @@ static void * _ref_nm_dot3(slong n)
     return (void *) _nm_dot;
 }
 static void * _ref_nm_powmod(slong n) { (void) n; return (void *) _nm_powmod; }
+
+/* fq_nmod_mul without its allocations: _nmod_poly_mul and _fq_nmod_reduce
+ * (the degree n of the field asked for last) */
+static slong _fq_d;
+static void
+_fq_mul(nn_ptr r, nn_srcptr a, nn_srcptr b)
+{
+    const fq_nmod_ctx_struct * Q = _fq(_fq_d);
+    ulong t[16];
+
+    _nmod_poly_mul(t, a, _fq_d, b, _fq_d, Q->mod);
+    _fq_nmod_reduce(t, 2 * _fq_d - 1, Q);
+    _nmod_vec_set(r, t, _fq_d);
+}
+static void * _ref_fq_mul(slong n) { _fq_d = n; return (void *) _fq_mul; }
 
 /* mpn_addmul_2, which GMP does not export, as two mpn_addmul_1 */
 static ulong
@@ -2017,6 +2483,7 @@ static const slong fft_sizes[] = { 8, 16, 0 };
 static const slong four[] = { 4, 0 };
 static const slong six[] = { 6, 0 };
 static const slong bits62[] = { 62, 0 };
+static const slong fq_sizes[] = { 4, 8, 0 };
 
 /* the relaxations of the relaxed float kernels: all */
 #define FP_RELAX (SLP_FP_FINITE | SLP_FP_NO_SIGNED_ZEROS | SLP_FP_REASSOC | SLP_FP_RECIP | SLP_FP_CONTRACT)
@@ -2081,6 +2548,18 @@ static const kernel kernels[] = {
     { "poly1305", _build_poly1305, 0, 6, { { ARG_INOUT, -3 }, { ARG_IN, 2 }, { ARG_N, 2 }, { ARG_N, 1 },
         { ARG_LIMB, 0 }, { ARG_LIMB, 0 } }, 0, NULL, NULL, 0, NULL, 0, 0, NULL },
 
+    /* extensions */
+    { "fp2_mul", _build_fp2_mul, 1, 3, { { ARG_OUT, 2 }, { ARG_FIELD, 2 }, { ARG_FIELD, 2 } },
+        0, "blst_fp2_mul", _ref_blst_fp2, 0, six, 0, 0, _bls381_p },
+    { "fp12_mul", _build_fp12_mul, 1, 3, { { ARG_OUT, 12 }, { ARG_FIELD, 12 }, { ARG_FIELD, 12 } },
+        0, "blst_fp12_mul", _ref_blst_fp12, 0, six, 0, 0, _bls381_p },
+    { "g1_dbl", _build_g1_dbl, 1, 2, { { ARG_OUT, 3 }, { ARG_FIELD, 3 } },
+        0, "blst_p1_double", _ref_blst_dbl, 0, six, 0, 0, _bls381_p },
+    { "fq_mul", _build_fq_mul, 1, 3, { { ARG_OUT, 1 }, { ARG_RED, 1 }, { ARG_RED, 1 } },
+        0, "fq_nmod_mul", _ref_fq_mul, 0, fq_sizes, 0, 0, _nm50 },
+    { "mat_nmod", _build_mat_nmod, 1, 3, { { ARG_OUT, 4 }, { ARG_RED, 4 }, { ARG_RED, 4 } },
+        0, NULL, NULL, 0, four, 0, 0, _nm50 },
+
     /* word-size moduli */
     { "nm_shoup", _build_nmod_shoup, 0, 6, { { ARG_OUT, 1 }, { ARG_RED, 1 }, { ARG_N, 0 },
         { ARG_MOD, NM_P }, { ARG_MOD, NM_C }, { ARG_MOD, NM_CPRE } },
@@ -2117,6 +2596,10 @@ static const kernel kernels[] = {
     FK_POLY("comphorn", _build_comphorner, 64, 0),
     { "ddmul", _build_ddmul, 0, 5, { { ARG_FIN, 2 }, { ARG_FIN, 2 }, { ARG_FOUT, 2 }, { ARG_N, 2 }, { ARG_N, 1 } },
         0, NULL, NULL, 0, NULL, 64, 0 },
+    { "dmat", _build_mat_flt, 1, 3, { { ARG_FIN, 4 }, { ARG_FIN, 4 }, { ARG_FOUT, 4 } },
+        0, NULL, NULL, 0, four, 64, 0 },
+    { "dmat_r", _build_mat_flt, 1, 3, { { ARG_FIN, 4 }, { ARG_FIN, 4 }, { ARG_FOUT, 4 } },
+        0, NULL, NULL, 0, four, 64, FP_RELAX },
     { "dfft", _build_fft, 1, 2, { { ARG_FIN, 2 }, { ARG_FOUT, 2 } }, 0, NULL, NULL, 0, fft_sizes, 64, 0 },
     { "sfft", _build_fft, 1, 2, { { ARG_FIN, 2 }, { ARG_FOUT, 2 } }, 0, NULL, NULL, 0, fft_sizes, 32, 0 },
     { "orient2d", _build_orient2d, 0, 4, { { ARG_FIN, 6 }, { ARG_N, 6 }, { ARG_FOUT, 1 }, { ARG_N, 1 } },
