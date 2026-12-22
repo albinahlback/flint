@@ -1244,6 +1244,84 @@ TEST_FUNCTION_START(slp_run, state)
         slp_clear(p);
     }
 
+    /* loops said to have independent iterations, in debug mode:
+           for j in 0..2: for i in 0..5: x = a[i + d], b[i e + j f] = x
+       with b = a if same, or x = b[i e + j f] read (and written, if read is
+       1), or x = b[4] if read is 3 */
+    {
+        /* what is marked: 1 the inner loop, 2 the outer one */
+        static const struct { int same, d, e, f, read, mark, ok; } T[] = {
+            { 0, 0, 1, 0, 0, 1, 1 },   /* b[i] = a[i] */
+            { 1, 0, 1, 0, 0, 1, 1 },   /* a[i] = a[i] */
+            { 1, 1, 1, 0, 0, 1, 0 },   /* a[i] = a[i + 1], read, then written */
+            { 1, 5, 1, 0, 0, 1, 1 },   /* a[i] = a[i + 5] */
+            { 1, 4, 1, 0, 0, 1, 0 },   /* a[i] = a[i + 4], only a[4] of both */
+            { 0, 0, 0, 0, 0, 1, 0 },   /* b[0] = a[i], written by all */
+            { 0, 0, 0, 0, 0, 0, 1 },   /* ... not marked */
+            { 0, 0, 0, 0, 2, 1, 1 },   /* b[0] read by all */
+            { 0, 0, 1, 0, 0, 2, 0 },   /* b[i] written again by the next j */
+            { 0, 0, 1, 0, 0, 3, 0 },
+            { 0, 0, 1, 0, 2, 3, 1 },   /* b[i] read by all j */
+            { 0, 0, 1, 0, 1, 1, 1 },   /* b[i] read and written by one i */
+                    { 0, 0, 1, 0, 3, 1, 0 },   /* b[4] read by all i, then written by i = 4 */
+            { 0, 0, 1, 1, 0, 1, 1 },   /* b[i + j], by another i in the next j */
+            { 0, 0, 1, 1, 0, 2, 0 },
+        };
+        gr_ctx_t ctx;
+        slong t;
+
+        gr_ctx_init_fmpz(ctx);
+        for (t = 0; t < (slong) (sizeof(T) / sizeof(T[0])); t++)
+        {
+            slp_t p;
+            slp_arr a, b;
+            slp_val n, m, x, i, len;
+            slp_loop lj, li;
+            int64_t av[10] = { 0 }, bv[10] = { 0 };
+            void * args[2];
+
+            args[0] = av;
+            args[1] = bv;
+            slp_init(p, ctx);
+            a = slp_inplace(p, SLP_Z64);
+            b = slp_inplace(p, SLP_Z64);
+            len = slp_const_z64(p, 10);
+            slp_arr_len(p, a, len);
+            slp_arr_len(p, b, len);
+            n = slp_const_z64(p, 5);
+            m = slp_const_z64(p, 2);
+            i = slp_const_z64(p, T[t].e);
+            slp_fit_length(p, 20, 20, 10);
+
+            lj = slp_loop_begin(p, m, 1, 1, 0, NULL);
+            if (T[t].mark & 2)
+                slp_loop_independent(p, lj);
+            li = slp_loop_begin(p, n, 1, 1, 0, NULL);
+            if (T[t].mark & 1)
+                slp_loop_independent(p, li);
+            x = slp_load(p, a, slp_loop_index(li), T[t].d);
+            i = slp_mul(p, slp_loop_index(li), i);
+            if (T[t].f)
+                i = slp_add(p, i, slp_loop_index(lj));
+            if (T[t].read == 3)
+                x = slp_load(p, b, n, -1);
+            else if (T[t].read)
+                x = slp_load(p, b, i, 0);
+            if (T[t].read != 2)
+                slp_store(p, T[t].same ? a : b, i, 0, x);
+            slp_loop_end(p, li, NULL, NULL);
+            slp_loop_end(p, lj, NULL, NULL);
+
+            if (_run_throws(p, args) != !T[t].ok)
+                TEST_FUNCTION_FAIL("independent iterations, case %wd\n", t);
+            /* (not checked otherwise) */
+            if (slp_run(NULL, p, args, 0) != GR_SUCCESS)
+                TEST_FUNCTION_FAIL("independent iterations, case %wd: status\n", t);
+            slp_clear(p);
+        }
+        gr_ctx_clear(ctx);
+    }
+
     /* a false assume throws in debug mode, and is ignored otherwise */
     {
         slp_val x, c;

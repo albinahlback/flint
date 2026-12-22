@@ -1432,6 +1432,8 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
                 v0 = q->nr_vals;
                 top->h.loop = slp_loop_begin(q, c, (int32_t) s[nr_in], (int32_t) s[nr_in + 1],
                                              nr_in - 1, a);
+                if (ins->flags & SLP_INS_INDEPENDENT)
+                    slp_loop_independent(q, top->h.loop);
                 o->map[ins->out0] = slp_loop_index(top->h.loop);
                 for (k = 1; k < nr_in; k++)
                     o->map[ins->out0 + k] = slp_loop_carried(top->h.loop, k - 1);

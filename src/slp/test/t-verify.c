@@ -661,6 +661,37 @@ TEST_FUNCTION_START(slp_verify, state)
         }
     }
 
+    /* independent iterations: a flag of LOOP_BEGIN alone, and not of a loop
+       with SEAMs */
+    {
+        int k;
+
+        for (k = 0; k < 5; k++)
+        {
+            slp_t p;
+            slp_val n;
+            slp_loop l;
+
+            slp_init(p, zz);
+            slp_fit_length(p, 4, 8, 0);
+            n = slp_scalar(p, SLP_Z64);
+            l = slp_loop_begin(p, n, 0, 1, 0, NULL);
+            slp_loop_independent(p, l);
+            if (k == 4) slp_seam(p, l, NULL, NULL);
+            slp_add(p, n, n);
+            slp_loop_end(p, l, NULL, NULL);
+            if (p->ins[0].flags != SLP_INS_INDEPENDENT)
+                TEST_FUNCTION_FAIL("not marked\n");
+            if (k == 1) p->ins[0].flags |= SLP_INS_EXACT;
+            if (k == 2) p->ins[1].flags = SLP_INS_INDEPENDENT;
+            if (k == 3) p->ins[2].flags = SLP_INS_INDEPENDENT;
+            if (_check_verify(p, (k == 0) ? SLP_SUCCESS : (k == 4) ? SLP_ERR_LOOP : SLP_ERR_FORMAT,
+                              (k == 0) ? -1 : (k == 4) ? 1 : k - 1, "independent"))
+                TEST_FUNCTION_FAIL("case %d\n", k);
+            slp_clear(p);
+        }
+    }
+
     /* the ops only for floats, over the limb ring and Z, and the conversions,
        CTZ and POPCNT, for limbs */
     {

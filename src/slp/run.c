@@ -56,6 +56,29 @@ slp_dins_struct;
 
 STATIC_ASSERT((CLS_SWAP + 1) * SLP_OP_COUNT <= UINT16_MAX + 1);
 
+/* For checking the loops said to have independent iterations, in debug
+ * mode: how an element of an array was last accessed in a loop of these
+ * open at some depth (counting only these). */
+typedef struct
+{
+    uint64_t run;           /* which run of a loop, from 1 on */
+    int64_t iter;           /* the iteration, or -1 if several read it */
+    int64_t written;
+}
+_touch_struct;
+
+typedef struct
+{
+    slong depth;            /* the loops open */
+    slp_val * index;        /* by depth: the index of the loop, */
+    uint64_t * run;         /* and which run of a loop this is, */
+    uint64_t nr_run;        /* of these so far */
+    _touch_struct ** touch; /* by depth nr_arrs + array: its elements, or
+                               NULL before any access */
+    slong nr_touch;
+}
+_indep_struct;
+
 /* Z64 and CARRY values, and MAIN values over the limb ring (below 2^w) or a
  * float ring (as the bits of the double, or of the float in the low half),
  * are stored as words in w; other MAIN values in the gr vector m.  Both are
@@ -76,6 +99,7 @@ typedef struct
     slp_dins_struct * dins; /* per instruction */
     uint64_t * tw;          /* temporaries for parallel copies */
     gr_ptr tm;
+    _indep_struct * ind;    /* or NULL, if nothing is to be checked */
 }
 slp_runner;
 
@@ -977,13 +1001,90 @@ _arr_len(const slp_runner * R, slp_arr arr)
     return (int64_t) W(a->len) * ((a->times != SLP_NONE) ? (int64_t) W(a->times) : 1);
 }
 
-/* The index of the entry of arr at position W(i) + off. */
+static _indep_struct *
+_indep_new(slp_srcptr p)
+{
+    _indep_struct * d;
+    slong ix, nr = 0;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        nr += (p->ins[ix].op == SLP_OP_LOOP_BEGIN && (p->ins[ix].flags & SLP_INS_INDEPENDENT));
+    if (nr == 0)
+        return NULL;
+
+    d = flint_malloc(sizeof(_indep_struct));
+    d->depth = 0;
+    d->nr_run = 0;
+    d->index = flint_malloc(nr * sizeof(slp_val));
+    d->run = flint_malloc(nr * sizeof(uint64_t));
+    d->nr_touch = nr * p->nr_arrs;
+    d->touch = flint_calloc(FLINT_MAX(d->nr_touch, 1), sizeof(_touch_struct *));
+    return d;
+}
+
+static void
+_indep_free(_indep_struct * d)
+{
+    slong k;
+
+    if (d == NULL)
+        return;
+    for (k = 0; k < d->nr_touch; k++)
+        flint_free(d->touch[k]);
+    flint_free(d->touch);
+    flint_free(d->index);
+    flint_free(d->run);
+    flint_free(d);
+}
+
+/* Instruction ix accesses entry k of arr: checks that no other iteration of
+ * the loops open wrote it, and if it is written, that none accessed it. */
+static void
+_touch(slp_runner * R, slong ix, slp_arr arr, slong k, int write)
+{
+    _indep_struct * d = R->ind;
+    slong j;
+
+    if (R->p->arrs[arr].kind == SLP_ARR_INPUT)
+        return;
+
+    for (j = 0; j < d->depth; j++)
+    {
+        _touch_struct ** v = d->touch + j * R->p->nr_arrs + arr, * t;
+        int64_t iter = (int64_t) W(d->index[j]);
+
+        if (*v == NULL)
+            *v = flint_calloc(_arr_len(R, arr), sizeof(_touch_struct));
+        t = *v + k;
+
+        if (t->run != d->run[j])
+        {
+            t->run = d->run[j];
+            t->iter = iter;
+            t->written = write;
+        }
+        else if (t->iter == iter)
+            t->written |= write;
+        else if (write || t->written)
+        {
+            _indep_free(d);
+            _fail(ix, "loop iterations not independent");
+        }
+        else
+            t->iter = -1;
+    }
+}
+
+/* The index of the entry of arr at position W(i) + off, to be read or
+ * written. */
 FLINT_FORCE_INLINE slong
-_entry(slp_runner * R, slong ix, slp_arr arr, slp_val i, int32_t off, int debug)
+_entry(slp_runner * R, slong ix, slp_arr arr, slp_val i, int32_t off, int write, int debug)
 {
     int64_t k = (int64_t) W(i) + off;
 
     CHECK(k >= 0 && k < _arr_len(R, arr), "array index out of range");
+    if (debug && R->ind != NULL)
+        _touch(R, ix, arr, (slong) k, write);
     return (slong) k;
 }
 
@@ -1028,6 +1129,11 @@ _run(uint64_t * ret, slp_runner * R, int debug)
 
                 if (n > 0)
                 {
+                    if (debug && (R->p->ins[ix].flags & SLP_INS_INDEPENDENT))
+                    {
+                        R->ind->index[R->ind->depth] = r;
+                        R->ind->run[R->ind->depth++] = ++R->ind->nr_run;
+                    }
                     ix++;
                 }
                 else
@@ -1112,6 +1218,8 @@ _run(uint64_t * ret, slp_runner * R, int debug)
                 }
                 else
                 {
+                    if (debug && (R->p->ins[d->jump].flags & SLP_INS_INDEPENDENT))
+                        R->ind->depth--;
                     for (k = 0; k < nr_in; k++)
                         W(r + k) = W(index + 1 + k);
                     ix++;
@@ -1137,6 +1245,8 @@ _run(uint64_t * ret, slp_runner * R, int debug)
                 }
                 else
                 {
+                    if (debug && (R->p->ins[d->jump].flags & SLP_INS_INDEPENDENT))
+                        R->ind->depth--;
                     _swap_range(R, r, index + 1, nr_in);
                     ix++;
                 }
@@ -1236,51 +1346,51 @@ _run(uint64_t * ret, slp_runner * R, int debug)
             /* memory */
 
             case CODE(CLS_Z64, SLP_OP_LOAD):
-                k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], debug);
+                k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], 0, debug);
                 W(r) = (uint64_t) ((const int64_t *) R->base[s[1]])[k];
                 ix++;
                 break;
 
             case CODE(CLS_LIMB, SLP_OP_LOAD):
-                k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], debug);
+                k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], 0, debug);
                 W(r) = ((const ulong *) R->base[s[1]])[k];
                 ix++;
                 break;
 
             case CODE(CLS_FLOAT, SLP_OP_LOAD):
             case CODE(CLS_UINT, SLP_OP_LOAD):
-                k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], debug);
+                k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], 0, debug);
                 W(r) = _slp_word_get(GR_ENTRY(R->base[s[1]], k, R->sz), R->sz);
                 ix++;
                 break;
 
             case CODE(CLS_MAIN, SLP_OP_LOAD):
-                k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], debug);
+                k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], 0, debug);
                 TRY(gr_set(M(r), GR_ENTRY(R->base[s[1]], k, R->sz), R->ctx));
                 ix++;
                 break;
 
             case CODE(CLS_Z64, SLP_OP_STORE):
-                k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], debug);
+                k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], 1, debug);
                 ((int64_t *) R->base[s[2]])[k] = (int64_t) W(s[0]);
                 ix++;
                 break;
 
             case CODE(CLS_LIMB, SLP_OP_STORE):
-                k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], debug);
+                k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], 1, debug);
                 ((ulong *) R->base[s[2]])[k] = W(s[0]);
                 ix++;
                 break;
 
             case CODE(CLS_FLOAT, SLP_OP_STORE):
             case CODE(CLS_UINT, SLP_OP_STORE):
-                k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], debug);
+                k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], 1, debug);
                 _slp_word_set(GR_ENTRY(R->base[s[2]], k, R->sz), W(s[0]), R->sz);
                 ix++;
                 break;
 
             case CODE(CLS_MAIN, SLP_OP_STORE):
-                k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], debug);
+                k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], 1, debug);
                 TRY(gr_set(GR_ENTRY(R->base[s[2]], k, R->sz), M(s[0]), R->ctx));
                 ix++;
                 break;
@@ -1399,6 +1509,7 @@ slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags)
     R.limb = _slp_ctx_limb(p->ctx);
     R.mask = (R.limb == 64) ? UWORD_MAX : (UWORD(1) << R.limb) - 1;
     R.flt = _slp_ctx_float(p->ctx);
+    R.ind = debug ? _indep_new(p) : NULL;
 
     for (ix = 0; ix < p->nr_ins; ix++)
         if (p->ins[ix].op == SLP_OP_LOOP_END || p->ins[ix].op == SLP_OP_DO_END)
@@ -1439,6 +1550,7 @@ slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags)
     status = _load_entry(&R, args, debug);
     if (status == GR_SUCCESS)
         status = debug ? _run_debug(ret, &R) : _run_fast(ret, &R);
+    _indep_free(R.ind);
 
     if (nr_main)
         _gr_vec_clear(R.m, p->nr_vals + nr_tmp, R.ctx);

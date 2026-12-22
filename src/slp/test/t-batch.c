@@ -188,6 +188,22 @@ _batch_check(const slp_t p, const slp_t q, const slp_code_struct * f, const slp_
     flint_free(one->args);
 }
 
+/* Whether the loops of a batch, first in q if it has any, are marked. */
+static int
+_batch_marked(const slp_t q, int w)
+{
+    slong ix, nr = 0;
+
+    for (ix = 0; ix < q->nr_ins && nr < 1 + (w > 1); ix++)
+        if (q->ins[ix].op == SLP_OP_LOOP_BEGIN)
+        {
+            if (!(q->ins[ix].flags & SLP_INS_INDEPENDENT))
+                return 0;
+            nr++;
+        }
+    return 1;
+}
+
 TEST_FUNCTION_START(slp_batch, state)
 {
     static const int lanes[] = { 1, 1, 2, 3, 4, 8, 16 };
@@ -273,8 +289,21 @@ TEST_FUNCTION_START(slp_batch, state)
             for (k = 0; k < 3; k++)
                 _batch_check(p, q, compiled ? f : NULL, spec, plan, n_randint(state, 2 * w + 2), state);
 
-            /* optimised, the arrays are as long as before */
+            /* optimised, the arrays are as long as before, and the loops
+               still marked */
             slp_compiler_optimize(c, q);
+            if (!_batch_marked(&c->work, w))
+                TEST_FUNCTION_FAIL("mark lost by simplify or dce\n");
+            if (_slp_ctx_nmod(ctx))
+            {
+                slp_t z;
+
+                slp_init(z, c->limb);
+                _slp_arena_reset(&c->arena);
+                if (_slp_lower_nmod(z, q, &c->arena) == SLP_SUCCESS && !_batch_marked(z, w))
+                    TEST_FUNCTION_FAIL("mark lost by lowering\n");
+                slp_clear(z);
+            }
             _batch_check(p, &c->work, NULL, spec, plan, 1 + n_randint(state, w), state);
         }
 

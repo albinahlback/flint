@@ -222,7 +222,8 @@ slp_op_t;
  * operand slots fit in in[], they are stored there; otherwise all of them
  * are stored contiguously in the program's ext array, starting at
  * ext[in[0]].  flags are 0 but for ops from MOVE on, which may have
- * SLP_INS_EXACT or relaxations (SLP_INS_RELAX). */
+ * SLP_INS_EXACT or relaxations (SLP_INS_RELAX), and LOOP_BEGIN, which may
+ * have SLP_INS_INDEPENDENT. */
 typedef struct
 {
     uint8_t op;
@@ -257,6 +258,14 @@ typedef const slp_ins_struct * slp_ins_srcptr;
 #define SLP_INS_RECIP           16
 #define SLP_INS_CONTRACT        32
 #define SLP_INS_RELAX           62      /* all of them */
+
+/* On a LOOP_BEGIN: no iteration of the loop accesses an element of an array
+ * that another iteration (of the same run of the loop) writes, so that as
+ * far as memory goes, iterations may be computed side by side.  It says
+ * nothing of the carried values.  It is undefined behaviour if this does
+ * not hold.  Passes may read it instead of proving it, and may drop it. Not
+ * for a loop with SEAMs. */
+#define SLP_INS_INDEPENDENT     64
 
 #define SLP_NONE ((uint32_t) UINT32_MAX)
 
@@ -783,7 +792,8 @@ int slp_verify(slong * where, const slp_t p);
  * case the outputs are unspecified.  With SLP_RUN_DEBUG, p is verified first
  * and undefined behaviour (array index out of range, a trip count violating
  * its loop facts, division by zero, Z64 overflow, a bad shift count, an
- * operand violating a precondition, a false ASSUME) throws, naming the
+ * operand violating a precondition, a false ASSUME, iterations not
+ * independent in a loop said to have them so) throws, naming the
  * instruction. */
 int slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags);
 
@@ -1117,7 +1127,8 @@ int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr o
  *     for b in 0..m/W: for l in 0..W: p, with element i of an array that
  *         varies, of len elements, being element (b len + i) W + l
  *
- * (without the inner loop if W = 1).  Returns SLP_SUCCESS, SLP_ERR_ARG if
+ * (without the inner loop if W = 1), and these loops are said to have
+ * independent iterations.  Returns SLP_SUCCESS, SLP_ERR_ARG if
  * plan is not one for a batch of p, or SLP_ERR_UNSUPPORTED if p has a RETURN
  * other than as its last instruction, or SEAMs; q is then only good for
  * being cleared or reset. */
@@ -1620,6 +1631,14 @@ slp_loop_begin(slp_t p, slp_val n, int32_t min, int32_t mult,
 }
 
 SLP_INLINE slp_val slp_loop_index(slp_loop l) { return l.index; }
+
+/* Says that the iterations of l are independent (see SLP_INS_INDEPENDENT),
+ * after slp_loop_begin. */
+SLP_INLINE void slp_loop_independent(slp_t p, slp_loop l)
+{
+    p->ins[p->vals[l.index].aux].flags |= SLP_INS_INDEPENDENT;
+}
+
 SLP_INLINE slp_val slp_loop_carried(slp_loop l, slong k) { return l.index + 1 + k; }
 
 /* next[k] is the value of carried value k for the next iteration; res[k]

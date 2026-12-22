@@ -310,6 +310,7 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
     }
     slp_fit_length(q, 1, 1, 0);
     lb = slp_loop_begin(q, n, 0, 1, 0, NULL);
+    slp_loop_independent(q, lb);
     o.b = slp_loop_index(lb);
     o.l = SLP_NONE;
     if (w > 1)
@@ -317,6 +318,7 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
         c = slp_const_z64(q, w);
         slp_fit_length(q, 1, 1, 0);
         ll = slp_loop_begin(q, c, w, w, 0, NULL);
+        slp_loop_independent(q, ll);
         o.l = slp_loop_index(ll);
     }
 

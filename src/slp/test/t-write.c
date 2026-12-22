@@ -183,6 +183,7 @@ TEST_FUNCTION_START(slp_write, state)
         k = slp_const_z64(p, -3);
 
         outer = slp_loop_begin(p, m, 1, 2, 0, NULL);
+        slp_loop_independent(p, outer);
         inner = slp_loop_begin(p, m, 1, 1, 0, NULL);
         v = slp_load(p, x, slp_loop_index(inner), -2);
         w = slp_mul(p, v, c);
@@ -195,7 +196,7 @@ TEST_FUNCTION_START(slp_write, state)
             "fn (@0: input main[%0], @1: output main[%0], %0: z64)\n"
             "    %1 = const main 5\n"
             "    %2 = const z64 -3\n"
-            "    for %3 in 0..%0 (min 1, mult 2)\n"
+            "    for %3 in 0..%0 (min 1, mult 2, independent)\n"
             "    {\n"
             "        for %4 in 0..%0 (min 1, mult 1)\n"
             "        {\n"

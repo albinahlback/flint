@@ -1181,6 +1181,8 @@ _lower_loop(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
 
         slp_fit_length(o->q, 1, 1 + n, 3 + n);
         l = slp_loop_begin(o->q, len, (int32_t) s[ins->nr_in], (int32_t) s[ins->nr_in + 1], n, t);
+        if (ins->flags & SLP_INS_INDEPENDENT)
+            slp_loop_independent(o->q, l);
         o->map[ins->out0] = l.index;
         for (k = 0; k < n; k++)
             u[k] = slp_loop_carried(l, k);

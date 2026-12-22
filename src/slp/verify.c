@@ -315,7 +315,8 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
 
         case SLP_OP_SEAM:
             top = _top(V, SLP_OP_LOOP_BEGIN);
-            if (top < 0 || s[nr_in] != p->ins[top].out0 || nr_in != p->ins[top].nr_in - 1)
+            if (top < 0 || (p->ins[top].flags & SLP_INS_INDEPENDENT)
+                    || s[nr_in] != p->ins[top].out0 || nr_in != p->ins[top].nr_in - 1)
                 return SLP_ERR_LOOP;
             for (k = 0; k < nr_in; k++)
             {
@@ -528,8 +529,14 @@ _verify_format(const uint32_t ** s, slp_srcptr p, slp_ins_srcptr ins)
     if (ins->op >= SLP_OP_COUNT)
         return SLP_ERR_FORMAT;
 
-    /* SLP_INS_EXACT or relaxations only on ops from MOVE on, not both */
-    if ((ins->flags & ~(SLP_INS_EXACT | SLP_INS_RELAX)) != 0
+    /* SLP_INS_EXACT or relaxations only on ops from MOVE on, not both, and
+       SLP_INS_INDEPENDENT only on LOOP_BEGIN */
+    if (ins->op == SLP_OP_LOOP_BEGIN)
+    {
+        if ((ins->flags & ~SLP_INS_INDEPENDENT) != 0)
+            return SLP_ERR_FORMAT;
+    }
+    else if ((ins->flags & ~(SLP_INS_EXACT | SLP_INS_RELAX)) != 0
             || (ins->flags != 0 && ins->op < SLP_OP_MOVE)
             || ((ins->flags & SLP_INS_EXACT) && (ins->flags & SLP_INS_RELAX)))
         return SLP_ERR_FORMAT;
