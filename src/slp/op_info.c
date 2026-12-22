@@ -78,8 +78,8 @@ const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
     [SLP_OP_INV]           = {"inv",           0, 1, 1, M,         F},
     [SLP_OP_ABS]           = {"abs",           0, 1, 1, M,         FO},
     [SLP_OP_SQRT]          = {"sqrt",          0, 1, 1, M,         FO},
-    [SLP_OP_SET_Z64]       = {"set_z64",       0, 1, 1, M,         FO},
-    [SLP_OP_GET_Z64]       = {"get_z64",       0, 1, 1, M,         FO},
+    [SLP_OP_SET_Z64]       = {"set_z64",       0, 1, 1, M,         L | F},
+    [SLP_OP_GET_Z64]       = {"get_z64",       0, 1, 1, M,         L | F},
     [SLP_OP_ROTL]          = {"rotl",          0, 2, 1, M,         L},
     [SLP_OP_ROTR]          = {"rotr",          0, 2, 1, M,         L},
 };

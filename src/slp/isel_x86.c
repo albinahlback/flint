@@ -2500,13 +2500,33 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 o->map[r] = _get(o, s[0]);
             return SLP_SUCCESS;
 
+        /* of limbs: the same bits, reduced below 2^w (a limb of w < 64 bits
+           is kept zero-extended), by movzx or mov r32 */
         case SLP_OP_SET_Z64:
+            if (!o->fl)
+            {
+                d = _get(o, s[0]);
+                if (o->limb < 64)
+                {
+                    uint32_t t = _gpr(o);
+
+                    _op(o, X86M_MOVZX, 1, 1, OPS(t, d))->width = o->limb;
+                    d = t;
+                }
+                o->map[r] = d;
+                return SLP_SUCCESS;
+            }
             d = _fpr(o);
             _op(o, X86M_VCVTSI2SD, 1, 1, OPS(d, _get(o, s[0])));
             o->map[r] = d;
             return SLP_SUCCESS;
 
         case SLP_OP_GET_Z64:
+            if (!o->fl)
+            {
+                o->map[r] = _get(o, s[0]);
+                return SLP_SUCCESS;
+            }
             d = _gpr(o);
             _op(o, X86M_VCVTTSD2SI, 1, 1, OPS(d, _get(o, s[0])));
             o->map[r] = d;

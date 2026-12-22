@@ -658,7 +658,8 @@ TEST_FUNCTION_START(slp_verify, state)
         }
     }
 
-    /* the ops only for floats, over the limb ring and Z */
+    /* the ops only for floats, over the limb ring and Z, and the conversions,
+       also for limbs */
     {
         gr_ctx_struct * rings[2] = { limb, zz };
         slp_val x;
@@ -677,7 +678,8 @@ TEST_FUNCTION_START(slp_verify, state)
                 case 2: slp_return(p, slp_set_z64(p, x)); break;
                 default: slp_return(p, slp_get_z64(p, x)); break;
             }
-            if (_check_verify(p, SLP_ERR_TYPE, 0, "float op over another ring"))
+            if (_check_verify(p, (j == 0 && k >= 2) ? SLP_SUCCESS : SLP_ERR_TYPE,
+                              (j == 0 && k >= 2) ? -1 : 0, "float op over another ring"))
                 TEST_FUNCTION_FAIL("ring %d, case %d\n", j, k);
             slp_clear(p);
         }

@@ -1407,13 +1407,33 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             return SLP_SUCCESS;
         }
 
+        /* of limbs: the same bits, reduced below 2^w (a limb of w < 64 bits
+           is kept zero-extended) */
         case SLP_OP_SET_Z64:
+            if (!o->fl)
+            {
+                d = _get(o, s[0]);
+                if (o->limb < 64)
+                {
+                    uint32_t t = _gpr(o);
+
+                    _op(o, A64M_ANDI, 1, 1, OPS(t, d))->imm = (int64_t) o->mask;
+                    d = t;
+                }
+                o->map[r] = d;
+                return SLP_SUCCESS;
+            }
             d = _fpr(o);
             _op(o, A64M_SCVTF, 1, 1, OPS(d, _get(o, s[0])));
             o->map[r] = d;
             return SLP_SUCCESS;
 
         case SLP_OP_GET_Z64:
+            if (!o->fl)
+            {
+                o->map[r] = _get(o, s[0]);
+                return SLP_SUCCESS;
+            }
             d = _gpr(o);
             _op(o, A64M_FCVTZS, 1, 1, OPS(d, _get(o, s[0])));
             o->map[r] = d;

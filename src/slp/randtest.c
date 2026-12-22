@@ -1027,6 +1027,17 @@ _gen_main(slp_gen * g, slp_op_t op)
             break;
 
         case SLP_OP_GET_Z64:
+            if (g->ring == RING_LIMB)
+            {
+                int w = _slp_ctx_limb(g->ctx);
+
+                _room(g);
+                if (w == 64)
+                    _res(g, slp_get_z64(p, a), INT64_MIN, INT64_MAX);
+                else
+                    _res(g, slp_get_z64(p, a), 0, _mask(w));
+                break;
+            }
             /* of a with -2^K < a < 2^K, else (NaN too) of 0 */
             K = _n_randint(g->state, 64);
             d = _float_const(g, ldexp(1.0, (int) K));

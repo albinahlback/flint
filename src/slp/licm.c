@@ -112,6 +112,10 @@ _safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int flt)
         case SLP_OP_ROTL:
         case SLP_OP_ROTR:
             return 1;
+        /* (of limbs) */
+        case SLP_OP_SET_Z64:
+        case SLP_OP_GET_Z64:
+            return limb;
         case SLP_OP_NOT:
         case SLP_OP_AND:
         case SLP_OP_OR:

@@ -74,6 +74,10 @@ slp_type_t;
  * DIV, REM and DIVREM on MAIN are Euclidean division (gr_euclidean_div and
  * so on); over the limb ring, unsigned division.  CLZ of 0 is w.
  *
+ * Over the limb rings, SET_Z64 is k mod 2^w, and GET_Z64 the bits of a limb
+ * as a Z64 (of 64 bits, two's complement: a limb >= 2^63 is negative); over
+ * a float ring, see below; over others they are not defined.
+ *
  * UDIVREM_2BY1 divides the two-limb hi * 2^64 + lo by d, where d is
  * normalised (its top bit is set), hi < d and dinv = n_preinvert_limb(d).
  *
@@ -180,7 +184,7 @@ typedef enum
     SLP_OP_ABS,             /* (a) -> |a| */
     SLP_OP_SQRT,            /* (a) -> square root of a */
     SLP_OP_SET_Z64,         /* (Z64 a) -> a as MAIN */
-    SLP_OP_GET_Z64,         /* (a) -> Z64: a rounded toward zero */
+    SLP_OP_GET_Z64,         /* (a) -> a as Z64 */
     SLP_OP_ROTL,            /* (a, k) -> a rotated left by k mod w */
     SLP_OP_ROTR,            /* (a, k) -> a rotated right by k mod w */
 

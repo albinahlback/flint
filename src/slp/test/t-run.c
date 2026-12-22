@@ -544,12 +544,21 @@ static const slp_op_t _limb_ops[] = {
     SLP_OP_MULFULL, SLP_OP_FMA, SLP_OP_SQR, SLP_OP_MUL_2EXP, SLP_OP_DIV_2EXP,
     SLP_OP_ROTL, SLP_OP_ROTR, SLP_OP_NOT, SLP_OP_AND, SLP_OP_OR, SLP_OP_XOR,
     SLP_OP_MIN, SLP_OP_MAX, SLP_OP_CLZ, SLP_OP_EQ, SLP_OP_NE, SLP_OP_LT, SLP_OP_LE,
-    SLP_OP_ADC, SLP_OP_SBB, SLP_OP_DIV, SLP_OP_REM, SLP_OP_DIVREM, SLP_OP_INV };
+    SLP_OP_ADC, SLP_OP_SBB, SLP_OP_DIV, SLP_OP_REM, SLP_OP_DIVREM, SLP_OP_INV,
+    SLP_OP_SET_Z64, SLP_OP_GET_Z64 };
 
 static int
 _is_count(slp_op_t op)
 {
     return op == SLP_OP_MUL_2EXP || op == SLP_OP_DIV_2EXP || op == SLP_OP_ROTL || op == SLP_OP_ROTR;
+}
+
+/* Whether the second operand y of the test of op is a Z64 (for SET_Z64,
+ * its only one). */
+static int
+_y_z64(slp_op_t op)
+{
+    return _is_count(op) || op == SLP_OP_SET_Z64;
 }
 
 static void
@@ -559,7 +568,7 @@ _run_limb_prog(slp_t p, slp_op_t op)
 
     slp_fit_length(p, 4, 8, 0);
     x = slp_scalar(p, SLP_MAIN);
-    y = slp_scalar(p, _is_count(op) ? SLP_Z64 : SLP_MAIN);
+    y = slp_scalar(p, _y_z64(op) ? SLP_Z64 : SLP_MAIN);
     z = slp_scalar(p, (op == SLP_OP_ADC || op == SLP_OP_SBB) ? SLP_CARRY : SLP_MAIN);
     switch (op)
     {
@@ -592,6 +601,8 @@ _run_limb_prog(slp_t p, slp_op_t op)
         case SLP_OP_DIV:      r = slp_div(p, x, y); break;
         case SLP_OP_REM:      r = slp_rem(p, x, y); break;
         case SLP_OP_DIVREM:   slp_divrem(p, &r, &r2, x, y); break;
+        case SLP_OP_SET_Z64:  r = slp_set_z64(p, y); break;
+        case SLP_OP_GET_Z64:  r = slp_get_z64(p, x); break;
         default:              r = slp_inv(p, x); break;
     }
     if (r2 != SLP_NONE)
@@ -688,6 +699,14 @@ _run_limb_ref(uint64_t * r, slp_op_t op, ulong x, ulong y, ulong z, int w)
             r[0] = fmpz_get_ui(t);
             fmpz_fdiv_r(t, a, b);
             r[1] = fmpz_get_ui(t);
+            break;
+        /* y mod 2^w; x as a Z64, of 64 bits in two's complement */
+        case SLP_OP_SET_Z64: fmpz_set_si(t, (slong) y); r[0] = LOW(t); break;
+        case SLP_OP_GET_Z64:
+            fmpz_set(t, a);
+            if (fmpz_bits(t) == 64)
+                fmpz_sub(t, t, m);
+            r[0] = (ulong) fmpz_get_si(t);
             break;
         default:
             ok = fmpz_invmod(t, a, m);
@@ -1711,7 +1730,9 @@ TEST_FUNCTION_START(slp_run, state)
                     void * args[3];
                     int ok;
 
-                    if (_is_count(op))
+                    if (op == SLP_OP_SET_Z64)
+                        y = n_randtest(state);
+                    else if (_is_count(op))
                         y = (n_randint(state, 4) == 0) ? (uint64_t) ((int64_t) n_randint(state, 400) - 200)
                                                        : n_randint(state, 2 * w + 2);
                     else
@@ -1724,7 +1745,7 @@ TEST_FUNCTION_START(slp_run, state)
 
                     /* the elements as the ring stores them, the rest as words */
                     _slp_word_set(xe, x, w / 8);
-                    if (_is_count(op)) ye[0] = y; else _slp_word_set(ye, y, w / 8);
+                    if (_y_z64(op)) ye[0] = y; else _slp_word_set(ye, y, w / 8);
                     if (op == SLP_OP_ADC || op == SLP_OP_SBB) ze[0] = z; else _slp_word_set(ze, z, w / 8);
                     args[0] = xe;
                     args[1] = ye;

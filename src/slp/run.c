@@ -507,7 +507,7 @@ _op_carry(slp_runner * R, slp_op_t op, const uint32_t * s, slp_val r)
     X(ADD) X(SUB) X(NEG) X(MUL) X(MULLO) X(SQR) X(FMA) X(MULHI) X(MULFULL) \
     X(MUL_2EXP) X(DIV_2EXP) X(NOT) X(AND) X(OR) X(XOR) X(MIN) X(MAX) X(CLZ) \
     X(EQ) X(NE) X(LT) X(LE) X(ADC) X(SBB) X(DIV) X(REM) X(DIVREM) X(INV) \
-    X(ROTL) X(ROTR)
+    X(ROTL) X(ROTR) X(SET_Z64) X(GET_Z64)
 
 #define LIMB_OPS(X) UINT_OPS(X) X(DIVREM_PREINV) X(UDIVREM_2BY1)
 
@@ -558,6 +558,9 @@ _op_uint(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, i
             break;
         case SLP_OP_ROTL: W(r) = _rotl(a, (int64_t) b, w, m); break;
         case SLP_OP_ROTR: W(r) = _rotl(a, -(int64_t) ((uint64_t) b % (uint64_t) w), w, m); break;
+        /* (a Z64, and a limb below 2^w) */
+        case SLP_OP_SET_Z64: W(r) = a & m; break;
+        case SLP_OP_GET_Z64: W(r) = a; break;
         case SLP_OP_NOT: W(r) = ~a & m; break;
         case SLP_OP_AND: W(r) = a & b; break;
         case SLP_OP_OR:  W(r) = a | b; break;
@@ -634,6 +637,8 @@ _op_limb(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, i
             break;
         case SLP_OP_ROTL: W(r) = _rotl(a, (int64_t) b, FLINT_BITS, UWORD_MAX); break;
         case SLP_OP_ROTR: W(r) = _rotl(a, -(int64_t) (b % FLINT_BITS), FLINT_BITS, UWORD_MAX); break;
+        case SLP_OP_SET_Z64:
+        case SLP_OP_GET_Z64: W(r) = a; break;
         case SLP_OP_NOT: W(r) = ~a; break;
         case SLP_OP_AND: W(r) = a & b; break;
         case SLP_OP_OR:  W(r) = a | b; break;
