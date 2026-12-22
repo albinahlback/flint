@@ -1577,7 +1577,7 @@ TEST_FUNCTION_START(slp_run, state)
             for (c = 0; c < nr_z; c++)
             {
                 uint32_t xv = e[a], yv = e[b], zv = e[c];
-                int64_t kv = counts[b];
+                int64_t kv = cnt ? counts[b] : 0;
 
                 args[0] = &xv;
                 args[1] = cnt ? (void *) &kv : (void *) &yv;

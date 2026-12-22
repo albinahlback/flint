@@ -400,6 +400,9 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             TEST_FUNCTION_FAIL("only %wd programs over doubles and floats compiled, %wd over floats\n",
                     nr_compiled, nr_flt);
 
+        /* (c may hold a program over one of them) */
+        slp_compiler_clear(c);
+        slp_compiler_init(c);
         gr_ctx_clear(dbl);
         gr_ctx_clear(flt);
     }

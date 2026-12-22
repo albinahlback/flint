@@ -1626,7 +1626,7 @@ _compile_floats(slp_compiler_t c, const _compile_tgt * T, flint_rand_t state)
             x[k] = 1.0f + (float) k / 64;
 
         slp_init(p, ctx);
-        slp_fit_length(p, 12 * n, 12 * n, 0);
+        slp_fit_length(p, 16 * n, 16 * n, 0);
         a = slp_input(p, SLP_MAIN);
         slp_arr_len(p, a, slp_scalar(p, SLP_Z64));
         e = slp_scalar(p, SLP_Z64);
