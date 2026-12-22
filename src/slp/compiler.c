@@ -108,6 +108,7 @@ slp_compiler_init(slp_compiler_t c)
     c->code.len = 0;
     c->code.alloc = 0;
     slp_target_host(&c->host);
+    gr_ctx_init_limb(c->limb);
 }
 
 void
@@ -118,6 +119,7 @@ slp_compiler_clear(slp_compiler_t c)
     slp_clear(&c->tmp);
     _slp_mir_clear(&c->mir);
     flint_free(c->code.data);
+    gr_ctx_clear(c->limb);
 }
 
 #if FLINT_WANT_ASSERT
@@ -138,6 +140,23 @@ _check(const slp_t p, const char * stage)
 #define _check(p, stage)
 #endif
 
+/* c->work optimised once more */
+static void
+_optimize_again(slp_compiler_t c, uint32_t fp)
+{
+    gr_ctx_struct * ctx = c->work.ctx;
+
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->tmp, ctx);
+    _slp_simplify(&c->tmp, &c->work, fp, &c->arena);
+    _check(&c->tmp, "slp_simplify");
+
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->work, ctx);
+    _slp_dce(&c->work, &c->tmp, &c->arena);
+    _check(&c->work, "slp_dce");
+}
+
 void
 _slp_compiler_optimize(slp_compiler_t c, const slp_t p, uint32_t fp)
 {
@@ -153,18 +172,8 @@ _slp_compiler_optimize(slp_compiler_t c, const slp_t p, uint32_t fp)
     _slp_dce(&c->work, &c->tmp, &c->arena);
     _check(&c->work, "slp_dce");
 
-    if (fp == 0)
-        return;
-
-    _slp_arena_reset(&c->arena);
-    _slp_reset(&c->tmp, p->ctx);
-    _slp_simplify(&c->tmp, &c->work, fp, &c->arena);
-    _check(&c->tmp, "slp_simplify");
-
-    _slp_arena_reset(&c->arena);
-    _slp_reset(&c->work, p->ctx);
-    _slp_dce(&c->work, &c->tmp, &c->arena);
-    _check(&c->work, "slp_dce");
+    if (fp != 0)
+        _optimize_again(c, fp);
 }
 
 void
@@ -192,9 +201,23 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
 
     _slp_compiler_optimize(c, p, (opts != NULL) ? opts->fp : 0);
 
+    /* over Z/nZ, simplify has folded and merged what it can there, and now
+       does so with the limb arithmetic */
+    if (_slp_ctx_nmod(p->ctx))
+    {
+        _slp_arena_reset(&c->arena);
+        _slp_reset(&c->tmp, c->limb);
+        status = _slp_lower_nmod(&c->tmp, &c->work, &c->arena);
+        if (status != SLP_SUCCESS)
+            return status;
+        _check(&c->tmp, "_slp_lower_nmod");
+        FLINT_SWAP(slp_struct, c->work, c->tmp);
+        _optimize_again(c, 0);
+    }
+
     /* (what unroll makes needs no simplifying) */
     _slp_arena_reset(&c->arena);
-    _slp_reset(&c->tmp, p->ctx);
+    _slp_reset(&c->tmp, c->work.ctx);
     if (_slp_unroll(&c->tmp, &c->work, B->carries(t), B->wide(t), B->enters(t), &c->arena) != 0)
     {
         _check(&c->tmp, "_slp_unroll");
@@ -202,7 +225,7 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     }
 
     _slp_arena_reset(&c->arena);
-    _slp_reset(&c->tmp, p->ctx);
+    _slp_reset(&c->tmp, c->work.ctx);
     if (_slp_columns(&c->tmp, &c->work, B->carries(t), &c->arena) != 0)
     {
         _check(&c->tmp, "_slp_columns");

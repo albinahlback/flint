@@ -10,6 +10,7 @@
 */
 
 #include "ulong_extras.h"
+#include "nmod.h"
 #include "fmpz.h"
 #include "gr.h"
 #include "slp.h"
@@ -186,6 +187,14 @@ _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, int e
 
         memcpy(x, &y, sizeof(y));
     }
+    else if (_slp_ctx_nmod(ctx) && n_randint(state, 2))
+    {
+        /* (uniform, or 0, 1, n - 1, n - 2, n / 2 or n / 2 + 1) */
+        ulong n = NMOD_CTX(ctx).n;
+        ulong c[6] = { 0, 1, n - 1, n - 2, n / 2, n / 2 + 1 };
+
+        *(ulong *) x = (use_edge ? c[n_randint(state, 6)] : n_randlimb(state)) % n;
+    }
     else
     {
         if (use_edge)
@@ -200,6 +209,33 @@ _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, int e
         else
             GR_MUST_SUCCEED(gr_randtest(x, state, ctx));
     }
+}
+
+ulong
+_slp_randtest_modulus(flint_rand_t state)
+{
+    ulong n;
+
+    switch (n_randint(state, 4))
+    {
+        /* near the greatest n with n^3 < 2^64, or up to 1.6 times that */
+        case 0:
+            n = UWORD(2642245) - 8 + n_randint(state, n_randint(state, 2) ? 17 : 1600000);
+            break;
+        /* near 2^k */
+        case 1:
+            n = (UWORD(1) << n_randint(state, FLINT_BITS)) + n_randint(state, 9) - 4;
+            break;
+        case 2:
+            n = n_randtest_prime(state, 0);
+            break;
+        /* of any number of bits */
+        default:
+            n = n_randlimb(state) >> n_randint(state, FLINT_BITS);
+            break;
+    }
+
+    return (n == 0) ? 1 : n;
 }
 
 /* Draws one value of the given type, as described by a. */

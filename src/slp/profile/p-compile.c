@@ -19,6 +19,9 @@
  *     simplify  _slp_simplify alone, reusing its output and arena
  *     licm      _slp_licm alone (which _slp_simplify runs), reusing its
  *               arena
+ *     lower     _slp_lower_nmod alone, on programs of the same kind over
+ *               Z/nZ (n of 62 bits, without INV), and per instruction of
+ *               those, reusing its output and arena
  *     ctx       slp_compiler_optimize (all passes, in order) with a reused
  *               compiler
  *
@@ -543,7 +546,7 @@ main(int argc, char ** argv)
     static const char * names[] = { "straight", "loop", "mixed", "horner" };
     static const slong sizes[] = { 30, 300, 3000 };
     flint_rand_t state;
-    gr_ctx_t ctx;
+    gr_ctx_t ctx, zn;
     slp_compiler_t c;
     slp_arena_struct a;
     slp_t q;
@@ -554,24 +557,25 @@ main(int argc, char ** argv)
         flint_rand_set_seed(state, strtoul(argv[1], NULL, 10), 1);
 
     gr_ctx_init_limb(ctx);
+    gr_ctx_init_nmod(zn, (UWORD(1) << 62) - 57);
     slp_compiler_init(c);
     _slp_arena_init(&a);
     slp_init(q, ctx);
 
     flint_printf("ns per instruction (of the program before passes)\n\n");
-    flint_printf("%-9s %6s %8s %9s %9s %9s %9s %9s %9s %7s %7s\n",
-            "preset", "size", "ins", "walk", "verify", "dce", "simplify", "licm", "ctx",
+    flint_printf("%-9s %6s %8s %9s %9s %9s %9s %9s %9s %9s %7s %7s\n",
+            "preset", "size", "ins", "walk", "verify", "dce", "simplify", "licm", "lower", "ctx",
             "kept", "moved");
 
     for (i = 0; i < NR_PRESETS; i++)
     {
         for (j = 0; j < 3; j++)
         {
-            slp_t p[NR_PROGS];
+            slp_t p[NR_PROGS], z[NR_PROGS];
             slp_randtest_opts_struct o;
             slp_randtest_spec_t spec;
-            slong nr_ins = 0, nr_kept = 0, nr_moved = 0, where;
-            double tcpu, twalk, tverify, tdce, tsimp, tlicm, tctx;
+            slong nr_ins = 0, nr_zn = 0, nr_kept = 0, nr_moved = 0, where;
+            double tcpu, twalk, tverify, tdce, tsimp, tlicm, tlower, tctx;
             slp_licm_struct lh;
             volatile ulong h = 0;
 
@@ -591,6 +595,18 @@ main(int argc, char ** argv)
                 else
                     _horner(p[k], sizes[j], state);
                 nr_ins += p[k]->nr_ins;
+
+                slp_init(z[k], zn);
+                if (i < 3)
+                {
+                    slp_randtest_opts_struct oz = o;
+
+                    oz.w_op[SLP_OP_INV] = 0;
+                    slp_randtest(z[k], spec, state, &oz);
+                }
+                else
+                    _horner(z[k], sizes[j], state);
+                nr_zn += z[k]->nr_ins;
 
                 slp_compiler_optimize(c, p[k]);
                 nr_kept += c->work.nr_ins;
@@ -640,6 +656,15 @@ main(int argc, char ** argv)
             TIMEIT_START
             for (k = 0; k < NR_PROGS; k++)
             {
+                _slp_arena_reset(&a);
+                _slp_reset(q, ctx);
+                h += _slp_lower_nmod(q, z[k], &a);
+            }
+            TIMEIT_STOP_VALUES(tcpu, tlower);
+
+            TIMEIT_START
+            for (k = 0; k < NR_PROGS; k++)
+            {
                 slp_compiler_optimize(c, p[k]);
                 h += c->work.nr_ins;
             }
@@ -649,14 +674,18 @@ main(int argc, char ** argv)
             (void) h;
 
 #define NS(t) (1e9 * (t) / nr_ins)
-            flint_printf("%-9s %6wd %8.0f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %6.0f%% %6.1f%%\n",
+            flint_printf("%-9s %6wd %8.0f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %6.0f%% %6.1f%%\n",
                     names[i], sizes[j], (double) nr_ins / NR_PROGS,
-                    NS(twalk), NS(tverify), NS(tdce), NS(tsimp), NS(tlicm), NS(tctx),
+                    NS(twalk), NS(tverify), NS(tdce), NS(tsimp), NS(tlicm),
+                    1e9 * tlower / nr_zn, NS(tctx),
                     100.0 * nr_kept / nr_ins, 100.0 * nr_moved / nr_ins);
 #undef NS
 
             for (k = 0; k < NR_PROGS; k++)
+            {
                 slp_clear(p[k]);
+                slp_clear(z[k]);
+            }
             slp_randtest_spec_clear(spec);
         }
     }
@@ -668,6 +697,7 @@ main(int argc, char ** argv)
     _slp_arena_clear(&a);
     slp_compiler_clear(c);
     gr_ctx_clear(ctx);
+    gr_ctx_clear(zn);
     flint_rand_clear(state);
     return 0;
 }

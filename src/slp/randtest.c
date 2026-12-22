@@ -2387,7 +2387,7 @@ slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
 
     g.nr_ret = (o->nr_ret >= 0) ? FLINT_MIN(o->nr_ret, 2) : _n_randint(state, 3);
     for (k = 0; k < g.nr_ret; k++)
-        g.ret_type[k] = _rand_type(&g, g.ring == RING_LIMB, 1);
+        g.ret_type[k] = _rand_type(&g, g.ring == RING_LIMB || _slp_ctx_nmod(p->ctx), 1);
 
     _declare(&g);
     _cand_init(&g);

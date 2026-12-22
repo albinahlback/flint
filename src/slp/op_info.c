@@ -98,6 +98,12 @@ _slp_ctx_limb(const gr_ctx_t ctx)
 }
 
 int
+_slp_ctx_nmod(const gr_ctx_t ctx)
+{
+    return FLINT_BITS == 64 && ctx->which_ring == GR_CTX_NMOD;
+}
+
+int
 _slp_ctx_float(gr_ctx_t ctx)
 {
     if (ctx->which_ring == GR_CTX_DFLOAT && DFLOAT_CTX_N(ctx) == 1

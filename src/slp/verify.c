@@ -146,7 +146,8 @@ _check_type(const slp_verifier * V, slp_op_t op, uint8_t t)
     if (t == SLP_MAIN && (info->flags & SLP_OP_FLOAT_ONLY))
         return SLP_ERR_TYPE;
 
-    if (t == SLP_MAIN && (info->flags & SLP_OP_LIMB) && !V->limb)
+    if (t == SLP_MAIN && (info->flags & SLP_OP_LIMB) && !V->limb
+            && !(op == SLP_OP_RETURN && _slp_ctx_nmod(V->p->ctx)))
         return SLP_ERR_TYPE;
 
     if (t == SLP_MAIN && (info->flags & SLP_OP_LIMB64) && V->limb != 64)

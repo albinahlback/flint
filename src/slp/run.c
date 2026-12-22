@@ -898,6 +898,16 @@ _op_float(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, 
 
 /* Other MAIN values *********************************************************/
 
+/* A returned value as a word: they are words but over Z/nZ, whose elements
+ * are of one limb */
+FLINT_FORCE_INLINE uint64_t
+_ret_word(const slp_runner * R, slp_val v)
+{
+    if (R->m != NULL && R->p->vals[v].type == SLP_MAIN)
+        return _slp_word_get(M(v), R->sz);
+    return W(v);
+}
+
 static int
 _op_main(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, int debug)
 {
@@ -992,8 +1002,8 @@ _run(uint64_t * ret, slp_runner * R, int debug)
             /* control */
 
             case CODE(CLS_NONE, SLP_OP_RETURN):
-                if (ret != NULL && s[0] != SLP_NONE) ret[0] = W(s[0]);
-                if (ret != NULL && s[1] != SLP_NONE) ret[1] = W(s[1]);
+                if (ret != NULL && s[0] != SLP_NONE) ret[0] = _ret_word(R, s[0]);
+                if (ret != NULL && s[1] != SLP_NONE) ret[1] = _ret_word(R, s[1]);
                 return GR_SUCCESS;
 
             case CODE(CLS_NONE, SLP_OP_LOOP_BEGIN):

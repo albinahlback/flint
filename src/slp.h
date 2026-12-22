@@ -105,6 +105,13 @@ slp_type_t;
  * made in a copy is only seen in that copy (as from one arm of an if to
  * the next).  min and mult are of n.
  *
+ * Over Z/nZ (gr_ctx_init_nmod) with n of up to 64 bits, MAIN values are
+ * elements of the ring, held as the integers in [0, n), and a program may
+ * return them.  slp_compile makes code for this n only.  It has no code for
+ * what may fail, INV and the divisions, nor for MUL_2EXP and DIV_2EXP by
+ * counts that are not constant (SLP_ERR_UNSUPPORTED), unless they are
+ * folded.
+ *
  * Limbs are MAIN values over the limb ring: Z/2^w Z of width w = 64
  * (gr_ctx_init_limb) or 8, 16 or 32 (gr_ctx_init_uint), all called the
  * limb ring here, their ops (products, carries, shifts, CLZ) taken at
@@ -496,6 +503,10 @@ int _slp_ctx_float(gr_ctx_t ctx);
 /* The width w of ctx if it is the limb ring (Z/2^w Z), else 0. */
 int _slp_ctx_limb(const gr_ctx_t ctx);
 
+/* Whether ctx is Z/nZ with elements of one 64-bit limb, in [0, n)
+ * (gr_ctx_init_nmod). */
+int _slp_ctx_nmod(const gr_ctx_t ctx);
+
 /* Whether the doubles with bits x and y are the same result: equal bits, or
  * both NaN (whose sign and payload are unspecified). */
 SLP_INLINE int _slp_float_same(uint64_t x, uint64_t y)
@@ -678,7 +689,8 @@ int slp_verify(slong * where, const slp_t p);
  * (CARRY, 0 or 1) or an element of the context (MAIN); for an array, to its
  * first entry, of type int64_t (Z64) or an element of the context (MAIN).
  * Returned values are written to ret[0] and ret[1] (Z64 as two's
- * complement, CARRY as 0 or 1, limbs as they are, doubles as their bits and
+ * complement, CARRY as 0 or 1, limbs and
+ * elements of Z/nZ as they are, doubles as their bits and
  * floats as theirs in the low 32 bits), unless ret is NULL.
  *
  * Returns GR_SUCCESS, or the status of a failing MAIN operation, in which
@@ -834,6 +846,8 @@ typedef struct
     slp_mir_struct mir;
     slp_buf_struct code;        /* the machine code of the last compilation */
     slp_target_struct host;     /* detected at init */
+    gr_ctx_t limb;              /* the limb ring, of work and tmp once a
+                                   program over Z/nZ has been lowered */
 }
 slp_compiler_struct;
 
@@ -863,6 +877,14 @@ void _slp_dce(slp_t q, const slp_t p, slp_arena_ptr a);
  * them as flags, and simplify applies what they allow (see simplify.c).
  * q must be empty and not p. */
 void _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a);
+
+/* Sets q, which must be empty and over the limb ring of width 64, to p, over
+ * Z/nZ (see _slp_ctx_nmod), its arithmetic written out on limbs (see
+ * lower.c), with scratch memory from a.  The arguments, arrays and returned
+ * values of q are those of p, as words.  Returns SLP_SUCCESS, or
+ * SLP_ERR_UNSUPPORTED for an op that has no such form, with q then only
+ * good for being cleared or reset. */
+int _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr a);
 
 /* The instructions of a program to move out of loops (see licm.c).  Those
  * moved to just before the LOOP_BEGIN, DO_BEGIN or IF ix are, in order,
@@ -1074,6 +1096,10 @@ int slp_randtest_equivalent(const slp_t p, const slp_t q,
 int64_t _slp_randtest_z64(flint_rand_t state, int64_t lo, int64_t hi, int edge);
 int64_t _slp_randtest_size(flint_rand_t state, int64_t lo, int64_t hi, int32_t mult, int edge);
 void _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, int edge);
+
+/* A modulus from 1 on, often close to a bound where the reductions of
+ * _slp_lower_nmod change. */
+ulong _slp_randtest_modulus(flint_rand_t state);
 
 /* Instructions **************************************************************/
 
