@@ -268,6 +268,8 @@ Found by the kernels in p-bench, in code the compiler can already make
 - **x86 loop ends by dec and jnz** where no flags live across the back
   edge, and the order of products on Zen 4 (see "nmod kernels in
   p-bench").
+- **UDIVREM_2BY1 on x86-64 by its inverse, not div**, and **a largest
+  count for loops** (see "Programs over Z/nZ in p-bench").
 - **constants of straight-line code made once**: a constant used several
   times outside loops is still made at each use (the twiddles of the
   FFT codelets; the inverses and moduli of mat_nmod and fq_mul, 176 movk
@@ -445,6 +447,83 @@ product and the 2-limb dot.  Found:
 - **powmod**: at FLINT on M4, as FLINT's and the C compilers' on Zen 4
   (20 a bit) but for the JIT, 25.8: to look at with the x86 schedule.
 
+## Programs over Z/nZ in p-bench
+
+The kernels above write their reductions out on limbs; these are programs
+over gr_ctx_init_nmod, with one op for each product or sum, and the
+compiler chooses the reductions (lower.c).  The number in the name is the
+bits of n, a prime: 32, 50, 62 or 64, n (and c) being known when
+compiling.  The C is printed from the program lowered to limbs.  Per
+element, or per call for zmat and zfq; n = 256:
+
+| Kernel | Reduction chosen | Products | Bound, scalar (M4; Zen 4) |
+|---|---|---|---|
+| zmul32: a[i] b[i] | Barrett, one word | 3 | 1; 3 |
+| zmul62 | Barrett, two limbs | 1 full, 2 | 1.33; 3 |
+| zmul64 | UDIVREM_2BY1 | 1 full and the division | 1.67; the division (div) |
+| zscal32: c a[i] | Lemire's remainder | 2 | 0.67; 2 |
+| zscal62 | Shoup | 3 | 1; 3 |
+| zscal64 | as zmul64 | | |
+| zaxpy32, zaxpy62: r[i] + c a[i] | as zscal, and a conditional subtraction | 2; 3 | 0.67, 1; 2, 3 |
+| zdot32 | summed in 2 limbs | 1 | 0.33; 1 |
+| zdot50, zdot62, zdot64 | summed in 3 limbs | 1 full | 0.67; 1 |
+| zeval: Horner, x known when running | as zmul, of s x + c[i] | as zmul | recurrence: the latency of one step |
+| zmat50 (4 x 4) | 16 sums of 2 limbs | 64 full, 32 | 53; 96 |
+| zfq50, d = 4 and 8 | sums of 2 limbs | as fq_mul | as fq_mul |
+
+Measured (2026-12-22; M4 / Zen 4, cycles):
+
+| Kernel | JIT | clang | gcc | FLINT |
+|---|---|---|---|---|
+| zmul32 | 1.71 / 4.87 | 2.25 / 3.33 | 2.80 / 3.14 | 1.25 / 0.78 |
+| zmul62 | 2.32 / 5.23 | 2.65 / 5.27 | 3.03 / 5.96 | 3.51 / 2.26 |
+| zmul64 | 2.46 / 12.4 | (13.1 / 12.4) | (6.2 / 12.3) | 3.57 / 5.76 |
+| zscal32 | 0.67 / 2.37 | 1.14 / 1.96 | 1.14 / 2.05 | 1.01 / 0.58 |
+| zscal62 | 1.12 / 4.27 | 1.52 / 3.10 | 2.44 / 3.10 | 1.79 / 1.12 |
+| zscal64 | 2.37 / 11.8 | (13.1 / 11.8) | (6.2 / 11.8) | 2.13 / 4.43 |
+| zaxpy32 | 1.03 / 3.28 | 1.52 / 2.24 | 13.8 / 16.5 | 1.52 / 0.79 |
+| zaxpy62 | 1.76 / 5.85 | 2.14 / 4.18 | 13.9 / 19.2 | 2.44 / 1.32 |
+| zdot32 | 1.07 / 1.56 | 1.12 / 1.18 | 1.28 / 2.07 | 0.92 / 0.48 |
+| zdot50 | 1.38 / 2.24 | 1.51 / 2.34 | 2.36 / 4.07 | 0.92 / 0.47 |
+| zdot62 | 1.40 / 2.26 | 1.53 / 2.32 | 2.41 / 4.05 | 1.01 / 1.07 |
+| zdot64 | 1.36 / 2.23 | 1.68 / 2.31 | 2.45 / 5.05 | 1.45 / 1.09 |
+| zeval32 | 13.3 / 14.9 | 13.3 / 14.3 | 14.4 / 14.2 | 2.07 / 2.54 |
+| zeval62 | 16.5 / 18.4 | 15.5 / 17.8 | 14.8 / 17.2 | 2.41 / 4.64 |
+| zeval64 | 18.6 / 23.2 | (37.6 / 22.4) | (32.4 / 24.7) | 3.80 / 5.54 |
+| zmat50 | 72 / 155 | 64 / 162 | 77 / 178 | 180 / 289 |
+| zfq50, d = 4 | 28.3 / 64 | 24.0 / 59 | 30.4 / 65 | 123 / 207 |
+| zfq50, d = 8 | 78 / 185 | 77 / 186 | 94 / 208 | 244 / 313 |
+
+(In brackets: the C divides an unsigned __int128 by n, the emitter not
+using the inverse that UDIVREM_2BY1 is given, so that these say nothing
+of the C compilers.)  Found:
+
+- **n known when compiling pays**: straight-line code is faster than the
+  same written by hand on limbs with FLINT's reduction (mat_nmod 108 /
+  220, fq_mul 47 / 95 and 117 / 258 in the same runs), its Barrett
+  reductions having one correction and no normalisation.  On M4 the
+  element-wise loops beat FLINT but for zmul32 and zscal64, and zscal32 is
+  at its bound.
+- **the length of a loop has no bound in the IR**: zdot50 sums in 3
+  limbs, the count being anything below 2^63, where 2 are enough for
+  nearly 2^30 terms: nm_dot2, which takes that for granted, is at 0.86 on M4
+  and 1.95 on Zen 4.  A largest count given with the loop, as its least
+  one is, would do.
+- **UDIVREM_2BY1 by div on x86**: 12 cycles on Zen 4, where FLINT's
+  preinverse takes 5.8.  The inverse is an operand already; Moller and
+  Granlund's division, as on arm64, should be used there.
+- **products by a constant for n of 64 bits** go through UDIVREM_2BY1;
+  FLINT is faster on both machines (1.8 to 2.1, 4.4).
+- **Horner is one long recurrence**, and FLINT evaluates in blocks
+  (powers of x, several terms for each reduction), 4 to 7 times faster.
+  That is another algorithm, for the program to state.
+- **Zen 4, n of 62 bits or less**: FLINT is 2 to 6 times faster on every
+  loop but zeval, which is below what one multiplier allows for most of
+  them: SIMD.
+- **scalar loops on Zen 4**: clang's zmul32, zscal32, zscal62 and zaxpy
+  take 0.65 to 0.85 of the JIT's time, as nm_shoup above.
+- gcc's zaxpy takes 14 to 19 cycles on both machines; not looked into.
+
 ## Limb loops of step 4 in p-bench
 
 Per limb; d of 62 bits (FLINT's normalisation by shifts in divrem_1),
@@ -606,8 +685,8 @@ to lose or where strict IEEE matters.
    Poly1305 blocks (they would be taken from its source).
 3. (Done, against FLINT.) nmod: Shoup scalar times vector,
    delayed-reduction dot, a lazy NTT butterfly loop, Goldilocks mul,
-   n_powmod (latency); sd_fft butterflies, which rounding now allows,
-   are still to do.
+   n_powmod (latency), and programs over Z/nZ; sd_fft butterflies,
+   which rounding now allows, are still to do.
 4. (Done, against GMP and FLINT.) divrem_1 by a preinverse, divexact_1,
    submul_1, addmul_2, lshift.
 5. (Done, against blst and FLINT.) Extensions: F_p^2 and F_p^12 mul over

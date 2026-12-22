@@ -41,6 +41,9 @@
  * return none, the harness passing words in general registers: they read
  * and write arrays, and report per element of their output.
  *
+ * Kernels over Z/nZ are compiled for one n, a prime of the bits in their
+ * name; their C is printed from the program lowered to limbs.
+ *
  * The C compilers are taken from SLP_BENCH_CC, as "label=command;...",
  * by default "clang=clang;gcc=gcc"; they get -O3, the host's CPU and
  * -ffp-contract=off (slp's floats round each op).
@@ -77,6 +80,7 @@
 #include "mpn_extras.h"
 #include "nmod_vec.h"
 #include "nmod_poly.h"
+#include "nmod_mat.h"
 #include "fq_nmod.h"
 #include "gr.h"
 #include "dfloat.h"
@@ -212,6 +216,7 @@ typedef enum
                            kernel's modulus */
     ARG_RED,        /* array of len limbs, each below the kernel's modulus
                            (mod[0]) */
+    ARG_RINOUT,     /* the same, written */
     ARG_SHOUP,      /* array of len pairs: w below the kernel's modulus p,
                            then floor(w 2^64 / p) */
     ARG_RLIMB,      /* a random limb below the kernel's modulus */
@@ -252,6 +257,9 @@ typedef struct
     int bits;               /* limbs of 8, 16 or 32 bits (gr_ctx_init_uint),
                                or 0 for 64: arrays ARG_IN, ARG_OUT and
                                ARG_INOUT of such limbs, ARG_LIMB below 2^bits */
+    int zn;                 /* a program over Z/nZ for n = mod[0], which the
+                               compiler lowers to limbs (the C printed from
+                               the program so lowered) */
 }
 kernel;
 
@@ -1468,7 +1476,7 @@ _build_poly1305(slp_t p, gr_ctx_t ctx, slong n)
  * floor(c 2^64 / p), p - 2 (an exponent: of inverses by
  * Fermat) and 1 / p mod 2^64; filled by _nmod_tables_init. */
 enum { NM_P, NM_NINV, NM_NORM, NM_C, NM_CPRE, NM_PM2, NM_BINV, NM_LEN };
-static ulong _nm50[NM_LEN], _nm62[NM_LEN];
+static ulong _nm32[NM_LEN], _nm50[NM_LEN], _nm62[NM_LEN], _nm64[NM_LEN];
 
 static void
 _nmod_table(ulong * t, ulong p)
@@ -1489,8 +1497,10 @@ _nmod_table(ulong * t, ulong p)
 static void
 _nmod_tables_init(void)
 {
+    _nmod_table(_nm32, n_nextprime(UWORD(1) << 31, 1));
     _nmod_table(_nm50, n_nextprime(UWORD(1) << 49, 1));
     _nmod_table(_nm62, n_nextprime(UWORD(1) << 61, 1));
+    _nmod_table(_nm64, n_nextprime(UWORD(1) << 63, 1));
 }
 
 /* the arguments p, ninv and norm of the nmod kernels, and p << norm, 64 -
@@ -1873,6 +1883,200 @@ _build_mat_nmod(slp_t p, gr_ctx_t ctx, slong n)
                 _acc2(p, m, &h, &l, a[n * i + k], b[n * k + j]);
             slp_store(p, rp, i0, (int32_t) (n * i + j), _mod2(p, m, h, l));
         }
+}
+
+/* Programs over Z/nZ *********************************************************/
+
+/* The same and others as programs over gr_ctx_init_nmod, n (and c, for
+ * products by a constant) known when compiling: the reductions, and where
+ * to make them, are the compiler's choice. */
+
+/* rp, ap, bp, n -> rp = ap bp, element by element */
+static void
+_build_zn_mul(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap, bp;
+    slp_val nv;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, ap, nv);
+    slp_arr_len(p, bp, nv);
+
+    l = slp_loop_begin(p, nv, 1, 1, 0, NULL);
+    slp_store(p, rp, l.index, 0, slp_mul(p, slp_load(p, ap, l.index, 0), slp_load(p, bp, l.index, 0)));
+    slp_loop_end(p, l, NULL, NULL);
+}
+
+/* rp, ap, n -> rp = c ap (or rp += c ap), c = _zn_c(the modulus) */
+static ulong _zn_c(ulong n) { return n / 3 + 12345; }
+
+static void
+_build_zn_scalar(slp_t p, gr_ctx_t ctx, int add)
+{
+    slp_arr rp, ap;
+    slp_val nv, cv, x;
+    slp_loop l;
+    ulong c = _zn_c(NMOD_CTX(ctx).n);
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 8);
+    rp = add ? slp_inplace(p, SLP_MAIN) : slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, rp, nv);
+    slp_arr_len(p, ap, nv);
+    cv = slp_const_main(p, &c);
+
+    l = slp_loop_begin(p, nv, 1, 1, 0, NULL);
+    x = slp_mul(p, slp_load(p, ap, l.index, 0), cv);
+    if (add)
+        x = slp_add(p, slp_load(p, rp, l.index, 0), x);
+    slp_store(p, rp, l.index, 0, x);
+    slp_loop_end(p, l, NULL, NULL);
+}
+
+static void _build_zn_scal(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_scalar(p, ctx, 0); }
+static void _build_zn_axpy(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_scalar(p, ctx, 1); }
+
+/* ap, bp, n -> the sum of ap[i] bp[i] */
+static void
+_build_zn_dot(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr ap, bp;
+    slp_val nv, s;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 8);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, ap, nv);
+    slp_arr_len(p, bp, nv);
+    s = slp_const_main(p, (ulong []) { 0 });
+
+    l = slp_loop_begin(p, nv, 1, 1, 1, &s);
+    s = slp_mul(p, slp_load(p, ap, l.index, 0), slp_load(p, bp, l.index, 0));
+    s = slp_add(p, slp_loop_carried(l, 0), s);
+    slp_loop_end(p, l, &s, &s);
+    slp_return(p, s);
+}
+
+/* cp, n, x -> the sum of cp[i] x^i, by Horner */
+static void
+_build_zn_horner(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr cp;
+    slp_val nv, x, s;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 8);
+    cp = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    x = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, cp, nv);
+    s = slp_const_main(p, (ulong []) { 0 });
+
+    l = slp_loop_begin(p, nv, 1, 1, 1, &s);
+    s = slp_load(p, cp, slp_sub(p, nv, l.index), -1);
+    s = slp_fma(p, slp_loop_carried(l, 0), x, s);
+    slp_loop_end(p, l, &s, &s);
+    slp_return(p, s);
+}
+
+/* s + x y, or x y if there is no s yet */
+static slp_val
+_zn_acc(slp_t p, slp_val s, slp_val x, slp_val y)
+{
+    return (s == SLP_NONE) ? slp_mul(p, x, y) : slp_fma(p, x, y, s);
+}
+
+/* rp, ap, bp -> rp = a b for n x n matrices, as _build_mat_nmod */
+static void
+_build_zn_mat(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr rp, ap, bp;
+    slp_val i0, len, a[64], b[64], s;
+    slong i, j, k;
+
+    FLINT_ASSERT(n <= 8);
+    slp_init(p, ctx);
+    slp_fit_length(p, n * n * n + 3 * n * n + 16, n * n * n + 3 * n * n + 32, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    len = slp_const_z64(p, n * n);
+    slp_arr_len(p, rp, len);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, bp, len);
+    i0 = slp_const_z64(p, 0);
+
+    for (i = 0; i < n * n; i++)
+    {
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+        b[i] = slp_load(p, bp, i0, (int32_t) i);
+    }
+    for (i = 0; i < n; i++)
+        for (j = 0; j < n; j++)
+        {
+            s = SLP_NONE;
+            for (k = 0; k < n; k++)
+                s = _zn_acc(p, s, a[n * i + k], b[n * k + j]);
+            slp_store(p, rp, i0, (int32_t) (n * i + j), s);
+        }
+}
+
+/* rp, ap, bp -> rp = a b in F_p^d, d = n, as _build_fq_mul */
+static void
+_build_zn_fq_mul(slp_t p, gr_ctx_t ctx, slong d)
+{
+    const fq_nmod_ctx_struct * Q = _fq(d);
+    slp_arr rp, ap, bp;
+    slp_val i0, len, a[8], b[8], r[16];
+    slong i, j, k;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, d * d + d * Q->len + 3 * d + 16, d * d + d * Q->len + 3 * d + 32, 8);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    len = slp_const_z64(p, d);
+    slp_arr_len(p, rp, len);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, bp, len);
+    i0 = slp_const_z64(p, 0);
+
+    for (i = 0; i < d; i++)
+    {
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+        b[i] = slp_load(p, bp, i0, (int32_t) i);
+    }
+    for (k = 0; k < 2 * d - 1; k++)
+        r[k] = SLP_NONE;
+    for (i = 0; i < d; i++)
+        for (j = 0; j < d; j++)
+            r[i + j] = _zn_acc(p, r[i + j], a[i], b[j]);
+    for (i = 2 * d - 2; i >= d; i--)
+        for (k = Q->len - 2; k >= 0; k--)
+        {
+            ulong w = nmod_neg(Q->a[k], Q->mod);
+            slong at = Q->j[k] + i - d;
+
+            r[at] = _zn_acc(p, r[at], r[i], slp_const_main(p, &w));
+        }
+    for (i = 0; i < d; i++)
+        slp_store(p, rp, i0, (int32_t) i, r[i]);
 }
 
 /* Division by a limb ********************************************************/
@@ -2901,6 +3105,57 @@ _fq_mul(nn_ptr r, nn_srcptr a, nn_srcptr b)
 }
 static void * _ref_fq_mul(slong n) { _fq_d = n; return (void *) _fq_mul; }
 
+/* FLINT's functions for the programs over Z/nZ, n that of _nm_mod */
+static ulong _zn_dot(nn_srcptr a, nn_srcptr b, slong len) { return _nmod_vec_dot(a, b, len, _nm_mod, _nm_params); }
+static void _zn_mul(nn_ptr r, nn_srcptr a, nn_srcptr b, slong len) { _nmod_vec_mul(r, a, b, len, _nm_mod); }
+static void _zn_scal(nn_ptr r, nn_srcptr a, slong len) { _nmod_vec_scalar_mul_nmod(r, a, len, _zn_c(_nm_mod.n), _nm_mod); }
+static void _zn_axpy(nn_ptr r, nn_srcptr a, slong len) { _nmod_vec_scalar_addmul_nmod(r, a, len, _zn_c(_nm_mod.n), _nm_mod); }
+static ulong _zn_eval(nn_srcptr c, slong len, ulong x) { return _nmod_poly_evaluate_nmod(c, len, x, _nm_mod); }
+
+static slong _zn_mat_n;
+static void
+_zn_mat(nn_ptr r, nn_srcptr a, nn_srcptr b)
+{
+    nmod_mat_t m[3];
+    slong k;
+
+    for (k = 0; k < 3; k++)
+    {
+        m[k]->entries = (k == 0) ? r : (nn_ptr) ((k == 1) ? a : b);
+        m[k]->r = m[k]->c = m[k]->stride = _zn_mat_n;
+        m[k]->mod = _nm_mod;
+    }
+    nmod_mat_mul(m[0], m[1], m[2]);
+}
+
+/* _ref_zn_NAME_BITS: f, called with the modulus of _nmBITS */
+#define ZN_REF(name, bits, f) \
+static void * \
+_ref_zn_##name##_##bits(slong n) \
+{ \
+    nmod_init(&_nm_mod, _nm##bits[NM_P]); \
+    _nm_params = _nmod_vec_dot_params(n, _nm_mod); \
+    _zn_mat_n = n; \
+    return (void *) f; \
+}
+ZN_REF(mul, 32, _zn_mul)
+ZN_REF(mul, 62, _zn_mul)
+ZN_REF(mul, 64, _zn_mul)
+ZN_REF(scal, 32, _zn_scal)
+ZN_REF(scal, 62, _zn_scal)
+ZN_REF(scal, 64, _zn_scal)
+ZN_REF(axpy, 32, _zn_axpy)
+ZN_REF(axpy, 62, _zn_axpy)
+ZN_REF(dot, 32, _zn_dot)
+ZN_REF(dot, 50, _zn_dot)
+ZN_REF(dot, 62, _zn_dot)
+ZN_REF(dot, 64, _zn_dot)
+ZN_REF(eval, 32, _zn_eval)
+ZN_REF(eval, 62, _zn_eval)
+ZN_REF(eval, 64, _zn_eval)
+ZN_REF(mat, 50, _zn_mat)
+#undef ZN_REF
+
 /* mpn_addmul_2, which GMP does not export, as two mpn_addmul_1 */
 static ulong
 _addmul_2(nn_ptr rp, nn_srcptr up, slong rlen, slong n, ulong v0, ulong v1)
@@ -3291,6 +3546,32 @@ static const kernel kernels[] = {
         { ARG_MOD, NM_P }, { ARG_MOD, NM_NINV }, { ARG_MOD, NM_NORM } },
         1, "n_powmod2_preinv", _ref_nm_powmod, 1, bits62, 0, 0, _nm62 },
 
+    /* programs over Z/nZ, by the bits of n */
+#define ZN_VEC3(b) { "zmul" #b, _build_zn_mul, 0, 4, { { ARG_OUT, 1 }, { ARG_RED, 1 }, { ARG_RED, 1 }, { ARG_N, 0 } }, \
+        0, "_nmod_vec_mul", _ref_zn_mul_##b, 0, NULL, 0, 0, _nm##b, 0, 1 }
+#define ZN_SCAL(b) { "zscal" #b, _build_zn_scal, 0, 3, { { ARG_OUT, 1 }, { ARG_RED, 1 }, { ARG_N, 0 } }, \
+        0, "nmod_vec_scalar_mul", _ref_zn_scal_##b, 0, NULL, 0, 0, _nm##b, 0, 1 }
+#define ZN_AXPY(b) { "zaxpy" #b, _build_zn_axpy, 0, 3, { { ARG_RINOUT, 1 }, { ARG_RED, 1 }, { ARG_N, 0 } }, \
+        0, "nmod_vec_addmul", _ref_zn_axpy_##b, 0, NULL, 0, 0, _nm##b, 0, 1 }
+#define ZN_DOT(b) { "zdot" #b, _build_zn_dot, 0, 3, { { ARG_RED, 1 }, { ARG_RED, 1 }, { ARG_N, 0 } }, \
+        1, "_nmod_vec_dot", _ref_zn_dot_##b, 1, NULL, 0, 0, _nm##b, 0, 1 }
+#define ZN_EVAL(b) { "zeval" #b, _build_zn_horner, 0, 3, { { ARG_RED, 1 }, { ARG_N, 0 }, { ARG_RLIMB, 0 } }, \
+        1, "nmod_poly_evaluate", _ref_zn_eval_##b, 1, NULL, 0, 0, _nm##b, 0, 1 }
+    ZN_VEC3(32), ZN_VEC3(62), ZN_VEC3(64),
+    ZN_SCAL(32), ZN_SCAL(62), ZN_SCAL(64),
+    ZN_AXPY(32), ZN_AXPY(62),
+    ZN_DOT(32), ZN_DOT(50), ZN_DOT(62), ZN_DOT(64),
+    ZN_EVAL(32), ZN_EVAL(62), ZN_EVAL(64),
+    { "zmat50", _build_zn_mat, 1, 3, { { ARG_OUT, 4 }, { ARG_RED, 4 }, { ARG_RED, 4 } },
+        0, "nmod_mat_mul", _ref_zn_mat_50, 0, four, 0, 0, _nm50, 0, 1 },
+    { "zfq50", _build_zn_fq_mul, 1, 3, { { ARG_OUT, 1 }, { ARG_RED, 1 }, { ARG_RED, 1 } },
+        0, "fq_nmod_mul", _ref_fq_mul, 0, fq_sizes, 0, 0, _nm50, 0, 1 },
+#undef ZN_VEC3
+#undef ZN_SCAL
+#undef ZN_AXPY
+#undef ZN_DOT
+#undef ZN_EVAL
+
     /* integers and bits */
     { "chacha", _build_chacha, 1, 2, { { ARG_OUT, -16 }, { ARG_IN, -16 } },
         0, "chacha20 (C)", _ref_chacha, 0, chacha_sizes, 0, 0, NULL, 32 },
@@ -3457,7 +3738,7 @@ _args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
         switch (s->kind)
         {
             case ARG_IN: case ARG_OUT: case ARG_INOUT: case ARG_ZIN: case ARG_FIELD:
-            case ARG_RED: case ARG_SHOUP: case ARG_MULT:
+            case ARG_RED: case ARG_RINOUT: case ARG_SHOUP: case ARG_MULT:
                 if (K->bits != 0)
                 {
                     /* (narrow limbs, in words, the last one padded) */
@@ -3481,7 +3762,7 @@ _args_init(bench_args * A, const kernel * K, slong n, flint_rand_t state)
                 /* (below the modulus by its top limb) */
                 for (i = n - 1; s->kind == ARG_FIELD && i < A->len[k]; i += n)
                     A->init[k][i] = n_randint(state, K->mod[n - 1]);
-                for (i = 0; s->kind == ARG_RED && i < A->len[k]; i++)
+                for (i = 0; (s->kind == ARG_RED || s->kind == ARG_RINOUT) && i < A->len[k]; i++)
                     A->init[k][i] = n_randint(state, K->mod[0]);
                 if (s->kind == ARG_MULT)
                     A->init[k][A->len[k] - 1] = mpn_mul_1((nn_ptr) A->init[k], (nn_srcptr) A->init[k],
@@ -3571,7 +3852,7 @@ bench_result;
 static int
 _written(arg_kind kind)
 {
-    return kind == ARG_OUT || kind == ARG_INOUT || kind == ARG_FOUT;
+    return kind == ARG_OUT || kind == ARG_INOUT || kind == ARG_RINOUT || kind == ARG_FOUT;
 }
 
 static void
@@ -3807,7 +4088,7 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
     compiler cc[MAX_CC];
     int nr_cc = _compilers(cc, MAX_CC), j;
     double ghz = _ghz(), unit = (ghz > 0) ? ghz : 1;
-    gr_ctx_t limb, dbl, flt, uint[3];
+    gr_ctx_t limb, dbl, flt, uint[3], zn;
     slp_compiler_t comp;
     slong ki, si;
 
@@ -3874,7 +4155,9 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             slp_opts_struct opts[1];
             slong r;
 
-            K->build(p, (K->flt == 64) ? dbl : (K->flt == 32) ? flt
+            if (K->zn)
+                GR_MUST_SUCCEED(gr_ctx_init_nmod(zn, K->mod[0]));
+            K->build(p, K->zn ? zn : (K->flt == 64) ? dbl : (K->flt == 32) ? flt
                       : (K->bits == 8) ? uint[0] : (K->bits == 16) ? uint[1] : (K->bits == 32) ? uint[2] : limb, n);
             slp_code_init(f);
             _args_init(&A, K, n, state);
@@ -3917,7 +4200,21 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             snprintf(src, sizeof(src), "%s/%s_%ld.c", dir, K->name, (long) n);
             out = fopen(src, "w");
             slp_emit_c_prelude(out);
-            slp_emit_c(out, p, "kernel");
+            if (K->zn)
+            {
+                slp_arena_struct ar;
+                slp_t q;
+
+                _slp_arena_init(&ar);
+                slp_init(q, limb);
+                if (_slp_lower_nmod(q, p, &ar) != SLP_SUCCESS)
+                    flint_abort();
+                slp_emit_c(out, q, "kernel");
+                slp_clear(q);
+                _slp_arena_clear(&ar);
+            }
+            else
+                slp_emit_c(out, p, "kernel");
             fclose(out);
             for (j = 0; j < nr_cc; j++)
             {
@@ -4018,6 +4315,8 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             _args_clear(&A);
             slp_code_clear(f);
             slp_clear(p);
+            if (K->zn)
+                gr_ctx_clear(zn);
         }
     }
 
