@@ -285,6 +285,7 @@ _const_word(slp_simplify_struct * o, uint8_t type, uint64_t w0)
     v = q->nr_vals++;
     q->vals[v].type = type;
     q->vals[v].kind = SLP_VAL_CONST;
+    q->vals[v].lanes = 1;
     if (type != SLP_MAIN)
     {
         q->vals[v].aux = q->nr_cst64;
@@ -757,6 +758,7 @@ _emit(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong nr_in, slp_ins_sr
             o->height[r] = _height(o, nr_in, t);
         q->vals[r].type = p->vals[ins->out0 + k].type;
         q->vals[r].kind = SLP_VAL_INS;
+        q->vals[r].lanes = p->vals[ins->out0 + k].lanes;
         q->vals[r].aux = q->nr_ins;
         o->map[ins->out0 + k] = r;
     }
@@ -858,7 +860,7 @@ _loop_vals(const slp_simplify_struct * o)
     return 0;
 }
 
-/* The MAIN value of op with flags fl on the nr_in operands t of q (with no
+/* The MAIN scalar of op with flags fl on the nr_in operands t of q (with no
  * immediates), merged with one visible here or made here. */
 static slp_val
 _make(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong nr_in, const uint32_t * t)
@@ -879,6 +881,7 @@ _make(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong nr_in, const uint
     v = q->nr_vals++;
     q->vals[v].type = SLP_MAIN;
     q->vals[v].kind = SLP_VAL_INS;
+    q->vals[v].lanes = 1;
     q->vals[v].aux = q->nr_ins;
     if (o->height != NULL)
         o->height[v] = _height(o, nr_in, t);
@@ -1016,6 +1019,37 @@ _consts(const slp_simplify_struct * o, slong nr_in, const uint32_t * t)
     return c;
 }
 
+/* As _instruction below, for ins with a value of several lanes: it is only
+ * merged.  Besides the operands t, which leave room for it, its key has the
+ * lanes of a BROADCAST, or the lane of an INSERT or EXTRACT. */
+static void
+_instruction_lanes(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s,
+                   unsigned fl, uint32_t * t)
+{
+    slp_op_t op = (slp_op_t) ins->op;
+    slong nr_in = ins->nr_in, nr = nr_in, k;
+    uint16_t key = (uint16_t) (op | (fl << 8));
+    uint32_t h;
+    slp_val v;
+
+    if (op == SLP_OP_BROADCAST)
+        t[nr++] = o->p->vals[ins->out0].lanes;
+    else if (op == SLP_OP_INSERT || op == SLP_OP_EXTRACT)
+        t[nr++] = s[nr_in];
+
+    h = _hash(key, 0, nr, t);
+    v = _find(&o->ins, h, key, 0, nr, t);
+    if (v != SLP_NONE)
+    {
+        for (k = 0; k < ins->nr_out; k++)
+            o->map[ins->out0 + k] = v + k;
+        return;
+    }
+
+    _emit(o, op, fl, nr_in, ins, s, t);
+    _insert(&o->ins, h, key, 0, nr, t, o->map[ins->out0]);
+}
+
 static void
 _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
@@ -1042,6 +1076,12 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     }
 
     _canonical(o, op, t, &c);
+
+    if (op >= SLP_OP_BROADCAST || p->vals[ins->out0].lanes > 1)
+    {
+        _instruction_lanes(o, ins, s, fl, t);
+        return;
+    }
 
     if (c == (1u << nr_in) - 1 && _fold(o, ins, op, nr_in, t))
         return;
@@ -1114,6 +1154,7 @@ _tree_class(const slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * 
 {
     if ((ins->op != SLP_OP_ADD && ins->op != SLP_OP_SUB && ins->op != SLP_OP_MUL)
             || o->p->vals[ins->out0].type != SLP_MAIN
+            || o->p->vals[ins->out0].lanes > 1
             || !(_flags(o, ins, s) & SLP_INS_REASSOC))
         return 0;
     return (ins->op == SLP_OP_MUL) ? 2 : 1;

@@ -1,0 +1,820 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include <string.h>
+#include "test_helpers.h"
+#include "ulong_extras.h"
+#include "gr.h"
+#include "gr_vec.h"
+#include "dfloat.h"
+#include "slp.h"
+
+#define MAX_LANES 8
+#define NR_RINGS 7
+
+/* (for use outside of the test function) */
+#define LANES_FAIL(...) flint_throw(FLINT_ERROR, __VA_ARGS__)
+
+static void
+_lanes_ring(gr_ctx_t ctx, int k)
+{
+    if (k == 0) gr_ctx_init_fmpz(ctx);
+    else if (k == 1) gr_ctx_init_limb(ctx);
+    else if (k == 2) gr_ctx_init_uint(ctx, 8);
+    else if (k == 3) gr_ctx_init_uint(ctx, 32);
+    else if (k == 4) GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+    else if (k == 5) gr_ctx_init_ffloat(ctx);
+    else gr_ctx_init_nmod(ctx, 1000003);
+}
+
+/* Whether x = y, or both are NaN. */
+static int
+_lanes_equal(gr_srcptr x, gr_srcptr y, gr_ctx_t ctx)
+{
+    int flt = _slp_ctx_float(ctx);
+
+    if (flt == 64)
+    {
+        double a, b;
+        memcpy(&a, x, 8);
+        memcpy(&b, y, 8);
+        return (a != a && b != b) || memcmp(x, y, 8) == 0;
+    }
+    if (flt == 32)
+    {
+        float a, b;
+        memcpy(&a, x, 4);
+        memcpy(&b, y, 4);
+        return (a != a && b != b) || memcmp(x, y, 4) == 0;
+    }
+    return gr_equal(x, y, ctx) == T_TRUE;
+}
+
+/* Every op by itself ********************************************************/
+
+/* The types of the operands and then of the outputs of op on T. */
+static void
+_lanes_types(uint8_t * t, slp_op_t op, slp_type_t type)
+{
+    slong nr_in = slp_op_info[op].nr_in, nr = nr_in + slp_op_info[op].nr_out, k;
+
+    for (k = 0; k < nr; k++)
+        t[k] = type;
+
+    if (op == SLP_OP_SEL) t[0] = SLP_CARRY;
+    if (op == SLP_OP_MUL_2EXP || op == SLP_OP_DIV_2EXP || op == SLP_OP_ROTL || op == SLP_OP_ROTR)
+        t[1] = SLP_Z64;
+    if (op == SLP_OP_SET_Z64 || op == SLP_OP_SET_BITS) t[0] = SLP_Z64;
+    if (op == SLP_OP_GET_Z64 || op == SLP_OP_GET_BITS) t[1] = SLP_Z64;
+    if (op == SLP_OP_EQ || op == SLP_OP_NE || op == SLP_OP_LT || op == SLP_OP_LE)
+        t[2] = SLP_CARRY;
+    if (op == SLP_OP_ADC || op == SLP_OP_SBB) t[2] = t[4] = SLP_CARRY;
+}
+
+/* The program of the arrays (operands, outputs) setting the outputs to op
+ * on the operands, in w lanes.  CARRY values are held as Z64, 0 or 1. */
+static void
+_lanes_op_program(slp_t p, slp_op_t op, const uint8_t * t, int w, gr_ctx_t ctx)
+{
+    slong nr_in = slp_op_info[op].nr_in, nr_out = slp_op_info[op].nr_out, k;
+    slp_arr arr[8];
+    slp_val i, len, zero, one, v[8], r;
+    slp_ins_ptr ins;
+
+    slp_init(p, ctx);
+    for (k = 0; k < nr_in + nr_out; k++)
+    {
+        slp_type_t type = (t[k] == SLP_MAIN) ? SLP_MAIN : SLP_Z64;
+        arr[k] = (k < nr_in) ? slp_input(p, type) : slp_output(p, type);
+    }
+    len = slp_const_z64(p, w);
+    for (k = 0; k < nr_in + nr_out; k++)
+        slp_arr_len(p, arr[k], len);
+    i = slp_const_z64(p, 0);
+    one = slp_const_z64(p, 1);
+    slp_fit_length(p, 30, 30, 0);
+    zero = slp_broadcast(p, i, w);
+    one = slp_broadcast(p, one, w);
+
+    for (k = 0; k < nr_in; k++)
+    {
+        v[k] = slp_load_lanes(p, arr[k], i, 0, w);
+        if (t[k] == SLP_CARRY)
+            v[k] = slp_ne(p, v[k], zero);
+    }
+
+    ins = p->ins + p->nr_ins;
+    r = p->nr_vals;
+    ins->op = op;
+    ins->flags = 0;
+    ins->nr_in = nr_in;
+    ins->nr_out = nr_out;
+    ins->out0 = r;
+    for (k = 0; k < nr_in; k++)
+        ins->in[k] = v[k];
+    for (k = 0; k < nr_out; k++)
+    {
+        p->vals[r + k].type = t[nr_in + k];
+        p->vals[r + k].kind = SLP_VAL_INS;
+        p->vals[r + k].lanes = w;
+        p->vals[r + k].aux = p->nr_ins;
+    }
+    p->nr_ins++;
+    p->nr_vals += nr_out;
+
+    for (k = 0; k < nr_out; k++)
+        slp_store(p, arr[nr_in + k], i, 0,
+                  (t[nr_in + k] == SLP_CARRY) ? slp_sel(p, r + k, one, zero) : r + k);
+}
+
+/* Draws operands in[k] for op and sets out[k] to its outputs; returns 0 if
+ * it is undefined or fails on them. */
+static int
+_lanes_draw(void ** out, void ** in, slp_op_t op, const uint8_t * t, flint_rand_t state, gr_ctx_t ctx)
+{
+    slong nr_in = slp_op_info[op].nr_in, k;
+    int edge = n_randint(state, 2) ? 500 : 0;
+    slong bits = n_randint(state, 2) ? 3 : 80;      /* (small, for units of Z) */
+
+    for (k = 0; k < nr_in; k++)
+    {
+        int64_t z;
+
+        if (t[k] == SLP_MAIN)
+        {
+            _slp_randtest_main(in[k], state, ctx, 1 + n_randint(state, bits), edge);
+            continue;
+        }
+        if (t[k] == SLP_CARRY) z = n_randint(state, 2);
+        else if (k == 1 && t[0] == SLP_MAIN) z = n_randint(state, 70);
+        else if (n_randint(state, 2)) z = (int64_t) n_randint(state, 100) - 50;
+        else z = _slp_randtest_z64(state, INT64_MIN, INT64_MAX, edge);
+        memcpy(in[k], &z, 8);
+    }
+
+    if (op == SLP_OP_DIVREM_PREINV && *(ulong *) in[1] != 0)
+        *(ulong *) in[2] = n_preinvert_limb(*(ulong *) in[1]);
+    if (op == SLP_OP_UDIVREM_2BY1)
+    {
+        ulong d = *(ulong *) in[2] | (UWORD(1) << (FLINT_BITS - 1));
+
+        *(ulong *) in[2] = d;
+        *(ulong *) in[0] %= d;
+        *(ulong *) in[3] = n_preinvert_limb(d);
+    }
+    /* (unspecified) */
+    if (op == SLP_OP_GET_BITS && !_lanes_equal(in[0], in[0], ctx))
+        return 0;
+    if (op == SLP_OP_GET_BITS && gr_is_zero(in[0], ctx) == T_UNKNOWN)
+        return 0;
+
+    return _slp_eval(out, op, t, (const void * const *) in, ctx) == GR_SUCCESS;
+}
+
+static void
+_lanes_test_op(slp_op_t op, slp_type_t type, int w, flint_rand_t state, gr_ctx_t ctx)
+{
+    slong nr_in = slp_op_info[op].nr_in, nr = nr_in + slp_op_info[op].nr_out, sz = ctx->sizeof_elem;
+    slong k, l, tries;
+    uint8_t t[8];
+    slp_t p, q;
+    int64_t z[8][MAX_LANES];
+    gr_ptr m[8], ref[8];
+    int64_t zref[8][MAX_LANES];
+    void * args[8];
+
+    /* (Euclidean division, which gr does not have over Z/nZ) */
+    if (_slp_ctx_nmod(ctx) && type == SLP_MAIN
+            && (op == SLP_OP_DIV || op == SLP_OP_REM || op == SLP_OP_DIVREM))
+        return;
+
+    _lanes_types(t, op, type);
+    _lanes_op_program(p, op, t, w, ctx);
+    if (slp_verify(NULL, p) != SLP_SUCCESS)
+    {
+        /* not an op of this type and ring: nor is it on scalars */
+        slp_clear(p);
+        _lanes_op_program(p, op, t, 2, ctx);
+        for (k = 0; k < p->nr_vals; k++)
+            p->vals[k].lanes = 1;
+        /* (without the lanes, only BROADCAST is wrong) */
+        for (k = 0; k < p->nr_ins; k++)
+            if (p->ins[k].op == SLP_OP_BROADCAST)
+                p->ins[k].op = SLP_OP_MOVE;
+        if (slp_verify(NULL, p) == SLP_SUCCESS)
+            LANES_FAIL("%s is valid only on scalars\n", slp_op_info[op].name);
+        slp_clear(p);
+        return;
+    }
+
+    for (k = 0; k < nr; k++)
+    {
+        m[k] = gr_heap_init_vec(MAX_LANES, ctx);
+        ref[k] = gr_heap_init_vec(MAX_LANES, ctx);
+        args[k] = (t[k] == SLP_MAIN) ? (void *) m[k] : (void *) z[k];
+    }
+
+    for (l = 0; l < w; l++)
+    {
+        void * in[8], * out[8];
+
+        for (k = 0; k < nr_in; k++)
+            in[k] = (t[k] == SLP_MAIN) ? (void *) GR_ENTRY(m[k], l, sz) : (void *) (z[k] + l);
+        for (k = nr_in; k < nr; k++)
+            out[k - nr_in] = (t[k] == SLP_MAIN) ? (void *) GR_ENTRY(ref[k], l, sz) : (void *) (zref[k] + l);
+        for (tries = 0; tries < 2000 && !_lanes_draw(out, in, op, t, state, ctx); tries++)
+            ;
+        if (tries == 2000)
+            LANES_FAIL("%s: no operands found\n", slp_op_info[op].name);
+    }
+
+    slp_init(q, ctx);
+    slp_simplify(q, p);
+    slp_dce(q, q);
+
+    for (tries = 0; tries < 2; tries++)
+    {
+        if (slp_run(NULL, tries ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+            LANES_FAIL("%s: status\n", slp_op_info[op].name);
+        for (k = nr_in; k < nr; k++)
+            for (l = 0; l < w; l++)
+                if ((t[k] == SLP_MAIN) ? !_lanes_equal(GR_ENTRY(m[k], l, sz), GR_ENTRY(ref[k], l, sz), ctx)
+                                       : z[k][l] != zref[k][l])
+                    LANES_FAIL("%s: output %wd, lane %wd of %d, %s\n", slp_op_info[op].name,
+                                       k - nr_in, l, w, tries ? "simplified" : "as is");
+    }
+
+    for (k = 0; k < nr; k++)
+    {
+        gr_heap_clear_vec(m[k], MAX_LANES, ctx);
+        gr_heap_clear_vec(ref[k], MAX_LANES, ctx);
+    }
+    slp_clear(p);
+    slp_clear(q);
+}
+
+/* Random programs ***********************************************************/
+
+/* A program is made twice by the same choices: with values of w lanes, and,
+ * if split, with w scalars for each of them. */
+typedef struct
+{
+    slp_val v[MAX_LANES];   /* v[0], or if split and vec, the lanes */
+    int type;
+    int vec;
+}
+_lanes_item;
+
+typedef struct
+{
+    slp_ptr p;
+    int w;
+    int split;
+    flint_rand_struct * state;
+    _lanes_item pool[1000];
+    slong nr;
+    slp_arr arr[2];         /* of Z64 and MAIN, NR_ELEM elements */
+}
+_lanes_gen;
+
+#define NR_ELEM 24
+#define PER(g, x) (((g)->split && (x)->vec) ? (g)->w : 1)
+
+static const _lanes_item *
+_lanes_pick(_lanes_gen * g, int type, int vec)
+{
+    slong k = n_randint(g->state, g->nr), j;
+
+    for (j = 0; j < g->nr; j++, k = (k + 1) % g->nr)
+        if (g->pool[k].type == type && g->pool[k].vec == vec)
+            return g->pool + k;
+    LANES_FAIL("no value to pick\n");
+}
+
+static _lanes_item *
+_lanes_push(_lanes_gen * g, int type, int vec)
+{
+    _lanes_item * x = g->pool + g->nr++;
+
+    x->type = type;
+    x->vec = vec;
+    return x;
+}
+
+static void _lanes_block(_lanes_gen * g, slong nr, int depth);
+
+/* The values of nr items, one after the other. */
+static slong
+_lanes_flat(slp_val * v, const _lanes_gen * g, const _lanes_item * x, slong nr)
+{
+    slong k, l, n = 0;
+
+    for (k = 0; k < nr; k++)
+        for (l = 0; l < PER(g, x + k); l++)
+            v[n++] = x[k].v[l];
+    return n;
+}
+
+/* Pushes items like x[k], whose values are v. */
+static void
+_lanes_unflat(_lanes_gen * g, const _lanes_item * x, slong nr, const slp_val * v)
+{
+    slong k, l;
+
+    for (k = 0; k < nr; k++)
+    {
+        _lanes_item * y = _lanes_push(g, x[k].type, x[k].vec);
+
+        for (l = 0; l < PER(g, y); l++)
+            y->v[l] = *v++;
+    }
+}
+
+/* Picks nr items like x. */
+static void
+_lanes_like(_lanes_gen * g, _lanes_item * y, const _lanes_item * x, slong nr)
+{
+    slong k;
+
+    for (k = 0; k < nr; k++)
+        y[k] = *_lanes_pick(g, x[k].type, x[k].vec);
+}
+
+/* A for loop (kind 0), a do loop (1) or an if (2), with values of any kind
+ * passed on. */
+static void
+_lanes_nest(_lanes_gen * g, int kind, int depth)
+{
+    slp_ptr p = g->p;
+    _lanes_item x[4], y[4];
+    slp_val v[4 * MAX_LANES + 1], r[4 * MAX_LANES + 1];
+    slong nr = 1 + n_randint(g->state, 4), body = 1 + n_randint(g->state, 6), n, k, mark = g->nr;
+
+    for (k = 0; k < nr; k++)
+        x[k] = *_lanes_pick(g, n_randint(g->state, 3), n_randint(g->state, 3) != 0);
+
+    if (kind == 0)
+    {
+        slp_val c = slp_const_z64(p, n_randint(g->state, 4));
+        slp_loop l;
+
+        n = _lanes_flat(v, g, x, nr);
+        l = slp_loop_begin(p, c, 0, 1, n, v);
+        for (k = 0; k < n; k++)
+            v[k] = slp_loop_carried(l, k);
+        _lanes_unflat(g, x, nr, v);
+        _lanes_block(g, body, depth - 1);
+        _lanes_like(g, y, x, nr);
+        slp_fit_length(p, 1, n, n + 3);
+        _lanes_flat(v, g, y, nr);
+        slp_loop_end(p, l, v, r);
+    }
+    else if (kind == 1)
+    {
+        slp_val one = slp_const_z64(p, 1), end = slp_const_z64(p, n_randint(g->state, 3)), i;
+        slp_do h;
+
+        v[0] = one;
+        n = _lanes_flat(v + 1, g, x, nr);
+        h = slp_do_begin(p, n + 1, v);
+        i = slp_do_carried(h, 0);
+        for (k = 0; k < n; k++)
+            v[k] = slp_do_carried(h, k + 1);
+        _lanes_unflat(g, x, nr, v);
+        _lanes_block(g, body, depth - 1);
+        _lanes_like(g, y, x, nr);
+        slp_fit_length(p, 3, n + 3, n + 4);
+        _lanes_flat(v + 1, g, y, nr);
+        v[0] = slp_add(p, i, one);
+        slp_do_end(p, h, slp_le(p, i, end), v, r);
+        memmove(r, r + 1, n * sizeof(slp_val));
+    }
+    else
+    {
+        slp_cond h;
+
+        n = _lanes_flat(v, g, x, nr);
+        h = slp_if(p, _lanes_pick(g, SLP_CARRY, 0)->v[0], n);
+        _lanes_block(g, body, depth - 1);
+        _lanes_like(g, y, x, nr);
+        slp_fit_length(p, 1, n, n + 3);
+        _lanes_flat(v, g, y, nr);
+        slp_else(p, h, v);
+        g->nr = mark;
+        _lanes_block(g, body, depth - 1);
+        _lanes_like(g, y, x, nr);
+        slp_fit_length(p, 1, n, n + 3);
+        _lanes_flat(v, g, y, nr);
+        slp_fi(p, h, v, r);
+    }
+
+    g->nr = mark;
+    _lanes_unflat(g, x, nr, r);
+}
+
+static void
+_lanes_block(_lanes_gen * g, slong nr, int depth)
+{
+    slp_ptr p = g->p;
+    slong l;
+
+    for ( ; nr > 0; nr--)
+    {
+        int what = n_randint(g->state, 12), type = n_randint(g->state, 3), vec = n_randint(g->state, 4) != 0;
+        int lane = n_randint(g->state, g->w), op = n_randint(g->state, 3);
+        _lanes_item a, b, c, r;
+
+        slp_fit_length(p, 2 * MAX_LANES, 6 * MAX_LANES, 6 * MAX_LANES);
+
+        if (what < 2 && depth > 0)
+            _lanes_nest(g, n_randint(g->state, 3), depth);
+        else if (what < 6)
+        {
+            a = *_lanes_pick(g, type, vec);
+            b = *_lanes_pick(g, type, vec);
+            for (l = 0; l < PER(g, &a); l++)
+            {
+                slp_val u = a.v[l], v = b.v[l];
+
+                if (type == SLP_MAIN) r.v[l] = (op == 0) ? slp_add(p, u, v) : (op == 1) ? slp_sub(p, u, v) : slp_neg(p, u);
+                else r.v[l] = (op == 0) ? slp_and(p, u, v) : (op == 1) ? slp_xor(p, u, v) : slp_or(p, u, v);
+            }
+            *_lanes_push(g, type, vec) = (r.type = type, r.vec = vec, r);
+        }
+        else if (what == 6)
+        {
+            a = *_lanes_pick(g, SLP_Z64, vec);
+            b = *_lanes_pick(g, SLP_Z64, vec);
+            for (l = 0; l < PER(g, &a); l++)
+                r.v[l] = op ? slp_lt(p, a.v[l], b.v[l]) : slp_eq(p, a.v[l], b.v[l]);
+            *_lanes_push(g, SLP_CARRY, vec) = (r.type = SLP_CARRY, r.vec = vec, r);
+        }
+        else if (what == 7)
+        {
+            c = *_lanes_pick(g, SLP_CARRY, vec);
+            a = *_lanes_pick(g, type, vec);
+            b = *_lanes_pick(g, type, vec);
+            for (l = 0; l < PER(g, &a); l++)
+                r.v[l] = slp_sel(p, c.v[l], a.v[l], b.v[l]);
+            *_lanes_push(g, type, vec) = (r.type = type, r.vec = vec, r);
+        }
+        else if (what == 8)
+        {
+            a = *_lanes_pick(g, type, 0);
+            for (l = 0; l < g->w; l++)
+                r.v[l] = a.v[0];
+            if (!g->split)
+                r.v[0] = slp_broadcast(p, a.v[0], g->w);
+            *_lanes_push(g, type, 1) = (r.type = type, r.vec = 1, r);
+        }
+        else if (what == 9)
+        {
+            r = *_lanes_pick(g, type, 1);
+            a = *_lanes_pick(g, type, 0);
+            if (g->split) r.v[lane] = a.v[0];
+            else r.v[0] = slp_insert(p, r.v[0], lane, a.v[0]);
+            *_lanes_push(g, type, 1) = r;
+        }
+        else if (what == 10)
+        {
+            a = *_lanes_pick(g, type, 1);
+            r.v[0] = g->split ? a.v[lane] : slp_extract(p, a.v[0], lane);
+            *_lanes_push(g, type, 0) = (r.type = type, r.vec = 0, r);
+        }
+        else
+        {
+            slong len = vec ? g->w : 1, i0 = n_randint(g->state, 2 * NR_ELEM);
+            int32_t off = (int32_t) n_randint(g->state, NR_ELEM - len + 1) - (int32_t) i0;
+            slp_val i = slp_const_z64(p, i0);
+            slp_arr arr;
+
+            type = (type == SLP_MAIN) ? SLP_MAIN : SLP_Z64;
+            arr = g->arr[type == SLP_MAIN];
+            if (op)
+                a = *_lanes_pick(g, type, vec);
+            a.vec = vec;
+            for (l = 0; l < PER(g, &a); l++)
+            {
+                if (op) slp_store(p, arr, i, off + l, a.v[l]);
+                else a.v[l] = slp_load_lanes(p, arr, i, off + l, g->split ? 1 : len);
+            }
+            if (!op)
+                *_lanes_push(g, type, vec) = (a.type = type, a);
+        }
+    }
+}
+
+static void
+_lanes_program(slp_t p, int w, int split, ulong seed, gr_ctx_t ctx)
+{
+    _lanes_gen * g = flint_malloc(sizeof(_lanes_gen));
+    slp_val len, i;
+    slong k, l, j;
+
+    slp_init(p, ctx);
+    g->p = p;
+    g->w = w;
+    g->split = split;
+    g->nr = 0;
+    g->state = flint_malloc(sizeof(flint_rand_struct));
+    flint_rand_init(g->state);
+    flint_rand_set_seed(g->state, seed, seed + 1);
+
+    g->arr[0] = slp_inplace(p, SLP_Z64);
+    g->arr[1] = slp_inplace(p, SLP_MAIN);
+    _lanes_push(g, SLP_Z64, 0)->v[0] = slp_scalar(p, SLP_Z64);
+    _lanes_push(g, SLP_CARRY, 0)->v[0] = slp_scalar(p, SLP_CARRY);
+    _lanes_push(g, SLP_MAIN, 0)->v[0] = slp_scalar(p, SLP_MAIN);
+    len = slp_const_z64(p, NR_ELEM);
+    slp_arr_len(p, g->arr[0], len);
+    slp_arr_len(p, g->arr[1], len);
+
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 6 * MAX_LANES, 6 * MAX_LANES, 0);
+    for (k = 0; k < 4; k++)
+    {
+        _lanes_item * x = _lanes_push(g, (k < 2) ? SLP_Z64 : SLP_MAIN, 1);
+
+        for (l = 0; l < PER(g, x); l++)
+            x->v[l] = slp_load_lanes(p, g->arr[k / 2], i, (k % 2) * w + l, split ? 1 : w);
+    }
+    {
+        _lanes_item * x = _lanes_push(g, SLP_CARRY, 1);
+
+        for (l = 0; l < PER(g, x); l++)
+            x->v[l] = slp_lt(p, g->pool[3].v[l], g->pool[4].v[l]);
+    }
+
+    _lanes_block(g, 1 + n_randint(g->state, 12), 3);
+
+    /* the last vectors, so that they are of use */
+    for (k = g->nr - 1, j = 0; k >= 0 && j < 4; k--)
+        if (g->pool[k].vec && g->pool[k].type != SLP_CARRY)
+        {
+            slp_fit_length(p, MAX_LANES, 0, 0);
+            for (l = 0; l < PER(g, g->pool + k); l++)
+                slp_store(p, g->arr[g->pool[k].type == SLP_MAIN], i, (j % 3) * w + l, g->pool[k].v[l]);
+            j++;
+        }
+
+    slp_fit_length(p, 1, 0, 0);
+    slp_return2(p, _lanes_pick(g, SLP_Z64, 0)->v[0], _lanes_pick(g, SLP_CARRY, 0)->v[0]);
+
+    flint_rand_clear(g->state);
+    flint_free(g->state);
+    flint_free(g);
+}
+
+static void
+_lanes_test_program(int w, ulong seed, slp_compiler_t c, flint_rand_t state, gr_ctx_t ctx)
+{
+    slp_t p[3];
+    int64_t z0[NR_ELEM], z[3][NR_ELEM], x = (int64_t) n_randint(state, 8);
+    gr_ptr m0 = gr_heap_init_vec(NR_ELEM + 1, ctx), m[3];
+    uint64_t ret[3][2];
+    int cy = n_randint(state, 2);
+    slong j, k, sz = ctx->sizeof_elem;
+
+    _lanes_program(p[0], w, 1, seed, ctx);
+    _lanes_program(p[1], w, 0, seed, ctx);
+    slp_init(p[2], ctx);
+    slp_simplify(p[2], p[1]);
+    slp_dce(p[2], p[2]);
+
+    for (k = 0; k < NR_ELEM; k++)
+        z0[k] = n_randint(state, 8);
+    for (k = 0; k <= NR_ELEM; k++)
+        GR_MUST_SUCCEED(gr_set_ui(GR_ENTRY(m0, k, sz), n_randint(state, 100), ctx));
+
+    for (j = 0; j < 3; j++)
+    {
+        void * args[5];
+
+        m[j] = gr_heap_init_vec(NR_ELEM, ctx);
+        GR_MUST_SUCCEED(_gr_vec_set(m[j], m0, NR_ELEM, ctx));
+        memcpy(z[j], z0, sizeof(z0));
+        args[0] = z[j];
+        args[1] = m[j];
+        args[2] = &x;
+        args[3] = &cy;
+        args[4] = GR_ENTRY(m0, NR_ELEM, sz);
+
+        if (slp_run(ret[j], p[j], args, n_randint(state, 2) ? SLP_RUN_DEBUG : 0) != GR_SUCCESS)
+            LANES_FAIL("program %wd: status\n", j);
+        if (ret[j][0] != ret[0][0] || ret[j][1] != ret[0][1] || memcmp(z[j], z[0], sizeof(z0)) != 0)
+        {
+            slp_print(p[j]);
+            LANES_FAIL("program %wd, %d lanes, Z64 or returned\n", j, w);
+        }
+        for (k = 0; k < NR_ELEM; k++)
+            if (gr_equal(GR_ENTRY(m[j], k, sz), GR_ENTRY(m[0], k, sz), ctx) != T_TRUE)
+            {
+                slp_print(p[j]);
+                LANES_FAIL("program %wd, %d lanes, entry %wd\n", j, w, k);
+            }
+    }
+
+    /* with all relaxations, the results may differ, but not the lanes */
+    if (_slp_ctx_float(ctx))
+    {
+        slp_arena_struct a;
+        slp_t q;
+
+        _slp_arena_init(&a);
+        slp_init(q, ctx);
+        _slp_simplify(q, p[1], SLP_INS_RELAX >> 1, &a);
+        if (slp_verify(NULL, q) != SLP_SUCCESS)
+            LANES_FAIL("relaxed: not valid\n");
+        slp_clear(q);
+        _slp_arena_clear(&a);
+    }
+
+    /* no code is made of them yet */
+    {
+        slp_code_t f;
+
+        slp_code_init(f);
+        if (slp_compile(f, c, p[1], NULL) != SLP_ERR_UNSUPPORTED)
+            LANES_FAIL("compiled\n");
+        slp_code_clear(f);
+    }
+
+    for (j = 0; j < 3; j++)
+    {
+        gr_heap_clear_vec(m[j], NR_ELEM, ctx);
+        slp_clear(p[j]);
+    }
+    gr_heap_clear_vec(m0, NR_ELEM + 1, ctx);
+}
+
+TEST_FUNCTION_START(slp_lanes, state)
+{
+    slp_compiler_t c;
+    slong iter;
+    int ring;
+
+    slp_compiler_init(c);
+
+    for (ring = 0; ring < NR_RINGS; ring++)
+    {
+        gr_ctx_t ctx;
+        int op, type;
+
+        _lanes_ring(ctx, ring);
+
+        for (iter = 0; iter < 3 * flint_test_multiplier(); iter++)
+            for (op = SLP_OP_MOVE; op < SLP_OP_BROADCAST; op++)
+                for (type = 0; type < SLP_TYPE_COUNT; type++)
+                    if (slp_op_info[op].types & SLP_TYPE_MASK(type))
+                        _lanes_test_op(op, type, 2 + n_randint(state, MAX_LANES - 1), state, ctx);
+
+        if (ring != 5)
+            for (iter = 0; iter < 200 * flint_test_multiplier(); iter++)
+                _lanes_test_program(2 + n_randint(state, MAX_LANES - 1), n_randlimb(state), c, state, ctx);
+
+        gr_ctx_clear(ctx);
+    }
+
+    /* what simplify merges: the same BROADCAST, INSERT or EXTRACT, but not
+       of another number of lanes or another lane; and x ^ x is not made a
+       scalar */
+    {
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_arr r;
+        slp_val a, v, i, n;
+        slong k, nr[4] = { 0 };
+
+        gr_ctx_init_limb(ctx);
+        slp_init(p, ctx);
+        slp_init(q, ctx);
+        r = slp_output(p, SLP_Z64);
+        a = slp_scalar(p, SLP_Z64);
+        n = slp_const_z64(p, 100);
+        i = slp_const_z64(p, 0);
+        slp_arr_len(p, r, n);
+        slp_fit_length(p, 40, 40, 0);
+        for (k = 0; k < 2; k++)
+        {
+            v = slp_broadcast(p, a, 4);
+            slp_store(p, r, i, 0, v);
+            slp_store(p, r, i, 4, slp_broadcast(p, a, 2));
+            slp_store(p, r, i, 6, slp_insert(p, v, 1, i));
+            slp_store(p, r, i, 10, slp_insert(p, v, 2, i));
+            slp_store(p, r, i, 14, slp_extract(p, v, 1));
+            slp_store(p, r, i, 15, slp_extract(p, v, 2));
+            slp_store(p, r, i, 16, slp_xor(p, v, v));
+        }
+        slp_simplify(q, p);
+        for (k = 0; k < q->nr_ins; k++)
+        {
+            nr[0] += (q->ins[k].op == SLP_OP_BROADCAST);
+            nr[1] += (q->ins[k].op == SLP_OP_INSERT);
+            nr[2] += (q->ins[k].op == SLP_OP_EXTRACT);
+            nr[3] += (q->ins[k].op == SLP_OP_XOR);
+        }
+        if (slp_verify(NULL, q) != SLP_SUCCESS || nr[0] != 2 || nr[1] != 2 || nr[2] != 2 || nr[3] != 1)
+            TEST_FUNCTION_FAIL("merged: %wd, %wd, %wd, %wd\n", nr[0], nr[1], nr[2], nr[3]);
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(ctx);
+    }
+
+    /* sums of vectors are not reassociated, as if of scalars */
+    {
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_arr r;
+        slp_val i, n, v, w;
+        slp_arena_struct a;
+        slong k;
+
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+        slp_init(p, ctx);
+        slp_init(q, ctx);
+        _slp_arena_init(&a);
+        r = slp_inplace(p, SLP_MAIN);
+        n = slp_const_z64(p, 100);
+        i = slp_const_z64(p, 0);
+        slp_arr_len(p, r, n);
+        slp_fit_length(p, 40, 40, 0);
+        w = slp_load_lanes(p, r, i, 0, 4);
+        for (k = 1; k < 5; k++)
+        {
+            v = slp_load_lanes(p, r, i, 4 * k, 4);
+            w = slp_add(p, w, v);
+        }
+        slp_store(p, r, i, 0, w);
+        _slp_simplify(q, p, SLP_FP_REASSOC, &a);
+        if (slp_verify(NULL, q) != SLP_SUCCESS || q->nr_ins != p->nr_ins)
+            TEST_FUNCTION_FAIL("reassociated\n");
+        _slp_arena_clear(&a);
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(ctx);
+    }
+
+    /* values of 3 lanes through the SEAM of a loop of 2 copies: x = a[0..2],
+       x = 2 x + b (copy 0), x = x + b (copy 1), entered at copy 1 if n is
+       odd */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_arr r;
+        slp_val i, n, len, v, x;
+        slp_loop l;
+        int64_t m, k, j;
+
+        gr_ctx_init_fmpz(ctx);
+        slp_init(p, ctx);
+        r = slp_inplace(p, SLP_Z64);
+        n = slp_scalar(p, SLP_Z64);
+        len = slp_const_z64(p, 6);
+        i = slp_const_z64(p, 0);
+        slp_arr_len(p, r, len);
+        slp_fit_length(p, 20, 20, 20);
+        x = slp_load_lanes(p, r, i, 0, 3);
+        v = slp_load_lanes(p, r, i, 3, 3);
+        l = slp_loop_begin(p, n, 0, 1, 1, &x);
+        x = slp_loop_carried(l, 0);
+        x = slp_add(p, slp_add(p, x, x), v);
+        slp_seam(p, l, &x, &x);
+        x = slp_add(p, x, v);
+        slp_loop_end(p, l, &x, &x);
+        slp_store(p, r, i, 0, x);
+
+        for (m = 0; m < 6; m++)
+        {
+            int64_t y[6] = { 1, -2, 3, 40, 50, 60 }, z[3] = { 1, -2, 3 };
+            void * args[2];
+
+            args[0] = y;
+            args[1] = &m;
+            for (k = m % 2; k < m + m % 2; k++)
+                for (j = 0; j < 3; j++)
+                    z[j] = (k % 2 == 0) ? 2 * z[j] + y[3 + j] : z[j] + y[3 + j];
+            if (slp_run(NULL, p, args, SLP_RUN_DEBUG) != GR_SUCCESS || memcmp(y, z, sizeof(z)) != 0)
+                TEST_FUNCTION_FAIL("seam, %d copies\n", (int) m);
+        }
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
+    slp_compiler_clear(c);
+
+    TEST_FUNCTION_END(state);
+}
+
+#undef MAX_LANES
+#undef NR_RINGS
+#undef NR_ELEM
+#undef PER
+#undef LANES_FAIL

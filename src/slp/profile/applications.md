@@ -290,6 +290,11 @@ throughput:
   measures (on request, or at the first compilation that needs it), where
   the results are kept, how noise and cores of different kinds are dealt
   with, and what other targets than the host get (the generic table).
+- **simplifying values of several lanes**: so far they are only merged.
+  Constants (a BROADCAST of one), identities, contraction into FMA,
+  strength reduction and reassociation within lanes are to work as on
+  scalars.  This matters for programs written with lanes, and for what
+  widening itself makes: a loop is widened after it is simplified.
 
 ## Division by divisor
 

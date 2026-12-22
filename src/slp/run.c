@@ -42,6 +42,9 @@ enum { CLS_NONE, CLS_WORD, CLS_Z64, CLS_CARRY, CLS_LIMB, CLS_UINT, CLS_FLOAT, CL
 
 #define CODE(cls, op) ((cls) * SLP_OP_COUNT + (op))
 
+/* The code of all ops from LOAD on with a value of several lanes. */
+#define CODE_LANES CODE(CLS_NONE, SLP_OP_BROADCAST)
+
 typedef struct
 {
     uint16_t code;
@@ -82,7 +85,7 @@ _indep_struct;
 /* Z64 and CARRY values, and MAIN values over the limb ring (below 2^w) or a
  * float ring (as the bits of the double, or of the float in the low half),
  * are stored as words in w; other MAIN values in the gr vector m.  Both are
- * indexed by value. */
+ * indexed by value, and by lane: lane l of value v is at v + l nr_vals. */
 typedef struct
 {
     slp_srcptr p;
@@ -100,22 +103,56 @@ typedef struct
     uint64_t * tw;          /* temporaries for parallel copies */
     gr_ptr tm;
     _indep_struct * ind;    /* or NULL, if nothing is to be checked */
+    char * mem;             /* what slp_run allocated: the block of the
+                               above, */
+    int on_heap;            /* if not on its stack, */
+    slong nr_gr;            /* beginning with this many ring elements */
+    slong lanes;            /* the most lanes of a value */
 }
 slp_runner;
 
 #define W(v) (R->w[v])
 #define M(v) GR_ENTRY(R->m, (v), R->sz)
 #define TM(k) GR_ENTRY(R->tm, (k), R->sz)
+#define LANE(v, l) ((slong) (v) + (l) * R->p->nr_vals)
 
-FLINT_NORETURN static void
-_fail(slong ix, const char * what)
+static void
+_indep_free(_indep_struct * d)
 {
+    slong k;
+
+    if (d == NULL)
+        return;
+    for (k = 0; k < d->nr_touch; k++)
+        flint_free(d->touch[k]);
+    flint_free(d->touch);
+    flint_free(d->index);
+    flint_free(d->run);
+    flint_free(d);
+}
+
+/* Frees what slp_run allocated. */
+static void
+_clear(slp_runner * R)
+{
+    _indep_free(R->ind);
+    if (R->nr_gr != 0)
+        _gr_vec_clear((gr_ptr) R->mem, R->nr_gr, R->ctx);
+    if (R->on_heap)
+        flint_free(R->mem);
+}
+
+/* (the throw may be caught) */
+FLINT_NORETURN static void
+_fail(slp_runner * R, slong ix, const char * what)
+{
+    _clear(R);
     flint_throw(FLINT_ERROR, "slp_run: instruction %wd: %s\n", ix, what);
 }
 
 /* Functions taking debug are inlined with it constant, so that CHECK costs
  * nothing when it is 0. */
-#define CHECK(cond, what) do { if (debug && !(cond)) _fail(ix, what); } while (0)
+#define CHECK(cond, what) do { if (debug && !(cond)) _fail(R, ix, what); } while (0)
 
 static int
 _is_word(const slp_runner * R, slp_val v)
@@ -123,16 +160,45 @@ _is_word(const slp_runner * R, slp_val v)
     return R->p->vals[v].type != SLP_MAIN || R->limb || R->flt;
 }
 
+/* Lane l of v is at v + l nr_vals (see LANE). */
 static int
 _copy(slp_runner * R, slp_val dst, slp_val src)
 {
-    if (_is_word(R, dst))
+    slong l;
+    int status = GR_SUCCESS;
+
+    if (R->lanes == 1)
     {
+        if (!_is_word(R, dst))
+            return gr_set(M(dst), M(src), R->ctx);
         W(dst) = W(src);
         return GR_SUCCESS;
     }
 
-    return gr_set(M(dst), M(src), R->ctx);
+    if (_is_word(R, dst))
+    {
+        for (l = 0; l < R->p->vals[dst].lanes; l++)
+            W(LANE(dst, l)) = W(LANE(src, l));
+        return GR_SUCCESS;
+    }
+
+    for (l = 0; l < R->p->vals[dst].lanes; l++)
+        status |= gr_set(M(LANE(dst, l)), M(LANE(src, l)), R->ctx);
+    return status;
+}
+
+static void
+_swap(slp_runner * R, slp_val dst, slp_val src)
+{
+    slong l, lanes = (R->lanes == 1) ? 1 : R->p->vals[dst].lanes;
+
+    for (l = 0; l < lanes; l++)
+    {
+        if (_is_word(R, dst))
+            W(LANE(dst, l)) = W(LANE(src, l));
+        else
+            gr_swap(M(LANE(dst, l)), M(LANE(src, l)), R->ctx);
+    }
 }
 
 /* Sets dst + k = src[k] for k < len, where the ranges do not overlap. */
@@ -155,12 +221,7 @@ _swap_list(slp_runner * R, slp_val dst, const uint32_t * src, slong len)
     slong k;
 
     for (k = 0; k < len; k++)
-    {
-        if (_is_word(R, dst + k))
-            W(dst + k) = W(src[k]);
-        else
-            gr_swap(M(dst + k), M(src[k]), R->ctx);
-    }
+        _swap(R, dst + k, src[k]);
 }
 
 /* Swaps dst + k and src + k for k < len, where the ranges do not overlap. */
@@ -170,36 +231,34 @@ _swap_range(slp_runner * R, slp_val dst, slp_val src, slong len)
     slong k;
 
     for (k = 0; k < len; k++)
-    {
-        if (_is_word(R, dst + k))
-            W(dst + k) = W(src + k);
-        else
-            gr_swap(M(dst + k), M(src + k), R->ctx);
-    }
+        _swap(R, dst + k, src + k);
 }
 
 /* Sets dst + k = src[k] for k < len, where dst and src may overlap. */
 static int
 _parallel_copy(slp_runner * R, slp_val dst, const uint32_t * src, slong len)
 {
-    slong k;
+    slong k, l, t = 0;
     int status = GR_SUCCESS;
 
     for (k = 0; k < len; k++)
-    {
-        if (_is_word(R, dst + k))
-            R->tw[k] = W(src[k]);
-        else
-            status |= gr_set(TM(k), M(src[k]), R->ctx);
-    }
+        for (l = 0; l < R->p->vals[dst + k].lanes; l++, t++)
+        {
+            if (_is_word(R, dst + k))
+                R->tw[t] = W(LANE(src[k], l));
+            else
+                status |= gr_set(TM(t), M(LANE(src[k], l)), R->ctx);
+        }
 
+    t = 0;
     for (k = 0; k < len; k++)
-    {
-        if (_is_word(R, dst + k))
-            W(dst + k) = R->tw[k];
-        else
-            gr_swap(M(dst + k), TM(k), R->ctx);
-    }
+        for (l = 0; l < R->p->vals[dst + k].lanes; l++, t++)
+        {
+            if (_is_word(R, dst + k))
+                W(LANE(dst + k, l)) = R->tw[t];
+            else
+                gr_swap(M(LANE(dst + k, l)), TM(t), R->ctx);
+        }
 
     return status;
 }
@@ -225,6 +284,9 @@ _list_cls(const slp_runner * R, const uint32_t * src, slong len, slong lo, slong
     for (k = 0; k < len; k++)
     {
         slp_val_info_srcptr v = p->vals + src[k];
+
+        if (v->lanes > 1)
+            return CLS_MAIN;
 
         /* the copy for CLS_SWAP is not parallel for words */
         if (_is_word(R, src[k]))
@@ -258,6 +320,7 @@ _list_cls(const slp_runner * R, const uint32_t * src, slong len, slong lo, slong
  *      IF:          jump = its ELSE, or its FI if there is none
  *      ELSE:        jump = its FI, aux = the first result
  *      LOAD, STORE: aux = the array
+ *      CODE_LANES:  jump = the class the op has on scalars
  *
  * The stack has room for nr_ins entries. */
 static void
@@ -329,7 +392,7 @@ _decode(slp_runner * R, int64_t * stack)
                 d->aux = p->ins[top].out0 + 1;
                 cls = CLS_WORD;
                 for (k = 0; k < ins->nr_in; k++)
-                    if (!_is_word(R, ins->out0 + k))
+                    if (!_is_word(R, ins->out0 + k) || p->vals[ins->out0 + k].lanes > 1)
                         cls = CLS_MAIN;
                 break;
             case SLP_OP_FI:
@@ -370,6 +433,15 @@ _decode(slp_runner * R, int64_t * stack)
         }
 
         d->code = CODE(cls, op);
+
+        if (R->lanes > 1 && (op >= SLP_OP_BROADCAST
+                || (op >= SLP_OP_MOVE && p->vals[ins->out0].lanes > 1)
+                || (op == SLP_OP_LOAD && p->vals[ins->out0].lanes > 1)
+                || (op == SLP_OP_STORE && p->vals[s[0]].lanes > 1)))
+        {
+            d->code = CODE_LANES;
+            d->jump = cls;
+        }
     }
 }
 
@@ -1022,21 +1094,6 @@ _indep_new(slp_srcptr p)
     return d;
 }
 
-static void
-_indep_free(_indep_struct * d)
-{
-    slong k;
-
-    if (d == NULL)
-        return;
-    for (k = 0; k < d->nr_touch; k++)
-        flint_free(d->touch[k]);
-    flint_free(d->touch);
-    flint_free(d->index);
-    flint_free(d->run);
-    flint_free(d);
-}
-
 /* Instruction ix accesses entry k of arr: checks that no other iteration of
  * the loops open wrote it, and if it is written, that none accessed it. */
 static void
@@ -1066,10 +1123,7 @@ _touch(slp_runner * R, slong ix, slp_arr arr, slong k, int write)
         else if (t->iter == iter)
             t->written |= write;
         else if (write || t->written)
-        {
-            _indep_free(d);
-            _fail(ix, "loop iterations not independent");
-        }
+            _fail(R, ix, "loop iterations not independent");
         else
             t->iter = -1;
     }
@@ -1078,7 +1132,7 @@ _touch(slp_runner * R, slong ix, slp_arr arr, slong k, int write)
 /* The index of the entry of arr at position W(i) + off, to be read or
  * written. */
 FLINT_FORCE_INLINE slong
-_entry(slp_runner * R, slong ix, slp_arr arr, slp_val i, int32_t off, int write, int debug)
+_entry(slp_runner * R, slong ix, slp_arr arr, slp_val i, int64_t off, int write, int debug)
 {
     int64_t k = (int64_t) W(i) + off;
 
@@ -1086,6 +1140,111 @@ _entry(slp_runner * R, slong ix, slp_arr arr, slp_val i, int32_t off, int write,
     if (debug && R->ind != NULL)
         _touch(R, ix, arr, (slong) k, write);
     return (slong) k;
+}
+
+/* op, from MOVE to SET_BITS, of class cls, on scalars.  R need not be of a
+ * program. */
+static int
+_op(slp_runner * R, slong ix, slp_op_t op, int cls, const uint32_t * s, slp_val r, int debug)
+{
+    slong k;
+
+    if (op == SLP_OP_MOVE || op == SLP_OP_SEL)
+    {
+        k = (op == SLP_OP_MOVE) ? s[0] : (W(s[0]) ? s[1] : s[2]);
+        if (cls == CLS_MAIN)
+            return gr_set(M(r), M(k), R->ctx);
+        W(r) = W(k);
+        return GR_SUCCESS;
+    }
+
+    switch (cls)
+    {
+        case CLS_Z64: _op_z64(R, ix, op, s, r, debug); return GR_SUCCESS;
+        case CLS_CARRY: _op_carry(R, op, s, r); return GR_SUCCESS;
+        case CLS_LIMB: return _op_limb(R, ix, op, s, r, debug);
+        case CLS_UINT: return _op_uint(R, ix, op, s, r, debug);
+        case CLS_FLOAT: _op_float(R, ix, op, s, r, debug); return GR_SUCCESS;
+        default: return _op_main(R, ix, op, s, r, debug);
+    }
+}
+
+/* Instruction ix, of CODE_LANES. */
+FLINT_STATIC_NOINLINE int
+_run_lanes(slp_runner * R, slong ix, int debug)
+{
+    slp_srcptr p = R->p;
+    const slp_dins_struct * d = R->dins + ix;
+    const uint32_t * s = d->s;
+    slp_op_t op = (slp_op_t) d->op;
+    slp_val r = d->r, v = (op == SLP_OP_STORE) ? s[0] : r;
+    slong lanes = p->vals[v].lanes, l, k;
+    int word = _is_word(R, v), status = GR_SUCCESS;
+
+#define SET(dst, src) \
+    do { \
+        if (word) W(dst) = W(src); \
+        else status |= gr_set(M(dst), M(src), R->ctx); \
+    } while (0)
+
+    switch (op)
+    {
+        case SLP_OP_LOAD:
+        case SLP_OP_STORE:
+        {
+            int store = (op == SLP_OP_STORE);
+            slong sz = (p->vals[v].type == SLP_Z64) ? 8 : R->sz;
+
+            for (l = 0; l < lanes; l++)
+            {
+                gr_ptr x;
+
+                k = _entry(R, ix, d->aux, s[store], (int64_t) (int32_t) s[2 + store] + l, store, debug);
+                x = GR_ENTRY(R->base[d->aux], k, sz);
+
+                if (word && store) _slp_word_set(x, W(LANE(v, l)), sz);
+                else if (word) W(LANE(v, l)) = _slp_word_get(x, sz);
+                else if (store) status |= gr_set(x, M(LANE(v, l)), R->ctx);
+                else status |= gr_set(M(LANE(v, l)), x, R->ctx);
+            }
+            break;
+        }
+
+        case SLP_OP_BROADCAST:
+            for (l = 0; l < lanes; l++)
+                SET(LANE(r, l), s[0]);
+            break;
+
+        case SLP_OP_INSERT:
+            for (l = 0; l < lanes; l++)
+                SET(LANE(r, l), (l == (slong) s[2]) ? (slong) s[1] : LANE(s[0], l));
+            break;
+
+        case SLP_OP_EXTRACT:
+            SET(r, LANE(s[0], (slong) s[1]));
+            break;
+
+        /* with lane l in the place of lane 0 */
+        default:
+        {
+            uint64_t * w = R->w;
+            gr_ptr m = R->m;
+
+            for (l = 0; l < lanes && status == GR_SUCCESS; l++)
+            {
+                R->w = w + l * p->nr_vals;
+                if (m != NULL)
+                    R->m = GR_ENTRY(m, l * p->nr_vals, R->sz);
+                status = _op(R, ix, op, d->jump, s, r, debug);
+            }
+            R->w = w;
+            R->m = m;
+        }
+    }
+
+#undef SET
+
+    return status;
 }
 
 /* Runs the decoded program from instruction 0.  Only the cases that may
@@ -1400,6 +1559,11 @@ _run(uint64_t * ret, slp_runner * R, int debug)
                 ix++;
                 break;
 
+            case CODE_LANES:
+                TRY(_run_lanes(R, ix, debug));
+                ix++;
+                break;
+
             /* move and select */
 
             case CODE(CLS_WORD, SLP_OP_MOVE):
@@ -1488,6 +1652,7 @@ slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags)
 {
     slp_runner R;
     slong ix, nr_tmp = 1, nr_main = 0, nr_ins = FLINT_MAX(p->nr_ins, 1);
+    slong lanes = 1, nr_vals;
     slong gr_bytes, bytes;
     int debug = (flags & SLP_RUN_DEBUG) != 0;
     int status;
@@ -1515,6 +1680,12 @@ slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags)
         if (p->ins[ix].op == SLP_OP_LOOP_END || p->ins[ix].op == SLP_OP_DO_END)
             nr_tmp = FLINT_MAX(nr_tmp, p->ins[ix].nr_in);
 
+    for (ix = 0; ix < p->nr_vals; ix++)
+        lanes = FLINT_MAX(lanes, p->vals[ix].lanes);
+    R.lanes = lanes;
+    nr_vals = lanes * p->nr_vals;
+    nr_tmp *= lanes;
+
     if (!R.limb && !R.flt)
         for (ix = 0; ix < p->nr_vals && nr_main == 0; ix++)
             nr_main = (p->vals[ix].type == SLP_MAIN);
@@ -1523,24 +1694,27 @@ slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags)
        unless there are none, then the words, ordered by decreasing
        alignment.  The stack for _decode shares its room with trip, which
        is only written while running. */
-    gr_bytes = nr_main ? (p->nr_vals + nr_tmp) * R.sz : 0;
+    gr_bytes = nr_main ? (nr_vals + nr_tmp) * R.sz : 0;
     gr_bytes = (gr_bytes + 7) & ~(slong) 7;
     bytes = gr_bytes
-          + (p->nr_vals + nr_tmp + nr_ins) * sizeof(uint64_t)
+          + (nr_vals + nr_tmp + nr_ins) * sizeof(uint64_t)
           + p->nr_arrs * sizeof(void *)
           + nr_ins * sizeof(slp_dins_struct);
     mem = (bytes <= SLP_RUN_STACK) ? (char *) stack : flint_malloc(bytes);
 
+    R.mem = mem;
+    R.on_heap = (mem != (char *) stack);
+    R.nr_gr = nr_main ? nr_vals + nr_tmp : 0;
     R.m = nr_main ? (gr_ptr) mem : NULL;
-    R.tm = nr_main ? GR_ENTRY(R.m, p->nr_vals, R.sz) : NULL;
+    R.tm = nr_main ? GR_ENTRY(R.m, nr_vals, R.sz) : NULL;
     R.w = (uint64_t *) (mem + gr_bytes);
-    R.tw = R.w + p->nr_vals;
+    R.tw = R.w + nr_vals;
     R.trip = (int64_t *) (R.tw + nr_tmp);
     R.base = (void **) (R.trip + nr_ins);
     R.dins = (slp_dins_struct *) (R.base + p->nr_arrs);
 
     if (nr_main)
-        _gr_vec_init(R.m, p->nr_vals + nr_tmp, R.ctx);
+        _gr_vec_init(R.m, nr_vals + nr_tmp, R.ctx);
 
     for (ix = 0; ix < p->nr_arrs; ix++)
         R.base[ix] = args[p->arrs[ix].arg];
@@ -1550,12 +1724,8 @@ slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags)
     status = _load_entry(&R, args, debug);
     if (status == GR_SUCCESS)
         status = debug ? _run_debug(ret, &R) : _run_fast(ret, &R);
-    _indep_free(R.ind);
 
-    if (nr_main)
-        _gr_vec_clear(R.m, p->nr_vals + nr_tmp, R.ctx);
-    if (mem != (char *) stack)
-        flint_free(mem);
+    _clear(&R);
 
     return status;
 }
@@ -1627,7 +1797,7 @@ _slp_eval(void * const * out, slp_op_t op, const uint8_t * type,
     slp_val r = nr_in;
     int cls, status = GR_SUCCESS, nr_main = 0;
 
-    if (op < SLP_OP_MOVE || nr_in == SLP_VARIABLE)
+    if (op < SLP_OP_MOVE || op >= SLP_OP_BROADCAST)
         flint_throw(FLINT_ERROR, "_slp_eval: bad op %d\n", (int) op);
 
     R->ctx = ctx;
@@ -1662,18 +1832,8 @@ _slp_eval(void * const * out, slp_op_t op, const uint8_t * type,
 
     if (status != GR_SUCCESS || !_defined(op, cls, R->flt, w))
         status = GR_UNABLE;
-    else if (op == SLP_OP_MOVE || op == SLP_OP_SEL)
-    {
-        k = (op == SLP_OP_MOVE) ? 0 : (w[0] ? 1 : 2);
-        if (cls == CLS_WORD) w[r] = w[k];
-        else status = gr_set(M(r), M(k), ctx);
-    }
-    else if (cls == CLS_Z64) _op_z64(R, 0, op, s, r, 0);
-    else if (cls == CLS_CARRY) _op_carry(R, op, s, r);
-    else if (cls == CLS_LIMB) status = _op_limb(R, 0, op, s, r, 0);
-    else if (cls == CLS_UINT) status = _op_uint(R, 0, op, s, r, 0);
-    else if (cls == CLS_FLOAT) _op_float(R, 0, op, s, r, 0);
-    else status = _op_main(R, 0, op, s, r, 0);
+    else
+        status = _op(R, 0, op, cls, s, r, 0);
 
     for (k = 0; k < nr_out && status == GR_SUCCESS; k++)
     {
@@ -1696,3 +1856,5 @@ _slp_eval(void * const * out, slp_op_t op, const uint8_t * type,
 #undef TM
 #undef CHECK
 #undef CODE
+#undef LANE
+#undef CODE_LANES

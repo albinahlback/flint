@@ -264,6 +264,7 @@ _copy_ins(slp_unroll_struct * o, slong ix, slp_val index, slp_val i, int32_t del
 
             q->vals[r].type = p->vals[ins->out0 + k].type;
             q->vals[r].kind = SLP_VAL_INS;
+            q->vals[r].lanes = p->vals[ins->out0 + k].lanes;
             q->vals[r].aux = (uint32_t) q->nr_ins;
             o->map[ins->out0 + k] = r;
         }

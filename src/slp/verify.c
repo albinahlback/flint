@@ -77,6 +77,9 @@ _verify_tables(slp_srcptr p)
         }
         else if (v->kind != SLP_VAL_INS)
             return SLP_ERR_FORMAT;
+
+        if (v->lanes == 0 || (v->kind != SLP_VAL_INS && v->lanes != 1))
+            return SLP_ERR_LANES;
     }
 
     for (ix = 0; ix < p->nr_args; ix++)
@@ -427,8 +430,12 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
                 if (e->nr_in != nr_in)
                     return SLP_ERR_LOOP;
                 for (k = 0; k < nr_in; k++)
+                {
                     if (p->vals[es[k]].type != t[k])
                         return SLP_ERR_TYPE;
+                    if (p->vals[es[k]].lanes != p->vals[s[k]].lanes)
+                        return SLP_ERR_LANES;
+                }
             }
 
             for (k = 0; k < nr_in; k++)
@@ -613,6 +620,96 @@ _define_outputs(slp_verifier * V, slong ix, const uint8_t * res, uint32_t scope)
     return SLP_SUCCESS;
 }
 
+/* Whether the nr values v[k] have as many lanes as those from r on. */
+static int
+_same_lanes(slp_srcptr p, const uint32_t * v, slp_val r, slong nr)
+{
+    slong k;
+
+    for (k = 0; k < nr; k++)
+        if (p->vals[v[k]].lanes != p->vals[r + k].lanes)
+            return 0;
+    return 1;
+}
+
+/* Checks the lanes of the operands s and the outputs of ins, which are
+ * otherwise valid (those of the arms of an if are compared at its FI). */
+static int
+_verify_lanes(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s)
+{
+    slp_val r = ins->out0, first;
+    slong nr_in = ins->nr_in, k;
+    int ok = 1, w;
+
+#define LANES(v) (p->vals[v].lanes)
+
+    switch (ins->op)
+    {
+        case SLP_OP_RETURN:
+            for (k = 0; k < 2; k++)
+                ok &= (s[k] == SLP_NONE || LANES(s[k]) == 1);
+            break;
+
+        case SLP_OP_LOOP_BEGIN:
+            ok = LANES(s[0]) == 1 && LANES(r) == 1 && _same_lanes(p, s + 1, r + 1, nr_in - 1);
+            break;
+
+        case SLP_OP_LOOP_END:
+        case SLP_OP_SEAM:
+            ok = _same_lanes(p, s, r, nr_in) && _same_lanes(p, s, s[nr_in] + 1, nr_in);
+            break;
+
+        case SLP_OP_DO_END:
+            first = p->ins[s[nr_in]].out0;
+            ok = LANES(s[0]) == 1 && _same_lanes(p, s + 1, r, nr_in - 1)
+                && _same_lanes(p, s + 1, first, nr_in - 1);
+            break;
+
+        case SLP_OP_DO_BEGIN:
+        case SLP_OP_FI:
+            ok = _same_lanes(p, s, r, nr_in);
+            break;
+
+        case SLP_OP_ELSE:
+            break;
+
+        case SLP_OP_IF:
+        case SLP_OP_ASSUME:
+        case SLP_OP_LOAD:
+            ok = LANES(s[0]) == 1;
+            break;
+
+        case SLP_OP_STORE:
+            ok = LANES(s[1]) == 1;
+            break;
+
+        case SLP_OP_BROADCAST:
+            ok = LANES(s[0]) == 1 && LANES(r) >= 2;
+            break;
+
+        case SLP_OP_INSERT:
+            w = LANES(s[0]);
+            ok = w >= 2 && LANES(s[1]) == 1 && LANES(r) == w && s[2] < (uint32_t) w;
+            break;
+
+        case SLP_OP_EXTRACT:
+            w = LANES(s[0]);
+            ok = w >= 2 && LANES(r) == 1 && s[1] < (uint32_t) w;
+            break;
+
+        default:
+            w = LANES(s[0]);
+            for (k = 1; k < nr_in; k++)
+                ok &= (LANES(s[k]) == w);
+            for (k = 0; k < ins->nr_out; k++)
+                ok &= (LANES(r + k) == w);
+    }
+
+#undef LANES
+
+    return ok ? SLP_SUCCESS : SLP_ERR_LANES;
+}
+
 static int
 _verify(slong * where, slp_verifier * V)
 {
@@ -638,6 +735,7 @@ _verify(slong * where, slp_verifier * V)
         TRY(_verify_format(&s, p, p->ins + ix));
         TRY(_verify_ins(res, &scope, V, ix, s));
         TRY(_define_outputs(V, ix, res, scope));
+        TRY(_verify_lanes(p, p->ins + ix, s));
     }
 
     if (V->depth != 0)

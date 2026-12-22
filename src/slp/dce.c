@@ -309,6 +309,7 @@ _outputs(slp_dce_out_struct * o, slp_srcptr p, slp_ins_srcptr ins)
 
         q->vals[r].type = p->vals[ins->out0 + k].type;
         q->vals[r].kind = SLP_VAL_INS;
+        q->vals[r].lanes = p->vals[ins->out0 + k].lanes;
         q->vals[r].aux = q->nr_ins;
         o->map[ins->out0 + k] = r;
     }

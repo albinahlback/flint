@@ -23,6 +23,7 @@ _slp_const64(slp_t p, slp_type_t type, uint64_t c)
     r = p->nr_vals;
     p->vals[r].type = type;
     p->vals[r].kind = SLP_VAL_CONST;
+    p->vals[r].lanes = 1;
     p->vals[r].aux = p->nr_cst64;
 
     p->cst64[p->nr_cst64] = c;
@@ -51,6 +52,7 @@ slp_const_main(slp_t p, gr_srcptr c)
     r = p->nr_vals;
     p->vals[r].type = SLP_MAIN;
     p->vals[r].kind = SLP_VAL_CONST;
+    p->vals[r].lanes = 1;
     p->vals[r].aux = p->nr_cst;
 
     p->nr_vals++;

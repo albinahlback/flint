@@ -1322,6 +1322,75 @@ TEST_FUNCTION_START(slp_run, state)
         gr_ctx_clear(ctx);
     }
 
+    /* what is undefined in some lane throws: an element outside the array, of
+       10, a sum that overflows, and an element of another iteration */
+    {
+        /* load 4 lanes at i, add c in lane 3, and store at i + d, for i in
+           0, s, 2s; in a loop marked independent */
+        static const struct { int i, s, d; } T[] = {
+            { 0, 0, 6 },          /* the same elements written thrice */
+            { 0, 1, 0 },
+            { 0, 3, 0 },          /* overlapping in one */
+            { -2, 4, 0 },         /* from -2 on */
+            { 0, 4, 0 },          /* up to 11 */
+            { 0, 4, -4 },         /* written below 0 */
+        };
+        gr_ctx_t ctx;
+        slong t;
+        int n;
+
+        gr_ctx_init_fmpz(ctx);
+        for (t = 0; t < (slong) (sizeof(T) / sizeof(T[0])) + 4; t++)
+        for (n = 1; n <= 3; n++)
+        {
+            slp_t p;
+            slp_arr a;
+            slp_val i, v, len;
+            slp_loop l;
+            int64_t av[14] = { 0 };
+            void * args[1];
+            int s, i0, d, ok, k = t - (slong) (sizeof(T) / sizeof(T[0]));
+            int64_t c = 0;
+
+            if (k < 0)
+            {
+                i0 = T[t].i; s = T[t].s; d = T[t].d;
+                ok = (t <= 2) ? n == 1 : (t == 4) && n <= 2;
+            }
+            else
+            {
+                /* the last lane in the last element, or one past it; and an
+                   overflow in the last lane, or none */
+                i0 = (k == 1) ? 7 : 6; s = 0; d = 0; c = (k == 3) ? INT64_MAX : 1;
+                ok = (k == 0 || k == 2) && n == 1;
+            }
+
+            args[0] = av;
+            slp_init(p, ctx);
+            a = slp_inplace(p, SLP_Z64);
+            len = slp_const_z64(p, 10);
+            slp_arr_len(p, a, len);
+            slp_fit_length(p, 20, 20, 10);
+            for (i = 0; i < 14; i++)
+                av[i] = 1;
+            i = slp_const_z64(p, n);
+            v = slp_const_z64(p, s);
+            len = slp_const_z64(p, c);
+            l = slp_loop_begin(p, i, 1, 1, 0, NULL);
+            slp_loop_independent(p, l);
+            i = slp_mul(p, slp_loop_index(l), v);
+            v = slp_load_lanes(p, a, i, i0, 4);
+            v = slp_add(p, v, slp_insert(p, slp_sub(p, v, v), 3, len));
+            slp_store(p, a, i, i0 + d, v);
+            slp_loop_end(p, l, NULL, NULL);
+
+            if (_run_throws(p, args) != !ok)
+                TEST_FUNCTION_FAIL("lanes, case %wd, %d iterations\n", t, n);
+            slp_clear(p);
+        }
+        gr_ctx_clear(ctx);
+    }
+
     /* a false assume throws in debug mode, and is ignored otherwise */
     {
         slp_val x, c;

@@ -81,7 +81,8 @@ _op_ok(slp_op_t op, int t, int ring, int field, int limb)
 {
     slp_op_info_srcptr info = slp_op_info + op;
 
-    if (op < SLP_OP_MOVE)
+    /* (values of one lane only) */
+    if (op < SLP_OP_MOVE || op >= SLP_OP_BROADCAST)
         return 0;
 
     if (t == SLP_MAIN && (info->flags & SLP_OP_LIMB64) && limb != 64)

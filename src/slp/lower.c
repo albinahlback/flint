@@ -581,6 +581,7 @@ _copy(slp_lower_struct * o, slong ix, uint32_t * t)
 
         info->type = p->vals[ins->out0 + k].type;
         info->kind = SLP_VAL_INS;
+        info->lanes = p->vals[ins->out0 + k].lanes;
         info->aux = q->nr_ins;
         o->map[ins->out0 + k] = q->nr_vals++;
     }

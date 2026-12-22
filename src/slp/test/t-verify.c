@@ -390,6 +390,7 @@ TEST_FUNCTION_START(slp_verify, state)
     p->ins[8].out0 = p->nr_vals;
     p->vals[p->nr_vals].type = SLP_Z64;
     p->vals[p->nr_vals].kind = SLP_VAL_INS;
+    p->vals[p->nr_vals].lanes = 1;
     p->vals[p->nr_vals].aux = 8;
     p->nr_vals++;
     if (_check_verify(p, SLP_ERR_RETURN, 9, "an arm does not return"))
@@ -401,6 +402,7 @@ TEST_FUNCTION_START(slp_verify, state)
     p->ins[5].out0 = p->nr_vals;
     p->vals[p->nr_vals].type = SLP_Z64;
     p->vals[p->nr_vals].kind = SLP_VAL_INS;
+    p->vals[p->nr_vals].lanes = 1;
     p->vals[p->nr_vals].aux = 5;
     p->nr_vals++;
     slp_return(p, n);                       /* both arms fall through to it */
@@ -656,6 +658,67 @@ TEST_FUNCTION_START(slp_verify, state)
             if (_check_verify(p, (k == 0 || k == 5) ? SLP_SUCCESS : SLP_ERR_FORMAT,
                               (k == 0 || k == 5) ? -1 : (k == 1 || k == 6) ? 0 : (k == 3) ? 2 : 1,
                               "exact flags"))
+                TEST_FUNCTION_FAIL("case %d\n", k);
+            slp_clear(p);
+        }
+    }
+
+    /* lanes: k changes one thing in a valid program */
+    {
+        /* the instruction that is wrong, or -1 for the tables */
+        static const int bad[] = { 0, -1, -1, 0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 4, 6, 7 };
+        int k;
+
+        for (k = 0; k < (int) (sizeof(bad) / sizeof(bad[0])); k++)
+        {
+            slp_t p;
+            slp_arr a;
+            slp_val n, cy, v, u, e, w, res;
+            slp_loop l;
+            slp_do h;
+            slp_cond f;
+            slp_val next[2];
+
+            /* (the ELSE is compared with the FI, as 14) */
+            if (k == 13)
+                continue;
+
+            slp_init(p, zz);
+            slp_fit_length(p, 20, 30, 30);
+            a = slp_inplace(p, SLP_Z64);
+            n = slp_scalar(p, SLP_Z64);
+            cy = slp_scalar(p, SLP_CARRY);
+            slp_arr_len(p, a, n);
+
+            v = slp_broadcast(p, n, 4);                             /* 0 */
+            u = slp_load_lanes(p, a, n, 0, 4);                      /* 1 */
+            w = slp_add(p, v, (k == 5) ? n : u);                    /* 2 */
+            e = slp_extract(p, w, (k == 6) ? 4 : (k == 7) ? -1 : 3);/* 3 */
+            w = slp_insert(p, w, (k == 8) ? 4 : 0, (k == 20) ? v : e);  /* 4 */
+            slp_store(p, a, (k == 9) ? v : n, 0, w);                /* 5 */
+            l = slp_loop_begin(p, (k == 10) ? v : n, 0, 1, 1, &w);  /* 6 */
+            slp_loop_end(p, l, (k == 11) ? &n : &v, &res);          /* 7 */
+            f = slp_if(p, (k == 12) ? slp_eq(p, v, u) : cy, 1);     /* 8 */
+            slp_else(p, f, &res);                                   /* 9 */
+            slp_fi(p, f, (k == 14) ? &n : &v, &res);                /* 10 */
+            h = slp_do_begin(p, 1, &res);                           /* 11 */
+            next[0] = (k == 16) ? n : w;
+            slp_do_end(p, h, cy, next, &res);                       /* 12 */
+            w = slp_eq(p, res, u);                                  /* 13 */
+            slp_assume(p, (k == 18) ? w : cy);                      /* 14 */
+            slp_return(p, (k == 19) ? v : n);                       /* 15 */
+
+            if (k == 1) p->vals[n].lanes = 2;
+            if (k == 2) p->vals[v].lanes = 0;
+            if (k == 3) p->vals[v].lanes = 1;
+            if (k == 4) p->ins[1].in[0] = v;
+            if (k == 15) p->vals[slp_do_carried(h, 0)].lanes = 3;
+            if (k == 17) p->vals[w].lanes = 1;
+            if (k == 21) p->vals[l.index].lanes = 4;
+            if (k == 22) p->vals[p->ins[7].out0].lanes = 1;
+            /* (the EQ is an instruction before the IF) */
+            if (_check_verify(p, (k == 0) ? SLP_SUCCESS : SLP_ERR_LANES,
+                              (k == 0) ? -1 : bad[k] + (k == 12), "lanes"))
                 TEST_FUNCTION_FAIL("case %d\n", k);
             slp_clear(p);
         }

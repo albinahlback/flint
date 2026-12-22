@@ -55,6 +55,8 @@ slp_type_t;
 #define SLP_ERR_FORMAT          8   /* malformed instruction record */
 #define SLP_ERR_UNSUPPORTED     9
 #define SLP_ERR_RETURN          10  /* bad return placement or signature */
+#define SLP_ERR_LANES           11  /* values of different lanes, or a lane
+                                       that is not there */
 
 /* Operations ****************************************************************/
 
@@ -111,6 +113,18 @@ slp_type_t;
  * what may fail, INV and the divisions, nor for MUL_2EXP and DIV_2EXP by
  * counts that are not constant (SLP_ERR_UNSUPPORTED), unless they are
  * folded.
+ *
+ * A value has one lane (a scalar) or more, each holding an element of its
+ * type.  Arguments and constants are scalars, and so are the conditions of
+ * IF, DO_END and ASSUME, trip counts, the indices of loops, of LOAD and of
+ * STORE, and what is returned.  Ops from MOVE on, but for the last three,
+ * act on each lane by itself: all their operands have the same number of
+ * lanes, which their results get (SEL then selects by lane, and a shift
+ * has a count for each).  Values carried by loops and the results of ifs
+ * may have any number.  A LOAD or STORE of W lanes accesses W consecutive
+ * elements, lane 0 that of the index.  BROADCAST puts a scalar in all
+ * lanes, INSERT replaces one lane, and EXTRACT reads one; their operand or
+ * result that is not a scalar has at least 2 lanes.
  *
  * Limbs are MAIN values over the limb ring: Z/2^w Z of width w = 64
  * (gr_ctx_init_limb) or 8, 16 or 32 (gr_ctx_init_uint), all called the
@@ -212,6 +226,12 @@ typedef enum
     SLP_OP_GET_BITS,        /* (a) -> the bits of the float a as Z64 */
     SLP_OP_SET_BITS,        /* (Z64 a) -> the float of bits a */
 
+    SLP_OP_BROADCAST,       /* (a) -> a in every lane */
+    SLP_OP_INSERT,          /* (v, a)           imm: lane
+                             * -> v with a in this lane */
+    SLP_OP_EXTRACT,         /* (v)              imm: lane
+                             * -> this lane of v */
+
     SLP_OP_COUNT
 }
 slp_op_t;
@@ -290,7 +310,7 @@ typedef struct
 {
     uint8_t type;
     uint8_t kind;
-    uint16_t _unused;
+    uint16_t lanes;     /* >= 1 */
     uint32_t aux;
 }
 slp_val_info_struct;
@@ -797,7 +817,7 @@ int slp_verify(slong * where, const slp_t p);
  * instruction. */
 int slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags);
 
-/* Evaluates op (MOVE to SET_BITS) as slp_run does.  type gives the types of its
+/* Evaluates op (MOVE to SET_BITS) on scalars as slp_run does.  type gives the types of its
  * operands, then of its outputs.  in[k] points to operand k, and out[k] to
  * where output k is written: a uint64_t for Z64 (as two's complement),
  * CARRY (0 or 1) and limbs, else an initialised element of ctx.  Returns
@@ -1298,6 +1318,7 @@ ulong _slp_randtest_modulus(flint_rand_t state);
                                           \
     p->vals[r].type = otype;              \
     p->vals[r].kind = SLP_VAL_INS;        \
+    p->vals[r].lanes = p->vals[a].lanes;  \
     p->vals[r].aux = p->nr_ins;           \
                                           \
     p->nr_ins++;                          \
@@ -1318,6 +1339,7 @@ ulong _slp_randtest_modulus(flint_rand_t state);
                                           \
     p->vals[r].type = otype;              \
     p->vals[r].kind = SLP_VAL_INS;        \
+    p->vals[r].lanes = p->vals[a].lanes;  \
     p->vals[r].aux = p->nr_ins;           \
                                           \
     p->nr_ins++;                          \
@@ -1339,6 +1361,7 @@ ulong _slp_randtest_modulus(flint_rand_t state);
                                           \
     p->vals[r].type = otype;              \
     p->vals[r].kind = SLP_VAL_INS;        \
+    p->vals[r].lanes = p->vals[a].lanes;  \
     p->vals[r].aux = p->nr_ins;           \
                                           \
     p->nr_ins++;                          \
@@ -1359,9 +1382,11 @@ ulong _slp_randtest_modulus(flint_rand_t state);
                                           \
     p->vals[r].type = otype0;             \
     p->vals[r].kind = SLP_VAL_INS;        \
+    p->vals[r].lanes = p->vals[a].lanes;  \
     p->vals[r].aux = p->nr_ins;           \
     p->vals[r + 1].type = otype1;         \
     p->vals[r + 1].kind = SLP_VAL_INS;    \
+    p->vals[r + 1].lanes = p->vals[a].lanes; \
     p->vals[r + 1].aux = p->nr_ins;       \
                                           \
     p->nr_ins++;                          \
@@ -1385,9 +1410,11 @@ ulong _slp_randtest_modulus(flint_rand_t state);
                                           \
     p->vals[r].type = otype0;             \
     p->vals[r].kind = SLP_VAL_INS;        \
+    p->vals[r].lanes = p->vals[a].lanes;  \
     p->vals[r].aux = p->nr_ins;           \
     p->vals[r + 1].type = otype1;         \
     p->vals[r + 1].kind = SLP_VAL_INS;    \
+    p->vals[r + 1].lanes = p->vals[a].lanes; \
     p->vals[r + 1].aux = p->nr_ins;       \
                                           \
     p->nr_ins++;                          \
@@ -1469,6 +1496,7 @@ slp_udivrem_2by1(slp_t p, slp_val * r0, slp_val * r1, slp_val hi, slp_val lo, sl
     {
         p->vals[r + k].type = p->vals[hi].type;
         p->vals[r + k].kind = SLP_VAL_INS;
+        p->vals[r + k].lanes = p->vals[hi].lanes;
         p->vals[r + k].aux = p->nr_ins;
     }
 
@@ -1485,7 +1513,81 @@ slp_udivrem_2by1(slp_t p, slp_val * r0, slp_val * r1, slp_val hi, slp_val lo, sl
 #undef SLP_OP2_2
 #undef SLP_OP3_2
 
-SLP_INLINE slp_val slp_load(slp_t p, slp_arr arr, slp_val i, int32_t off)
+/* a in every one of lanes >= 2 lanes, for a scalar a. */
+SLP_INLINE slp_val slp_broadcast(slp_t p, slp_val a, int lanes)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slp_val r = p->nr_vals;
+
+    ins->op = SLP_OP_BROADCAST;
+    ins->flags = 0;
+    ins->nr_in = 1;
+    ins->nr_out = 1;
+    ins->out0 = r;
+    ins->in[0] = a;
+
+    p->vals[r].type = p->vals[a].type;
+    p->vals[r].kind = SLP_VAL_INS;
+    p->vals[r].lanes = lanes;
+    p->vals[r].aux = p->nr_ins;
+
+    p->nr_ins++;
+    p->nr_vals++;
+    return r;
+}
+
+/* v with the scalar a in the given lane. */
+SLP_INLINE slp_val slp_insert(slp_t p, slp_val v, int lane, slp_val a)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slp_val r = p->nr_vals;
+
+    ins->op = SLP_OP_INSERT;
+    ins->flags = 0;
+    ins->nr_in = 2;
+    ins->nr_out = 1;
+    ins->out0 = r;
+    ins->in[0] = v;
+    ins->in[1] = a;
+    ins->in[2] = lane;
+
+    p->vals[r].type = p->vals[v].type;
+    p->vals[r].kind = SLP_VAL_INS;
+    p->vals[r].lanes = p->vals[v].lanes;
+    p->vals[r].aux = p->nr_ins;
+
+    p->nr_ins++;
+    p->nr_vals++;
+    return r;
+}
+
+/* The given lane of v, as a scalar. */
+SLP_INLINE slp_val slp_extract(slp_t p, slp_val v, int lane)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slp_val r = p->nr_vals;
+
+    ins->op = SLP_OP_EXTRACT;
+    ins->flags = 0;
+    ins->nr_in = 1;
+    ins->nr_out = 1;
+    ins->out0 = r;
+    ins->in[0] = v;
+    ins->in[1] = lane;
+
+    p->vals[r].type = p->vals[v].type;
+    p->vals[r].kind = SLP_VAL_INS;
+    p->vals[r].lanes = 1;
+    p->vals[r].aux = p->nr_ins;
+
+    p->nr_ins++;
+    p->nr_vals++;
+    return r;
+}
+
+/* The elements i + off, ..., i + off + lanes - 1 of arr, one in each
+ * lane. */
+SLP_INLINE slp_val slp_load_lanes(slp_t p, slp_arr arr, slp_val i, int32_t off, int lanes)
 {
     slp_ins_ptr ins = p->ins + p->nr_ins;
     slp_val r = p->nr_vals;
@@ -1501,6 +1603,7 @@ SLP_INLINE slp_val slp_load(slp_t p, slp_arr arr, slp_val i, int32_t off)
 
     p->vals[r].type = p->arrs[arr].type;
     p->vals[r].kind = SLP_VAL_INS;
+    p->vals[r].lanes = lanes;
     p->vals[r].aux = p->nr_ins;
 
     p->nr_ins++;
@@ -1508,6 +1611,12 @@ SLP_INLINE slp_val slp_load(slp_t p, slp_arr arr, slp_val i, int32_t off)
     return r;
 }
 
+SLP_INLINE slp_val slp_load(slp_t p, slp_arr arr, slp_val i, int32_t off)
+{
+    return slp_load_lanes(p, arr, i, off, 1);
+}
+
+/* Stores v, of W lanes, to the elements i + off, ..., i + off + W - 1. */
 SLP_INLINE void slp_store(slp_t p, slp_arr arr, slp_val i, int32_t off, slp_val v)
 {
     slp_ins_ptr ins = p->ins + p->nr_ins;
@@ -1613,12 +1722,14 @@ slp_loop_begin(slp_t p, slp_val n, int32_t min, int32_t mult,
 
     p->vals[r].type = SLP_Z64;
     p->vals[r].kind = SLP_VAL_INS;
+    p->vals[r].lanes = 1;
     p->vals[r].aux = p->nr_ins;
 
     for (k = 0; k < nr_carried; k++)
     {
         p->vals[r + 1 + k].type = p->vals[init[k]].type;
         p->vals[r + 1 + k].kind = SLP_VAL_INS;
+        p->vals[r + 1 + k].lanes = p->vals[init[k]].lanes;
         p->vals[r + 1 + k].aux = p->nr_ins;
     }
 
@@ -1668,6 +1779,7 @@ slp_loop_end(slp_t p, slp_loop l, const slp_val * next, slp_val * res)
     {
         p->vals[r + k].type = p->vals[l.index + 1 + k].type;
         p->vals[r + k].kind = SLP_VAL_INS;
+        p->vals[r + k].lanes = p->vals[l.index + 1 + k].lanes;
         p->vals[r + k].aux = p->nr_ins;
 
         if (res != NULL) res[k] = r + k;
@@ -1705,6 +1817,7 @@ slp_seam(slp_t p, slp_loop l, const slp_val * state, slp_val * res)
     {
         p->vals[r + k].type = p->vals[l.index + 1 + k].type;
         p->vals[r + k].kind = SLP_VAL_INS;
+        p->vals[r + k].lanes = p->vals[l.index + 1 + k].lanes;
         p->vals[r + k].aux = p->nr_ins;
 
         if (res != NULL) res[k] = r + k;
@@ -1747,6 +1860,7 @@ slp_do_begin(slp_t p, slong nr_carried, const slp_val * init)
     {
         p->vals[r + k].type = p->vals[init[k]].type;
         p->vals[r + k].kind = SLP_VAL_INS;
+        p->vals[r + k].lanes = p->vals[init[k]].lanes;
         p->vals[r + k].aux = p->nr_ins;
     }
 
@@ -1787,6 +1901,7 @@ slp_do_end(slp_t p, slp_do h, slp_val c, const slp_val * next, slp_val * res)
     {
         p->vals[r + k].type = p->vals[h.first + k].type;
         p->vals[r + k].kind = SLP_VAL_INS;
+        p->vals[r + k].lanes = p->vals[h.first + k].lanes;
         p->vals[r + k].aux = p->nr_ins;
 
         if (res != NULL) res[k] = r + k;
@@ -1874,6 +1989,7 @@ slp_fi(slp_t p, slp_cond h, const slp_val * yield, slp_val * res)
     {
         p->vals[r + k].type = p->vals[yield[k]].type;
         p->vals[r + k].kind = SLP_VAL_INS;
+        p->vals[r + k].lanes = p->vals[yield[k]].lanes;
         p->vals[r + k].aux = p->nr_ins;
 
         if (res != NULL) res[k] = r + k;

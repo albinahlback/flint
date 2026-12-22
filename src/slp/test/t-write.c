@@ -72,6 +72,48 @@ TEST_FUNCTION_START(slp_write, state)
         gr_ctx_clear(ctx);
     }
 
+    /* lanes */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_arr x;
+        slp_val m, v, w;
+        slp_loop l;
+
+        gr_ctx_init_fmpz(ctx);
+        slp_init(p, ctx);
+        slp_fit_length(p, 10, 10, 10);
+        x = slp_inplace(p, SLP_MAIN);
+        m = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, x, m);
+        v = slp_load_lanes(p, x, m, 0, 4);
+        l = slp_loop_begin(p, m, 0, 1, 1, &v);
+        w = slp_add(p, slp_loop_carried(l, 0), v);
+        slp_loop_end(p, l, &w, &w);
+        v = slp_insert(p, w, 2, slp_extract(p, w, 3));
+        slp_store(p, x, m, 0, v);
+        slp_store(p, x, m, 4, slp_load(p, x, m, 0));
+        slp_broadcast(p, m, 16);
+
+        if (_check_str(p,
+            "fn (@0: inplace main[%0], %0: z64)\n"
+            "    %1<4> = load @0[%0 + 0]\n"
+            "    %5<4> = for %2 in 0..%0 (min 0, mult 1) propagate (%3<4> = %1)\n"
+            "    {\n"
+            "        %4<4> = add %3, %1\n"
+            "        next %4\n"
+            "    }\n"
+            "    %6 = extract %5[3]\n"
+            "    %7<4> = insert %5[2], %6\n"
+            "    store @0[%0 + 0], %7\n"
+            "    %8 = load @0[%0 + 0]\n"
+            "    store @0[%0 + 4], %8\n"
+            "    %9<16> = broadcast %0\n"))
+            TEST_FUNCTION_FAIL("%s\n", "lanes");
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
     /* mpn_addmul_1; fmpz stands in for the limb ring, which the printer
        does not need */
     {

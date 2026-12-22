@@ -198,6 +198,10 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     for (ix = 0; ix < p->nr_ins; ix++)
         if (p->ins[ix].op == SLP_OP_SEAM)
             return SLP_ERR_UNSUPPORTED;
+    /* (no back end has vectors yet) */
+    for (ix = 0; ix < p->nr_vals; ix++)
+        if (p->vals[ix].lanes > 1)
+            return SLP_ERR_UNSUPPORTED;
 
     _slp_compiler_optimize(c, p, (opts != NULL) ? opts->fp : 0);
 

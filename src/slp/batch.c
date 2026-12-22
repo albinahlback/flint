@@ -256,6 +256,7 @@ _copy(slp_batch_struct * o, slong ix)
 
         info->type = p->vals[ins->out0 + k].type;
         info->kind = SLP_VAL_INS;
+        info->lanes = p->vals[ins->out0 + k].lanes;
         info->aux = q->nr_ins;
         o->map[ins->out0 + k] = q->nr_vals++;
     }
@@ -282,6 +283,10 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
             return SLP_ERR_UNSUPPORTED;
         nr_slots = FLINT_MAX(nr_slots, slp_ins_nr_slots(p->ins + ix));
     }
+    /* (the elements of an instance are not consecutive) */
+    for (k = 0; k < p->nr_vals; k++)
+        if (p->vals[k].lanes > 1)
+            return SLP_ERR_UNSUPPORTED;
     if (nr_ins != 0 && p->ins[nr_ins - 1].op == SLP_OP_RETURN)
         ret = p->ins + --nr_ins;
 

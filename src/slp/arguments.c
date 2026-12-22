@@ -23,6 +23,7 @@ slp_scalar(slp_t p, slp_type_t type)
     r = p->nr_vals;
     p->vals[r].type = type;
     p->vals[r].kind = SLP_VAL_ARG;
+    p->vals[r].lanes = 1;
     p->vals[r].aux = p->nr_args;
 
     arg = p->args + p->nr_args;

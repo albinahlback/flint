@@ -96,6 +96,22 @@ _write_vals(gr_stream_t out, slp_srcptr p, int width,
     return status;
 }
 
+/* Writes v where it is defined: with its lanes, if it has several. */
+static int
+_write_def(gr_stream_t out, slp_srcptr p, int width, slp_val v)
+{
+    char buf[32];
+    int status = _write_val(out, p, width, v);
+
+    if ((slong) v < p->nr_vals && p->vals[v].lanes != 1)
+    {
+        snprintf(buf, sizeof(buf), "<%d>", (int) p->vals[v].lanes);
+        status |= gr_stream_write(out, buf);
+    }
+
+    return status;
+}
+
 /* Writes the outputs of ins followed by " = ", if it has any. */
 static int
 _write_outs(gr_stream_t out, slp_srcptr p, int width, slp_ins_srcptr ins)
@@ -110,7 +126,7 @@ _write_outs(gr_stream_t out, slp_srcptr p, int width, slp_ins_srcptr ins)
     {
         if (ix != 0)
             status |= gr_stream_write(out, ", ");
-        status |= _write_val(out, p, width, ins->out0 + ix);
+        status |= _write_def(out, p, width, ins->out0 + ix);
     }
 
     return status | gr_stream_write(out, " = ");
@@ -348,7 +364,7 @@ _write_loop_begin(gr_stream_t out, slp_srcptr p, int width,
         {
             if (ix != 0)
                 status |= gr_stream_write(out, ", ");
-            status |= _write_val(out, p, width, ins->out0 + 1 + ix);
+            status |= _write_def(out, p, width, ins->out0 + 1 + ix);
             status |= gr_stream_write(out, " = ");
             status |= _write_val(out, p, width, s[1 + ix]);
         }
@@ -413,7 +429,7 @@ _write_do_begin(gr_stream_t out, slp_srcptr p, int width,
         {
             if (ix != 0)
                 status |= gr_stream_write(out, ", ");
-            status |= _write_val(out, p, width, ins->out0 + ix);
+            status |= _write_def(out, p, width, ins->out0 + ix);
             status |= gr_stream_write(out, " = ");
             status |= _write_val(out, p, width, s[ix]);
         }
@@ -547,6 +563,25 @@ _write_ins(gr_stream_t out, slp_srcptr p, int width,
             status |= gr_stream_write(out, ", ");
             status |= _write_val(out, p, width, s[0]);
             break;
+
+        case SLP_OP_INSERT:
+        case SLP_OP_EXTRACT:
+        {
+            char buf[32];
+
+            status |= _write_outs(out, p, width, ins);
+            status |= gr_stream_write(out, info->name);
+            status |= gr_stream_write(out, " ");
+            status |= _write_val(out, p, width, s[0]);
+            snprintf(buf, sizeof(buf), "[%" PRIu32 "]", s[ins->nr_in]);
+            status |= gr_stream_write(out, buf);
+            if (ins->op == SLP_OP_INSERT)
+            {
+                status |= gr_stream_write(out, ", ");
+                status |= _write_val(out, p, width, s[1]);
+            }
+            break;
+        }
 
         case SLP_OP_RETURN:
             status |= gr_stream_write(out, "return ");
