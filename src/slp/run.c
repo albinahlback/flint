@@ -1240,6 +1240,11 @@ _run_lanes(slp_runner * R, slong ix, int debug)
             uint64_t * w = R->w;
             gr_ptr m = R->m;
 
+            /* (a count for all lanes, which is a word) */
+            if ((slp_op_info[op].flags & SLP_OP_SHIFT) && p->vals[s[1]].lanes == 1)
+                for (l = 1; l < lanes; l++)
+                    W(LANE(s[1], l)) = W(s[1]);
+
             for (l = 0; l < lanes && status == GR_SUCCESS; l++)
             {
                 R->w = w + l * p->nr_vals;

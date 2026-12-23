@@ -20,7 +20,8 @@
  * on vectors (its CARRYs are then masks).  Z64 values, for which no target
  * has vectors yet, become L scalars, as all do if W = 1.
  *
- * An op that the target has on W lanes is done on each part.  Any other is
+ * An op that the target has on W lanes is done on each part, a shift or
+ * rotation if it is by the same count in all lanes.  Any other is
  * done on each lane, and its result put together by a BROADCAST of the
  * first lane and INSERTs of the others.  The lanes of such a value are kept
  * as well, so that another op done by lanes takes them from there and not
@@ -261,7 +262,7 @@ _instruction(slp_split_struct * o, slong ix)
     slp_val r = ins->out0, a;
     uint32_t t[8];
     slong k;
-    int l, j, w, vec, lanes;
+    int l, j, w, vec, lanes, count;
 
     /* (an EXTRACT, an ANY and a STORE have no result that is a vector) */
     lanes = (op == SLP_OP_EXTRACT || op == SLP_OP_ANY || op == SLP_OP_STORE) ? p->vals[s[0]].lanes
@@ -357,10 +358,11 @@ _instruction(slp_split_struct * o, slong ix)
     }
 
     /* on vectors, if the target has the op on them, and they are of types
-       that have vectors */
+       that have vectors (or a scalar count) */
+    count = ((slp_op_info[op].flags & SLP_OP_SHIFT) && p->vals[s[1]].lanes == 1);
     vec = (o->lanes[op] == o->w && ins->nr_out == 1 && _has_vec(o, r));
     for (k = 0; k < ins->nr_in; k++)
-        vec &= _has_vec(o, s[k]);
+        vec &= (_has_vec(o, s[k]) || (k == 1 && count));
 
     FLINT_ASSERT(ins->nr_in <= 4 && slp_ins_nr_slots(ins) == ins->nr_in);
     if (vec)
@@ -368,7 +370,7 @@ _instruction(slp_split_struct * o, slong ix)
         for (j = 0; j < _nr_part(o, r); j++)
         {
             for (k = 0; k < ins->nr_in; k++)
-                t[k] = _part(o, s[k], j);
+                t[k] = _part(o, s[k], (k == 1 && count) ? 0 : j);
             a = _append(o, ins, ins->nr_in, ins->nr_in, t, 1)->out0;
             _out(o, a, r, _part_lanes(o, r, j, &l));
             o->part[o->at[r] + j] = a;
@@ -379,7 +381,7 @@ _instruction(slp_split_struct * o, slong ix)
     for (l = 0; l < lanes; l++)
     {
         for (k = 0; k < ins->nr_in; k++)
-            t[k] = _lane(o, s[k], l);
+            t[k] = _lane(o, s[k], (k == 1 && count) ? 0 : l);
         a = _append(o, ins, ins->nr_in, ins->nr_in, t, ins->nr_out)->out0;
         for (k = 0; k < ins->nr_out; k++)
         {

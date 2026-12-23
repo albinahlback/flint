@@ -121,8 +121,9 @@ slp_type_t;
  * IF, DO_END and ASSUME, trip counts, the indices of loops, of LOAD and of
  * STORE, and what is returned.  Ops from MOVE on, but for the last four,
  * act on each lane by itself: all their operands have the same number of
- * lanes, which their results get (SEL then selects by lane, and a shift
- * has a count for each).  Values carried by loops and the results of ifs
+ * lanes, which their results get (SEL then selects by lane).  But the count
+ * of a shift or rotation (the ops flagged SLP_OP_SHIFT) may also be a scalar,
+ * for all lanes.  Values carried by loops and the results of ifs
  * may have any number.  A LOAD or STORE of W lanes accesses W consecutive
  * elements, lane 0 that of the index.  BROADCAST puts a scalar in all
  * lanes, INSERT replaces one lane, EXTRACT reads one, and ANY says whether
@@ -626,6 +627,8 @@ void slp_unpack(gr_ptr x, slong stride, const void * r, const slp_layout_t l, sl
                                not, whatever their other flags) */
 #define SLP_OP_FLOAT_ONLY 8 /* on MAIN, only over a float ring */
 #define SLP_OP_LIMB64   16  /* on MAIN, only over the limb ring of width 64 */
+#define SLP_OP_SHIFT    32  /* the second operand is a count, which may be a
+                               scalar where the first has several lanes */
 
 /* The width in bits of the floats of ctx if it is a float ring (see the
  * semantics above), else 0. */
@@ -707,7 +710,7 @@ typedef struct
     uint8_t nr_out;
     uint8_t types;
     uint8_t flags;          /* SLP_OP_LIMB, SLP_OP_ORDERED, SLP_OP_FLOAT,
-                               SLP_OP_FLOAT_ONLY */
+                               SLP_OP_FLOAT_ONLY, SLP_OP_LIMB64, SLP_OP_SHIFT */
 }
 slp_op_info_struct;
 
@@ -1117,10 +1120,11 @@ slong _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, slp_arena_ptr a)
  * register holds (see split.c): for op, lanes[op] is the number of lanes
  * of MAIN for which the target has it, or 1, and lanes[SLP_OP_BROADCAST]
  * that of its registers; if it is lanes[SLP_OP_SEL] too, the target also has
- * vectors of as many CARRYs.  An op the target does not have is done on the
- * lanes one by one.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if a loop
- * or if would pass on too many values, or an offset is too large.  Scratch
- * memory comes from a.  q must be empty and not p. */
+ * vectors of as many CARRYs.  A shift is one by the same count in all
+ * lanes.  An op the target does not have is done on the lanes one by one.
+ * Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if a loop or if would pass on
+ * too many values, or an offset is too large.  Scratch memory comes from a.
+ * q must be empty and not p. */
 int _slp_split(slp_t q, const slp_t p, const uint8_t * lanes, slp_arena_ptr a);
 
 /* Of c->work, optimised (by _slp_compiler_optimize), makes the program that

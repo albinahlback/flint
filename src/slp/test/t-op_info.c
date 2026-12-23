@@ -43,7 +43,7 @@ TEST_FUNCTION_START(slp_op_info, state)
             TEST_FUNCTION_FAIL("%s has flags but does not act on main\n", info->name);
 
         if ((info->flags & ~(SLP_OP_LIMB | SLP_OP_ORDERED | SLP_OP_FLOAT | SLP_OP_FLOAT_ONLY
-                             | SLP_OP_LIMB64)) != 0)
+                             | SLP_OP_LIMB64 | SLP_OP_SHIFT)) != 0)
             TEST_FUNCTION_FAIL("%s has an unknown flag\n", info->name);
 
         if ((info->flags & SLP_OP_LIMB64) && !(info->flags & SLP_OP_LIMB))

@@ -22,6 +22,7 @@
 #define F SLP_OP_FLOAT
 #define FO (SLP_OP_FLOAT | SLP_OP_FLOAT_ONLY)
 #define L64 (SLP_OP_LIMB | SLP_OP_LIMB64)
+#define S SLP_OP_SHIFT
 
 /* (ops are a byte of the record) */
 STATIC_ASSERT(SLP_OP_COUNT <= 256);
@@ -55,8 +56,8 @@ const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
     [SLP_OP_MULFULL]       = {"mulfull",       0, 2, 2, M,         L},
     [SLP_OP_FMA]           = {"fma",           0, 3, 1, M,         F},
     [SLP_OP_SQR]           = {"sqr",           0, 1, 1, Z | M,     F},
-    [SLP_OP_MUL_2EXP]      = {"mul_2exp",      0, 2, 1, Z | M,     F},
-    [SLP_OP_DIV_2EXP]      = {"div_2exp",      0, 2, 1, Z | M,     F},
+    [SLP_OP_MUL_2EXP]      = {"mul_2exp",      0, 2, 1, Z | M,     F | S},
+    [SLP_OP_DIV_2EXP]      = {"div_2exp",      0, 2, 1, Z | M,     F | S},
     [SLP_OP_NOT]           = {"not",           0, 1, 1, Z | C | M, L},
     [SLP_OP_AND]           = {"and",           0, 2, 1, Z | C | M, L},
     [SLP_OP_OR]            = {"or",            0, 2, 1, Z | C | M, L},
@@ -80,8 +81,8 @@ const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
     [SLP_OP_SQRT]          = {"sqrt",          0, 1, 1, M,         FO},
     [SLP_OP_SET_Z64]       = {"set_z64",       0, 1, 1, M,         L | F},
     [SLP_OP_GET_Z64]       = {"get_z64",       0, 1, 1, M,         L | F},
-    [SLP_OP_ROTL]          = {"rotl",          0, 2, 1, M,         L},
-    [SLP_OP_ROTR]          = {"rotr",          0, 2, 1, M,         L},
+    [SLP_OP_ROTL]          = {"rotl",          0, 2, 1, M,         L | S},
+    [SLP_OP_ROTR]          = {"rotr",          0, 2, 1, M,         L | S},
     [SLP_OP_CTZ]           = {"ctz",           0, 1, 1, M,         L},
     [SLP_OP_POPCNT]        = {"popcnt",        0, 1, 1, M,         L},
     [SLP_OP_ROUND]         = {"round",         0, 1, 1, M,         FO},

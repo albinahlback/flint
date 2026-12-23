@@ -712,7 +712,7 @@ _verify_lanes(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s)
         default:
             w = LANES(s[0]);
             for (k = 1; k < nr_in; k++)
-                ok &= (LANES(s[k]) == w);
+                ok &= (LANES(s[k]) == w || (LANES(s[k]) == 1 && (slp_op_info[ins->op].flags & SLP_OP_SHIFT)));
             for (k = 0; k < ins->nr_out; k++)
                 ok &= (LANES(r + k) == w);
     }

@@ -1038,7 +1038,8 @@ _instruction(slp_widen_struct * o, slong ix)
     }
 
     /* the operands (making constants and vectors, which take their own
-       space): those of a value to be varying are vectors */
+       space): those of a value to be varying are vectors, but for a count
+       that is the same in all lanes */
     for (k = 0; k < nr_in; k++)
     {
         slp_val to = SLP_NONE;
@@ -1054,6 +1055,9 @@ _instruction(slp_widen_struct * o, slong ix)
             case SLP_OP_ELSE: to = p->ins[o->match[ix]].out0 + k; break;
             default: to = (ins->nr_out != 0) ? ins->out0 : SLP_NONE;
         }
+
+        if (k == 1 && (slp_op_info[op].flags & SLP_OP_SHIFT) && o->kind[s[1]] == UNIFORM)
+            to = SLP_NONE;
 
         t[k] = (to != SLP_NONE && o->kind[to] == VARYING) ? _vector(o, s[k]) : _map(o, s[k]);
     }

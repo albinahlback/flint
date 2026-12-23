@@ -35,7 +35,8 @@
  * constant is a constant of them, which is looked through where the above
  * asks for constants and made where it makes them (in place: one in a loop
  * leaves it in the next round).  An instruction whose operands are all
- * BROADCASTs is made on the scalars, and its outputs broadcast.  What
+ * BROADCASTs is made on the scalars, and its outputs broadcast; and a shift
+ * by a BROADCAST is one by the scalar.  What
  * EXTRACT reads is taken from the INSERT or BROADCAST that set the lane,
  * and an INSERT that changes nothing, or is of a lane set again by the
  * next, is left out.
@@ -796,7 +797,7 @@ _reduce(slp_simplify_struct * o, slp_op_t op, uint32_t * t)
             return SLP_OP_AND;
         }
 
-        t[1] = _broadcast(o, _const_word(o, SLP_Z64, k), lanes);
+        t[1] = _const_word(o, SLP_Z64, k);
         return (op == SLP_OP_DIV) ? SLP_OP_DIV_2EXP : SLP_OP_MUL_2EXP;
     }
 
@@ -808,7 +809,7 @@ _reduce(slp_simplify_struct * o, slp_op_t op, uint32_t * t)
         k = fmpz_val2(x);
         if (fmpz_sgn(x) > 0 && k > 0 && (slong) fmpz_bits(x) == k + 1)
         {
-            t[1] = _broadcast(o, _const_word(o, SLP_Z64, k), lanes);
+            t[1] = _const_word(o, SLP_Z64, k);
             return SLP_OP_MUL_2EXP;
         }
     }
@@ -1334,8 +1335,10 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         return;
     }
 
-    if (lanes > 1)
-        (void) _scalars(o, nr_in, t);
+    /* (a count that is the same in all lanes is always made a scalar) */
+    if (lanes > 1 && !_scalars(o, nr_in, t) && (slp_op_info[op].flags & SLP_OP_SHIFT)
+            && _scalar(o, t[1]) != SLP_NONE)
+        t[1] = _scalar(o, t[1]);
     c = _consts(o, nr_in, t);
     _canonical(o, op, t, &c);
     _ordinary(o, ins, s, fl, o->q->vals[t[0]].lanes, t, c);
