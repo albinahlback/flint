@@ -119,11 +119,12 @@ _slots(slp_srcptr p, slp_ins_srcptr ins)
     return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
 }
 
-/* Whether v of p is in a register for MAIN: also a CARRY of several lanes. */
+/* Whether v of p is in a floating-point or vector register: a float, or any
+ * value of several lanes. */
 static int
 _in_freg(slp_srcptr p, slp_val v)
 {
-    return p->vals[v].type == SLP_MAIN || p->vals[v].lanes > 1;
+    return (p->vals[v].type == SLP_MAIN && _slp_ctx_float(p->ctx)) || p->vals[v].lanes > 1;
 }
 
 /* The number of a set of units, MAX_SETS if it is not one of o. */
@@ -840,14 +841,25 @@ _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
     return FLINT_MAX(s.end, _cycles(&o, &s));
 }
 
-/* Adds to s what ins of the body of a loop takes on w lanes. */
+/* Adds to s what ins of the body of a loop, begun by instruction begin, takes
+ * on w lanes. */
 static void
-_add_wide(slp_cost_struct * o, slp_cost_sum_struct * s, slp_ins_srcptr ins, const uint8_t * lanes, int w)
+_add_wide(slp_cost_struct * o, slp_cost_sum_struct * s, slp_ins_srcptr ins, slong begin, const uint8_t * lanes, int w)
 {
     slp_op_t op = (slp_op_t) ins->op;
     const slp_op_cost_struct * c;
     int l = (op == SLP_OP_LOAD || op == SLP_OP_STORE) ? lanes[SLP_OP_BROADCAST] : lanes[op];
-    double n = (w + l - 1) / l;
+    double n;
+
+    /* (a count made in the loop is taken to be one for each lane) */
+    if (slp_op_info[op].flags & SLP_OP_SHIFT)
+    {
+        slp_val_info_srcptr info = o->p->vals + _slots(o->p, ins)[1];
+
+        if (info->kind == SLP_VAL_INS && (slong) info->aux >= begin)
+            l = 1;
+    }
+    n = (w + l - 1) / l;
 
     /* (what is on Z64 makes addresses, which one of serves all lanes) */
     if (o->p->vals[_ins_val(o, ins)].type == SLP_Z64)
@@ -896,7 +908,7 @@ _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach,
 {
     slp_cost_struct o;
     _arm_struct * arm, * top;
-    slong ix, jx, end = 0, depth = 0, nr_ins = FLINT_MAX(p->nr_ins, 1);
+    slong ix, jx, end = 0, first = 0, depth = 0, nr_ins = FLINT_MAX(p->nr_ins, 1);
     slong * begin;
     int w = 0;
 
@@ -931,6 +943,7 @@ _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach,
             {
                 w = (int) n;
                 end = o.match[ix];
+                first = ix;
                 depth = 0;
             }
         }
@@ -953,7 +966,7 @@ _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach,
         for (jx = ix + 1; jx < o.match[ix]; jx++)
             if (p->ins[jx].op > SLP_OP_FI && p->ins[jx].op != SLP_OP_ASSUME
                     && p->ins[jx].op != SLP_OP_RETURN)
-                _add_wide(&o, &s, p->ins + jx, lanes, w);
+                _add_wide(&o, &s, p->ins + jx, first, lanes, w);
         c = _cycles(&o, &s);
 
         if (top->lane < 0)

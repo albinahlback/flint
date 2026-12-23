@@ -223,6 +223,26 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_VBSL    UINT32_C(0x6e601c00)   /* vd ? vn : vm */
 #define A64_VNOT    UINT32_C(0x6e205800)
 
+/* on each of the four words of vd.4s (with a64_rrr or a64_rr) */
+#define A64_VADD    UINT32_C(0x4ea08400)
+#define A64_VSUB    UINT32_C(0x6ea08400)
+#define A64_VMUL    UINT32_C(0x4ea09c00)
+#define A64_VMLA    UINT32_C(0x4ea09400)   /* vd + vn vm */
+#define A64_VUMAX   UINT32_C(0x6ea06400)
+#define A64_VUMIN   UINT32_C(0x6ea06c00)
+#define A64_VCMEQ   UINT32_C(0x6ea08c00)   /* all ones where vn = vm, else 0 */
+#define A64_VCMHI   UINT32_C(0x6ea03400)   /* ... vn > vm */
+#define A64_VCMHS   UINT32_C(0x6ea03c00)   /* ... vn >= vm */
+#define A64_VUSHL   UINT32_C(0x6ea04400)   /* vn 2^k, for k the low byte of the
+                                              lane of vm, signed */
+#define A64_VNEG    UINT32_C(0x6ea0b800)
+#define A64_VREV32  UINT32_C(0x6e600800)   /* the halves of each word swapped */
+/* (with a64_vshift) */
+#define A64_VSHL    UINT32_C(0x4f005400)
+#define A64_VUSHR   UINT32_C(0x6f000400)
+#define A64_VSRI    UINT32_C(0x6f004400)   /* vn >> k, below the top k bits of
+                                              vd, which stay */
+
 /* loads and stores of the 128-bit SIMD&FP register qt (with a64_ldst_q,
    a64_ldst_unscaled, a64_ldst_post, a64_ldst_reg and a64_ldst_pair_q) */
 #define A64_LDRQ    UINT32_C(0x3dc00000)   /* [rn + 16 imm12] */
@@ -538,6 +558,15 @@ a64_vins(unsigned rd, unsigned i, unsigned rn, unsigned j, int sz)
 {
     FLINT_ASSERT(j * sz < 16);
     return a64_rr(UINT32_C(0x6e000400), rd, rn) | a64_lane(i, sz) | (uint32_t) (j * sz) << 11;
+}
+
+/* vd.4s = vn.4s shifted by k, 0 <= k < 32 left (A64_VSHL) or 1 <= k <= 32
+ * right */
+static inline uint32_t
+a64_vshift(uint32_t op, unsigned d, unsigned n, unsigned k)
+{
+    FLINT_ASSERT(op == A64_VSHL ? k < 32 : (k >= 1 && k <= 32));
+    return op | (op == A64_VSHL ? 32 + k : 64 - k) << 16 | a64_reg(n) << 5 | a64_reg(d);
 }
 
 /* dup vd.2d, xn, or dup vd.4s, wn */

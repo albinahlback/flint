@@ -56,7 +56,9 @@ enum
     F_VDUP, F_VGET,             /* vd, or dd; vn, imm the lane */
     F_VINS,                     /* vd; vd, dn, imm the lane */
     F_VDUPX, F_VGETX,           /* vd; xn, and xd; vn, imm the lane */
-    F_VINSX                     /* vd; vd, xn, imm the lane */
+    F_VINSX,                    /* vd; vd, xn, imm the lane */
+    F_VSHI,                     /* vd; vn, imm the count */
+    F_VSRI                      /* vd; vd, vn, imm the count */
 };
 
 #define LD SLP_MOP_LOAD
@@ -197,6 +199,21 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "eor.16b", A64_VEOR, F_RRR, 1, 2, 0 },
     { "not.16b", A64_VNOT, F_RR, 1, 1, 0 },
     { "bsl.16b", A64_VBSL, F_VTIED, 1, 3, SLP_MOP_TIED },
+    { "add.4s", A64_VADD,  F_RRR, 1, 2, 0 },
+    { "sub.4s", A64_VSUB,  F_RRR, 1, 2, 0 },
+    { "mul.4s", A64_VMUL,  F_RRR, 1, 2, 0 },
+    { "mla.4s", A64_VMLA,  F_VTIED, 1, 3, SLP_MOP_TIED },
+    { "umax.4s", A64_VUMAX, F_RRR, 1, 2, 0 },
+    { "umin.4s", A64_VUMIN, F_RRR, 1, 2, 0 },
+    { "cmeq.4s", A64_VCMEQ, F_RRR, 1, 2, 0 },
+    { "cmhi.4s", A64_VCMHI, F_RRR, 1, 2, 0 },
+    { "cmhs.4s", A64_VCMHS, F_RRR, 1, 2, 0 },
+    { "ushl.4s", A64_VUSHL, F_RRR, 1, 2, 0 },
+    { "neg.4s", A64_VNEG,  F_RR,  1, 1, 0 },
+    { "rev32.8h", A64_VREV32, F_RR, 1, 1, 0 },
+    { "shl.4s", A64_VSHL,  F_VSHI, 1, 1, 0 },
+    { "ushr.4s", A64_VUSHR, F_VSHI, 1, 1, 0 },
+    { "sri.4s", A64_VSRI,  F_VSRI, 1, 2, SLP_MOP_TIED },
 };
 
 #undef LD
@@ -304,13 +321,26 @@ _enters(const slp_target_struct * t)
     return 0;
 }
 
-/* two doubles or four floats */
+/* two doubles, or four floats or limbs of 32 bits; shifts by a scalar */
 static int
 _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
 {
     (void) t;
-    (void) limb;
 
+    if (limb == 32)
+        switch (op)
+        {
+            case SLP_OP_BROADCAST:
+            case SLP_OP_ADD: case SLP_OP_SUB: case SLP_OP_NEG: case SLP_OP_MUL:
+            case SLP_OP_MULLO: case SLP_OP_SQR: case SLP_OP_FMA:
+            case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP: case SLP_OP_ROTL: case SLP_OP_ROTR:
+            case SLP_OP_MIN: case SLP_OP_MAX:
+            case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
+            case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
+                return 4;
+            default:
+                return 1;
+        }
     if (fl == 0)
         return 1;
     switch (op)
@@ -380,13 +410,48 @@ static const slp_op_cost_struct _m4_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_GET_BITS] = { { 1, 1, 5, M4_FMOV }, { 0 }, { 0 } },
 };
 
+/* Vectors of limbs of 32 bits (those of floats cost what floats do). */
+static const slp_op_cost_struct _m4_vcost[SLP_OP_COUNT][3] = {
+    [SLP_OP_LOAD] = { { 1, 1, 4, M4_LOAD } },
+    [SLP_OP_STORE] = { { 1, 1, 1, M4_STORE } },
+    [SLP_OP_MOVE] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_ADD] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_SUB] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_NEG] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_MUL] = { { 1, 1, 3, M4_FP } },
+    [SLP_OP_MULLO] = { { 1, 1, 3, M4_FP } },
+    [SLP_OP_SQR] = { { 1, 1, 3, M4_FP } },
+    [SLP_OP_FMA] = { { 1, 1, 3, M4_FP } },
+    [SLP_OP_MUL_2EXP] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_DIV_2EXP] = { { 1, 1, 2, M4_FP } },
+    /* (by a constant; by 16 it is one) */
+    [SLP_OP_ROTL] = { { 2, 2, 4, M4_FP } },
+    [SLP_OP_ROTR] = { { 2, 2, 4, M4_FP } },
+    [SLP_OP_MIN] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_MAX] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_SEL] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_EQ] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_NE] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_LT] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_LE] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_NOT] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_AND] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_OR] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_XOR] = { { 1, 1, 2, M4_FP } },
+    /* to and from the general registers */
+    [SLP_OP_BROADCAST] = { { 1, 1, 6, M4_LOAD } },
+    [SLP_OP_INSERT] = { { 1, 1, 6, M4_LOAD } },
+    [SLP_OP_EXTRACT] = { { 1, 1, 6, M4_FMOV } },
+    [SLP_OP_ANY] = { { 4, 2, 8, M4_FMOV } },
+};
+
 static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct m4 = {
         10, 31, 2, { 24, 40 }, 300,
         { { 1, 1, 1, M4_INT }, { 1, 1, 2, M4_FP }, { 1, 1, 2, M4_FP } },
-        _m4_cost, NULL
+        _m4_cost, _m4_vcost
     };
 
     (void) t;
@@ -993,6 +1058,11 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_VINSX:
                 FLINT_ASSERT(D == U(0));
                 w = a64_vinsx(D, (unsigned) x->imm, U(1), x->single ? 4 : 8);
+                break;
+            case F_VSHI: w = a64_vshift(info->base, D, U(0), (unsigned) x->imm); break;
+            case F_VSRI:
+                FLINT_ASSERT(D == U(0));
+                w = a64_vshift(info->base, D, U(1), (unsigned) x->imm);
                 break;
             case F_CSET: w = a64_csel(info->base, D, A64_ZR, A64_ZR, A64_INVERT((a64_cond_t) x->cc)); break;
             case F_LD:   w = _ldst(A64_LDR, A64_LDUR, D, U(0), x->imm, sz); break;

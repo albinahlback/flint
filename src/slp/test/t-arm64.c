@@ -222,6 +222,24 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0xad2073fb, "stp q27, q28, [sp, #-1024]" },
     { 0xacc10861, "ldp q1, q2, [x3], #32" },
     { 0xacbf14c4, "stp q4, q5, [x6], #-32" },
+    { 0x4ead8503, "add v3.4s, v8.4s, v13.4s" },
+    { 0x6eb485ea, "sub v10.4s, v15.4s, v20.4s" },
+    { 0x4ebb9ed1, "mul v17.4s, v22.4s, v27.4s" },
+    { 0x4ea297b8, "mla v24.4s, v29.4s, v2.4s" },
+    { 0x6ea9649f, "umax v31.4s, v4.4s, v9.4s" },
+    { 0x6eb06d66, "umin v6.4s, v11.4s, v16.4s" },
+    { 0x6eb78e4d, "cmeq v13.4s, v18.4s, v23.4s" },
+    { 0x6ebe3734, "cmhi v20.4s, v25.4s, v30.4s" },
+    { 0x6ea53c1b, "cmhs v27.4s, v0.4s, v5.4s" },
+    { 0x6eac44e2, "ushl v2.4s, v7.4s, v12.4s" },
+    { 0x6ea0b9c9, "neg v9.4s, v14.4s" },
+    { 0x6e600ab0, "rev32 v16.8h, v21.8h" },
+    { 0x4f205797, "shl v23.4s, v28.4s, #0" },
+    { 0x4f3f547e, "shl v30.4s, v3.4s, #31" },
+    { 0x6f3f0545, "ushr v5.4s, v10.4s, #1" },
+    { 0x6f20062c, "ushr v12.4s, v17.4s, #32" },
+    { 0x6f394713, "sri v19.4s, v24.4s, #7" },
+    { 0x6f2047fa, "sri v26.4s, v31.4s, #32" },
 };
 
 static void
@@ -434,6 +452,24 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_ldst_pair_q(A64_STPQ, 27, 28, A64_SP, -1024);
     w[n++] = a64_ldst_pair_q(A64_LDPQ_POST, 1, 2, 3, 32);
     w[n++] = a64_ldst_pair_q(A64_STPQ_POST, 4, 5, 6, -32);
+    w[n++] = a64_rrr(A64_VADD, 3, 8, 13);
+    w[n++] = a64_rrr(A64_VSUB, 10, 15, 20);
+    w[n++] = a64_rrr(A64_VMUL, 17, 22, 27);
+    w[n++] = a64_rrr(A64_VMLA, 24, 29, 2);
+    w[n++] = a64_rrr(A64_VUMAX, 31, 4, 9);
+    w[n++] = a64_rrr(A64_VUMIN, 6, 11, 16);
+    w[n++] = a64_rrr(A64_VCMEQ, 13, 18, 23);
+    w[n++] = a64_rrr(A64_VCMHI, 20, 25, 30);
+    w[n++] = a64_rrr(A64_VCMHS, 27, 0, 5);
+    w[n++] = a64_rrr(A64_VUSHL, 2, 7, 12);
+    w[n++] = a64_rr(A64_VNEG, 9, 14);
+    w[n++] = a64_rr(A64_VREV32, 16, 21);
+    w[n++] = a64_vshift(A64_VSHL, 23, 28, 0);
+    w[n++] = a64_vshift(A64_VSHL, 30, 3, 31);
+    w[n++] = a64_vshift(A64_VUSHR, 5, 10, 1);
+    w[n++] = a64_vshift(A64_VUSHR, 12, 17, 32);
+    w[n++] = a64_vshift(A64_VSRI, 19, 24, 7);
+    w[n++] = a64_vshift(A64_VSRI, 26, 31, 32);
 }
 
 /* The value of the bitmask immediate with fields f = N:immr:imms, as the

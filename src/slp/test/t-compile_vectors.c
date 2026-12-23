@@ -693,6 +693,110 @@ _vec_memory(slp_compiler_t c, int single, flint_rand_t state)
     flint_free(y);
 }
 
+/* Limbs of 32 bits: random ops on vectors of w, n of them live at once, in a
+ * loop that passes them on, with shifts by constants and by words, masks, and
+ * lanes that go to general registers and back.  Returns the vectors spilled. */
+static slong
+_vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
+{
+    static const uint32_t edge[6] = { 0, 1, 0x7fffffff, 0x80000000, 0xffffffff, 0xffff0000 };
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a, z;
+    slp_val i, len, m, cnt, v[60], u[60], x, y, s, f;
+    slp_loop l;
+    uint32_t xs[60 * 8 + 16], cst;
+    int64_t zs[8], ms = n_randint(state, 4), cs = n_randint(state, 2) ? (int64_t) n_randint(state, 300)
+        : (int64_t) n_randbits(state, 40);
+    void * args[4] = { xs, zs, &ms, &cs };
+    size_t size[2] = { sizeof(xs), sizeof(zs) };
+    slong k, nr_op = n + n_randint(state, 20), nr = 0;
+
+    for (k = 0; k < 60 * 8 + 16; k++)
+        xs[k] = n_randint(state, 4) ? (uint32_t) n_randlimb(state) : edge[n_randint(state, 6)];
+    for (k = 0; k < 8; k++)
+        zs[k] = n_randint(state, n_randint(state, 2) ? 70 : 300);
+
+    gr_ctx_init_uint(ctx, 32);
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    z = slp_inplace(p, SLP_Z64);
+    m = slp_scalar(p, SLP_Z64);
+    cnt = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, a, slp_const_z64(p, 60 * 8 + 16));
+    len = slp_const_z64(p, 8);
+    slp_arr_len(p, z, len);
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 100, 100, 200);
+    for (k = 0; k < n; k++)
+        v[k] = slp_load_lanes(p, a, i, (int32_t) (w * k), w);
+    l = slp_loop_begin(p, m, 0, 1, n, v);
+    for (k = 0; k < n; k++)
+        u[k] = slp_loop_carried(l, k);
+    for (k = 0; k < nr_op; k++)
+    {
+        slong at = (k < n) ? k : (slong) n_randint(state, n);
+        int op = n_randint(state, 20);
+
+        cst = n_randint(state, 2) ? edge[n_randint(state, 6)] : (uint32_t) n_randlimb(state);
+        s = slp_const_main(p, &cst);
+        /* (all counts of a shift, and rotations by any) */
+        y = slp_const_z64(p, n_randint(state, 40));
+        slp_fit_length(p, 8, 8, 0);
+        if (n_randint(state, 3) == 0)
+            y = n_randint(state, 2) ? cnt : slp_load(p, z, slp_loop_index(l), (int32_t) n_randint(state, 4));
+        x = u[at];
+        f = u[n_randint(state, n)];
+        switch (op)
+        {
+            case 0: x = slp_add(p, x, f); break;
+            case 1: x = slp_sub(p, f, x); break;
+            case 2: x = slp_mul(p, x, f); break;
+            case 3: x = slp_fma(p, x, f, u[n_randint(state, n)]); break;
+            case 4: x = slp_neg(p, x); break;
+            case 5: x = slp_not(p, x); break;
+            case 6: x = slp_and(p, x, slp_broadcast(p, s, w)); break;
+            case 7: x = slp_or(p, x, f); break;
+            case 8: x = slp_xor(p, x, f); break;
+            case 9: x = slp_min(p, x, f); break;
+            case 10: x = slp_max(p, x, f); break;
+            case 11: x = slp_rotl(p, x, y); break;
+            case 12: x = slp_rotr(p, x, y); break;
+            case 13: x = slp_mul_2exp(p, x, y); break;
+            case 14: x = slp_div_2exp(p, x, y); break;
+            case 15: x = slp_insert(p, x, n_randint(state, w), slp_extract(p, f, n_randint(state, w))); break;
+            case 16: x = slp_sqr(p, x); break;
+            default:
+                y = slp_broadcast(p, s, w);
+                y = n_randint(state, 2) ? y : u[n_randint(state, n)];
+                f = (op == 17) ? slp_lt(p, x, f) : (op == 18) ? slp_le(p, x, f)
+                  : n_randint(state, 2) ? slp_eq(p, x, f) : slp_ne(p, x, f);
+                if (n_randint(state, 3) == 0)
+                    f = slp_not(p, f);
+                if (n_randint(state, 4) == 0)
+                    x = slp_broadcast(p, slp_sel(p, slp_any(p, f), slp_extract(p, x, 0), s), w);
+                else
+                    x = slp_sel(p, f, x, y);
+        }
+        u[at] = x;
+    }
+    slp_fit_length(p, 100, 100, 200);
+    for (k = 0; k < n; k++)
+        v[k] = u[(k + 1) % n];
+    slp_loop_end(p, l, v, v);
+    for (k = 0; k < n; k++)
+        slp_store(p, a, i, (int32_t) (w * k), v[k]);
+
+    _vec_check(c, p, args, size, 2, "limbs");
+    for (k = 0; k < c->mir.nr_vreg; k++)
+        nr += (c->mir.vreg[k].spill != SLP_NONE && (c->mir.vreg[k].flags & SLP_VREG_WIDE));
+
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+    return nr;
+}
+
 /* The number of instructions of op in the code last made. */
 static slong
 _vec_count(const slp_compiler_t c, unsigned op)
@@ -766,6 +870,63 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
                 _vec_masks(c, single, state);
             for (iter = 0; iter < 500 * mult; iter++)
                 _vec_memory(c, single, state);
+        }
+
+        /* limbs, in as many lanes as a register has and not */
+        {
+            slong nr_spill = 0;
+
+            for (iter = 0; iter < 400 * mult; iter++)
+            {
+                int w = (iter % 3) ? 4 : 2 + (int) n_randint(state, 7);
+
+                /* (a loop passes on at most 255 values, which are the lanes
+                   where there are no vectors of limbs) */
+                n = 1 + n_randint(state, (iter % 4) ? 10 : FLINT_MIN(40, 250 / w));
+                nr_spill += _vec_limbs(c, n, w, state);
+            }
+            if (arm && nr_spill == 0)
+                TEST_FUNCTION_FAIL("limbs: no vector spilled\n");
+        }
+
+        /* (a ^ b) rotated by 16, and by 12: rev32, and shl with sri, into the
+           register of what they are of */
+        if (arm)
+        {
+            gr_ctx_t ctx;
+            slp_t p;
+            slp_arr a;
+            slp_val i, x, y, k16, k12;
+            uint32_t z[8] = { 1, 2, 3, 0x80000000, 0x12345678, 6, 7, 0xffffffff };
+            void * args[1] = { z };
+            size_t size[1] = { sizeof(z) };
+
+            gr_ctx_init_uint(ctx, 32);
+            slp_init(p, ctx);
+            a = slp_inplace(p, SLP_MAIN);
+            slp_arr_len(p, a, slp_const_z64(p, 8));
+            i = slp_const_z64(p, 0);
+            k16 = slp_const_z64(p, 16);
+            k12 = slp_const_z64(p, 12);
+            slp_fit_length(p, 20, 20, 0);
+            x = slp_load_lanes(p, a, i, 0, 4);
+            y = slp_load_lanes(p, a, i, 4, 4);
+            x = slp_rotl(p, slp_xor(p, x, y), k16);
+            y = slp_rotl(p, slp_xor(p, x, y), k12);
+            slp_store(p, a, i, 0, x);
+            slp_store(p, a, i, 4, y);
+            _vec_check(c, p, args, size, 1, "rotations");
+            if (_vec_count(c, A64M_VREV32) != 1 || _vec_count(c, A64M_VSHL) != 1 || _vec_count(c, A64M_VSRI) != 1
+                    || _vec_count(c, A64M_VEOR) != 2 || _vec_count(c, A64M_VGETX) != 0
+                    /* (that of the argument) */
+                    || _vec_count(c, SLP_MIR_COPY) != 1)
+            {
+                _slp_mir_print(&c->mir);
+                TEST_FUNCTION_FAIL("rotations\n");
+            }
+            slp_clear(p);
+            _compile_drop(c, ctx);
+            gr_ctx_clear(ctx);
         }
 
         /* y[i] += a x[i] for blocks of 8 (or 16, if a register has them): vectors only, loaded and stored in

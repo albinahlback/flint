@@ -665,6 +665,15 @@ TEST_FUNCTION_START(slp_disasm, state)
                 w[nw++] = a64_rrr(v2[n_randint(state, 11)], d, a, b) & dbl;
                 w[nw++] = a64_rrr(vb[n_randint(state, 4)], d, a, b);
                 w[nw++] = a64_rr(A64_VNOT, d, a);
+                {
+                    static const uint32_t i2[] = { A64_VADD, A64_VSUB, A64_VMUL, A64_VMLA, A64_VUMAX, A64_VUMIN,
+                        A64_VCMEQ, A64_VCMHI, A64_VCMHS, A64_VUSHL };
+
+                    w[nw++] = a64_rrr(i2[n_randint(state, 10)], d, a, b);
+                    w[nw++] = a64_rr(n_randint(state, 2) ? A64_VNEG : A64_VREV32, d, a);
+                    w[nw++] = a64_vshift(A64_VSHL, d, a, k % 32);
+                    w[nw++] = a64_vshift(n_randint(state, 2) ? A64_VUSHR : A64_VSRI, d, a, 1 + k % 32);
+                }
                 w[nw++] = a64_vdupx(d, a, sz);
                 w[nw++] = a64_vgetx(d, a, n_randint(state, 16 / sz), sz);
                 w[nw++] = a64_vinsx(d, n_randint(state, 16 / sz), a, sz);

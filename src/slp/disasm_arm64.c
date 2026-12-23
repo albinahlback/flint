@@ -554,6 +554,42 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
         return 1;
     }
 
+    /* vectors of four words */
+    {
+        static const struct { uint32_t w; const char * s; } rrr[] = {
+            { 0x4ea08400, "add" }, { 0x6ea08400, "sub" }, { 0x4ea09c00, "mul" }, { 0x4ea09400, "mla" },
+            { 0x6ea06400, "umax" }, { 0x6ea06c00, "umin" }, { 0x6ea08c00, "cmeq" }, { 0x6ea03400, "cmhi" },
+            { 0x6ea03c00, "cmhs" }, { 0x6ea04400, "ushl" } };
+        size_t k;
+
+        for (k = 0; k < sizeof(rrr) / sizeof(rrr[0]); k++)
+            if ((w & 0xffe0fc00) == rrr[k].w)
+            {
+                snprintf(s, n, "%s v%u.4s, v%u.4s, v%u.4s", rrr[k].s, RD, RN, RM);
+                return 1;
+            }
+        if ((w & 0xfffffc00) == 0x6ea0b800)
+        {
+            snprintf(s, n, "neg v%u.4s, v%u.4s", RD, RN);
+            return 1;
+        }
+        if ((w & 0xfffffc00) == 0x6e600800)
+        {
+            snprintf(s, n, "rev32 v%u.8h, v%u.8h", RD, RN);
+            return 1;
+        }
+        if ((w & 0xffe0fc00) == 0x4f205400)
+        {
+            snprintf(s, n, "shl v%u.4s, v%u.4s, #%u", RD, RN, RM);
+            return 1;
+        }
+        if ((w & 0xffe0fc00) == 0x6f200400 || (w & 0xffe0fc00) == 0x6f204400)
+        {
+            snprintf(s, n, "%s v%u.4s, v%u.4s, #%u", ((w >> 14) & 1) ? "sri" : "ushr", RD, RN, 32 - RM);
+            return 1;
+        }
+    }
+
     /* moves of lanes: imm5 (bits 16 to 20) is the lane of d (i1000) or s
        (ii100) */
     if (((w >> 16) & 15) == 8 || ((w >> 16) & 7) == 4)

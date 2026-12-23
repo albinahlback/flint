@@ -881,8 +881,9 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
 - **b_bschol**: the Z64 ops of exp and log are done lane by lane.  Slower than
   C on x86, by 1.2 with vectors as wide (Xeon) and by 1.9 against 512 bits.
 - **b_chacha**: the most to gain by vectors of integers: C takes 0.56 of the
-  JIT's time on M4, 0.14 on the Xeon and 0.11 on Zen 4.  For b_zeval no
-  compiler finds any.
+  JIT's time on M4, 0.14 on the Xeon and 0.11 on Zen 4.  Since then arm64 has
+  vectors of 32-bit limbs: 107 cycles a block on the M4 with W = 8, for 248
+  (C by vectors of its own: 95 with 16).  For b_zeval no compiler finds any.
 - 64 lanes of b_fft and b_bschol are refused, for the slots of the spiller
   (SLP_MAX_SLOTS).
 

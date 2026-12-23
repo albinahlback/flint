@@ -790,6 +790,18 @@ typedef enum
     A64M_VAND, A64M_VORR, A64M_VEOR,        /* vd; vn, vm */
     A64M_VNOT,                              /* vd; vn */
     A64M_VBSL,                              /* vd; vd, vn, vm: vd ? vn : vm */
+    /* on the four words of a vector register */
+    A64M_VADD, A64M_VSUB, A64M_VMUL,        /* vd; vn, vm */
+    A64M_VMLA,                              /* vd; vd, vn, vm: vd + vn vm */
+    A64M_VUMAX, A64M_VUMIN,                 /* vd; vn, vm */
+    A64M_VCMEQ, A64M_VCMHI, A64M_VCMHS,     /* vd; vn, vm: as A64M_VFCMEQ */
+    A64M_VUSHL,                             /* vd; vn, vm: vn 2^vm, the counts
+                                               signed */
+    A64M_VNEG,                              /* vd; vn */
+    A64M_VREV32,                            /* vd; vn: rotated by 16 */
+    A64M_VSHL, A64M_VUSHR,                  /* vd; vn, imm the count */
+    A64M_VSRI,                              /* vd; vd, vn, imm: vn >> imm below
+                                               the top imm bits of vd */
     A64M_END
 }
 a64_mop_t;
