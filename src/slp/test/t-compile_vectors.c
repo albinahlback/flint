@@ -32,7 +32,8 @@ _vec_lanes(int single)
     return ((_vec_target.arch == SLP_ARCH_ARM64) ? 2 : _slp_x86_vec(&_vec_target) / 8) << (single != 0);
 }
 
-/* Whether each vector in slots of c is at a multiple of its size, and each ret
+/* Whether each vector in slots of c is at a multiple of its size, of an rsp that
+ * is made one if there are any (sp of arm64 always is), and each ret
  * of x86-64 code with vectors, of no other, comes after a vzeroupper (but
  * the last, of the boxed entry, which calls the code). */
 static int
@@ -40,7 +41,8 @@ _vec_clean(const slp_compiler_t c)
 {
     size_t at = 0;
     char s[128];
-    int wide = 0, zero = 0, bad = 0;
+    int wide = 0, zero = 0, bad = 0, slots = 0, nr_and = 0;
+    char and[32];
     slong k;
 
     for (k = 0; k < c->mir.nr_vreg; k++)
@@ -49,9 +51,11 @@ _vec_clean(const slp_compiler_t c)
             wide = 1;
             if (c->mir.vreg[k].spill != SLP_NONE && c->mir.vreg[k].spill % c->mir.wide != 0)
                 return 0;
+            slots |= (c->mir.vreg[k].spill != SLP_NONE);
         }
     if (_vec_target.arch != SLP_ARCH_X86_64)
         return 1;
+    snprintf(and, sizeof(and), "and rsp, %d", -8 * (int) c->mir.wide);
     while (at < c->code.len)
     {
         at += _slp_x86_disasm(s, sizeof(s), c->code.data + at, c->code.len - at);
@@ -62,8 +66,9 @@ _vec_clean(const slp_compiler_t c)
             bad = (zero != wide);
         }
         zero = (strcmp(s, "vzeroupper") == 0);
+        nr_and += (strcmp(s, and) == 0);
     }
-    return 1;
+    return nr_and == slots;
 }
 
 /* Compiles p for the target and, where that runs, checks that it leaves in the
@@ -73,7 +78,7 @@ _vec_check(slp_compiler_t c, const slp_t p, void * const * args, const size_t * 
         const char * what)
 {
     slp_code_t f;
-    void * x[2][8];
+    void * x[2][24];
     slong k, j;
 
     slp_code_init(f);
@@ -214,6 +219,78 @@ _vec_pressure(slp_compiler_t c, int single, slong n, slong nr_word, flint_rand_t
         nr_wide += (c->mir.vreg[k].spill != SLP_NONE && (c->mir.vreg[k].flags & SLP_VREG_WIDE));
     if (n >= 48 && nr_wide == 0)
         flint_throw(FLINT_ERROR, "vectors: pressure: no vector spilled\n");
+
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
+/* n vectors live at once, and arguments passed on the stack: 12 MAIN values (of
+ * which 8 are in registers) and nr_word words (3 at most in registers), in any
+ * order. */
+static void
+_vec_stack(slp_compiler_t c, int single, slong n, slong nr_word, flint_rand_t state)
+{
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a, b, z;
+    slp_val i, len, v[64], g[12], w[9], s;
+    double x[512], y[8];
+    int64_t zz[9], words[9];
+    char mains[12][8];
+    void * args[24] = { x, y, zz };
+    size_t size[3] = { sizeof(x), sizeof(y), sizeof(zz) };
+    slong k, ng = 0, nw = 0;
+    int l = _vec_lanes(single);
+
+    _vec_ring(ctx, single);
+    _vec_rand(x, single ? 1024 : 512, single, state);
+    memset(y, 0, sizeof(y));
+    memset(zz, 0, sizeof(zz));
+
+    slp_init(p, ctx);
+    a = slp_input(p, SLP_MAIN);
+    b = slp_output(p, SLP_MAIN);
+    z = slp_output(p, SLP_Z64);
+    while (ng < 12 || nw < nr_word)
+    {
+        k = 3 + ng + nw;
+        if (nw == nr_word || (ng < 12 && n_randint(state, 2)))
+        {
+            _vec_rand(mains[ng], 1, single, state);
+            args[k] = mains[ng];
+            g[ng++] = slp_scalar(p, SLP_MAIN);
+        }
+        else
+        {
+            words[nw] = (int64_t) n_randbits(state, 60);
+            args[k] = words + nw;
+            w[nw++] = slp_scalar(p, SLP_Z64);
+        }
+    }
+    len = slp_const_z64(p, single ? 1024 : 512);
+    slp_arr_len(p, a, len);
+    len = slp_const_z64(p, single ? 16 : 8);
+    slp_arr_len(p, b, len);
+    len = slp_const_z64(p, 9);
+    slp_arr_len(p, z, len);
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 6 * n + 50, 6 * n + 50, 0);
+
+    for (k = 0; k < n; k++)
+        v[k] = slp_neg(p, slp_load_lanes(p, a, i, (int32_t) (l * k), l));
+    s = v[0];
+    for (k = 1; k < n; k++)
+        s = slp_sub(p, v[k], s);
+    for (k = 0; k < 12; k++)
+        s = slp_sub(p, slp_broadcast(p, g[k], l), s);
+    for (k = n - 1; k >= 0; k--)
+        s = slp_sub(p, v[k], s);
+    slp_store(p, b, i, 0, s);
+    for (k = 0; k < nr_word; k++)
+        slp_store(p, z, i, (int32_t) k, w[k]);
+
+    _vec_check(c, p, args, size, 3, "stack arguments");
 
     slp_clear(p);
     _compile_drop(c, ctx);
@@ -676,6 +753,9 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             for (n = 5; n < 60; n += 6)
                 for (iter = 0; iter < 8; iter++)
                     _vec_pressure(c, single, n, 12 + iter, state);
+            for (n = 1; n <= 41; n += 8)
+                for (iter = 0; iter < 10; iter++)
+                    _vec_stack(c, single, n, iter, state);
             for (iter = 0; iter < 200 * mult; iter++)
                 _vec_overlap(c, single, 1 + n_randint(state, 40), state);
             for (iter = 0; iter < 100 * mult; iter++)

@@ -593,7 +593,9 @@ int slp_layout_native(slp_layout_t l, slp_type_t type, gr_ctx_struct * ctx, int 
 
 int slp_layout_equal(const slp_layout_t l1, const slp_layout_t l2);
 
-/* The size in bytes of an array of len elements for m instances. */
+/* The size in bytes of an array of len elements for m instances.  Arrays may
+ * be at any address, but code with vectors is faster on those aligned to 64
+ * bytes (as by flint_aligned_alloc). */
 size_t slp_layout_size(const slp_layout_t l, slong len, slong m);
 
 /* Sets the array r, of layout l, to that whose element i of instance j is

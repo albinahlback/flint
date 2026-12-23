@@ -343,8 +343,6 @@ throughput:
   18% (not aligned) faster on Zen 4 and 29% and 23% on the Xeon, by the
   geometric mean, and at worst 1.2 times slower.  Older Intel models, which
   may lower their clock for them, were not measured.
-- **slots of 64 bytes**: the stack is not aligned to them, so that a zmm
-  register spilled crosses a cache line.
 
 ### SIMD and batching: what is left
 
@@ -905,12 +903,20 @@ before and after; they vary by some percent between runs:
 | b_raytri | 1.01 (4) | 1.00 (4) | 1.03 (8) | 1.06 (8) | 1.63 (16) | 1.13 (16) |
 | b_bschol | 1.00 (8) | 1.00 (8) | 1.00 (8) | 1.01 (16) | 1.00 (16) | 1.12 (8) |
 
-What is left: b_biquad with 64 lanes on the Xeon takes 15.7 cycles in some
-processes and 31 to 42 in others (5 of 12), against a steady 17.0 with 32, so
-that on average the W chosen now is the worse one.  It is by where the memory
-lies: with addresses not randomised 8 of 8 were fast.  The cause is not known.
-On Zen 4 with 512 bits (not the default) b_lorenz gets 16 lanes where 8 are
-faster by 1.3; and where most values are in memory the estimates
+That b_biquad with 64 lanes took 15.7 cycles in some processes and 31 to 42 in
+others was for vectors spilled across cache lines: x86-64 code with vectors in
+slots now aligns rsp to their size.  The time after that over the time before,
+by the same W (Xeon: the lower of two runs; Zen 4: by the time of W = 1 of the
+same run, as its clock varies, the median of three):
+
+| Kernel | Zen 4, 256 bits (W) | Zen 4, 512 bits (W) | Xeon, 512 bits (W) |
+|---|---|---|---|
+| b_chol | 0.85 (16) | 0.78 (8) | 1.00 (8) |
+| b_lorenz | 0.78 (16) | 0.61 (16) | 0.65 (32) |
+| b_biquad | 0.93 (32) | | 0.86, or 0.4 against the slow runs (64) |
+| b_bschol | 0.95 (16) | | 1.00 (8) |
+
+What is left: where most values are in memory the estimates
 are too low, by 2 and more.  slp_plan takes up to twice as long as before for
 these kernels (0.1 to 0.8 ms on M4).
 

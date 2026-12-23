@@ -739,6 +739,10 @@ typedef struct
     int nr_save;
     unsigned frame;             /* bytes of the slots, below the saved
                                    registers */
+    unsigned align;             /* what rsp is made a multiple of, if vectors
+                                   are in slots, else 0; then the rsp before
+                                   that is kept above the slots, and above it
+                                   is a word of scratch */
     int vex;                    /* xmm registers are moved by VEX (AVX)
                                    ops, as the program has doubles */
     int ymm;                    /* some are ymm registers, */
@@ -798,7 +802,9 @@ _epilogue(x86_emit_struct * e)
     slp_buf_ptr b = e->b;
     int k;
 
-    if (e->frame != 0)
+    if (e->align != 0)
+        b->len += x86_rm(AT(b), X86_LOAD, X86_RSP, x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) e->frame));
+    else if (e->frame != 0)
         b->len += x86_ri(AT(b), X86_ADDI, X86_RSP, (int32_t) e->frame);
     for (k = e->nr_save - 1; k >= 0; k--)
         b->len += x86_pop(AT(b), e->save[k]);
@@ -1030,6 +1036,42 @@ _is_wide(const x86_emit_struct * e, slp_mins_srcptr x, slong k)
     return (e->m->vreg[e->m->opnd[x->opnd + k]].flags & SLP_VREG_WIDE) != 0;
 }
 
+/* Loads word k of the arguments passed on the stack into operand 0 of x. */
+static void
+_stack_arg(x86_emit_struct * e, slp_mins_srcptr x, slong k)
+{
+    slp_buf_ptr b = e->b;
+    x86_mem old = x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) e->frame);
+    x86_mem tmp = x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) e->frame + 8);
+    /* (above the return address and the saved registers) */
+    int32_t at = (int32_t) (8 * e->nr_save + 8 + 8 * k);
+    unsigned d = _reg(e, x, 0);
+    int fl = _is_x(e, x, 0);
+
+    if (e->align == 0)
+    {
+        x86_mem w = x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) e->frame + at);
+
+        if (fl)
+            _ldx(e, d, w);
+        else
+            b->len += x86_rm(AT(b), X86_LOAD, d, w);
+        return;
+    }
+
+    /* by the old rsp, in d, or in rax, which may hold an argument by now */
+    if (fl)
+        b->len += x86_rm(AT(b), X86_MOV, X86_RAX, tmp);
+    b->len += x86_rm(AT(b), X86_LOAD, fl ? X86_RAX : d, old);
+    if (fl)
+    {
+        _ldx(e, d, x86_addr(X86_RAX, X86_NOREG, 0, at));
+        b->len += x86_rm(AT(b), X86_LOAD, X86_RAX, tmp);
+    }
+    else
+        b->len += x86_rm(AT(b), X86_LOAD, d, x86_addr(d, X86_NOREG, 0, at));
+}
+
 /* Whether an operand of x is in a slot, or an xmm register (which xchg
  * does not swap). */
 static int
@@ -1184,11 +1226,14 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
     e.b = b;
     e.m = m;
     e.vex = e.ymm = 0;
+    e.align = 0;
     for (k = 0; k < m->nr_vreg; k++)
         if (m->vreg[k].cls == SLP_RC_FPR)
         {
             e.vex = 1;
             e.ymm |= (m->vreg[k].flags & SLP_VREG_WIDE) != 0;
+            if ((m->vreg[k].flags & SLP_VREG_WIDE) && m->vreg[k].spill != SLP_NONE)
+                e.align = 8 * (unsigned) m->wide;
         }
     e.zmm = (m->wide == 8);
 
@@ -1210,10 +1255,18 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         label[k] = SIZE_MAX;
 
     /* the prologue */
-    _slp_buf_fit(b, 32);
+    _slp_buf_fit(b, 64);
     for (k = 0; k < e.nr_save; k++)
         b->len += x86_push(AT(b), e.save[k]);
-    if (e.frame != 0)
+    if (e.align != 0)
+    {
+        /* (rax holds no argument) */
+        _mov(b, X86_RAX, X86_RSP);
+        b->len += x86_ri(AT(b), X86_SUBI, X86_RSP, (int32_t) e.frame + 16);
+        b->len += x86_ri(AT(b), X86_ANDI, X86_RSP, -(int32_t) e.align);
+        b->len += x86_rm(AT(b), X86_MOV, X86_RAX, x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) e.frame));
+    }
+    else if (e.frame != 0)
         b->len += x86_ri(AT(b), X86_SUBI, X86_RSP, (int32_t) e.frame);
 
     for (ix = 0; ix < m->nr_ins; ix++)
@@ -1238,15 +1291,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 else if (x->imm < 64)
                     FLINT_ASSERT(_is_x(&e, x, 0) && _reg(&e, x, 0) == x->imm - SLP_FPR0);
                 else
-                {
-                    x86_mem at = x86_addr(X86_RSP, X86_NOREG, 0,
-                            (int32_t) (e.frame + 8 * e.nr_save + 8 + 8 * (x->imm - 64)));
-
-                    if (_is_x(&e, x, 0))
-                        _ldx(&e, _reg(&e, x, 0), at);
-                    else
-                        b->len += x86_rm(AT(b), X86_LOAD, _reg(&e, x, 0), at);
-                }
+                    _stack_arg(&e, x, (slong) (x->imm - 64));
                 continue;
             case SLP_MIR_RET:
             {
