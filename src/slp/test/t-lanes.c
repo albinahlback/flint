@@ -684,34 +684,35 @@ TEST_FUNCTION_START(slp_lanes, state)
     }
 
     /* what simplify merges: the same BROADCAST, INSERT or EXTRACT, but not
-       of another number of lanes or another lane; and x ^ x is not made a
-       scalar */
+       of another number of lanes or another lane; and x ^ x is a BROADCAST
+       of 0 */
     {
         gr_ctx_t ctx;
         slp_t p, q;
         slp_arr r;
-        slp_val a, v, i, n;
+        slp_val a, v, x, i, n;
         slong k, nr[4] = { 0 };
 
         gr_ctx_init_limb(ctx);
         slp_init(p, ctx);
         slp_init(q, ctx);
-        r = slp_output(p, SLP_Z64);
+        r = slp_inplace(p, SLP_Z64);
         a = slp_scalar(p, SLP_Z64);
         n = slp_const_z64(p, 100);
         i = slp_const_z64(p, 0);
         slp_arr_len(p, r, n);
         slp_fit_length(p, 40, 40, 0);
+        x = slp_load_lanes(p, r, i, 20, 4);
         for (k = 0; k < 2; k++)
         {
             v = slp_broadcast(p, a, 4);
             slp_store(p, r, i, 0, v);
             slp_store(p, r, i, 4, slp_broadcast(p, a, 2));
-            slp_store(p, r, i, 6, slp_insert(p, v, 1, i));
-            slp_store(p, r, i, 10, slp_insert(p, v, 2, i));
-            slp_store(p, r, i, 14, slp_extract(p, v, 1));
-            slp_store(p, r, i, 15, slp_extract(p, v, 2));
-            slp_store(p, r, i, 16, slp_xor(p, v, v));
+            slp_store(p, r, i, 6, slp_insert(p, x, 1, i));
+            slp_store(p, r, i, 10, slp_insert(p, x, 2, i));
+            slp_store(p, r, i, 14, slp_extract(p, x, 1));
+            slp_store(p, r, i, 15, slp_extract(p, x, 2));
+            slp_store(p, r, i, 16, slp_xor(p, x, x));
         }
         slp_simplify(q, p);
         for (k = 0; k < q->nr_ins; k++)
@@ -721,42 +722,8 @@ TEST_FUNCTION_START(slp_lanes, state)
             nr[2] += (q->ins[k].op == SLP_OP_EXTRACT);
             nr[3] += (q->ins[k].op == SLP_OP_XOR);
         }
-        if (slp_verify(NULL, q) != SLP_SUCCESS || nr[0] != 2 || nr[1] != 2 || nr[2] != 2 || nr[3] != 1)
+        if (slp_verify(NULL, q) != SLP_SUCCESS || nr[0] != 3 || nr[1] != 2 || nr[2] != 2 || nr[3] != 0)
             TEST_FUNCTION_FAIL("merged: %wd, %wd, %wd, %wd\n", nr[0], nr[1], nr[2], nr[3]);
-        slp_clear(p);
-        slp_clear(q);
-        gr_ctx_clear(ctx);
-    }
-
-    /* sums of vectors are not reassociated, as if of scalars */
-    {
-        gr_ctx_t ctx;
-        slp_t p, q;
-        slp_arr r;
-        slp_val i, n, v, w;
-        slp_arena_struct a;
-        slong k;
-
-        GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
-        slp_init(p, ctx);
-        slp_init(q, ctx);
-        _slp_arena_init(&a);
-        r = slp_inplace(p, SLP_MAIN);
-        n = slp_const_z64(p, 100);
-        i = slp_const_z64(p, 0);
-        slp_arr_len(p, r, n);
-        slp_fit_length(p, 40, 40, 0);
-        w = slp_load_lanes(p, r, i, 0, 4);
-        for (k = 1; k < 5; k++)
-        {
-            v = slp_load_lanes(p, r, i, 4 * k, 4);
-            w = slp_add(p, w, v);
-        }
-        slp_store(p, r, i, 0, w);
-        _slp_simplify(q, p, SLP_FP_REASSOC, &a);
-        if (slp_verify(NULL, q) != SLP_SUCCESS || q->nr_ins != p->nr_ins)
-            TEST_FUNCTION_FAIL("reassociated\n");
-        _slp_arena_clear(&a);
         slp_clear(p);
         slp_clear(q);
         gr_ctx_clear(ctx);

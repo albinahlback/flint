@@ -31,6 +31,15 @@
  *    that is visible here: before the innermost loop or if around it, or in
  *    the same arm.
  *
+ * Values of several lanes are simplified as scalars are: a BROADCAST of a
+ * constant is a constant of them, which is looked through where the above
+ * asks for constants and made where it makes them (in place: one in a loop
+ * leaves it in the next round).  An instruction whose operands are all
+ * BROADCASTs is made on the scalars, and its outputs broadcast.  What
+ * EXTRACT reads is taken from the INSERT or BROADCAST that set the lane,
+ * and an INSERT that changes nothing, or is of a lane set again by the
+ * next, is left out.
+ *
  * An ASSUME that is not known to hold is kept, and what it says is used in
  * the rest of its block (see _learn): the values it fixes are constants
  * there.
@@ -245,17 +254,104 @@ _pop(slp_cse_table * t, slong mark)
     }
 }
 
-/* Constants *****************************************************************/
+/* Lanes *********************************************************************/
 
-/* Whether v (of q) is a constant held in a word, which is then set. */
-static int
-_word_const(const slp_simplify_struct * o, slp_val v, uint64_t * w)
+/* The instruction of q that makes v if it is an op, else NULL. */
+static slp_ins_srcptr
+_made_by(const slp_simplify_struct * o, slp_val v, slp_op_t op)
 {
     slp_val_info_srcptr info = o->q->vals + v;
 
-    if (info->kind != SLP_VAL_CONST)
-        return 0;
+    if (info->kind != SLP_VAL_INS || o->q->ins[info->aux].op != op)
+        return NULL;
+    return o->q->ins + info->aux;
+}
 
+/* The scalar v of q, or the constant it is known to be. */
+static slp_val
+_known(const slp_simplify_struct * o, slp_val v)
+{
+    return (o->known[v] != SLP_NONE) ? o->known[v] : v;
+}
+
+/* The scalar that v (of q) has in every lane: v itself if it has one lane,
+ * the operand of a BROADCAST, and otherwise SLP_NONE. */
+static slp_val
+_scalar(const slp_simplify_struct * o, slp_val v)
+{
+    slp_ins_srcptr x;
+
+    if (o->q->vals[v].lanes == 1)
+        return v;
+    x = _made_by(o, v, SLP_OP_BROADCAST);
+    return (x != NULL) ? _known(o, x->in[0]) : SLP_NONE;
+}
+
+/* v (of q) in lanes lanes: itself if it has as many, and otherwise, for a
+ * scalar, a BROADCAST of it, merged with one visible here or made here. */
+static slp_val
+_broadcast(slp_simplify_struct * o, slp_val v, slong lanes)
+{
+    slp_ptr q = o->q;
+    uint32_t key[2] = { v, (uint32_t) lanes }, h;
+    slp_ins_ptr out;
+    slp_val r;
+
+    if (q->vals[v].lanes == lanes)
+        return v;
+
+    h = _hash(SLP_OP_BROADCAST, 0, 2, key);
+    r = _find(&o->ins, h, SLP_OP_BROADCAST, 0, 2, key);
+    if (r != SLP_NONE)
+        return r;
+
+    FLINT_ASSERT(q->vals[v].lanes == 1);
+    FLINT_ASSERT(q->nr_ins < q->alloc_ins && q->nr_vals < q->alloc_vals);
+
+    r = q->nr_vals++;
+    q->vals[r].type = q->vals[v].type;
+    q->vals[r].kind = SLP_VAL_INS;
+    q->vals[r].lanes = lanes;
+    q->vals[r].aux = q->nr_ins;
+    /* (as high as v, so that a constant is as low in a tree as a scalar
+       one) */
+    if (o->height != NULL)
+        o->height[r] = o->height[v];
+
+    out = q->ins + q->nr_ins++;
+    out->op = SLP_OP_BROADCAST;
+    out->flags = 0;
+    out->nr_in = 1;
+    out->nr_out = 1;
+    out->out0 = r;
+    out->in[0] = v;
+
+    _insert(&o->ins, h, SLP_OP_BROADCAST, 0, 2, key, r);
+    return r;
+}
+
+/* Constants *****************************************************************/
+
+/* The scalar constant that v (of q) is in every lane, or NULL. */
+static slp_val_info_srcptr
+_const(const slp_simplify_struct * o, slp_val v)
+{
+    slp_val_info_srcptr info = o->q->vals + v;
+
+    if (info->lanes != 1)
+    {
+        v = _scalar(o, v);
+        if (v == SLP_NONE)
+            return NULL;
+        info = o->q->vals + v;
+    }
+    return (info->kind == SLP_VAL_CONST) ? info : NULL;
+}
+
+/* The word of a constant, if it is held in one, which is then set. */
+static int
+_const_get(const slp_simplify_struct * o, slp_val_info_srcptr info, uint64_t * w)
+{
     if (info->type != SLP_MAIN)
         *w = o->q->cst64[info->aux];
     else if (o->word)
@@ -264,6 +360,15 @@ _word_const(const slp_simplify_struct * o, slp_val v, uint64_t * w)
         return 0;
 
     return 1;
+}
+
+/* Whether v (of q) is a constant held in a word, which is then set. */
+static int
+_word_const(const slp_simplify_struct * o, slp_val v, uint64_t * w)
+{
+    slp_val_info_srcptr info = _const(o, v);
+
+    return info != NULL && _const_get(o, info, w);
 }
 
 /* A constant of q of a type held in a word. */
@@ -329,17 +434,20 @@ _const_small(slp_simplify_struct * o, uint8_t type, int one)
 static int
 _is(const slp_simplify_struct * o, slp_val v, int c)
 {
-    slp_val_info_srcptr info = o->q->vals + v;
+    slp_val_info_srcptr info = _const(o, v);
     uint64_t w;
 
-    if (_word_const(o, v, &w))
+    if (info == NULL)
+        return 0;
+
+    if (_const_get(o, info, &w))
     {
         if (c == -1)
             return w == ((info->type == SLP_CARRY) ? 1 : (info->type == SLP_MAIN) ? o->mask : UINT64_MAX);
         return w == (uint64_t) c;
     }
 
-    if (info->kind != SLP_VAL_CONST || c == -1)
+    if (c == -1)
         return 0;
 
     return ((c == 0) ? gr_is_zero : gr_is_one)(GR_ENTRY(o->q->cst, info->aux,
@@ -357,7 +465,7 @@ _val(slp_simplify_struct * o, uint32_t v)
         return SLP_NONE;
 
     if (o->map[v] != SLP_NONE)
-        return (o->known[o->map[v]] != SLP_NONE) ? o->known[o->map[v]] : o->map[v];
+        return _known(o, o->map[v]);
 
     info = p->vals + v;
     if (info->kind != SLP_VAL_CONST)
@@ -451,8 +559,8 @@ _const_after(const slp_simplify_struct * o, slp_val a, slp_val b)
     if (_word_const(o, a, &x) && _word_const(o, b, &y))
         return x > y;
 
-    if (gr_cmp(&c, GR_ENTRY(o->q->cst, o->q->vals[a].aux, sz),
-                   GR_ENTRY(o->q->cst, o->q->vals[b].aux, sz), o->ctx) == GR_SUCCESS)
+    if (gr_cmp(&c, GR_ENTRY(o->q->cst, _const(o, a)->aux, sz),
+                   GR_ENTRY(o->q->cst, _const(o, b)->aux, sz), o->ctx) == GR_SUCCESS)
         return c > 0;
 
     return a > b;
@@ -492,7 +600,7 @@ _may_simplify(slp_op_t op, const uint32_t * t, unsigned c)
 }
 
 /* Folds the instruction ins of p, as op with nr_in operands t of q, all
- * constants; returns 0 if it cannot. */
+ * scalar constants; returns 0 if it cannot. */
 static int
 _fold(slp_simplify_struct * o, slp_ins_srcptr ins, slp_op_t op, slong nr_in, const uint32_t * t)
 {
@@ -597,7 +705,8 @@ _identity_float(slp_simplify_struct * o, slp_op_t op, const uint32_t * t, unsign
 }
 
 /* A value equal to the output of the one-output op on operands t of q,
- * with flags fl, by an identity, or SLP_NONE. */
+ * with flags fl, by an identity, or SLP_NONE.  It may be a scalar, to be
+ * broadcast, for operands of several lanes. */
 static slp_val
 _identity(slp_simplify_struct * o, slp_op_t op, uint8_t type, const uint32_t * t, unsigned fl)
 {
@@ -666,15 +775,13 @@ _reduce(slp_simplify_struct * o, slp_op_t op, uint32_t * t)
 {
     slp_ptr q = o->q;
     uint8_t type;
-    slp_val_info_srcptr b;
     uint64_t w;
-    slong k;
+    slong k, lanes = q->vals[t[0]].lanes;
 
     if (op != SLP_OP_MUL && op != SLP_OP_MULLO && op != SLP_OP_DIV && op != SLP_OP_REM)
         return op;
 
     type = q->vals[t[0]].type;
-    b = q->vals + t[1];
 
     if (type == SLP_Z64 || (type == SLP_MAIN && o->limb))
     {
@@ -685,23 +792,23 @@ _reduce(slp_simplify_struct * o, slp_op_t op, uint32_t * t)
         k = flint_ctz(w);
         if (op == SLP_OP_REM)
         {
-            t[1] = _const_word(o, SLP_MAIN, w - 1);
+            t[1] = _broadcast(o, _const_word(o, SLP_MAIN, w - 1), lanes);
             return SLP_OP_AND;
         }
 
-        t[1] = _const_word(o, SLP_Z64, k);
+        t[1] = _broadcast(o, _const_word(o, SLP_Z64, k), lanes);
         return (op == SLP_OP_DIV) ? SLP_OP_DIV_2EXP : SLP_OP_MUL_2EXP;
     }
 
     if (type == SLP_MAIN && o->ctx->which_ring == GR_CTX_FMPZ
-            && op == SLP_OP_MUL && b->kind == SLP_VAL_CONST)
+            && op == SLP_OP_MUL && _const(o, t[1]) != NULL)
     {
-        const fmpz * x = GR_ENTRY(q->cst, b->aux, o->ctx->sizeof_elem);
+        const fmpz * x = GR_ENTRY(q->cst, _const(o, t[1])->aux, o->ctx->sizeof_elem);
 
         k = fmpz_val2(x);
         if (fmpz_sgn(x) > 0 && k > 0 && (slong) fmpz_bits(x) == k + 1)
         {
-            t[1] = _const_word(o, SLP_Z64, k);
+            t[1] = _broadcast(o, _const_word(o, SLP_Z64, k), lanes);
             return SLP_OP_MUL_2EXP;
         }
     }
@@ -723,11 +830,12 @@ _height(const slp_simplify_struct * o, slong nr_in, const uint32_t * t)
 }
 
 /* Appends op with flags fl and nr_in operands t of q, for ins of p (whose
- * immediates follow its operands s), and maps its outputs.  If op is not
+ * immediates follow its operands s), and maps its outputs, which get lanes
+ * lanes.  If op is not
  * that of ins, it has no immediates. */
 static void
-_emit(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong nr_in, slp_ins_srcptr ins,
-      const uint32_t * s, const uint32_t * t)
+_emit(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong lanes, slong nr_in,
+      slp_ins_srcptr ins, const uint32_t * s, const uint32_t * t)
 {
     slp_srcptr p = o->p;
     slp_ptr q = o->q;
@@ -758,7 +866,7 @@ _emit(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong nr_in, slp_ins_sr
             o->height[r] = _height(o, nr_in, t);
         q->vals[r].type = p->vals[ins->out0 + k].type;
         q->vals[r].kind = SLP_VAL_INS;
-        q->vals[r].lanes = p->vals[ins->out0 + k].lanes;
+        q->vals[r].lanes = lanes;
         q->vals[r].aux = q->nr_ins;
         o->map[ins->out0 + k] = r;
     }
@@ -839,12 +947,9 @@ _const_double(slp_simplify_struct * o, double d)
 static slp_ins_srcptr
 _product(const slp_simplify_struct * o, slp_val v)
 {
-    slp_ins_srcptr m;
+    slp_ins_srcptr m = _made_by(o, v, SLP_OP_MUL);
 
-    if (o->q->vals[v].kind != SLP_VAL_INS)
-        return NULL;
-    m = o->q->ins + o->q->vals[v].aux;
-    return (m->op == SLP_OP_MUL && (m->flags & SLP_INS_CONTRACT)) ? m : NULL;
+    return (m != NULL && (m->flags & SLP_INS_CONTRACT)) ? m : NULL;
 }
 
 /* nr_vals of q when the innermost open loop was opened, or 0 if there is
@@ -860,8 +965,24 @@ _loop_vals(const slp_simplify_struct * o)
     return 0;
 }
 
-/* The MAIN scalar of op with flags fl on the nr_in operands t of q (with no
- * immediates), merged with one visible here or made here. */
+/* The nr_in operands t of q as scalars, if each has the same in all lanes;
+ * returns 0, and leaves them, if not. */
+static int
+_scalars(const slp_simplify_struct * o, slong nr_in, uint32_t * t)
+{
+    slong k;
+
+    for (k = 0; k < nr_in; k++)
+        if (_scalar(o, t[k]) == SLP_NONE)
+            return 0;
+    for (k = 0; k < nr_in; k++)
+        t[k] = _scalar(o, t[k]);
+    return 1;
+}
+
+/* The MAIN value of op with flags fl on the nr_in operands t of q (with no
+ * immediates), of as many lanes as they have, merged with one visible here
+ * or made here. */
 static slp_val
 _make(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong nr_in, const uint32_t * t)
 {
@@ -881,7 +1002,7 @@ _make(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong nr_in, const uint
     v = q->nr_vals++;
     q->vals[v].type = SLP_MAIN;
     q->vals[v].kind = SLP_VAL_INS;
-    q->vals[v].lanes = 1;
+    q->vals[v].lanes = q->vals[t[0]].lanes;
     q->vals[v].aux = q->nr_ins;
     if (o->height != NULL)
         o->height[v] = _height(o, nr_in, t);
@@ -899,19 +1020,33 @@ _make(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong nr_in, const uint
     return v;
 }
 
+/* _make for op of one operand v, on the scalar if v has the same in all
+ * lanes. */
+static slp_val
+_make_unary(slp_simplify_struct * o, slp_op_t op, unsigned fl, slp_val v)
+{
+    uint32_t t = v;
+
+    (void) _scalars(o, 1, &t);
+    return _broadcast(o, _make(o, op, fl, 1, &t), o->q->vals[v].lanes);
+}
+
 /* -v, for v of q a double: a constant, the operand of a NEG, or a NEG
  * with flags fl. */
 static slp_val
 _negate(slp_simplify_struct * o, slp_val v, unsigned fl)
 {
-    slp_ptr q = o->q;
+    slong lanes = o->q->vals[v].lanes;
+    slp_val a = _scalar(o, v);
+    slp_ins_srcptr x;
     uint64_t w;
 
     if (_word_const(o, v, &w))
-        return _const_word(o, SLP_MAIN, w ^ o->fsign);
-    if (q->vals[v].kind == SLP_VAL_INS && q->ins[q->vals[v].aux].op == SLP_OP_NEG)
-        return q->ins[q->vals[v].aux].in[0];
-    return _make(o, SLP_OP_NEG, fl, 1, &v);
+        return _broadcast(o, _const_word(o, SLP_MAIN, w ^ o->fsign), lanes);
+    x = _made_by(o, (a != SLP_NONE) ? a : v, SLP_OP_NEG);
+    if (x != NULL)
+        return _broadcast(o, x->in[0], lanes);
+    return _make_unary(o, SLP_OP_NEG, fl, v);
 }
 
 /* Rewrites op on operands t of q (from ins of p, with operands s), with
@@ -938,14 +1073,14 @@ _rewrite(slp_simplify_struct * o, slp_op_t op, const uint32_t * s, slong * nr_in
             r = _round(o, 1.0 / d);
             if ((*fl & SLP_INS_RECIP) || (fabs(frexp(d, &e)) == 0.5 && isfinite(r)))
             {
-                t[1] = _const_double(o, r);
+                t[1] = _broadcast(o, _const_double(o, r), q->vals[t[0]].lanes);
                 return SLP_OP_MUL;
             }
         }
         else if ((*fl & SLP_INS_RECIP) && o->nr_div != NULL
                 && (o->nr_div[s[1]] > 1 || t[1] < _loop_vals(o)))
         {
-            t[1] = _make(o, SLP_OP_INV, *fl, 1, t + 1);
+            t[1] = _make_unary(o, SLP_OP_INV, *fl, t[1]);
             return SLP_OP_MUL;
         }
         return op;
@@ -970,7 +1105,7 @@ _rewrite(slp_simplify_struct * o, slp_op_t op, const uint32_t * s, slong * nr_in
 
             if (op == SLP_OP_SUB && k == 0)
                 c = _negate(o, c, *fl);
-            else if (op == SLP_OP_SUB && q->vals[b].kind == SLP_VAL_CONST)
+            else if (op == SLP_OP_SUB && _const(o, b) != NULL)
                 b = _negate(o, b, *fl);
             else if (op == SLP_OP_SUB)
                 a = _negate(o, a, *fl);
@@ -1014,31 +1149,25 @@ _consts(const slp_simplify_struct * o, slong nr_in, const uint32_t * t)
     slong k;
 
     for (k = 0; k < nr_in; k++)
-        if (t[k] != SLP_NONE && o->q->vals[t[k]].kind == SLP_VAL_CONST)
+        if (t[k] != SLP_NONE && _const(o, t[k]) != NULL)
             c |= 1u << k;
     return c;
 }
 
-/* As _instruction below, for ins with a value of several lanes: it is only
- * merged.  Besides the operands t, which leave room for it, its key has the
- * lanes of a BROADCAST, or the lane of an INSERT or EXTRACT. */
+/* Maps the outputs of ins of p to op with flags fl on the nr_in operands t
+ * of q: merged with an earlier instruction with the same nr >= nr_in words
+ * t (after the operands, an immediate), or made with lanes lanes. */
 static void
-_instruction_lanes(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s,
-                   unsigned fl, uint32_t * t)
+_merge(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong lanes, slong nr_in,
+       slp_ins_srcptr ins, const uint32_t * s, const uint32_t * t, slong nr)
 {
-    slp_op_t op = (slp_op_t) ins->op;
-    slong nr_in = ins->nr_in, nr = nr_in, k;
+    /* the key is op and flags, so that an exact instruction and one that
+       may be relaxed are not merged */
     uint16_t key = (uint16_t) (op | (fl << 8));
-    uint32_t h;
-    slp_val v;
+    uint32_t h = _hash(key, 0, nr, t);
+    slp_val v = _find(&o->ins, h, key, 0, nr, t);
+    slong k;
 
-    if (op == SLP_OP_BROADCAST)
-        t[nr++] = o->p->vals[ins->out0].lanes;
-    else if (op == SLP_OP_INSERT || op == SLP_OP_EXTRACT)
-        t[nr++] = s[nr_in];
-
-    h = _hash(key, 0, nr, t);
-    v = _find(&o->ins, h, key, 0, nr, t);
     if (v != SLP_NONE)
     {
         for (k = 0; k < ins->nr_out; k++)
@@ -1046,44 +1175,66 @@ _instruction_lanes(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t *
         return;
     }
 
-    _emit(o, op, fl, nr_in, ins, s, t);
+    _emit(o, op, fl, lanes, nr_in, ins, s, t);
     _insert(&o->ins, h, key, 0, nr, t, o->map[ins->out0]);
 }
 
+/* As _instruction below, for ins an INSERT or EXTRACT of a lane; t has room
+ * for one more. */
 static void
-_instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+_instruction_lane(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s,
+                  unsigned fl, uint32_t * t)
+{
+    uint32_t lane = s[ins->nr_in];
+    slp_ins_srcptr x;
+    slp_val v;
+
+    if (ins->op == SLP_OP_EXTRACT)
+    {
+        /* past the INSERTs of other lanes */
+        while ((x = _made_by(o, t[0], SLP_OP_INSERT)) != NULL && x->in[2] != lane)
+            t[0] = x->in[0];
+
+        v = (x != NULL) ? x->in[1] : _scalar(o, t[0]);
+        if (v != SLP_NONE)
+        {
+            o->map[ins->out0] = v;
+            return;
+        }
+    }
+    else
+    {
+        x = _made_by(o, t[0], SLP_OP_INSERT);
+        if (x != NULL && x->in[2] == lane)
+            t[0] = x->in[0];
+
+        /* the lane as it is */
+        x = _made_by(o, t[1], SLP_OP_EXTRACT);
+        if (_scalar(o, t[0]) == t[1] || (x != NULL && x->in[0] == t[0] && x->in[1] == lane))
+        {
+            o->map[ins->out0] = t[0];
+            return;
+        }
+    }
+
+    t[ins->nr_in] = lane;
+    _merge(o, (slp_op_t) ins->op, fl, o->p->vals[ins->out0].lanes, ins->nr_in, ins, s, t, ins->nr_in + 1);
+}
+
+/* As _instruction below, for ins with outputs, other than those that move
+ * values between lanes, a LOAD or a RETURN, on operands t of q in canonical
+ * form, of which those in the mask c are constants.  Its outputs are made
+ * with lanes lanes, as the operands have, or are scalars. */
+static void
+_ordinary(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s,
+          unsigned fl, slong lanes, uint32_t * t, unsigned c)
 {
     slp_srcptr p = o->p;
     slp_op_t op = (slp_op_t) ins->op, op2;
-    slong nr_in = ins->nr_in, k;
-    unsigned fl = _flags(o, ins, s);
-    uint32_t t[4];
-    unsigned c;         /* bit k: t[k] is a constant */
-    uint32_t h;
-    uint16_t key;
+    slong nr_in = ins->nr_in;
     slp_val v;
 
-    FLINT_ASSERT(nr_in <= 4);
-
-    for (k = 0; k < nr_in; k++)
-        t[k] = _val(o, s[k]);
-    c = _consts(o, nr_in, t);
-
-    if (op == SLP_OP_LOAD || op == SLP_OP_STORE || op == SLP_OP_RETURN)
-    {
-        _emit(o, op, fl, nr_in, ins, s, t);
-        return;
-    }
-
-    _canonical(o, op, t, &c);
-
-    if (op >= SLP_OP_BROADCAST || p->vals[ins->out0].lanes > 1)
-    {
-        _instruction_lanes(o, ins, s, fl, t);
-        return;
-    }
-
-    if (c == (1u << nr_in) - 1 && _fold(o, ins, op, nr_in, t))
+    if (lanes == 1 && c == (1u << nr_in) - 1 && _fold(o, ins, op, nr_in, t))
         return;
 
     /* x + 0 + 0 and x - 0 - 0: x, carrying nothing */
@@ -1128,20 +1279,51 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     if (c & 2)
         op = _reduce(o, op, t);
 
-    /* the key is op and flags, so that an exact instruction and one that
-       may be relaxed are not merged */
-    key = (uint16_t) (op | (fl << 8));
-    h = _hash(key, 0, nr_in, t);
-    v = _find(&o->ins, h, key, 0, nr_in, t);
-    if (v != SLP_NONE)
+    _merge(o, op, fl, lanes, nr_in, ins, s, t, nr_in);
+}
+
+static void
+_instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+{
+    slp_op_t op = (slp_op_t) ins->op;
+    slong nr_in = ins->nr_in, lanes, k;
+    unsigned fl = _flags(o, ins, s);
+    uint32_t t[4];
+    unsigned c;         /* bit k: t[k] is a constant */
+
+    FLINT_ASSERT(nr_in <= 4);
+
+    for (k = 0; k < nr_in; k++)
+        t[k] = _val(o, s[k]);
+    lanes = (ins->nr_out != 0) ? o->p->vals[ins->out0].lanes : 1;
+
+    if (op == SLP_OP_LOAD || op == SLP_OP_STORE || op == SLP_OP_RETURN)
     {
-        for (k = 0; k < ins->nr_out; k++)
-            o->map[ins->out0 + k] = v + k;
+        _emit(o, op, fl, lanes, nr_in, ins, s, t);
         return;
     }
 
-    _emit(o, op, fl, nr_in, ins, s, t);
-    _insert(&o->ins, h, key, 0, nr_in, t, o->map[ins->out0]);
+    if (op == SLP_OP_BROADCAST)
+    {
+        o->map[ins->out0] = _broadcast(o, t[0], lanes);
+        return;
+    }
+
+    if (op == SLP_OP_INSERT || op == SLP_OP_EXTRACT)
+    {
+        _instruction_lane(o, ins, s, fl, t);
+        return;
+    }
+
+    if (lanes > 1)
+        (void) _scalars(o, nr_in, t);
+    c = _consts(o, nr_in, t);
+    _canonical(o, op, t, &c);
+    _ordinary(o, ins, s, fl, o->q->vals[t[0]].lanes, t, c);
+
+    if (lanes > 1)
+        for (k = 0; k < ins->nr_out; k++)
+            o->map[ins->out0 + k] = _broadcast(o, o->map[ins->out0 + k], lanes);
 }
 
 /* Reassociation *************************************************************/
@@ -1154,7 +1336,6 @@ _tree_class(const slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * 
 {
     if ((ins->op != SLP_OP_ADD && ins->op != SLP_OP_SUB && ins->op != SLP_OP_MUL)
             || o->p->vals[ins->out0].type != SLP_MAIN
-            || o->p->vals[ins->out0].lanes > 1
             || !(_flags(o, ins, s) & SLP_INS_REASSOC))
         return 0;
     return (ins->op == SLP_OP_MUL) ? 2 : 1;
@@ -1248,14 +1429,18 @@ static slp_val
 _node(slp_simplify_struct * o, slp_op_t op, unsigned fl, slp_val a, slp_val b)
 {
     uint32_t t[4] = { a, b, SLP_NONE, SLP_NONE };
-    slong nr_in = 2;
-    unsigned c = _consts(o, 2, t);
+    slong nr_in = 2, lanes = o->q->vals[a].lanes;
+    unsigned c;
     slp_op_t op2;
     slp_val v;
 
+    if (lanes > 1 && _scalars(o, 2, t))
+        return _broadcast(o, _node(o, op, fl, t[0], t[1]), lanes);
+
+    c = _consts(o, 2, t);
     _canonical(o, op, t, &c);
     if (_may_simplify(op, t, c) && (v = _identity(o, op, SLP_MAIN, t, fl)) != SLP_NONE)
-        return v;
+        return _broadcast(o, v, lanes);
 
     op2 = _rewrite(o, op, NULL, &nr_in, t, &fl);
     if (op2 != op)
@@ -1275,12 +1460,19 @@ _heap_swap(slp_simplify_struct * o, slong i, slong j)
     FLINT_SWAP(int8_t, o->sign[i], o->sign[j]);
 }
 
-/* Whether leaf i comes before leaf j: by height, then by value. */
+/* Whether leaf i comes before leaf j: by height, then a constant last (so
+ * that x + c - x is c, wherever c was made), then by value. */
 static int
 _heap_less(const slp_simplify_struct * o, slong i, slong j)
 {
-    return o->leaf_height[i] < o->leaf_height[j]
-        || (o->leaf_height[i] == o->leaf_height[j] && o->leaf[i] < o->leaf[j]);
+    int ci, cj;
+
+    if (o->leaf_height[i] != o->leaf_height[j])
+        return o->leaf_height[i] < o->leaf_height[j];
+
+    ci = (_const(o, o->leaf[i]) != NULL);
+    cj = (_const(o, o->leaf[j]) != NULL);
+    return (ci != cj) ? cj : o->leaf[i] < o->leaf[j];
 }
 
 static void
@@ -1365,7 +1557,7 @@ _tree(slp_simplify_struct * o, slong ix)
 
     if (nk != 0)
     {
-        o->leaf[nl] = _const_double(o, cst);
+        o->leaf[nl] = _broadcast(o, _const_double(o, cst), p->vals[p->ins[ix].out0].lanes);
         o->sign[nl] = 1;
         nl++;
     }
@@ -1541,7 +1733,7 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
                 c = _val(o, s[0]);
                 if (!_is(o, c, 1))
                 {
-                    _emit(o, SLP_OP_ASSUME, 0, 1, ins, s, &c);
+                    _emit(o, SLP_OP_ASSUME, 0, 1, 1, ins, s, &c);
                     _learn(o, c, 1);
                 }
                 break;
@@ -1627,7 +1819,7 @@ void
 _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a)
 {
     slp_simplify_struct o;
-    slong extra, room;
+    slong extra, room, k;
 
     o.p = p;
     o.q = q;
@@ -1649,9 +1841,16 @@ _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a)
        p besides constants, the instructions added, and at most two
        constants per instruction (from a fold, an identity, a rewrite or a
        power of two) besides those of p, and with relaxations one for
-       each tree.  With this room, nothing below needs to grow q. */
+       each tree.  With values of several lanes, an instruction makes at
+       most three BROADCASTs: of its two outputs, or of constants and
+       scalars that it takes or gives (for a tree, one for each node and
+       each NEG, and one).  With this room, nothing below needs to grow q. */
     (void) _count_divs(&o, a);
     extra = (o.fp & (SLP_FP_RECIP | SLP_FP_CONTRACT | SLP_FP_REASSOC)) ? p->nr_ins + 1 : 0;
+    for (k = 0; k < p->nr_vals && p->vals[k].lanes == 1; k++)
+        ;
+    if (k < p->nr_vals)
+        extra += 3 * p->nr_ins;
     room = p->nr_vals + 2 * p->nr_ins + 2 * extra;
     slp_fit_length(q, p->nr_ins + extra, room, p->nr_ext);
     _slp_fit_tables(q, p->nr_args, p->nr_arrs, p->nr_cst64 + 2 * p->nr_ins,

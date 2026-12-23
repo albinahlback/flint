@@ -61,11 +61,15 @@ _begin(slp_srcptr p, slp_ins_srcptr ins)
     return (ins->op == SLP_OP_LOOP_END) ? p->vals[b].aux : b;
 }
 
-/* Whether v of p is a constant held in a word, which is then set. */
+/* Whether v of p is a constant held in a word, in every lane, which is then
+ * set. */
 static int
 _word_const(slp_srcptr p, slp_val v, int limb, uint64_t * w)
 {
     slp_val_info_srcptr info = p->vals + v;
+
+    if (info->kind == SLP_VAL_INS && p->ins[info->aux].op == SLP_OP_BROADCAST)
+        info = p->vals + p->ins[info->aux].in[0];
 
     if (info->kind != SLP_VAL_CONST)
         return 0;
