@@ -1140,7 +1140,8 @@ int _slp_code_set(slp_code_t f, const void * code, size_t len, slong boxed);
  * code is also left in c->code, with the native entry at offset 0; for a
  * target that is not the host, only there, and f is left as it was.  p
  * must be valid; the compiled code has no checks, so it is undefined what
- * it does where slp_run in debug mode would fail. */
+ * it does where slp_run in debug mode would fail.  The context of p must
+ * exist as long as for slp_compiler_optimize; f does not need it. */
 int slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts);
 
 /* Plans *********************************************************************/

@@ -57,6 +57,9 @@
  *     p-bench            the kernels, and the batches
  *     p-bench NAME...    the kernels and batches named
  *     p-bench batch      the batches
+ *     p-bench lanes [NAME...]
+ *                        batches, for each number of lanes: the estimate of
+ *                        cost.c that slp_plan goes by, and the time
  *     p-bench check N    checks the C emitter: N random programs of each
  *                        preset, compiled by the first compiler, against
  *                        slp_run
@@ -90,6 +93,7 @@
 #include "gr.h"
 #include "dfloat.h"
 #include "slp.h"
+#include "../jit.h"
 #include "emit_c.h"
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -5362,9 +5366,34 @@ _plan_init(slp_plan_t plan, const batch_kernel * K, const slp_t p, int w)
     }
 }
 
+/* The cycles an instance of p takes by the plan, as _choose_lanes estimates
+ * them (for the 64 blocks that cost.c takes a loop of unknown length to have,
+ * and as many iterations of loops of n in p). */
+static double
+_batch_estimate(slp_compiler_t c, const slp_t p, const slp_plan_t plan)
+{
+    double cost = -1;
+    slp_t q;
+
+    slp_init(q, p->ctx);
+    if (slp_batch(q, p, plan) == SLP_SUCCESS)
+    {
+        _slp_compiler_optimize(c, q, plan->fp);
+        if (_slp_compiler_widen(c, &plan->target, plan->fp) == SLP_SUCCESS)
+        {
+            _slp_arena_reset(&c->arena);
+            cost = _slp_cost(&c->work, _slp_backend(plan->target.arch)->machine(&plan->target), &c->arena)
+                    / (64.0 * plan->lanes);
+        }
+    }
+    slp_clear(q);
+    return cost;
+}
+
+/* (by_lanes: what p-bench lanes prints) */
 static void
 _bench_batch(const char * dir, const batch_kernel * K, const compiler * cc, int nr_cc, slp_compiler_t comp,
-        double unit, flint_rand_t state)
+        double unit, int by_lanes, flint_rand_t state)
 {
     gr_ctx_t ctx, limb;
     slp_t p;
@@ -5489,6 +5518,21 @@ _bench_batch(const char * dir, const batch_kernel * K, const compiler * cc, int 
         if (jat[k] >= 0 && V[jat[k]].t < V[jat[best]].t)
             best = (int) k;
 
+    if (by_lanes)
+    {
+        flint_printf("%-9s %9s", K->name, "estimate");
+        for (k = 0; k < BATCH_WS; k++)
+            flint_printf(" %8.2f%c", _batch_estimate(comp, p, plans[k]), (k == chosen) ? '*' : ' ');
+        flint_printf("\n%-9s %9s", "", "time");
+        for (k = 0; k < BATCH_WS; k++)
+            if (jat[k] >= 0)
+                flint_printf(" %8.2f%c", V[jat[k]].t * unit, (k == best) ? '*' : ' ');
+            else
+                flint_printf(" %8s ", "-");
+        flint_printf("  %5.2f\n", V[jat[chosen]].t / V[jat[best]].t);
+        goto done;
+    }
+
     flint_printf("%-9s %4wd %3d %9.2f %9.2f %9.2f %4d", K->name, K->n, plan->lanes, V[jat[chosen]].t * unit,
             V[jat[0]].t * unit, V[jat[best]].t * unit, 1 << best);
     for (k = 0; k < 2; k++)
@@ -5509,6 +5553,7 @@ _bench_batch(const char * dir, const batch_kernel * K, const compiler * cc, int 
             flint_printf("  (W = %d not compiled)", 1 << k);
     flint_printf("\n");
 
+done:
     for (k = 0; k < nr; k++)
         _batch_version_clear(V + k);
     for (k = 0; k < 2 * nr_cc; k++)
@@ -5521,15 +5566,18 @@ _bench_batch(const char * dir, const batch_kernel * K, const compiler * cc, int 
     slp_plan_clear(plan);
     _batch_data_clear(D);
     slp_clear(p);
+    /* (comp outlives ctx) */
+    _slp_reset(&comp->work, comp->limb);
+    _slp_reset(&comp->tmp, comp->limb);
     gr_ctx_clear(ctx);
     gr_ctx_clear(limb);
 }
 
 static void
-_bench_batches(const char * dir, flint_rand_t state, int nr_only, char * const * only)
+_bench_batches(const char * dir, flint_rand_t state, int by_lanes, int nr_only, char * const * only)
 {
     compiler cc[MAX_CC];
-    int nr_cc = _compilers(cc, MAX_CC), j, k;
+    int nr_cc = by_lanes ? 0 : _compilers(cc, MAX_CC), j, k;
     double ghz = _ghz(), unit = (ghz > 0) ? ghz : 1;
     slp_compiler_t comp;
     slong ki;
@@ -5538,26 +5586,36 @@ _bench_batches(const char * dir, flint_rand_t state, int nr_only, char * const *
     flint_printf("batches: %s per instance", (ghz > 0) ? "cycles" : "nanoseconds");
     if (ghz > 0)
         flint_printf(", at %.2f GHz", ghz);
-    flint_printf(";\nW: the lanes planned; best: the fastest of W = 1, 2, 4, ..., 64; then the C\n"
-                 "compilers, on instances one after the other and on Wc interleaved; the times to\n"
-                 "plan and to compile in us\n\n");
-
-    flint_printf("%-9s %4s %3s %9s %9s %9s %4s", "kernel", "n", "W", "jit", "jit W=1", "jit best", "at W");
-    for (k = 0; k < 2; k++)
+    if (by_lanes)
     {
-        if (k == 1)
-            flint_printf(" %4s", "Wc");
-        for (j = 0; j < nr_cc; j++)
-            flint_printf(" %5.5s%s", cc[j].label, (k == 0) ? " W=1" : "  Wc");
+        flint_printf(";\n* the W planned, and the fastest; last, the time of the one over that of the other\n\n%-19s", "W");
+        for (k = 0; k < BATCH_WS; k++)
+            flint_printf(" %8d ", 1 << k);
+        flint_printf("\n");
     }
-    flint_printf(" %9s %9s\n", "plan us", "jit us");
+    else
+    {
+        flint_printf(";\nW: the lanes planned; best: the fastest of W = 1, 2, 4, ..., 64; then the C\n"
+                     "compilers, on instances one after the other and on Wc interleaved; the times to\n"
+                     "plan and to compile in us\n\n");
+
+        flint_printf("%-9s %4s %3s %9s %9s %9s %4s", "kernel", "n", "W", "jit", "jit W=1", "jit best", "at W");
+        for (k = 0; k < 2; k++)
+        {
+            if (k == 1)
+                flint_printf(" %4s", "Wc");
+            for (j = 0; j < nr_cc; j++)
+                flint_printf(" %5.5s%s", cc[j].label, (k == 0) ? " W=1" : "  Wc");
+        }
+        flint_printf(" %9s %9s\n", "plan us", "jit us");
+    }
 
     for (ki = 0; ki < NR_BATCH_KERNELS; ki++)
     {
         for (j = 0; j < nr_only && strcmp(only[j], batch_kernels[ki].name) != 0; j++)
             ;
         if (nr_only == 0 || j < nr_only)
-            _bench_batch(dir, batch_kernels + ki, cc, nr_cc, comp, unit, state);
+            _bench_batch(dir, batch_kernels + ki, cc, nr_cc, comp, unit, by_lanes, state);
     }
     slp_compiler_clear(comp);
 }
@@ -5741,7 +5799,9 @@ main(int argc, char ** argv)
     if (argc > 1 && strcmp(argv[1], "check") == 0)
         _check(dir, (argc > 2) ? strtol(argv[2], NULL, 10) : 100, state);
     else if (argc == 2 && strcmp(argv[1], "batch") == 0)
-        _bench_batches(dir, state, 0, NULL);
+        _bench_batches(dir, state, 0, 0, NULL);
+    else if (argc > 1 && strcmp(argv[1], "lanes") == 0)
+        _bench_batches(dir, state, 1, argc - 2, argv + 2);
     else
     {
         int j, nr_batch = 0;
@@ -5755,7 +5815,7 @@ main(int argc, char ** argv)
         if (argc == 1)
             flint_printf("\n");
         if (argc == 1 || nr_batch > 0)
-            _bench_batches(dir, state, argc - 1, argv + 1);
+            _bench_batches(dir, state, 0, argc - 1, argv + 1);
     }
 
     flint_printf("\n(the C files and libraries are in %s)\n", dir);
