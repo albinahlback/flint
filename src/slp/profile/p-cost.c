@@ -16,19 +16,50 @@
  *     p-cost [bits]
  *
  * for vectors of so many bits (0, the default, for those the target has, and
- * 1 for scalars).  It is best run a few times, on a machine doing nothing
+ * 1 for scalars); or
+ *
+ *     p-cost save FILE
+ *
+ * for what slp_compiler_measure finds, for slp_compiler_fread_costs.  It is best run a few times, on a machine doing nothing
  * else, and pinned to one core where that can be done. */
 
 #include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "slp.h"
-#include "jit.h"
+#include "../jit.h"
 
 static void
 _print_cost(const slp_op_cost_struct * e)
 {
     if (e->nr == 0) flint_printf("{ 0 }");
     else flint_printf("{ %d, %d, %d, 0x%04wx }", e->nr, e->use, e->latency, (ulong) e->units);
+}
+
+/* Measures the host and writes what is found to a file. */
+static int
+_save(const char * name)
+{
+    slp_compiler_t c;
+    FILE * fp;
+    int status;
+
+    slp_compiler_init(c);
+    status = slp_compiler_measure(c);
+    if (status == SLP_SUCCESS)
+    {
+        fp = fopen(name, "w");
+        status = (fp == NULL) ? SLP_ERR_FORMAT : slp_compiler_fprint_costs(fp, c);
+        if (fp != NULL && fclose(fp) != 0)
+            status = SLP_ERR_FORMAT;
+    }
+    if (status != SLP_SUCCESS)
+        flint_printf("%s\n", (status == SLP_ERR_BUSY) ? "not steady: something else ran, or the machine slowed down"
+                : (status == SLP_ERR_UNSUPPORTED) ? "not supported on this machine" : "file not written");
+    slp_compiler_clear(c);
+    flint_cleanup_master();
+    return status != SLP_SUCCESS;
 }
 
 int
@@ -39,6 +70,9 @@ main(int argc, char ** argv)
     slp_target_t t;
     const char * s;
     int bits = (argc > 1) ? atoi(argv[1]) : 0, op, k;
+
+    if (argc == 3 && strcmp(argv[1], "save") == 0)
+        return _save(argv[2]);
 
     slp_target_host(t);
     if (bits > 1 && t->arch == SLP_ARCH_X86_64)

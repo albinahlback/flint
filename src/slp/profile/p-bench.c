@@ -5382,7 +5382,7 @@ _batch_estimate(slp_compiler_t c, const slp_t p, const slp_plan_t plan)
         if (_slp_compiler_widen(c, &plan->target, plan->fp) == SLP_SUCCESS)
         {
             _slp_arena_reset(&c->arena);
-            cost = _slp_cost(&c->work, _slp_backend(plan->target.arch)->machine(&plan->target), &c->arena)
+            cost = _slp_cost(&c->work, _slp_compiler_machine(c, &plan->target), &c->arena)
                     / (64.0 * plan->lanes);
         }
     }
@@ -5586,6 +5586,17 @@ _bench_batches(const char * dir, flint_rand_t state, int by_lanes, int nr_only, 
     slong ki;
 
     slp_compiler_init(comp);
+    if (getenv("SLP_BENCH_COSTS") != NULL)
+    {
+        FILE * fp = fopen(getenv("SLP_BENCH_COSTS"), "r");
+
+        if (fp == NULL || slp_compiler_fread_costs(comp, fp) != SLP_SUCCESS)
+        {
+            flint_printf("SLP_BENCH_COSTS: no costs of this machine\n");
+            flint_abort();
+        }
+        fclose(fp);
+    }
     flint_printf("batches: %s per instance", (ghz > 0) ? "cycles" : "nanoseconds");
     if (ghz > 0)
         flint_printf(", at %.2f GHz", ghz);

@@ -57,6 +57,8 @@ slp_type_t;
 #define SLP_ERR_RETURN          10  /* bad return placement or signature */
 #define SLP_ERR_LANES           11  /* values of different lanes, or a lane
                                        that is not there */
+#define SLP_ERR_BUSY            12  /* the machine did not run steadily enough
+                                       to be measured */
 
 /* Operations ****************************************************************/
 
@@ -984,6 +986,7 @@ typedef struct
     slp_mir_struct mir;
     slp_buf_struct code;        /* the machine code of the last compilation */
     slp_target_struct host;     /* detected at init */
+    struct slp_costs_struct * costs;    /* measured of it, or NULL */
     gr_ctx_t limb;              /* the limb ring, of work and tmp once a
                                    program over Z/nZ has been lowered */
 }
@@ -994,6 +997,26 @@ typedef slp_compiler_struct * slp_compiler_ptr;
 
 void slp_compiler_init(slp_compiler_t c);
 void slp_compiler_clear(slp_compiler_t c);
+
+/* Measures what ops cost on the host, which c then uses in place of the tables
+ * that there are for some models (Zen 4, Golden Cove and Apple M4), for
+ * choosing vectors and lanes for the host: what others make of the same
+ * program may differ.  This takes some 10 to 60 seconds, in which nothing else
+ * should run.  It is never done if not asked for.  Returns SLP_SUCCESS; or,
+ * leaving c as it was, SLP_ERR_UNSUPPORTED if there is no JIT with vectors for
+ * the host, or SLP_ERR_BUSY if the machine did not run steadily. */
+int slp_compiler_measure(slp_compiler_t c);
+
+#ifdef FLINT_HAVE_FILE
+/* Writes what slp_compiler_measure found to fp, as lines of text, or reads it
+ * from there, for other compilers on the same machine.  Returns SLP_SUCCESS;
+ * SLP_ERR_UNSUPPORTED if c has nothing measured to write, the processor is not
+ * recognised, or what is read is of another one, of other features of it, or
+ * by another version; or SLP_ERR_FORMAT if it is not what was written, or
+ * writing failed.  Reading leaves c as it was if it fails. */
+int slp_compiler_fprint_costs(FILE * fp, const slp_compiler_t c);
+int slp_compiler_fread_costs(slp_compiler_t c, FILE * fp);
+#endif
 
 /* Sets c->work to p optimised: for now, slp_simplify then slp_dce.  c->work refers
  * to the context of p, which must exist until the next call, or until
@@ -1203,7 +1226,7 @@ void slp_plan_fix_native(slp_plan_t plan, slong k);
  * where each waits for its own results.  They are 1 if the target has no
  * vectors for the ring, or the objective is latency.  If the vector_bits of
  * the target are 0, and which vectors are best on its model depends on the
- * program (Zen 4), those of 512 bits are chosen unless they are estimated to be
+ * program (Zen 4, or a host with AVX-512 that was measured), those of 512 bits are chosen unless they are estimated to be
  * slower by more than a little, and the choice is set in plan->target.
  * Returns SLP_SUCCESS, or
  *

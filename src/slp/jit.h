@@ -664,6 +664,35 @@ slp_measure_struct;
  * is not the host, or no code can be run. */
 int _slp_measure(slp_measure_struct * m, slp_compiler_t c, const slp_target_struct * t, int vectors, int rests);
 
+/* What a compiler has measured of its host, by each of the nr sizes of vectors
+ * that it has: cost and vcost are the tables of mach. */
+typedef struct slp_costs_struct
+{
+    int nr;
+    int bits[2];
+    int issue[2];
+    slp_machine_struct mach[2];
+    slp_op_cost_struct cost[2][SLP_OP_COUNT][3];
+    slp_op_cost_struct vcost[2][SLP_OP_COUNT][3];
+}
+slp_costs_struct;
+
+/* As slp_compiler_measure, with at most rests rests for each _slp_measure; if
+ * that is 0, what is found is taken though it may be off. */
+int _slp_compiler_measure(slp_compiler_t c, int rests);
+
+/* The machine that code for t is tuned for: as measured, if c has that and t
+ * is its host (with vectors of any size), else as the back end has it. */
+const slp_machine_struct * _slp_compiler_machine(const slp_compiler_t c, const slp_target_struct * t);
+
+/* Whether slp_plan should compare vectors of 256 and 512 bits for t. */
+int _slp_compiler_two_widths(const slp_compiler_t c, const slp_target_struct * t);
+
+/* Sets s to what tells the model of the processor from others, without blanks.
+ * Returns 0 if that is not known. */
+#define SLP_CPU_ID 64
+int _slp_cpu_id(char s[SLP_CPU_ID]);
+
 /* arm64 *********************************************************************/
 
 /* The ops, with their operands as defs; uses.  A flags operand f is a

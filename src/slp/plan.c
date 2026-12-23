@@ -127,7 +127,7 @@ _estimate(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
         if (_slp_compiler_widen(c, t, plan->fp) == SLP_SUCCESS)
         {
             _slp_arena_reset(&c->arena);
-            cost = _slp_cost(&c->work, _slp_backend(t->arch)->machine(t), &c->arena) / plan->lanes;
+            cost = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena) / plan->lanes;
         }
     }
     slp_clear(q);
@@ -191,7 +191,7 @@ _choose(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, int fixed)
             || B->lanes(&plan->target, _slp_ctx_float(p->ctx), _slp_ctx_limb(p->ctx), SLP_OP_BROADCAST) == 1)
         return;
 
-    if (B->two_widths == NULL || !B->two_widths(&plan->target))
+    if (!_slp_compiler_two_widths(c, &plan->target))
     {
         if (fixed == 0)
             _choose_lanes(plan, c, p, 0);

@@ -285,13 +285,21 @@ registers, the divisions below), for an objective of latency or of
 throughput:
 
 - **costs measured at run time**: we cannot have tables for every model, nor
-  for those to come.  `_slp_measure` (measure.c) finds the table of the host
-  by loops that the JIT makes, in 2 to 7 seconds (`p-cost` prints it as C).
-  To settle: when it runs (on request, or at the first compilation that
-  needs it), where the results are kept, and what other targets than the
-  host get (the generic table).  Not measured: ops on limbs, FMAs on words,
-  the window, the registers and the cost of a branch.  An op that keeps two
-  units busy at once (rounding on the Xeon) is taken to need one.
+  for those to come.  slp_compiler_measure (costs.c) measures the host by loops
+  that the JIT makes, scalars and each size of vectors, if it is asked to, and
+  the compiler then goes by that for its host; slp_compiler_fprint_costs and
+  slp_compiler_fread_costs keep it in a file (`p-cost save FILE`, and
+  `SLP_BENCH_COSTS=FILE` for p-bench).  Without that: the tables, and the
+  generic one for models that have none.  Took 3 to 11 seconds on the M4, Zen 4
+  and the Xeon.  For the 7 float batch kernels slp_plan then chose as by the
+  tables, but for b_bschol (3% slower on the M4, and 14% on Zen 4 after one of
+  two measurements), b_raytri (4% on Zen 4, after one of two), and b_lorenz and
+  b_biquad on the Xeon (36% and 25%).  Those two are near ties: of 16 and 32
+  lanes estimated within 10% of each other the fewer are taken.  Not measured:
+  ops on limbs, FMAs on words, the window, the registers and the cost of a
+  branch.  The units of scalars and those of vectors are measured apart, and
+  may not be numbered alike.  An op that keeps two units busy at once (rounding
+  on the Xeon) is taken to need one.
 - **a better cost model** (cost.c), by more precise figures or by a better
   scheme.  The W it chose, against the best one, for some 70 kernels in
   doubles and floats, half of them with ifs (2026-12-23): 3% slower on

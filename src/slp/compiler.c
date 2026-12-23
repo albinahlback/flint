@@ -109,6 +109,7 @@ slp_compiler_init(slp_compiler_t c)
     c->code.len = 0;
     c->code.alloc = 0;
     slp_target_host(&c->host);
+    c->costs = NULL;
     gr_ctx_init_limb(c->limb);
 }
 
@@ -121,6 +122,7 @@ slp_compiler_clear(slp_compiler_t c)
     slp_clear(&c->alt);
     _slp_mir_clear(&c->mir);
     flint_free(c->code.data);
+    flint_free(c->costs);
     gr_ctx_clear(c->limb);
 }
 
@@ -238,7 +240,7 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     _slp_reset(&c->tmp, ctx);
     _lanes(lanes, B, t, ctx);
     guard = _slp_arena_alloc(&c->arena, FLINT_MAX(c->work.nr_ins, 1));
-    _slp_guards(guard, &c->work, B->machine(t), lanes, &c->arena);
+    _slp_guards(guard, &c->work, _slp_compiler_machine(c, t), lanes, &c->arena);
     if (_slp_widen(&c->tmp, &c->work, guard, &c->arena) == 0)
         return _split(c, B, t);
     _check(&c->tmp, "_slp_widen");
@@ -251,7 +253,7 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     if (status == SLP_SUCCESS)
     {
         _slp_arena_reset(&c->arena);
-        cost = _slp_cost(&c->work, B->machine(t), &c->arena);
+        cost = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena);
     }
 
     FLINT_SWAP(slp_struct, c->alt, c->work);
@@ -259,7 +261,7 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     if (status0 == SLP_SUCCESS)
     {
         _slp_arena_reset(&c->arena);
-        cost0 = _slp_cost(&c->work, B->machine(t), &c->arena);
+        cost0 = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena);
     }
 
     if (status == SLP_SUCCESS && (status0 != SLP_SUCCESS || cost < cost0))

@@ -9,7 +9,9 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <stdio.h>
 #include "slp.h"
+#include "jit.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
 # define SLP_HOST_X86_64 1
@@ -216,6 +218,50 @@ _model(void)
 #endif
 
 /* Host **********************************************************************/
+
+int
+_slp_cpu_id(char s[SLP_CPU_ID])
+{
+#if defined(SLP_HOST_X86_64)
+    uint32_t r0[4], r1[4];
+    int k;
+
+    /* the vendor, and the family, model and stepping as cpuid has them */
+    _cpuid(r0, 0, 0);
+    _cpuid(r1, 1, 0);
+    for (k = 0; k < 12; k++)
+    {
+        char x = (char) (r0[(k < 4) ? 1 : (k < 8) ? 3 : 2] >> (8 * (k % 4)));
+
+        s[k] = (x > ' ' && x < 127) ? x : '_';
+    }
+    flint_sprintf(s + 12, "-%wx", (ulong) r1[0]);
+    return 1;
+#elif defined(SLP_HOST_ARM64) && defined(__APPLE__)
+    uint32_t x = 0;
+    size_t len = sizeof(x);
+
+    if (sysctlbyname("hw.cpufamily", &x, &len, NULL, 0) != 0 || x == 0)
+        return 0;
+    flint_sprintf(s, "Apple-%wx", (ulong) x);
+    return 1;
+#elif defined(SLP_HOST_ARM64) && defined(__linux__)
+    FILE * fp = fopen("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1", "r");
+    unsigned long x = 0;
+    int ok;
+
+    if (fp == NULL)
+        return 0;
+    ok = (fscanf(fp, "%lx", &x) == 1 && x != 0);
+    fclose(fp);
+    if (ok)
+        flint_sprintf(s, "arm64-%wx", (ulong) x);
+    return ok;
+#else
+    s[0] = '\0';
+    return 0;
+#endif
+}
 
 void
 slp_target_host(slp_target_t t)
