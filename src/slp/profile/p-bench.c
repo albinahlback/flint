@@ -1485,7 +1485,7 @@ _build_poly1305(slp_t p, gr_ctx_t ctx, slong n)
  * floor(c 2^64 / p), p - 2 (an exponent: of inverses by
  * Fermat) and 1 / p mod 2^64; filled by _nmod_tables_init. */
 enum { NM_P, NM_NINV, NM_NORM, NM_C, NM_CPRE, NM_PM2, NM_BINV, NM_LEN };
-static ulong _nm21[NM_LEN], _nm32[NM_LEN], _nm50[NM_LEN], _nm62[NM_LEN], _nm64[NM_LEN];
+static ulong _nm16[NM_LEN], _nm30[NM_LEN], _nm21[NM_LEN], _nm32[NM_LEN], _nm50[NM_LEN], _nm62[NM_LEN], _nm64[NM_LEN];
 
 static void
 _nmod_table(ulong * t, ulong p)
@@ -1507,6 +1507,8 @@ static void
 _nmod_tables_init(void)
 {
     _nmod_table(_nm21, n_nextprime(UWORD(1) << 20, 1));
+    _nmod_table(_nm16, 65521);
+    _nmod_table(_nm30, 998244353);
     _nmod_table(_nm32, n_nextprime(UWORD(1) << 31, 1));
     _nmod_table(_nm50, n_nextprime(UWORD(1) << 49, 1));
     _nmod_table(_nm62, n_nextprime(UWORD(1) << 61, 1));
@@ -1928,6 +1930,16 @@ _build_zn_mul(slp_t p, gr_ctx_t ctx, slong n)
 /* rp, ap, n -> rp = c ap (or rp += c ap), c = _zn_c(the modulus) */
 static ulong _zn_c(ulong n) { return n / 3 + 12345; }
 
+/* c as a constant of p, whose elements are of 64 or 32 bits */
+static slp_val
+_zn_const(slp_t p, ulong c)
+{
+    uint64_t x;
+
+    _slp_word_set(&x, c, p->ctx->sizeof_elem);
+    return slp_const_main(p, &x);
+}
+
 static void
 _build_zn_scalar(slp_t p, gr_ctx_t ctx, int add)
 {
@@ -2007,6 +2019,73 @@ _build_zn_horner(slp_t p, gr_ctx_t ctx, slong n)
     s = slp_fma(p, slp_loop_carried(l, 0), x, s);
     slp_loop_end(p, l, &s, &s);
     slp_return(p, s);
+}
+
+/* rp, ap, bp -> rp = ap bp, or (axpy) rp, ap -> rp += c ap, for one element:
+ * the loop is that over a batch */
+static void
+_build_zn_one(slp_t p, gr_ctx_t ctx, int axpy)
+{
+    slp_arr rp, ap, bp;
+    slp_val i0, one, x;
+    ulong c = _zn_c(NMOD_CTX(ctx).n);
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 16, 0);
+    rp = axpy ? slp_inplace(p, SLP_MAIN) : slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    one = slp_const_z64(p, 1);
+    i0 = slp_const_z64(p, 0);
+    slp_arr_len(p, rp, one);
+    slp_arr_len(p, ap, one);
+    x = slp_load(p, ap, i0, 0);
+    if (axpy)
+        x = slp_fma(p, x, _zn_const(p, c), slp_load(p, rp, i0, 0));
+    else
+    {
+        bp = slp_input(p, SLP_MAIN);
+        slp_arr_len(p, bp, one);
+        x = slp_mul(p, x, slp_load(p, bp, i0, 0));
+    }
+    slp_store(p, rp, i0, 0, x);
+}
+
+static void _build_zn_one_mul(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_one(p, ctx, 0); }
+static void _build_zn_one_axpy(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_one(p, ctx, 1); }
+
+/* ap -> the transform of length n = 2^k <= 32 of ap, in bit-reversed order: the
+ * values of the polynomial at the powers of a root of unity, for a modulus
+ * whose units 3 generates (as 998244353) */
+static void
+_build_zn_ntt(slp_t p, gr_ctx_t ctx, slong n)
+{
+    nmod_t mod = NMOD_CTX(ctx);
+    ulong root = nmod_pow_ui(3, (mod.n - 1) / n, mod);
+    slp_val i0, a[32], x, y;
+    slp_arr ap;
+    slong i, j, h;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 40 * n, 40 * n, 0);
+    ap = slp_inplace(p, SLP_MAIN);
+    slp_arr_len(p, ap, slp_const_z64(p, n));
+    i0 = slp_const_z64(p, 0);
+    for (i = 0; i < n; i++)
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+
+    for (h = n / 2; h != 0; h /= 2, root = nmod_mul(root, root, mod))
+        for (i = 0; i < n; i += 2 * h)
+            for (j = 0; j < h; j++)
+            {
+                x = a[i + j];
+                y = a[i + j + h];
+                a[i + j] = slp_add(p, x, y);
+                y = slp_sub(p, x, y);
+                a[i + j + h] = (j == 0) ? y : slp_mul(p, y, _zn_const(p, nmod_pow_ui(root, j, mod)));
+            }
+
+    for (i = 0; i < n; i++)
+        slp_store(p, ap, i0, (int32_t) i, a[i]);
 }
 
 /* s + x y, or x y if there is no s yet */
@@ -4991,6 +5070,19 @@ static const batch_kernel batch_kernels[] = {
         0, 0, 0, 32, NULL, 0, NULL, NULL, 0 },
     { "b_zeval", _build_zn_horner, 16, 256, 3, { { BATCH_SHARED, 1 }, { BATCH_N, 0 }, { BATCH_SCALAR, 0 } },
         1, 0, 0, 0, _nm32, 0, NULL, NULL, 0 },
+    /* (elements of 32 bits) */
+    { "b_zmul30", _build_zn_one_mul, 1, 1024, 3, { { BATCH_OUT, -1 }, { BATCH_IN, -1 }, { BATCH_IN, -1 } },
+        0, 0, 0, 32, _nm30, 0, NULL, NULL, 0 },
+    { "b_zaxpy30", _build_zn_one_axpy, 1, 1024, 2, { { BATCH_INOUT, -1 }, { BATCH_IN, -1 } },
+        0, 0, 0, 32, _nm30, 0, NULL, NULL, 0 },
+    { "b_zdot30", _build_zn_dot, 32, 128, 3, { { BATCH_IN, 1 }, { BATCH_IN, 1 }, { BATCH_N, 0 } },
+        1, 0, 0, 32, _nm30, 0, NULL, NULL, 0 },
+    { "b_zdot16", _build_zn_dot, 32, 128, 3, { { BATCH_IN, 1 }, { BATCH_IN, 1 }, { BATCH_N, 0 } },
+        1, 0, 0, 32, _nm16, 0, NULL, NULL, 0 },
+    { "b_zeval30", _build_zn_horner, 16, 256, 3, { { BATCH_SHARED, 1 }, { BATCH_N, 0 }, { BATCH_SCALAR, 0 } },
+        1, 0, 0, 32, _nm30, 0, NULL, NULL, 0 },
+    { "b_zntt30", _build_zn_ntt, 16, 64, 1, { { BATCH_INOUT, -16 } },
+        0, 0, 0, 32, _nm30, 0, NULL, NULL, 0 },
 };
 
 #define NR_BATCH_KERNELS ((slong) (sizeof(batch_kernels) / sizeof(batch_kernels[0])))
@@ -5411,7 +5503,13 @@ _bench_batch(const char * dir, const batch_kernel * K, const compiler * cc, int 
     double tplan = 0, tcomp = 0;
 
     gr_ctx_init_limb(limb);
-    if (K->mod != NULL) gr_ctx_init_nmod(ctx, K->mod[0]);
+    if (K->mod != NULL && K->bits == 32)
+    {
+        gr_ctx_clear(limb);
+        gr_ctx_init_uint(limb, 32);
+        GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, K->mod[0]));
+    }
+    else if (K->mod != NULL) gr_ctx_init_nmod(ctx, K->mod[0]);
     else if (K->flt == 64) GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
     else if (K->flt == 32) gr_ctx_init_ffloat(ctx);
     else gr_ctx_init_uint(ctx, K->bits);

@@ -49,6 +49,53 @@ _const(slp_srcptr p, slp_val v, uint64_t * w)
     return 1;
 }
 
+/* Whether v of p, a vector, is the same constant in all lanes; its word is then
+ * set. */
+static int
+_const_lanes(slp_srcptr p, slp_val v, uint64_t * w)
+{
+    slp_ins_srcptr ins;
+
+    if (p->vals[v].kind != SLP_VAL_INS)
+        return 0;
+    ins = p->ins + p->vals[v].aux;
+    return ins->op == SLP_OP_BROADCAST && _const(p, _slots(p, ins)[0], w);
+}
+
+/* Whether v of p, a vector of limbs of 32 bits, is known to be less than
+ * 2^32 - 1 in every lane, so that a carry may be added to it: the high half of
+ * a product, or a constant. */
+static int
+_below_ones(slp_srcptr p, slp_val v)
+{
+    slp_ins_srcptr ins;
+    uint64_t w;
+
+    if (p->vals[v].kind != SLP_VAL_INS)
+        return 0;
+    ins = p->ins + p->vals[v].aux;
+    return ins->op == SLP_OP_MULHI || (ins->op == SLP_OP_MULFULL && v == ins->out0 + 1)
+        || (_const_lanes(p, v, &w) && w < UINT32_MAX);
+}
+
+int
+_slp_carry_kind(slp_val * x, slp_val * y, const slp_t p, slp_ins_srcptr ins)
+{
+    uint64_t w;
+
+    *x = ins->in[0];
+    *y = ins->in[1];
+    if (_const_lanes(p, ins->in[2], &w) && w == 0)
+        return SLP_CARRY_NONE;
+    if (ins->op == SLP_OP_ADC && !_below_ones(p, *y))
+        FLINT_SWAP(slp_val, *x, *y);
+    if (ins->op == SLP_OP_ADC && _const_lanes(p, *x, &w) && w == 0)
+        FLINT_SWAP(slp_val, *x, *y);
+    if (_const_lanes(p, *y, &w) && w == 0)
+        return SLP_CARRY_ZERO;
+    return _below_ones(p, *y) ? SLP_CARRY_NEAR : SLP_CARRY_ANY;
+}
+
 /* Whether v of p is defined before instruction ix: an argument, a
  * constant, or made by an instruction before it. */
 static int

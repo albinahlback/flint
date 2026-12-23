@@ -111,6 +111,16 @@ _check_fixed(const slp_layout_struct * l, const slp_t p, slong k)
  * faster, as half as many instructions do the work. */
 #define WIDER 1.1
 
+/* The MAIN lanes of a register of the target t in code for programs over ctx:
+ * those of the limbs, for Z/nZ. */
+static int
+_vector_lanes(slp_compiler_t c, const slp_target_struct * t, gr_ctx_struct * ctx)
+{
+    if (_slp_ctx_nmod(ctx))
+        ctx = _slp_compiler_limb(c, ctx);
+    return _slp_backend(t->arch)->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), SLP_OP_BROADCAST);
+}
+
 /* The time estimated for an instance by the plan, whose lanes are set, or -1
  * if it is not compiled so. */
 static double
@@ -145,7 +155,7 @@ static double
 _choose_lanes(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, int fixed)
 {
     const slp_target_struct * t = &plan->target;
-    int v = _slp_backend(t->arch)->lanes(t, _slp_ctx_float(p->ctx), _slp_ctx_limb(p->ctx), SLP_OP_BROADCAST);
+    int v = _vector_lanes(c, t, p->ctx);
     double cost[8], best = 0;
     int lanes[8], nr = 0, k, w;
 
@@ -182,13 +192,12 @@ _choose_lanes(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, int fixed
 static void
 _choose(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, int fixed)
 {
-    const slp_backend_struct * B = _slp_backend(plan->target.arch);
     double cost, cost2;
     int lanes;
 
     plan->lanes = (fixed != 0) ? fixed : 1;
     if (!plan->batch || fixed == 1 || plan->objective != SLP_OBJECTIVE_THROUGHPUT
-            || B->lanes(&plan->target, _slp_ctx_float(p->ctx), _slp_ctx_limb(p->ctx), SLP_OP_BROADCAST) == 1)
+            || _vector_lanes(c, &plan->target, p->ctx) == 1)
         return;
 
     if (!_slp_compiler_two_widths(c, &plan->target))

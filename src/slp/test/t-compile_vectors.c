@@ -745,7 +745,7 @@ _vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
         s = slp_const_main(p, &cst);
         /* (all counts of a shift, and rotations by any) */
         y = slp_const_z64(p, n_randint(state, 40));
-        slp_fit_length(p, 20, 24, 0);
+        slp_fit_length(p, 28, 36, 0);
         if (n_randint(state, 3) == 0)
             y = n_randint(state, 2) ? cnt : slp_load(p, z, slp_loop_index(l), (int32_t) n_randint(state, 4));
         x = u[at];
@@ -785,10 +785,20 @@ _vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
                     cy = slp_not(p, cy);
                 slp_mulfull(p, &lo, &hi, f, u[n_randint(state, n)]);
                 y = u[n_randint(state, n)];
-                j = n_randint(state, 4);
+                j = n_randint(state, 5);
                 if (j == 1) hi = slp_broadcast(p, s, w);
                 if (j == 2) hi = slp_not(p, y);
                 if (j == 3) hi = f;
+                if (j == 4)
+                {
+                    /* a carry alone, into limbs that are all ones or 0 in
+                       some lanes */
+                    uint32_t c[2] = { 0, UINT32_MAX };
+
+                    hi = slp_broadcast(p, slp_const_main(p, c), w);
+                    y = slp_sel(p, slp_lt(p, f, u[n_randint(state, n)]), y,
+                            slp_broadcast(p, slp_const_main(p, c + n_randint(state, 2)), w));
+                }
                 if (sub) slp_sbb(p, &lo, &cy, x, lo, cy);
                 else if (n_randint(state, 2)) slp_adc(p, &lo, &cy, x, lo, cy);
                 else slp_adc(p, &lo, &cy, lo, x, cy);

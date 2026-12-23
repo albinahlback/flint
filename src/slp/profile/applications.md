@@ -363,8 +363,9 @@ model above:
 
 - **vectors of integers**: limbs of 32 bits are in vectors, but for CLZ,
   CTZ, POPCNT and divisions; Z64 and limbs of 8, 16 and 64 bits are done
-  lane by lane, so batches of them gain nothing from SIMD.  Then Z/nZ:
-  _slp_lower_nmod refuses values of several lanes.
+  lane by lane, so batches of them gain nothing from SIMD.  Programs over
+  Z/nZ are lowered to limbs first, and so have vectors with elements of 32
+  bits (nmod32), and none with 64.
 - **the width of the elements of Z/nZ**: it should not matter whether a
   program is over nmod, nmod32, nmod16 or nmod8: only the modulus should have
   to be given.  Whether elements are padded, to leave room for sums reduced
@@ -917,6 +918,27 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
   | Xeon (gcc only) | 16 | 84 | 724 | 84 (16) | 101 | 88 |
 
   On Zen 4 C is faster, by 1.4: not looked into.
+- **Z/nZ on 32-bit elements** (b_z...30: n = 998244353; b_zdot16: n = 65521).
+  An instance is one element of a product or of rp += c ap, a dot product of
+  32 terms, a polynomial of 16 at a point, or a transform of length 16.
+  Cycles an instance, with the W chosen, with W = 1, and the best of clang and
+  gcc (on Zen 4 and the Xeon clang 23.1.7 and gcc 16.2.0), for the instances
+  one after the other or interleaved:
+
+  | | M4: JIT (W) | W = 1 | C | Zen 4: JIT (W) | W = 1 | C | Xeon: JIT (W) | W = 1 | C |
+  |---|---|---|---|---|---|---|---|---|---|
+  | b_zmul30 | 0.94 (16) | 2.56 | 0.82 | 0.80 (16) | 7.14 | 1.43 | 0.75 (32) | 4.36 | 1.45 |
+  | b_zaxpy30 | 1.15 (16) | 2.75 | 1.51 | 0.95 (16) | 6.40 | 1.57 | 0.94 (16) | 4.82 | 1.84 |
+  | b_zdot30 | 21.4 (16) | 94.0 | 91.9 | 19.4 (16) | 132 | 139 | 17.4 (16) | 142 | 124 |
+  | b_zdot16 | 15.0 (16) | 90.8 | 68.9 | 11.4 (16) | 121 | 125 | 10.7 (16) | 131 | 96.7 |
+  | b_zeval30 | 23.2 (32) | 198 | 144 | 20.3 (32) | 243 | 74.2 | 17.0 (64) | 236 | 87.6 |
+  | b_zntt30 | 21.8 (4) | 61.2 | 19.8 | 13.1 (16) | 142 | 12.5 | 13.4 (16) | 117 | 16.6 |
+
+  With W = 1 this is slower than elements of 64 bits: b_zeval, for a prime
+  of 32 bits, takes 94, 152 and 135.  The W chosen is up to 1.29 times the
+  best (b_zeval30 on Zen 4, where 64 lanes take 15.6; b_zdot16 on the Xeon,
+  1.15): not looked into.  A dot product of any length is carried in 2 limbs,
+  the high one kept below n.
 - 64 lanes of b_fft and b_bschol are refused, for the slots of the spiller
   (SLP_MAX_SLOTS).
 

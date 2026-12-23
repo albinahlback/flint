@@ -1368,60 +1368,35 @@ _vshift(a64_isel_struct * o, slp_op_t op, uint32_t a, slp_val n)
     return d;
 }
 
-/* Whether v of p, a vector of limbs of 32 bits, is known to be less than 2^32 - 1
- * in every lane, so that a carry may be added to it: the high half of a product,
- * or a constant. */
-static int
-_below_ones(const a64_isel_struct * o, slp_val v)
-{
-    slp_srcptr p = o->p;
-    slp_ins_srcptr ins;
-    uint64_t w;
-
-    if (p->vals[v].kind != SLP_VAL_INS)
-        return 0;
-    ins = p->ins + p->vals[v].aux;
-    return ins->op == SLP_OP_MULHI || (ins->op == SLP_OP_MULFULL && v == ins->out0 + 1)
-        || (ins->op == SLP_OP_BROADCAST && _const(o, _slots(p, ins)[0], &w) && w < UINT32_MAX);
-}
-
-/* Whether the CARRY v of p, of several lanes, is 0 in all. */
-static int
-_no_carry(const a64_isel_struct * o, slp_val v)
-{
-    slp_srcptr p = o->p;
-    slp_ins_srcptr ins;
-    uint64_t w;
-
-    if (p->vals[v].kind != SLP_VAL_INS)
-        return 0;
-    ins = p->ins + p->vals[v].aux;
-    return ins->op == SLP_OP_BROADCAST && _const(o, _slots(p, ins)[0], &w) && w == 0;
-}
-
 /* An ADC or SBB ins of p (operands s) on vectors of limbs of 32 bits.  A carry
  * is a mask, all ones being -1.  The carry out of d = a + b is d < b, and the
  * borrow of a - b is a < b, where b may have the carry in added to it if that
- * does not wrap; else there is another for the carry in. */
+ * does not wrap, or is the carry alone; else there is another for the carry
+ * in. */
 static void
 _carries(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
-    int add = (ins->op == SLP_OP_ADC), none = _no_carry(o, s[2]);
+    int add = (ins->op == SLP_OP_ADC), kind;
     unsigned mop = add ? A64M_VADD : A64M_VSUB, back = add ? A64M_VSUB : A64M_VADD;
-    uint32_t a, b, c, d, t, e, f;
-    slp_val x = s[0], y = s[1];
+    uint32_t a, b, c = SLP_NOREG, d, t, e, f;
+    slp_val x, y;
 
-    if (add && !_below_ones(o, y))
-        FLINT_SWAP(slp_val, x, y);
+    kind = _slp_carry_kind(&x, &y, o->p, ins);
     a = _get(o, x);
-    b = _get(o, y);
+    if (kind != SLP_CARRY_NONE)
+        c = _get(o, s[2]);
     d = _vec(o);
     e = _vec(o);
-    if (none || _below_ones(o, y))
+    if (kind == SLP_CARRY_ZERO)
     {
-        if (!none)
+        _op(o, back, 1, 2, OPS(d, a, c));
+        _op(o, A64M_VCMHI, 1, 2, OPS(e, add ? a : d, add ? d : a));
+    }
+    else if (kind != SLP_CARRY_ANY)
+    {
+        b = _get(o, y);
+        if (kind == SLP_CARRY_NEAR)
         {
-            c = _get(o, s[2]);
             t = _vec(o);
             _op(o, A64M_VSUB, 1, 2, OPS(t, b, c));
             b = t;
@@ -1431,7 +1406,7 @@ _carries(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     }
     else
     {
-        c = _get(o, s[2]);
+        b = _get(o, y);
         t = _vec(o);
         _op(o, mop, 1, 2, OPS(t, a, b));
         _op(o, back, 1, 2, OPS(d, t, c));

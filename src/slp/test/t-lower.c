@@ -617,6 +617,47 @@ _lower_many_sums(slp_t p, gr_ctx_t ctx, slong nr, flint_rand_t state)
     slp_return(p, sum);
 }
 
+/* rp, ap, len, a, b -> sums by a loop on values of several lanes, and ops with
+ * constants that are the same in all of them */
+static void
+_lower_wide(slp_t p, gr_ctx_t ctx, int lanes, flint_rand_t state)
+{
+    ulong n = NMOD_CTX(ctx).n;
+    slp_arr rp, ap;
+    slp_val len, i0, x, y, c, s[3], res[3];
+    slp_loop l;
+    int k;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 64, 16);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    len = slp_scalar(p, SLP_Z64);
+    s[0] = slp_broadcast(p, slp_scalar(p, SLP_MAIN), lanes);
+    c = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, slp_const_z64(p, _LOWER_LEN));
+    slp_arr_len(p, ap, slp_const_z64(p, 2 * _LOWER_LEN));
+    i0 = slp_const_z64(p, 0);
+    s[1] = slp_load_lanes(p, ap, i0, 1, lanes);
+    s[2] = c;       /* (a scalar among them) */
+
+    l = slp_loop_begin(p, n_randint(state, 2) ? len : slp_const_z64(p, 1 + n_randint(state, _LOWER_LEN)),
+            1, 1, 3, s);
+    x = slp_load_lanes(p, ap, l.index, 0, lanes);
+    y = slp_load_lanes(p, ap, l.index, _LOWER_LEN - lanes, lanes);
+    s[0] = slp_fma(p, x, y, slp_loop_carried(l, 0));
+    s[1] = slp_mul(p, x, slp_broadcast(p, n_randint(state, 2) ? c : _lower_const(p, n_randlimb(state) % n), lanes));
+    s[1] = n_randint(state, 2) ? slp_sub(p, slp_loop_carried(l, 1), s[1]) : slp_add(p, s[1], slp_loop_carried(l, 1));
+    s[2] = slp_fma(p, slp_load(p, ap, l.index, 0), c, slp_loop_carried(l, 2));
+    slp_loop_end(p, l, s, res);
+
+    x = slp_mul_2exp(p, res[1], slp_broadcast(p, slp_const_z64(p, n_randint(state, 70)), lanes));
+    y = slp_sub(p, slp_neg(p, res[0]), slp_mul(p, x, res[1]));
+    for (k = 0; k < 4 && (k + 1) * lanes <= _LOWER_LEN; k++)
+        slp_store(p, rp, i0, k * lanes, (k == 0) ? res[0] : (k == 1) ? res[1] : (k == 2) ? x : y);
+    slp_return(p, slp_add(p, res[2], slp_extract(p, y, (int) n_randint(state, lanes))));
+}
+
 /* ap, len -> the sum of the squares of ap by a loop, with facts on len of
  * kind (< _LOWER_FACTS), that say when compiling the loop that len is at
  * most 2^20 (returning 1), or not */
@@ -964,12 +1005,32 @@ TEST_FUNCTION_START(slp_lower, state)
             gr_ctx_clear(limb);
         }
 
+        /* on several lanes */
+        for (iter = 0; iter < 500 * flint_test_multiplier(); iter++)
+        {
+            ulong n = _lower_modulus(state, w);
+            gr_ctx_t ctx, limb;
+            slp_t p, q;
+
+            _lower_ctx(ctx, limb, n, w);
+            _lower_wide(p, ctx, 2 + n_randint(state, 15), state);
+            slp_init(q, limb);
+            if (_lower(q, p) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+                _lower_fail(p, q, n, "lanes not lowered");
+            _lower_check_sums(c, p, q, state, 1, 0);
+            _lower_check_sums(c, p, q, state, 0, 0);
+            slp_clear(p);
+            slp_clear(q);
+            gr_ctx_clear(ctx);
+            gr_ctx_clear(limb);
+        }
+
         /* where a fact on the trip count holds: two limbs carried, not three,
            by a loop of products modulo n of 50 bits; as the program is, and
            simplified */
         {
-            /* (with 32 bits 3 limbs carried, not 4, by those of 30) */
-            ulong n = n_nextprime(UWORD(1) << ((w == 64) ? 49 : 29), 1);
+            /* (with 32 bits 3 limbs carried, not 4, for n > 2^31) */
+            ulong n = n_nextprime(UWORD(1) << ((w == 64) ? 49 : 31), 1);
             gr_ctx_t ctx, limb;
             int k, simplify;
 
@@ -997,6 +1058,23 @@ TEST_FUNCTION_START(slp_lower, state)
             }
             gr_ctx_clear(ctx);
             gr_ctx_clear(limb);
+
+            /* but 2 for any trip count, if n < 2^31 */
+            for (k = 0; k < 2 * _LOWER_FACTS && w == 32; k++)
+            {
+                slp_t p, q;
+
+                n = (k % 2) ? 998244353 : UINT32_C(0x7fffffff);
+                _lower_ctx(ctx, limb, n, w);
+                _lower_facts(p, ctx, k / 2);
+                slp_init(q, limb);
+                if (_lower(q, p) != SLP_SUCCESS || _lower_carried(q) != ((k / 2 == 17) ? 1 : 2))
+                    _lower_fail(p, q, n, "a sum not folded");
+                slp_clear(p);
+                slp_clear(q);
+                gr_ctx_clear(ctx);
+                gr_ctx_clear(limb);
+            }
         }
 
         /* random programs, as they are and simplified before and after */

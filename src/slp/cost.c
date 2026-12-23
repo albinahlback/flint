@@ -89,6 +89,8 @@ typedef struct
     int * moved;
     uint8_t * back;
     slong * at;
+    slp_op_cost_struct ** carry;    /* instruction -> what it takes, for an ADC
+                               or SBB on vectors that is not the dearest, or NULL */
     char * fold;            /* value -> whether it is a NEG that is only made
                                as a part of FMAs, or NULL */
     slong loop;             /* the beginning of the innermost loop around what
@@ -165,7 +167,65 @@ _ins_cost(const slp_cost_struct * o, slp_ins_srcptr ins)
 {
     slp_val v = _ins_val(o, ins);
 
+    if (o->carry != NULL && o->carry[ins - o->p->ins] != NULL)
+        return o->carry[ins - o->p->ins];
     return _op_cost(o->mach, (slp_op_t) ins->op, _in_freg(o->p, v) ? o->fl : 0, o->p->vals[v].lanes > 1);
+}
+
+/* Sets o->carry.  The table has what an ADC takes for any operands and carry in:
+ * two sums, and the carry out by two compares and an op, or as with AVX-512, by
+ * two ops for any. */
+static void
+_carries(slp_cost_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    char * used = NULL;
+    slong ix, k;
+
+    o->carry = NULL;
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const slp_op_cost_struct * c;
+        slp_op_cost_struct * r;
+        slp_val x, y;
+        int kind, out, nr;
+
+        if ((ins->op != SLP_OP_ADC && ins->op != SLP_OP_SBB) || p->vals[ins->out0].lanes == 1)
+            continue;
+
+        if (used == NULL)
+        {
+            used = _slp_arena_alloc(a, p->nr_vals);
+            memset(used, 0, p->nr_vals);
+            for (k = 0; k < p->nr_ins; k++)
+            {
+                const uint32_t * s = _slots(p, p->ins + k);
+                slong j;
+
+                for (j = 0; j < p->ins[k].nr_in; j++)
+                    if (s[j] != SLP_NONE)
+                        used[s[j]] = 1;
+            }
+            o->carry = _slp_arena_alloc(a, p->nr_ins * sizeof(slp_op_cost_struct *));
+            for (k = 0; k < p->nr_ins; k++)
+                o->carry[k] = NULL;
+        }
+
+        c = _op_cost(o->mach, (slp_op_t) ins->op, o->fl, 1);
+        if (c->nr < 4)
+            continue;
+        kind = _slp_carry_kind(&x, &y, p, ins);
+        out = !used[ins->out0 + 1] ? 0
+            : (kind == SLP_CARRY_ANY || c->nr == 4) ? c->nr - 2 : (c->nr - 3) / 2;
+        nr = out + ((kind == SLP_CARRY_NONE || kind == SLP_CARRY_ZERO) ? 1 : 2);
+        r = _slp_arena_alloc(a, sizeof(slp_op_cost_struct));
+        *r = *c;
+        r->nr = nr;
+        r->use = (c->use * nr + c->nr - 1) / c->nr;
+        r->latency = FLINT_MIN(c->latency, nr);
+        o->carry[ix] = r;
+    }
 }
 
 static void
@@ -910,6 +970,7 @@ _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
     o.time = _slp_arena_alloc(a, nr_vals * sizeof(double));
     for (k = 0; k < p->nr_vals; k++)
         o.time[k] = 0;
+    _carries(&o, a);
     _units(&o, 0);
     _match(&o, a);
     _folded(&o, a);
@@ -1001,6 +1062,7 @@ _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach,
     o.mach = mach;
     o.fl = _slp_ctx_float(p->ctx);
     o.match = _slp_arena_alloc(a, nr_ins * sizeof(slong));
+    o.carry = NULL;
     _units(&o, 1);
     _match(&o, a);
     /* (of the ifs in the loop around the instruction: at depth k > 0) */

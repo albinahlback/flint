@@ -73,10 +73,16 @@
  * the trip count, or the most an ASSUME before the loop, in its block or one
  * around it, says that is by comparing it with a constant, or 2^63 - 1.  If
  * this is below 2^192, or 2^128 for W = 32, it is carried in as many limbs as it takes, and the
- * result of the loop is reduced.
+ * result of the loop is reduced.  For W = 32 and n < 2^31, a chain that would
+ * take more than 2 limbs is instead kept below n 2^W, in 2: with a term of at
+ * most n 2^W added, its high limb is less than 2 n, and is reduced.
  *
  * For n = 2^k, the ring ops need nothing reduced: values are any limbs that
- * are right mod n, masked only where they are used otherwise. */
+ * are right mod n, masked only where they are used otherwise.
+ *
+ * Values of several lanes are lowered as scalars are, with the constants
+ * broadcast.  (A loop over instances is lowered before it is widened, so that
+ * it mostly has none yet.) */
 
 #define RED_MASK    0
 #define RED_LEMIRE  1
@@ -92,16 +98,18 @@
 /* More than any op here takes: the most is less than 10 instructions for
  * the terms, 4 for their sum, and 70 to reduce 4 limbs (by a reduction of a
  * limb and three of two, of 20 at most), each of at most two values and three
- * constants. */
-#define NR_ROOM_INS 90
-#define NR_ROOM_VALS 450
+ * constants, that are broadcast if there are several lanes. */
+#define NR_ROOM_INS 360
+#define NR_ROOM_VALS 720
 
-/* A value not reduced, of nr limbs, and at most bound. */
+/* A value not reduced, of nr limbs, and at most bound; if fold, that of a
+ * chain whose high limb is kept below n. */
 typedef struct
 {
     ulong bound[NR_BOUND];
     slp_val limb[MAX_WIDE];
     int nr;
+    int fold;
 }
 _wide_struct;
 
@@ -119,6 +127,7 @@ typedef struct
 {
     ulong inc[NR_BOUND];
     int fits;                   /* whether it does in inc */
+    int fold;                   /* whether each term is at most n 2^W (W = 32) */
 }
 _acc_struct;
 
@@ -129,6 +138,7 @@ typedef struct
     slp_val * map;          /* values of p -> values of q */
     uint32_t * ins;         /* instructions of p that begin blocks -> of q */
     int w;                  /* the bits W of a limb */
+    int lanes;              /* of the values being made */
     ulong top;              /* 2^W - 1 */
     ulong n;
     int norm;               /* W less the bits of n */
@@ -160,8 +170,18 @@ slp_lower_struct;
 
 /* Building *******************************************************************/
 
+/* The scalar v in o->lanes lanes. */
 static slp_val
-_limb(slp_lower_struct * o, ulong x)
+_lanes(slp_lower_struct * o, slp_val v)
+{
+    if (o->lanes == 1)
+        return v;
+    slp_fit_length(o->q, 1, 1, 0);
+    return slp_broadcast(o->q, v, o->lanes);
+}
+
+static slp_val
+_scalar(slp_lower_struct * o, ulong x)
 {
     uint64_t c;
 
@@ -171,11 +191,24 @@ _limb(slp_lower_struct * o, ulong x)
 }
 
 static slp_val
+_limb(slp_lower_struct * o, ulong x)
+{
+    return _lanes(o, _scalar(o, x));
+}
+
+/* No carry */
+static slp_val
+_zero(slp_lower_struct * o)
+{
+    return _lanes(o, slp_const_carry(o->q, 0));
+}
+
+static slp_val
 _n(slp_lower_struct * o)
 {
     if (o->nv == SLP_NONE)
-        o->nv = _limb(o, o->n);
-    return o->nv;
+        o->nv = _scalar(o, o->n);
+    return _lanes(o, o->nv);
 }
 
 static slp_val
@@ -205,7 +238,7 @@ _correct(slp_lower_struct * o, slp_val a)
     if (o->w < 64)
         return slp_min(o->q, a, slp_sub(o->q, a, _n(o)));
 
-    slp_sbb(o->q, &d, &borrow, a, _n(o), slp_const_carry(o->q, 0));
+    slp_sbb(o->q, &d, &borrow, a, _n(o), _zero(o));
     return slp_sel(o->q, borrow, a, d);
 }
 
@@ -219,7 +252,7 @@ _add(slp_lower_struct * o, slp_val a, slp_val b)
         return _correct(o, slp_add(q, a, b));
 
     /* a + b may be 2^W or more: a - (n - b), if not negative */
-    slp_sbb(q, &d, &borrow, a, slp_sub(q, _n(o), b), slp_const_carry(q, 0));
+    slp_sbb(q, &d, &borrow, a, slp_sub(q, _n(o), b), _zero(o));
     return slp_sel(q, borrow, slp_add(q, a, b), d);
 }
 
@@ -236,7 +269,7 @@ _sub(slp_lower_struct * o, slp_val a, slp_val b)
         return slp_min(q, d, slp_add(q, d, _n(o)));
     }
 
-    slp_sbb(q, &d, &borrow, a, b, slp_const_carry(q, 0));
+    slp_sbb(q, &d, &borrow, a, b, _zero(o));
     return slp_sel(q, borrow, slp_add(q, d, _n(o)), d);
 }
 
@@ -344,7 +377,7 @@ _divide(slp_lower_struct * o, slp_val hi, slp_val lo)
         /* (its quotient t + 1 is one too great if what it leaves is more
            than t0, or else may be one too small) */
         slp_mulfull(q, &t0, &t, hi, v);
-        slp_adc(q, &t0, &carry, t0, lo, slp_const_carry(q, 0));
+        slp_adc(q, &t0, &carry, t0, lo, _zero(o));
         slp_adc(q, &t, &carry, t, hi, carry);
         t = slp_add(q, t, _limb(o, 1));
         r = slp_sub(q, lo, slp_mul(q, t, m));
@@ -383,7 +416,7 @@ _muladd(slp_lower_struct * o, slp_val a, slp_val b, slp_val c)
     {
         slp_val carry;
 
-        slp_adc(q, &lo, &carry, lo, c, slp_const_carry(q, 0));
+        slp_adc(q, &lo, &carry, lo, c, _zero(o));
         slp_adc(q, &hi, &carry, hi, _limb(o, 0), carry);
     }
 
@@ -569,7 +602,7 @@ static void
 _wide_add(slp_lower_struct * o, _wide_struct * r, const _wide_struct * x, const _wide_struct * y)
 {
     slp_ptr q = o->q;
-    slp_val carry = slp_const_carry(q, 0);
+    slp_val carry;
     int i;
 
     if (r->nr == 1)
@@ -577,6 +610,7 @@ _wide_add(slp_lower_struct * o, _wide_struct * r, const _wide_struct * x, const 
         r->limb[0] = slp_add(q, x->limb[0], y->limb[0]);
         return;
     }
+    carry = _zero(o);
 
     for (i = 0; i < r->nr; i++)
     {
@@ -592,7 +626,7 @@ static void
 _wide_negate(slp_lower_struct * o, _wide_struct * r, const _wide_struct * y)
 {
     slp_ptr q = o->q;
-    slp_val borrow = slp_const_carry(q, 0);
+    slp_val borrow;
     int i;
 
     _bound_above(r->bound, y->bound, o->n);
@@ -603,6 +637,7 @@ _wide_negate(slp_lower_struct * o, _wide_struct * r, const _wide_struct * y)
         r->limb[0] = slp_sub(q, _limb(o, r->bound[0]), y->limb[0]);
         return;
     }
+    borrow = _zero(o);
 
     for (i = 0; i < r->nr; i++)
     {
@@ -620,12 +655,30 @@ _slots(slp_srcptr p, slp_ins_srcptr ins)
     return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
 }
 
+/* The scalar that v of p is in every lane, if it is made by a BROADCAST, or
+ * v. */
+static slp_val
+_same(slp_srcptr p, slp_val v)
+{
+    if (p->vals[v].kind == SLP_VAL_INS && p->ins[p->vals[v].aux].op == SLP_OP_BROADCAST)
+        return p->ins[p->vals[v].aux].in[0];
+    return v;
+}
+
+/* Whether v of p is constant, the same in all lanes. */
+static int
+_is_const(slp_srcptr p, slp_val v)
+{
+    return p->vals[_same(p, v)].kind == SLP_VAL_CONST;
+}
+
+/* What it is then, for a MAIN value. */
 static ulong
 _const(const slp_lower_struct * o, slp_val v)
 {
     slong sz = o->p->ctx->sizeof_elem;
 
-    return _slp_word_get(GR_ENTRY(o->p->cst, o->p->vals[v].aux, sz), sz);
+    return _slp_word_get(GR_ENTRY(o->p->cst, o->p->vals[_same(o->p, v)].aux, sz), sz);
 }
 
 static slp_val
@@ -644,7 +697,7 @@ _map(slp_lower_struct * o, uint32_t v)
     else if (info->type == SLP_CARRY)
         o->map[v] = slp_const_carry(o->q, (int) o->p->cst64[info->aux]);
     else
-        o->map[v] = _limb(o, _const(o, v));
+        o->map[v] = _scalar(o, _const(o, v));
 
     return o->map[v];
 }
@@ -741,6 +794,7 @@ _power_of_2(ulong * w, const slp_lower_struct * o, slp_val k, int inv)
     int64_t e;
     uint64_t x;
 
+    k = _same(p, k);
     if (p->vals[k].kind != SLP_VAL_CONST)
         return 0;
 
@@ -814,6 +868,7 @@ _wide_new(slp_lower_struct * o, const ulong * bound)
 
     mpn_copyi(w->bound, bound, NR_BOUND);
     w->nr = (o->red == RED_MASK) ? 1 : _bound_size(o, bound);
+    w->fold = 0;
     FLINT_ASSERT(w->nr <= o->max_wide);
     return w;
 }
@@ -919,6 +974,7 @@ _find_chains(slp_lower_struct * o, slong ix)
         acc = _slp_arena_alloc(o->ar, sizeof(_acc_struct));
         _bound_set_ui(acc->inc, 0);
         acc->fits = 1;
+        acc->fold = (o->w == 32 && o->norm >= 1);
         for (v = c; v != SLP_NONE; v = _chain_next(o, v, ix))
             o->acc[v] = acc;
     }
@@ -1043,6 +1099,7 @@ _end_chains(slp_lower_struct * o, slong ix)
         _acc_struct * acc = o->acc[c];
         ulong bound[NR_BOUND];
         _wide_struct * w;
+        int fold = 0;
 
         if (acc == NULL)
             continue;
@@ -1050,9 +1107,15 @@ _end_chains(slp_lower_struct * o, slong ix)
         _bound_set_ui(bound, 0);
         if (o->red != RED_MASK)
         {
-            if (!acc->fits || mpn_mul_1(bound, acc->inc, NR_BOUND, trip) != 0
-                    || mpn_add_1(bound, bound, NR_BOUND, o->n - 1) != 0
-                    || _bound_size(o, bound) > o->max_wide)
+            int fits = acc->fits && mpn_mul_1(bound, acc->inc, NR_BOUND, trip) == 0
+                    && mpn_add_1(bound, bound, NR_BOUND, o->n - 1) == 0;
+
+            if (acc->fold && (!fits || _bound_size(o, bound) > 2))
+            {
+                fold = 1;
+                _bound_set_ui(bound, (o->n << 32) - 1);
+            }
+            else if (!fits || _bound_size(o, bound) > o->max_wide)
                 continue;
         }
 
@@ -1064,7 +1127,10 @@ _end_chains(slp_lower_struct * o, slong ix)
         nr_slots += w->nr - 1;
 
         for (v = c; v != SLP_NONE; v = _chain_next(o, v, b))
+        {
             o->wide[v] = _wide_new(o, bound);
+            o->wide[v]->fold = fold;
+        }
         /* (the result only with room for sums of 2^31 such: a program has
            no more terms) */
         if (_is_lazy(o, ins->out0 + k, o->block[ix])
@@ -1086,9 +1152,9 @@ _bound_product(ulong * b, const slp_lower_struct * o, slp_val x, slp_val y)
     slp_srcptr p = o->p;
     ulong n = o->n, w = n - 1;
 
-    if (p->vals[y].kind == SLP_VAL_CONST)
+    if (_is_const(p, y))
         w = _const(o, y);
-    else if (p->vals[x].kind == SLP_VAL_CONST)
+    else if (_is_const(p, x))
         w = _const(o, x);
 
     _bound_set_ui(b, 0);
@@ -1157,8 +1223,7 @@ _analyse(slp_lower_struct * o)
                     if (o->wide[x] == NULL || o->wide[y] != NULL || o->acc[y] != NULL)
                         continue;
                     d = p->ins + p->vals[x].aux;
-                    if ((d->op == SLP_OP_MUL && (p->vals[d->in[0]].kind == SLP_VAL_CONST
-                                    || p->vals[d->in[1]].kind == SLP_VAL_CONST))
+                    if ((d->op == SLP_OP_MUL && (_is_const(p, d->in[0]) || _is_const(p, d->in[1])))
                             || (ins->op == SLP_OP_SUB && k == 1
                                 && (d->op == SLP_OP_MUL || d->op == SLP_OP_SQR)))
                         o->wide[x] = NULL;
@@ -1188,6 +1253,8 @@ _analyse(slp_lower_struct * o)
             k = (ins->op == SLP_OP_FMA || o->acc[s[0]] != acc) ? 0 : 1;
             if (mpn_add_n(acc->inc, acc->inc, term[k], NR_BOUND) != 0)
                 acc->fits = 0;
+            if (o->w == 64 || _bound_size(o, term[k]) > 2 || term[k][0] > (o->n << 32))
+                acc->fold = 0;
         }
     }
 }
@@ -1254,7 +1321,11 @@ _lower_sum(slp_lower_struct * o, slp_ins_srcptr ins)
     }
 
     if (r != NULL)
+    {
         _wide_add(o, r, x, y);
+        if (r->fold)
+            r->limb[1] = _correct(o, r->limb[1]);
+    }
     else
     {
         _wide_struct u;
@@ -1317,6 +1388,7 @@ _lower_loop(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
     {
         const _wide_struct * w = o->wide[begin->out0 + 1 + k];
 
+        o->lanes = p->vals[begin->out0 + 1 + k].lanes;
         if (w == NULL)
             t[n++] = _map(o, s[begins + k]);
         else
@@ -1363,6 +1435,7 @@ _lower_loop(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
         else
         {
             slp_fit_length(o->q, NR_ROOM_INS, NR_ROOM_VALS, 0);
+            o->lanes = p->vals[v].lanes;
             o->map[v] = (o->red == RED_MASK) ? _mask(o, u[n]) : _reduce(o, u + n, w->nr, w->bound);
         }
         n += w->nr;
@@ -1379,14 +1452,10 @@ _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr ar)
     /* (the arguments of q are those of p) */
     FLINT_ASSERT(_slp_ctx_nmod(p->ctx) != 0 && _slp_ctx_limb(q->ctx) == _slp_ctx_nmod(p->ctx));
 
-    /* (the constants of the reductions are made as scalars) */
-    for (k = 0; k < nr_vals; k++)
-        if (p->vals[k].lanes > 1)
-            return SLP_ERR_UNSUPPORTED;
-
     o.q = q;
     o.p = p;
     o.w = _slp_ctx_limb(q->ctx);
+    o.lanes = 1;
     o.top = UWORD_MAX >> (64 - o.w);
     o.n = NMOD_CTX(p->ctx).n;
     o.norm = o.w - FLINT_BIT_COUNT(o.n);
@@ -1437,7 +1506,7 @@ _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr ar)
         }
 
         /* the ops that depend on the ring have MAIN operands first */
-        if (ins->op < SLP_OP_ADD || p->vals[s[0]].type != SLP_MAIN)
+        if (ins->op < SLP_OP_ADD || ins->op >= SLP_OP_BROADCAST || p->vals[s[0]].type != SLP_MAIN)
         {
             /* (or make one from a Z64, which is not defined over Z/nZ) */
             if (ins->op == SLP_OP_SET_Z64)
@@ -1448,6 +1517,7 @@ _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr ar)
 
         /* (constants take of the same room) */
         slp_fit_length(q, NR_ROOM_INS, NR_ROOM_VALS, 0);
+        o.lanes = p->vals[s[0]].lanes;
 
         if (_is_ring(p, ins))
         {
@@ -1488,9 +1558,9 @@ _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr ar)
                 break;
 
             case SLP_OP_MUL:
-                if (p->vals[s[1]].kind == SLP_VAL_CONST)
+                if (_is_const(p, s[1]))
                     a = _mul_const(&o, _map(&o, s[0]), _const(&o, s[1]));
-                else if (p->vals[s[0]].kind == SLP_VAL_CONST)
+                else if (_is_const(p, s[0]))
                     a = _mul_const(&o, _map(&o, s[1]), _const(&o, s[0]));
                 else
                     a = _muladd(&o, _map(&o, s[0]), _map(&o, s[1]), SLP_NONE);

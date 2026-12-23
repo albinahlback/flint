@@ -419,6 +419,13 @@ int _slp_isel_may_alias(const slp_mir_struct * m, slong a1, uint32_t b1, int64_t
 void _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * in, const uint32_t * c,
         uint32_t * v, slong nr);
 
+/* What an ADC or SBB ins of p on vectors of limbs of 32 bits takes: x + y or
+ * x - y (x and y being its operands, in the order that is best) with no carry
+ * in; with a carry in, for y = 0; for y less than 2^32 - 1, so that the carry can
+ * be added to it; or for any y. */
+enum { SLP_CARRY_NONE, SLP_CARRY_ZERO, SLP_CARRY_NEAR, SLP_CARRY_ANY };
+int _slp_carry_kind(slp_val * x, slp_val * y, const slp_t p, slp_ins_srcptr ins);
+
 /* Reorders the instructions of m from top, a straight body without pairs,
  * so that one value in a group of flags is used up before the next is made
  * there where possible.  The nr_cin flags cin are live at top, and the nr

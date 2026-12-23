@@ -226,14 +226,46 @@ _split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
     return SLP_SUCCESS;
 }
 
+gr_ctx_struct *
+_slp_compiler_limb(slp_compiler_t c, const gr_ctx_t ctx)
+{
+    return (_slp_ctx_nmod(ctx) == 32) ? c->limb32 : c->limb;
+}
+
+/* c->work over limbs, if it is over Z/nZ: simplify has folded and merged
+ * what it can there, and now does so with the limb arithmetic. */
+static int
+_lower(slp_compiler_t c)
+{
+    int status;
+
+    if (!_slp_ctx_nmod(c->work.ctx))
+        return SLP_SUCCESS;
+
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->tmp, _slp_compiler_limb(c, c->work.ctx));
+    status = _slp_lower_nmod(&c->tmp, &c->work, &c->arena);
+    if (status != SLP_SUCCESS)
+        return status;
+    _check(&c->tmp, "_slp_lower_nmod");
+    FLINT_SWAP(slp_struct, c->work, c->tmp);
+    _optimize_again(c, 0);
+    return SLP_SUCCESS;
+}
+
 int
 _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
 {
     const slp_backend_struct * B = _slp_backend(t->arch);
-    gr_ctx_struct * ctx = c->work.ctx;
+    gr_ctx_struct * ctx;
     uint8_t lanes[SLP_OP_COUNT], * guard;
     double cost = 0, cost0 = 0;
     int status, status0;
+
+    status = _lower(c);
+    if (status != SLP_SUCCESS)
+        return status;
+    ctx = c->work.ctx;
 
     if (B->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), SLP_OP_BROADCAST) == 1)
         return _split(c, B, t);
@@ -276,12 +308,6 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     return status;
 }
 
-gr_ctx_struct *
-_slp_compiler_limb(slp_compiler_t c, const gr_ctx_t ctx)
-{
-    return (_slp_ctx_nmod(ctx) == 32) ? c->limb32 : c->limb;
-}
-
 int
 slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
 {
@@ -300,25 +326,11 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
             return SLP_ERR_UNSUPPORTED;
     _slp_compiler_optimize(c, p, (opts != NULL) ? opts->fp : 0);
 
-    /* values of the lanes that registers have (over Z/nZ, scalars, which
-       is all that is lowered below) */
+    /* limbs, not elements of Z/nZ, and values of the lanes that registers
+       have */
     status = _slp_compiler_widen(c, t, (opts != NULL) ? opts->fp : 0);
     if (status != SLP_SUCCESS)
         return status;
-
-    /* over Z/nZ, simplify has folded and merged what it can there, and now
-       does so with the limb arithmetic */
-    if (_slp_ctx_nmod(p->ctx))
-    {
-        _slp_arena_reset(&c->arena);
-        _slp_reset(&c->tmp, _slp_compiler_limb(c, p->ctx));
-        status = _slp_lower_nmod(&c->tmp, &c->work, &c->arena);
-        if (status != SLP_SUCCESS)
-            return status;
-        _check(&c->tmp, "_slp_lower_nmod");
-        FLINT_SWAP(slp_struct, c->work, c->tmp);
-        _optimize_again(c, 0);
-    }
 
     /* (what unroll makes needs no simplifying) */
     _slp_arena_reset(&c->arena);

@@ -1048,8 +1048,8 @@ void _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a);
  * Z/nZ with elements of W bits (see _slp_ctx_nmod), its arithmetic written out on limbs (see
  * lower.c), with scratch memory from a.  The arguments, arrays and returned
  * values of q are those of p, as words.  Returns SLP_SUCCESS, or
- * SLP_ERR_UNSUPPORTED for an op that has no such form or a value of several
- * lanes, with q then only good for being cleared or reset. */
+ * SLP_ERR_UNSUPPORTED for an op that has no such form, with q then only good
+ * for being cleared or reset. */
 int _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr a);
 
 /* The ring that programs over ctx, Z/nZ, are lowered to, held by c. */
@@ -1133,10 +1133,10 @@ slong _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, slp_arena_ptr a)
 int _slp_split(slp_t q, const slp_t p, const uint8_t * lanes, slp_arena_ptr a);
 
 /* Of c->work, optimised (by _slp_compiler_optimize), makes the program that
- * registers of the target t can hold: widens its loops if that is estimated
- * to take less time, and if t has registers of several lanes of its ring, and
- * splits the values of several lanes.  Returns SLP_SUCCESS, or as _slp_split
- * does. */
+ * registers of the target t can hold: lowers it if it is over Z/nZ (see
+ * _slp_lower_nmod), widens its loops if that is estimated to take less time,
+ * and if t has registers of several lanes of its ring, and splits the values
+ * of several lanes.  Returns SLP_SUCCESS, or as those do. */
 int _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp);
 
 /* Compiled code *************************************************************/

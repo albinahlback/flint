@@ -2482,74 +2482,52 @@ _shift_limbs(x86_isel_struct * o, slp_op_t op, uint32_t a, slp_val n)
     return _vop(o, X86M_VORPD, d, _vop(o, X86M_VPSRLDX, a, c[1 - j]));
 }
 
-/* Whether v of p, a vector of limbs of 32 bits, is known to be less than 2^32 - 1
- * in every lane, so that a carry may be added to it: the high half of a product,
- * or a constant. */
-static int
-_below_ones(const x86_isel_struct * o, slp_val v)
-{
-    slp_srcptr p = o->p;
-    slp_ins_srcptr ins;
-    uint64_t w;
-
-    if (p->vals[v].kind != SLP_VAL_INS)
-        return 0;
-    ins = p->ins + p->vals[v].aux;
-    return ins->op == SLP_OP_MULHI || (ins->op == SLP_OP_MULFULL && v == ins->out0 + 1)
-        || (ins->op == SLP_OP_BROADCAST && _const(o, _slots(p, ins)[0], &w) && w < UINT32_MAX);
-}
-
-/* Whether the CARRY v of p, of several lanes, is 0 in all. */
-static int
-_no_carry(const x86_isel_struct * o, slp_val v)
-{
-    slp_srcptr p = o->p;
-    slp_ins_srcptr ins;
-    uint64_t w;
-
-    if (p->vals[v].kind != SLP_VAL_INS)
-        return 0;
-    ins = p->ins + p->vals[v].aux;
-    return ins->op == SLP_OP_BROADCAST && _const(o, _slots(p, ins)[0], &w) && w == 0;
-}
-
 /* An ADC or SBB ins of p (operands s) on vectors of limbs of 32 bits.  A carry
  * is a mask, all ones being -1.
  *
  * With AVX-512 the carry out, for any carry in, is the top bit of the majority of
- * a, b and not d, where d is the sum, or of a borrow, that of not a, b and d.
+ * a, b and not d, where d is the sum, or of a borrow, that of not a, b and d; or
+ * for b = 0 that of a and not d, or of not a and d.
  * Else it takes a compare: d < b for d = a + b, and a < b for a - b, where b may
- * have the carry in added to it if that does not wrap, or another for the carry
- * in. */
+ * have the carry in added to it if that does not wrap, or is the carry alone; or
+ * another for the carry in. */
 static void
 _carries(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
-    int add = (ins->op == SLP_OP_ADC), none = _no_carry(o, s[2]), near, inv, inv2;
+    int add = (ins->op == SLP_OP_ADC), kind, inv = 0, inv2;
     unsigned mop = add ? X86M_VPADDD : X86M_VPSUBD, back = add ? X86M_VPSUBD : X86M_VPADDD;
-    uint32_t a, b, c, d, t, e;
-    slp_val x = s[0], y = s[1];
+    uint32_t a, b = SLP_NOREG, c = SLP_NOREG, d, t, e;
+    slp_val x, y;
 
-    if (add && !_below_ones(o, y))
-        FLINT_SWAP(slp_val, x, y);
-    near = !none && _below_ones(o, y);
+    kind = _slp_carry_kind(&x, &y, o->p, ins);
     a = _get(o, x);
-    b = _get(o, y);
-    c = none ? SLP_NOREG : _get(o, s[2]);
+    if (kind != SLP_CARRY_ZERO)
+        b = _get(o, y);
+    if (kind != SLP_CARRY_NONE)
+        c = _get(o, s[2]);
 
     if (o->evex)
     {
-        d = _vop(o, mop, a, b);
-        if (!none)
+        d = (kind == SLP_CARRY_ZERO) ? a : _vop(o, mop, a, b);
+        if (kind != SLP_CARRY_NONE)
             d = _vop(o, back, d, c);
         t = _fpr(o);
-        _op(o, X86M_VTERNLOG, 1, 3, OPS(t, _copy(o, a, SLP_NOREG), b, d))->imm = add ? 0xd4 : 0x8e;
+        /* (of a, a or d, d: of the first and not the last, or the reverse) */
+        if (kind == SLP_CARRY_ZERO)
+            _op(o, X86M_VTERNLOG, 1, 3, OPS(t, _copy(o, a, SLP_NOREG), d, d))->imm = add ? 0x10 : 0x08;
+        else
+            _op(o, X86M_VTERNLOG, 1, 3, OPS(t, _copy(o, a, SLP_NOREG), b, d))->imm = add ? 0xd4 : 0x8e;
         e = _fpr(o);
         _op(o, X86M_VPSRAD, 1, 1, OPS(e, t))->imm = 31;
-        inv = 0;
     }
-    else if (none || near)
+    else if (kind == SLP_CARRY_ZERO)
     {
-        if (near)
+        d = _vop(o, back, a, c);
+        e = _cmp_limbs(o, SLP_OP_LT, add ? d : a, add ? a : d, &inv);
+    }
+    else if (kind != SLP_CARRY_ANY)
+    {
+        if (kind == SLP_CARRY_NEAR)
             b = _vop(o, X86M_VPSUBD, b, c);
         d = _vop(o, mop, a, b);
         e = _cmp_limbs(o, SLP_OP_LT, add ? d : a, b, &inv);

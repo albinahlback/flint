@@ -839,7 +839,8 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
     else if (map == 3 && pp == 1 && evex && op == 0x25)
     {
         imm = _byte(d);
-        if (imm != 255 && imm != 0xca && imm != 0xe2 && imm != 0xd4 && imm != 0x8e)
+        if (imm != 255 && imm != 0xca && imm != 0xe2 && imm != 0xd4 && imm != 0x8e
+                    && imm != 0x10 && imm != 0x08)
             d->ok = 0;
         _out(s, n, "vpternlogd %s, %s, %s, %u", r[reg], r[vvvv], b, imm);
     }
