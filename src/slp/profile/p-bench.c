@@ -4987,6 +4987,8 @@ static const batch_kernel batch_kernels[] = {
         0, 64, SLP_FP_CONTRACT, 0, NULL, 0, _make_bscholes, _ref_bscholes, 1e-11 },
     { "b_chacha", _build_chacha, 20, 64, 2, { { BATCH_OUT, -16 }, { BATCH_IN, -16 } },
         0, 0, 0, 32, NULL, 0, NULL, NULL, 0 },
+    { "b_sha256", _build_sha256, 1, 64, 2, { { BATCH_INOUT, -8 }, { BATCH_IN, -16 } },
+        0, 0, 0, 32, NULL, 0, NULL, NULL, 0 },
     { "b_zeval", _build_zn_horner, 16, 256, 3, { { BATCH_SHARED, 1 }, { BATCH_N, 0 }, { BATCH_SCALAR, 0 } },
         1, 0, 0, 0, _nm32, 0, NULL, NULL, 0 },
 };

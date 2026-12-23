@@ -885,8 +885,19 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
   vectors of 32-bit limbs, and with the W chosen a block takes 107 cycles on
   the M4 (W = 8), 41 on Zen 4 and 33.5 on the Xeon (W = 16, 512 bits), for 248,
   343 and 335 with W = 1; C with vectors written by hand takes 95, 39 and 33.
-  cost.c takes W = 1 for 245 and 196 on x86-64, as it does not see that 16
-  general registers are too few for the limbs.  For b_zeval no compiler finds any.
+  cost.c counts the general registers too since then, but still takes W = 1
+  for 249 and 232 on x86-64, too little; likely for the copies that
+  instructions of two operands need (not verified).  For b_zeval no compiler
+  finds any.
+- **b_sha256** (a block, added later; 512 bits on x86-64, C as above):
+
+  | | W | JIT | JIT, W = 1 | JIT, best (W) | C AoS | C AoSoA |
+  |---|---|---|---|---|---|---|
+  | M4 | 8 | 228 | 590 | 211 (16) | 265 | 265 |
+  | Zen 4 | 16 | 95 | 719 | 88 (32) | 78 | 68 |
+  | Xeon (gcc only) | 16 | 84 | 724 | 84 (16) | 101 | 88 |
+
+  On Zen 4 C is faster, by 1.4: not looked into.
 - 64 lanes of b_fft and b_bschol are refused, for the slots of the spiller
   (SLP_MAX_SLOTS).
 
