@@ -96,6 +96,7 @@ _slp_mir_reset(slp_mir_ptr m, slp_arch_t arch)
     m->nr_vreg = 0;
     m->nr_label = 0;
     m->nr_slot = 0;
+    m->wide = (arch == SLP_ARCH_X86_64) ? 4 : 2;
 }
 
 static slong
@@ -201,6 +202,8 @@ _print_vreg(const slp_mir_struct * m, uint32_t v)
         flint_printf("(flags)");
     else if ((x->flags & SLP_VREG_WIDE) && m->arch == SLP_ARCH_ARM64)
         flint_printf("(q%d)", (int) x->reg - SLP_FPR0);
+    else if (x->flags & SLP_VREG_WIDE)
+        flint_printf("(ymm%d)", (int) x->reg - SLP_FPR0);
     else if (B != NULL)
         flint_printf("(%s)", B->reg_name[x->reg]);
     else
@@ -241,6 +244,8 @@ _slp_mir_print(const slp_mir_struct * m)
             flint_printf("%.*s.4s", (int) n - 3, info->name);
         else
             flint_printf("%s", info->name);
+        if (x->vec != 0)
+            flint_printf(".%d", 8 * (int) x->vec);
         for (k = 0; k < x->nr_use; k++)
         {
             flint_printf((k == 0) ? " " : ", ");

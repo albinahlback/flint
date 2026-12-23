@@ -18,7 +18,8 @@
  * the forms it makes them: 64-bit operands, or 32 bits (for the ALU ops,
  * shifts, unary ops, imul, lea, adcx and adox, lzcnt, mov, the BMI ops),
  * 16 or 8 (for shifts and rotations, stores, and movzx; 8 for setcc), of
- * doubles or floats (single precision), at most one legacy
+ * doubles or floats (single precision) or vectors of them of 256 bits (and
+ * what takes 128 bits from those), at most one legacy
  * prefix, a VEX (of two bytes or three) or EVEX, and rip-relative
  * addresses for lea alone.  The text is LLVM's in Intel syntax (as llvm-mc
  * --disassemble --output-asm-variant=1 prints it, with single spaces,
@@ -67,8 +68,8 @@ typedef struct
     unsigned mod, reg, rm;  /* reg and rm extended; rm the base if mod < 3 */
     int rip;                /* the address is rip-relative ... */
     int lea;                /* ... of a lea, which may have one */
-    int32_t n8;             /* the unit of an 8-bit displacement (8 for
-                               EVEX, else 1) */
+    int32_t n8;             /* the unit of an 8-bit displacement (the bytes
+                               of the operand for EVEX, else 1) */
     x86_mem m;
     char mem[64];           /* the memory operand, without its size */
 }
@@ -662,6 +663,13 @@ static const char * _xmm[32] = {
     "xmm24", "xmm25", "xmm26", "xmm27", "xmm28", "xmm29", "xmm30", "xmm31"
 };
 
+static const char * _ymm[32] = {
+    "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7",
+    "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15",
+    "ymm16", "ymm17", "ymm18", "ymm19", "ymm20", "ymm21", "ymm22", "ymm23",
+    "ymm24", "ymm25", "ymm26", "ymm27", "ymm28", "ymm29", "ymm30", "ymm31"
+};
+
 /* the predicates of vcmpsd, as LLVM names them */
 static const char * _vcmp[8] = { "eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord" };
 
@@ -674,6 +682,115 @@ _xm(_dis * d, char * buf, size_t n, int f)
         return _xmm[d->rm];
     snprintf(buf, n, "%s ptr %s", f ? "dword" : "qword", d->mem);
     return buf;
+}
+
+/* An op on vectors of 256 bits, after its ModRM: of a VEX prefix, or EVEX
+ * (evex), with the mask k (" {k1}", or empty); returns 0 if it is not one.
+ * f: of floats.  Only the moves, the arithmetic ops, vsqrtpd and the FMAs read
+ * or write memory, and only vaddpd and the broadcasts are under a mask. */
+static int
+_ymm_op(_dis * d, char * s, size_t n, int evex, unsigned map, unsigned pp, unsigned w, unsigned op,
+        unsigned reg, unsigned vvvv, unsigned rm, const char * k)
+{
+    int mem = (d->mod != 3), f, arith, fma, mov;
+    const char * sx;
+    char b[80];
+    unsigned imm;
+
+    /* W is that of the size of the lanes for the FMAs, and with EVEX for all
+       (vpternlogd as one on floats); else it is 0 */
+    f = (map == 1) ? (pp == 0 || op == 0x72) : (!(op & 1) || (map == 3 && op == 0x25));
+    fma = (map == 2 && pp == 1 && (op & 0xf9) == 0xb8);
+    if (fma || (evex && ((map == 3 && op == 0x19) || (map == 2 && op == 0x2c))))
+        f = !w;
+    else if (w != (unsigned) (evex && !f))
+        return 0;
+    sx = f ? "ps" : "pd";
+
+    arith = (map == 1 && pp <= 1 && op >= 0x58 && op <= 0x5f && op != 0x5a && op != 0x5b);
+    mov = (map == 1 && pp <= 1 && (op == 0x10 || op == 0x11));
+    if (mem && !arith && !fma && !mov && !(map == 1 && pp <= 1 && op == 0x51))
+        return 0;
+    if (k[0] != 0 && (mem || !((arith && op == 0x58) || (map == 2 && (op == 0x18 || op == 0x19)))))
+        return 0;
+    if (mem)
+        snprintf(b, sizeof(b), "ymmword ptr %s", d->mem);
+    else
+        snprintf(b, sizeof(b), "%s", _ymm[rm]);
+
+    if (arith)
+        _out(s, n, "%s%s %s%s, %s, %s", _arith_name[op - 0x58], sx, _ymm[reg], k, _ymm[vvvv], b);
+    else if (fma)
+        _out(s, n, "%s%s %s, %s, %s", _fma_name[(op >> 1) & 3], sx, _ymm[reg], _ymm[vvvv], b);
+    else if (map == 1 && pp <= 1 && (op == 0x54 || op == 0x56 || op == 0x57))
+        _out(s, n, "%s%s %s, %s, %s", (op == 0x54) ? "vand" : (op == 0x56) ? "vor" : "vxor", sx,
+             _ymm[reg], _ymm[vvvv], b);
+    else if (map == 1 && pp == 1 && !evex && op == 0x76)
+        _out(s, n, "vpcmpeqd %s, %s, %s", _ymm[reg], _ymm[vvvv], b);
+    else if (map == 1 && pp == 1 && (op == 0x72 || op == 0x73) && (reg == 6 || reg == 2))
+    {
+        imm = _byte(d);
+        if (imm >= (f ? 32u : 64u))
+            d->ok = 0;
+        _out(s, n, "%s%s %s, %s, %u", (reg == 6) ? "vpsll" : "vpsrl", f ? "d" : "q", _ymm[vvvv], b, imm);
+    }
+    else if (map == 1 && pp <= 1 && op == 0xc2 && (!evex || reg < 8))
+    {
+        char t[8];
+
+        imm = _byte(d);
+        if (imm >= 8)
+            d->ok = 0;
+        snprintf(t, sizeof(t), "k%u", reg);
+        _out(s, n, "vcmp%s%s %s, %s, %s", _vcmp[imm & 7], sx, evex ? t : _ymm[reg], _ymm[vvvv], b);
+    }
+    else if (map == 3 && pp == 1 && !evex && (op == 0x0c || op == 0x0d))
+    {
+        imm = _byte(d);
+        if (imm >= (f ? 256u : 16u))
+            d->ok = 0;
+        _out(s, n, "vblend%s %s, %s, %s, %u", sx, _ymm[reg], _ymm[vvvv], b, imm);
+    }
+    else if (map == 2 && pp == 1 && evex && op == 0x2c)
+        _out(s, n, "vscalef%s %s, %s, %s", f ? "ps" : "pd", _ymm[reg], _ymm[vvvv], b);
+    else if (map == 3 && pp == 1 && evex && op == 0x25)
+    {
+        if (_byte(d) != 255)
+            d->ok = 0;
+        _out(s, n, "vpternlogd %s, %s, %s, 255", _ymm[reg], _ymm[vvvv], b);
+    }
+    else if (vvvv != 0)
+        return 0;
+    /* (with vvvv 0) */
+    else if (mov && mem && op == 0x10)
+        _out(s, n, "vmovu%s %s, %s", sx, _ymm[reg], b);
+    else if (mov && mem)
+        _out(s, n, "vmovu%s %s, %s", sx, b, _ymm[reg]);
+    else if (map == 1 && pp <= 1 && op == 0x51)
+        _out(s, n, "vsqrt%s %s, %s", sx, _ymm[reg], b);
+    else if (map == 1 && pp == 0 && (op == 0x28 || (op == 0x29 && !evex)))
+        _out(s, n, "vmovaps %s, %s", _ymm[(op == 0x28) ? reg : rm], _ymm[(op == 0x28) ? rm : reg]);
+    else if (map == 2 && pp == 1 && (op == 0x18 || op == 0x19))
+        _out(s, n, "vbroadcasts%s %s%s, %s", f ? "s" : "d", _ymm[reg], k, _xmm[rm]);
+    else if (map == 3 && pp == 1 && (op == 0x08 || op == 0x09))
+    {
+        imm = _byte(d);
+        if (imm >= 16)
+            d->ok = 0;
+        _out(s, n, "%s%s %s, %s, %u", evex ? "vrndscale" : "vround", sx, _ymm[reg], b, imm);
+    }
+    else if (map == 3 && pp == 1 && op == 0x19)
+    {
+        imm = _byte(d);
+        if (imm >= 2)
+            d->ok = 0;
+        _out(s, n, "%s %s, %s, %u", !evex ? "vextractf128" : f ? "vextractf32x4" : "vextractf64x2",
+             _xmm[rm], _ymm[reg], imm);
+    }
+    else
+        return 0;
+
+    return 1;
 }
 
 /* Decodes a VEX op, after C4 (three bytes) or C5 (two, with map 1 and
@@ -689,8 +806,13 @@ _vex(_dis * d, char * s, size_t n, int two)
     int mem, sc, f;
     char b[80];
 
-    if (!d->ok || (b2 & 4))
+    if (!d->ok)
         return 0;
+    if (two && b1 == 0xf8 && op == 0x77)
+    {
+        _out(s, n, "vzeroupper");
+        return 1;
+    }
 
     /* sc: of the scalar ops of map 1 (F2 sd, F3 ss), f of floats */
     sc = (map == 1 && (pp == 3 || pp == 2));
@@ -700,6 +822,8 @@ _vex(_dis * d, char * s, size_t n, int two)
     if (d->mod == 3 && xx)
         return 0;
     mem = (d->mod != 3);
+    if (b2 & 4)
+        return _ymm_op(d, s, n, 0, map, pp, w, op, d->reg, vvvv, d->rm, "");
 
     /* the general registers (BMI1, BMI2), of 64 bits (W 1) or 32 */
     if (map == 2 && op == 0xf6 && pp == 3 && w)
@@ -788,6 +912,13 @@ _vex(_dis * d, char * s, size_t n, int two)
         else
             return 0;
     }
+    else if (map == 3 && pp == 1 && !w && (op == 0x04 || op == 0x05))
+    {
+        imm = _byte(d);
+        if (imm >= ((op == 0x05) ? 4u : 256u))
+            d->ok = 0;
+        _out(s, n, "vpermilp%s %s, %s, %u", (op == 0x05) ? "d" : "s", _xmm[d->reg], _xmm[d->rm], imm);
+    }
     else if (map == 1 && pp == 0 && !w && (op == 0x28 || op == 0x29))
         _out(s, n, "vmovaps %s, %s", _xmm[(op == 0x28) ? d->reg : d->rm], _xmm[(op == 0x28) ? d->rm : d->reg]);
     else
@@ -796,10 +927,11 @@ _vex(_dis * d, char * s, size_t n, int two)
     return 1;
 }
 
-/* Decodes an EVEX op, after 62, of the doubles or floats (with L'L 0, and
- * no broadcast, rounding or zeroing); returns 0 if it is not one.  Of them
- * only vmovsd and vaddsd (ss) are under a mask (of registers), and vmovsd,
- * the arithmetic ops and vfmadd231sd (ss) read or write memory. */
+/* Decodes an EVEX op, after 62, of the doubles or floats (with L'L 0, or 1
+ * for vectors, and no broadcast, rounding or zeroing); returns 0 if it is
+ * not one.  Of the scalar ones only vmovsd and vaddsd (ss) are under a mask
+ * (of registers), and vmovsd, the arithmetic ops and vfmadd231sd (ss) read
+ * or write memory. */
 static int
 _evex(_dis * d, char * s, size_t n)
 {
@@ -810,7 +942,7 @@ _evex(_dis * d, char * s, size_t n)
     int mem, arith, sc, f;
     char b[80], k[8];
 
-    if (!d->ok || (p0 & 12) || map == 0 || !(p1 & 4) || (p2 & 0xf0))
+    if (!d->ok || (p0 & 12) || map == 0 || !(p1 & 4) || (p2 & 0xd0))
         return 0;
 
     /* sc: of the scalar ops of map 1, F2 sd with W 1 or F3 ss with W 0 (f) */
@@ -818,7 +950,7 @@ _evex(_dis * d, char * s, size_t n)
     f = (pp == 2);
     if (map == 2 && pp == 1)
         f = !w;
-    d->n8 = f ? 4 : 8;
+    d->n8 = (p2 & 0x20) ? 32 : f ? 4 : 8;
     _modrm(d, rx, xx, bx);
     mem = (d->mod != 3);
     reg = d->reg | r4 << 4;
@@ -826,6 +958,8 @@ _evex(_dis * d, char * s, size_t n)
     k[0] = 0;
     if (aaa != 0)
         snprintf(k, sizeof(k), " {k%u}", aaa);
+    if (p2 & 0x20)
+        return _ymm_op(d, s, n, 1, map, pp, w, op, reg, vvvv, rm, k);
 
     arith = (sc && (op == 0x51 || (op >= 0x58 && op <= 0x5f && op != 0x5a && op != 0x5b)))
          || (map == 2 && pp == 1 && (op & 0xf9) == 0xb9);
@@ -897,6 +1031,13 @@ _evex(_dis * d, char * s, size_t n)
         _out(s, n, "vmov%s %s, %s", w ? "q" : "d", _xmm[reg], (w ? _r64 : _r32)[rm]);
     else if (map == 1 && pp == 1 && op == 0x7e && rm < 16)
         _out(s, n, "vmov%s %s, %s", w ? "q" : "d", (w ? _r64 : _r32)[rm], _xmm[reg]);
+    else if (map == 3 && pp == 1 && op == (w ? 0x05u : 0x04u))
+    {
+        imm = _byte(d);
+        if (imm >= (w ? 4u : 256u))
+            d->ok = 0;
+        _out(s, n, "vpermilp%s %s, %s, %u", w ? "d" : "s", _xmm[reg], _xmm[rm], imm);
+    }
     else if (map == 1 && pp == 0 && !w && op == 0x28)
         _out(s, n, "vmovaps %s, %s", _xmm[reg], _xmm[rm]);
     else

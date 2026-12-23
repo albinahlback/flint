@@ -67,12 +67,15 @@ x86_cond_t;
 #define X86_SINGLE      (UINT32_C(1) << 19)     /* of floats (x86_single): EVEX.W is
                                                    VEX.W, operands in memory 4 bytes */
 #define X86_BREG        (UINT32_C(1) << 20)     /* reg is a byte register */
+#define X86_L256        (UINT32_C(1) << 21)     /* VEX.L, or EVEX.L'L = 1: of ymm registers,
+                                                   operands in memory 32 bytes */
 
 #define _X86_OPC(op)    ((op) & 0xff)
 #define _X86_MAP(op)    (((op) >> 8) & 3)
 #define _X86_PP(op)     (((op) >> 10) & 3)
 #define _X86_W(op)      (((op) >> 12) & 1)
 #define _X86_REG(op)    (((op) >> 16) & 7)
+#define _X86_L(op)      (((op) >> 21) & 1)
 
 /* op rm, reg, in x86_rr and x86_rm: rm is written */
 #define X86_ADD     X86_OP(0, 0, 0x01, 1)
@@ -202,6 +205,16 @@ x86_cond_t;
                                                              for imm8 < 16 */
 #define X86_VPSLLQ  (X86_OP(1, 1, 0x73, 0) | X86_VEX | X86_EXT(6))
 #define X86_VPSRLQ  (X86_OP(1, 1, 0x73, 0) | X86_VEX | X86_EXT(2))
+
+/* Vectors (AVX2): the packed forms of the above are given by x86_packed,
+   the others are */
+#define X86_VBROADCASTSD (X86_OP(1, 2, 0x19, 0) | X86_VEX | X86_L256)   /* ymm reg = xmm rm */
+#define X86_VEXTRACTF128 (X86_OP(1, 3, 0x19, 0) | X86_VEX | X86_L256)   /* xmm rm = half imm8
+                                                                           of ymm reg */
+#define X86_VPERMILPD (X86_OP(1, 3, 0x05, 0) | X86_VEX)     /* xmm reg = the lanes of rm chosen
+                                                               by imm8 */
+#define X86_VBLENDPD (X86_OP(1, 3, 0x0d, 0) | X86_VEX | X86_L256)       /* reg = rm in the lanes
+                                                               set in imm8, else vvvv (VEX only) */
 
 /* AVX-512 (F), in x86_evex and x86_evex_m: as the
    above, with xmm0 to xmm31 and the mask register aaa (0 for none) */
@@ -451,7 +464,7 @@ _x86_vex2(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned index,
     if (_X86_MAP(op) != 1 || _X86_W(op) || (index & 8) || (base & 8))
         return 0;
     s[0] = 0xc5;
-    s[1] = (uint8_t) ((~reg & 8) << 4 | (~vvvv & 15) << 3 | _X86_PP(op));
+    s[1] = (uint8_t) ((~reg & 8) << 4 | (~vvvv & 15) << 3 | _X86_L(op) << 2 | _X86_PP(op));
     s[2] = _X86_OPC(op);
     return 3;
 }
@@ -473,7 +486,7 @@ x86_vex(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned rm)
 
     s[0] = 0xc4;
     s[1] = (uint8_t) ((~reg & 8) << 4 | 1 << 6 | (~rm & 8) << 2 | _X86_MAP(op));
-    s[2] = (uint8_t) (_X86_W(op) << 7 | (~vvvv & 15) << 3 | _X86_PP(op));
+    s[2] = (uint8_t) (_X86_W(op) << 7 | (~vvvv & 15) << 3 | _X86_L(op) << 2 | _X86_PP(op));
     s[3] = _X86_OPC(op);
     s[4] = 0xc0 | (reg & 7) << 3 | (rm & 7);
     return 5;
@@ -495,7 +508,7 @@ x86_vex_m(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, x86_mem m)
 
     s[0] = 0xc4;
     s[1] = (uint8_t) ((~reg & 8) << 4 | (~index & 8) << 3 | (~base & 8) << 2 | _X86_MAP(op));
-    s[2] = (uint8_t) (_X86_W(op) << 7 | (~vvvv & 15) << 3 | _X86_PP(op));
+    s[2] = (uint8_t) (_X86_W(op) << 7 | (~vvvv & 15) << 3 | _X86_L(op) << 2 | _X86_PP(op));
     s[3] = _X86_OPC(op);
     return 4 + _x86_modmem(s + 4, reg, &m);
 }
@@ -580,6 +593,45 @@ x86_single(uint32_t op)
     return op | X86_SINGLE;
 }
 
+/* The op on ymm registers of a scalar op on doubles above, or on floats
+ * with single: vaddpd or vaddps of vaddsd, vmovupd or vmovups of vmovsd, the
+ * packed FMAs of the scalar ones, and so on; the bitwise ops and shifts of
+ * whole registers; and the ops on vectors for doubles, for floats if single.
+ * (A packed vsqrt or vround has no operand vvvv.) */
+static inline uint32_t
+x86_packed(uint32_t op, int single)
+{
+    unsigned opc = _X86_OPC(op), pp = _X86_PP(op), map = _X86_MAP(op);
+    const uint32_t w = X86_OP(0, 0, 0, 1);
+
+    FLINT_ASSERT(op & (X86_VEX | X86_EVEX));
+    if (single)
+        op = (op & ~w) | X86_SINGLE;
+
+    if (map == 3)
+    {
+        /* (vroundpd and vblendpd, each one after that of floats, and
+           vpermilpd, of an xmm register) */
+        if (opc == 0x0b)
+            return (op & ~0xffu) | (single ? 0x08 : 0x09) | X86_L256;
+        if (opc == 0x0d || opc == 0x05)
+            return op - (single != 0);
+        FLINT_ASSERT(opc == 0x19);
+        return op;
+    }
+    if (map == 2 && opc == 0x19)                        /* vbroadcastsd */
+        return op - (single != 0);
+    if (map == 2)                                       /* FMA, vscalef */
+        return (op - 1) | X86_L256;
+    FLINT_ASSERT(map == 1);
+    if (opc == 0x73)                                    /* vpsllq, vpsrlq */
+        return (op - (single != 0)) | X86_L256;
+    FLINT_ASSERT(pp == 3 || (pp == 1 && (opc == 0x54 || opc == 0x56 || opc == 0x57)));
+    (void) pp;
+    /* (the prefix of pd is 66, and ps has none) */
+    return (op & ~X86_OP(3, 0, 0, 0)) | X86_OP(single ? 0 : 1, 0, 0, 0) | X86_L256;
+}
+
 /* The op, of 64-bit operands (REX.W or VEX.W 1), at an operand size of
  * bits: 32 (W 0); 16 (and the prefix 66), for an op with no prefix and no
  * VEX; 8, for the shifts c1 and d3 and the store 89, by their byte forms
@@ -635,7 +687,7 @@ _x86_evex_head(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned x
     s[0] = 0x62;
     s[1] = (uint8_t) ((~reg & 8) << 4 | (~x & 1) << 6 | (~b & 1) << 5 | (~reg & 16) | _X86_MAP(op));
     s[2] = (uint8_t) (_X86_W(op) << 7 | (~vvvv & 15) << 3 | 4 | _X86_PP(op));
-    s[3] = (uint8_t) ((~vvvv & 16) >> 1 | aaa);
+    s[3] = (uint8_t) (_X86_L(op) << 5 | (~vvvv & 16) >> 1 | aaa);
     s[4] = _X86_OPC(op);
     return 5;
 }
@@ -653,7 +705,8 @@ x86_evex(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned rm, uns
     return n;
 }
 
-/* EVEX op reg, vvvv, [m], of an operand of 8 bytes (4 for X86_SINGLE). */
+/* EVEX op reg, vvvv, [m], of an operand of 8 bytes (4 for X86_SINGLE, 32
+ * for X86_L256). */
 static inline unsigned
 x86_evex_m(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, x86_mem m)
 {
@@ -661,7 +714,7 @@ x86_evex_m(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, x86_mem m)
     unsigned base = (m.base == X86_NOREG) ? 0 : m.base;
     unsigned n = _x86_evex_head(s, x86_evex_of(op), reg, vvvv, index >> 3, base >> 3, 0);
 
-    return n + _x86_modmem_n(s + n, reg, &m, (op & X86_SINGLE) ? 4 : 8);
+    return n + _x86_modmem_n(s + n, reg, &m, (op & X86_L256) ? 32 : (op & X86_SINGLE) ? 4 : 8);
 }
 
 /* op reg, vvvv, rm of doubles: by VEX if it has one and all are below 16
@@ -719,7 +772,36 @@ x86_vones(uint8_t * s, unsigned d)
     return x86_vx_i8(s, X86_VPTERNLOGD, d, d, d, 255);
 }
 
+/* the same of ymm registers */
+static inline unsigned
+x86_vmovaps_y(uint8_t * s, unsigned d, unsigned a)
+{
+    if (d < 16 && a < 16)
+        return (a >= 8 && d < 8) ? x86_vex(s, (X86_VMOVAPS + 1) | X86_L256, a, 0, d)
+                                 : x86_vex(s, X86_VMOVAPS | X86_L256, d, 0, a);
+    return x86_evex(s, X86_VMOVAPS | X86_L256, d, 0, a, 0);
+}
+
+static inline unsigned
+x86_vones_y(uint8_t * s, unsigned d)
+{
+    if (d < 16)
+        return x86_vex(s, X86_VPCMPEQD | X86_L256, d, d, d);
+    return x86_vx_i8(s, X86_VPTERNLOGD | X86_L256, d, d, d, 255);
+}
+
 /* Instructions **************************************************************/
+
+/* vzeroupper: the high halves of all ymm registers 0, without which code
+ * with legacy SSE ops after is slow. */
+static inline unsigned
+x86_vzeroupper(uint8_t * s)
+{
+    s[0] = 0xc5;
+    s[1] = 0xf8;
+    s[2] = 0x77;
+    return 3;
+}
 
 /* mov r, imm: mov r32, imm32 if it fits in 32 bits unsigned (which
  * zero-extends), mov r, imm32 sign-extended if it fits that way, else

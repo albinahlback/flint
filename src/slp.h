@@ -870,8 +870,10 @@ void slp_simplify(slp_t q, const slp_t p);
  * single precision (4 bytes); else ops on floats are on doubles, and loads
  * and stores move words.  width, if not 0, is the bits of a load or store
  * of an integer (8, 16 or 32), or of an op on words done in its 32-bit
- * form (32, where the target has one).  A virtual register gets a register
- * of its class (reg) from register assignment, or before. */
+ * form (32, where the target has one).  vec, if not 0, is the bytes of the
+ * vectors of floats that an op of x86-64 is on, or that a load or store
+ * moves.  A virtual register gets a register of its class (reg) from
+ * register assignment, or before. */
 typedef struct
 {
     uint16_t op;
@@ -880,7 +882,7 @@ typedef struct
     uint8_t cc;
     uint8_t single;
     uint8_t width;
-    uint8_t _unused;
+    uint8_t vec;
     uint32_t opnd;
     uint32_t aux;
     int64_t imm;
@@ -918,6 +920,7 @@ typedef struct
     slong alloc_vreg;
     slong nr_label;
     slong nr_slot;              /* stack slots of spilled registers */
+    int wide;                   /* the slots that a vector takes */
 }
 slp_mir_struct;
 

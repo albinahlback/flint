@@ -221,16 +221,22 @@ _victim(const _spill_struct * S, slong ix, const double * cost)
     return best;
 }
 
-/* Gives v the next slot, or the next two, from an even one on, if it is
- * wide. */
+/* The number of slots of m once v is given the next after the first n, or
+ * the next m->wide, from a multiple of that on, if it is wide. */
+static slong
+_with_slot(const slp_mir_struct * m, slong n, slong v)
+{
+    if (!(m->vreg[v].flags & SLP_VREG_WIDE))
+        return n + 1;
+    return n + (-n & (m->wide - 1)) + m->wide;
+}
+
+/* Gives v that slot, or those. */
 static void
 _give_slot(slp_mir_ptr m, slong v)
 {
-    int wide = (m->vreg[v].flags & SLP_VREG_WIDE) != 0;
-
-    m->nr_slot += wide & m->nr_slot;
-    m->vreg[v].spill = (uint32_t) m->nr_slot;
-    m->nr_slot += 1 + wide;
+    m->nr_slot = _with_slot(m, m->nr_slot, v);
+    m->vreg[v].spill = (uint32_t) (m->nr_slot - ((m->vreg[v].flags & SLP_VREG_WIDE) ? m->wide : 1));
 }
 
 /* A new temporary, for v, from instruction s to e. */
@@ -266,6 +272,7 @@ _remade(slp_mir_ptr m, const slp_mins_struct * d, const uint32_t * opnd, uint32_
     y->cc = d->cc;
     y->single = d->single;
     y->width = d->width;
+    y->vec = d->vec;
     return y;
 }
 
@@ -371,7 +378,7 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
                        the width of the load, or loaded (or made, a constant)
                        into a temporary */
                     if (_loads(m, d) && k == 1 && j == nu && op == x->op && x->op >= SLP_MIR_TARGET
-                            && x->width == d->width
+                            && x->width == d->width && x->vec == d->vec
                             && B->folded != NULL && B->folded(x->op) != 0
                             && m->vreg[v].reg == SLP_NOREG)
                     {
@@ -431,6 +438,7 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
         y->cc = x->cc;
         y->single = x->single;
         y->width = x->width;
+        y->vec = x->vec;
         y->aux = aux;
         y->imm = imm;
         newpos[ix] = here;
@@ -726,7 +734,7 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     static const int cls[2] = { SLP_RC_GPR, SLP_RC_FPR };
     const uint8_t * order;
     slong nr_reg[2], need[2];
-    slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, nr_spill = 0, nr_slot = 0, ix, k, v, c;
+    slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, nr_spill = 0, nr_slot = m->nr_slot, ix, k, v, c;
     _spill_struct S;
     slong * head, * next, * label, * depth, * dying, * remat;
     double * cost, * w;
@@ -842,9 +850,9 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
         if (!S.spill[v])
             remat[v] = -1;
         if (S.spill[v] && remat[v] < 0)
-            nr_slot += (m->vreg[v].flags & SLP_VREG_WIDE) ? 3 : 1;
+            nr_slot = _with_slot(m, nr_slot, v);
     }
-    if (m->nr_slot + nr_slot > SLP_MAX_SLOTS)
+    if (nr_slot > SLP_MAX_SLOTS)
         return SLP_ERR_UNSUPPORTED;
     for (v = 0; v < nr_vreg; v++)
         if (S.spill[v] && remat[v] < 0)
@@ -861,13 +869,13 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
 int
 _slp_spill_evicted(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
 {
-    slong v, nr = 0;
+    slong v, nr = m->nr_slot;
 
     for (v = 0; v < m->nr_vreg; v++)
         if (m->vreg[v].flags & SLP_VREG_EVICT)
-            nr += (m->vreg[v].flags & SLP_VREG_WIDE) ? 3 : 1;
+            nr = _with_slot(m, nr, v);
 
-    if (m->nr_slot + nr > SLP_MAX_SLOTS)
+    if (nr > SLP_MAX_SLOTS)
         return SLP_ERR_UNSUPPORTED;
 
     for (v = 0; v < m->nr_vreg; v++)

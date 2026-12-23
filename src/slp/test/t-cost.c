@@ -109,24 +109,27 @@ TEST_FUNCTION_START(slp_cost, state)
     slp_opts_struct opts = { NULL, 0, SLP_OBJECTIVE_DEFAULT };
     const slp_machine_struct * mach;
     slong iter;
-    int kind, ring;
+    int kind;
 
     slp_compiler_init(c);
     memset(&t, 0, sizeof(t));
-    t.arch = SLP_ARCH_ARM64;        /* (any host) */
     opts.target = &t;
-    mach = _slp_backend(SLP_ARCH_ARM64)->machine(&t);
 
-    /* the lanes chosen, for doubles and floats */
-    for (ring = 0; ring < 2; ring++)
+    /* the lanes chosen, for doubles and floats, on arm64 and x86-64 (any
+       host) */
+    for (iter = 0; iter < 4; iter++)
         for (kind = 0; kind < COST_KINDS; kind++)
         {
             gr_ctx_t ctx;
             slp_t p, q;
             slp_plan_t plan;
             double x1, x2;
-            int w = ring ? 4 : 2, lanes, ok;
+            int x86 = (iter >= 2), ring = iter % 2, w = (x86 ? 4 : 2) << ring, lanes, ok;
             slong k, nr = 0;
+
+            t.arch = x86 ? SLP_ARCH_X86_64 : SLP_ARCH_ARM64;
+            t.features = x86 ? SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA : 0;
+            mach = _slp_backend(t.arch)->machine(&t);
 
             if (ring) gr_ctx_init_ffloat(ctx);
             else GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
@@ -140,7 +143,9 @@ TEST_FUNCTION_START(slp_cost, state)
             if (slp_plan(plan, c, p, &opts) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("no plan (%d)\n", kind);
             lanes = plan->lanes;
-            ok = (kind == 0) ? (lanes >= 4 * w) : (kind == 2 || kind == 6) ? (lanes == 1)
+            /* (x86-64 has no vector compares yet, which ifs become) */
+            ok = (kind == 0) ? (lanes >= 4 * w)
+                    : (kind == 2 || kind == 6 || (x86 && (kind == 5 || kind == 7))) ? (lanes == 1)
                     : (kind == 4) ? (lanes == w) : (lanes >= w);
             if (!ok || slp_layout_equal(plan->args + 2, plan->args + 0) == 0 || plan->args[2].lanes != lanes)
                 TEST_FUNCTION_FAIL("%d lanes for program %d, ring %d\n", lanes, kind, ring);
@@ -188,9 +193,9 @@ TEST_FUNCTION_START(slp_cost, state)
                 TEST_FUNCTION_FAIL("%d lanes for latency\n", plan->lanes);
             opts.objective = SLP_OBJECTIVE_DEFAULT;
             t.arch = SLP_ARCH_X86_64;
+            t.features = 0;
             if (slp_plan(plan, c, p, &opts) != SLP_SUCCESS || plan->lanes != 1)
-                TEST_FUNCTION_FAIL("%d lanes on x86-64\n", plan->lanes);
-            t.arch = SLP_ARCH_ARM64;
+                TEST_FUNCTION_FAIL("%d lanes without AVX2\n", plan->lanes);
             slp_plan_clear(plan);
 
             /* twice the iterations take about twice as long */

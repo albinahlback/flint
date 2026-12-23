@@ -17,7 +17,7 @@
 #include "t-columns.c"
 #include "t-cost.c"
 #include "t-compile.c"
-#include "t-compile_neon.c"
+#include "t-compile_vectors.c"
 #include "t-compile_x86.c"
 #include "t-compiler.c"
 #include "t-dce.c"
@@ -58,7 +58,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_columns),
     TEST_FUNCTION(slp_cost),
     TEST_FUNCTION(slp_compile),
-    TEST_FUNCTION(slp_compile_neon),
+    TEST_FUNCTION(slp_compile_vectors),
     TEST_FUNCTION(slp_compile_x86),
     TEST_FUNCTION(slp_compiler),
     TEST_FUNCTION(slp_dce),

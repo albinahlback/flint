@@ -36,6 +36,12 @@
  * size w (rol and ror, or rorx), which for 8 and 16 bits leaves the bits
  * above w (0).  Other ops are those of words.
  *
+ * Floats are in xmm registers.  Values of several lanes, which _slp_split
+ * has made as many as a ymm register holds, are in those (vregs marked
+ * SLP_VREG_WIDE), and the ops on them are those on scalars, with vec set (see
+ * _vector); with AVX-512 too, vectors are of 256 bits so far.  A CARRY is
+ * never one: compares and SELs are done lane by lane.
+ *
  * As on arm64, a CARRY value made in the flags (by a compare, or as the
  * carry of ADC or SBB) is those flags, with the condition that is the
  * value (or its negation, for a NOT), read by a SEL or the carry into ADC
@@ -151,6 +157,9 @@ typedef struct
     int fl;                     /* MAIN values are floats (doubles, or ... */
     int single;                 /* ... of single precision) */
     int evex;                   /* ... with AVX-512 (SLP_X86_EVEX) */
+    int vec;                    /* the bytes of the vectors that the
+                                   instruction being selected is on, or 0:
+                                   then floats made are such vectors */
     int limb;                   /* MAIN values are limbs of this many bits
                                    (or this is 0) */
     uint32_t * map;             /* value of p -> virtual register */
@@ -193,7 +202,11 @@ _gpr(x86_isel_struct * o)
 static uint32_t
 _fpr(x86_isel_struct * o)
 {
-    return _slp_mir_vreg(o->m, SLP_RC_FPR);
+    uint32_t r = _slp_mir_vreg(o->m, SLP_RC_FPR);
+
+    if (o->vec != 0)
+        o->m->vreg[r].flags = SLP_VREG_WIDE;
+    return r;
 }
 
 /* x if v of p, a float, is the NEG of x, with *neg flipped; else v. */
@@ -219,14 +232,21 @@ _isf(const x86_isel_struct * o, slp_val v)
 static uint32_t
 _new(x86_isel_struct * o, slp_val v)
 {
-    return _isf(o, v) ? _fpr(o) : _gpr(o);
+    uint32_t r = _slp_mir_vreg(o->m, _isf(o, v) ? SLP_RC_FPR : SLP_RC_GPR);
+
+    if (o->p->vals[v].lanes > 1)
+        o->m->vreg[r].flags = SLP_VREG_WIDE;
+    return r;
 }
 
 /* A new register of the class of the register g. */
 static uint32_t
 _like(x86_isel_struct * o, uint32_t g)
 {
-    return _slp_mir_vreg(o->m, o->m->vreg[g].cls);
+    uint32_t r = _slp_mir_vreg(o->m, o->m->vreg[g].cls);
+
+    o->m->vreg[r].flags = o->m->vreg[g].flags & SLP_VREG_WIDE;
+    return r;
 }
 
 /* A GPR pinned to register r. */
@@ -253,13 +273,14 @@ _flags(x86_isel_struct * o, int cc)
     return f;
 }
 
-/* (an op on floats is of their precision) */
+/* (an op on floats is of their precision, and on vectors if o->vec) */
 static slp_mins_ptr
 _op(x86_isel_struct * o, unsigned op, slong nr_def, slong nr_use, const uint32_t * opnd)
 {
     slp_mins_ptr x = _slp_mir_add(o->m, op, nr_def, nr_use, opnd);
 
-    x->single = (o->single && op >= X86M_VADDSD && op <= X86M_VNANK);
+    x->single = (o->single && op >= X86M_VADDSD && op < X86M_END);
+    x->vec = (op >= X86M_VADDSD) ? (uint8_t) o->vec : 0;
     return x;
 }
 
@@ -344,7 +365,8 @@ _fsign(const x86_isel_struct * o)
 
 /* An xmm register made equal to the float with bits w: +0, the sign bit
  * and all bits but it by ops of their own, others through a GPR.  (Of a
- * float, the bits above its 32 are not set alike, and are never read.) */
+ * float, the bits above its 32 are not set alike, and are never read.)  With
+ * o->vec, a vector of them. */
 static uint32_t
 _makef(x86_isel_struct * o, uint64_t w)
 {
@@ -357,7 +379,18 @@ _makef(x86_isel_struct * o, uint64_t w)
     else if (w == _fsign(o) - 1)
         _op(o, X86M_VNOSIGN, 1, 0, OPS(r));
     else
-        _op(o, X86M_VMOVQ_XR, 1, 1, OPS(r, _make(o, w)));
+    {
+        int vec = o->vec;
+        uint32_t t;
+
+        o->vec = 0;
+        t = _fpr(o);
+        _op(o, X86M_VMOVQ_XR, 1, 1, OPS(t, _make(o, w)));
+        o->vec = vec;
+        if (vec == 0)
+            return t;
+        _op(o, X86M_VBCAST, 1, 1, OPS(r, t));
+    }
     return r;
 }
 
@@ -2217,6 +2250,107 @@ _float(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     return SLP_SUCCESS;
 }
 
+/* An instruction ins of p (operands s) that makes a vector, or is an EXTRACT
+ * from one. */
+static int
+_vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+{
+    slp_val r = ins->out0;
+    int w = o->single ? 8 : 4, st = SLP_SUCCESS;
+    uint32_t a, b, d;
+    uint64_t c;
+
+    if (!_isf(o, r))
+        return SLP_ERR_UNSUPPORTED;
+
+    /* (floats made in here are vectors, and those that are not, xmm
+       registers, are made with o->vec = 0, by ops marked with vec) */
+    switch (ins->op)
+    {
+        case SLP_OP_EXTRACT:
+        {
+            int l = (int) s[1];
+
+            a = _get(o, s[0]);
+            if (l >= w / 2)
+            {
+                d = _fpr(o);
+                _op(o, X86M_VHIGH, 1, 1, OPS(d, a))->vec = SLP_X86_VEC;
+                a = d;
+                l -= w / 2;
+            }
+            else if (l == 0)
+            {
+                d = _fpr(o);
+                _op(o, X86M_VLOW, 1, 1, OPS(d, a))->vec = SLP_X86_VEC;
+                a = d;
+            }
+            if (l != 0)
+            {
+                d = _fpr(o);
+                _op(o, X86M_VLANE, 1, 1, OPS(d, a))->imm = l;
+                o->m->ins[o->m->nr_ins - 1].vec = SLP_X86_VEC;
+                a = d;
+            }
+            o->map[r] = a;
+            return SLP_SUCCESS;
+        }
+
+        case SLP_OP_MOVE:
+            o->map[r] = _get(o, s[0]);
+            return SLP_SUCCESS;
+
+        case SLP_OP_BROADCAST:
+            if (_const(o, s[0], &c))
+            {
+                o->vec = SLP_X86_VEC;
+                o->map[r] = _makef(o, c);
+                o->vec = 0;
+                return SLP_SUCCESS;
+            }
+            a = _get(o, s[0]);
+            o->vec = SLP_X86_VEC;
+            d = _fpr(o);
+            _op(o, X86M_VBCAST, 1, 1, OPS(d, a));
+            o->vec = 0;
+            o->map[r] = d;
+            return SLP_SUCCESS;
+
+        case SLP_OP_INSERT:
+            /* the float in every lane, taken in the one, by an immediate, or
+               with AVX-512, whose registers from 16 on that does not reach,
+               under a mask */
+            a = _get(o, s[0]);
+            b = _get(o, s[1]);
+            o->vec = SLP_X86_VEC;
+            if (o->evex)
+            {
+                a = _copy(o, a, SLP_NOREG);
+                d = _fpr(o);
+                _op(o, X86M_VBCASTK, 1, 3, OPS(d, a, b, _make(o, UINT64_C(1) << s[2])));
+            }
+            else
+            {
+                uint32_t t = _fpr(o);
+
+                _op(o, X86M_VBCAST, 1, 1, OPS(t, b));
+                d = _fpr(o);
+                _op(o, X86M_VBLEND, 1, 2, OPS(d, a, t))->imm = 1 << s[2];
+            }
+            o->vec = 0;
+            o->map[r] = d;
+            return SLP_SUCCESS;
+
+        default:
+            if (!_float_op((slp_op_t) ins->op))
+                return SLP_ERR_UNSUPPORTED;
+            o->vec = SLP_X86_VEC;
+            st = _float(o, ins, s);
+            o->vec = 0;
+            return st;
+    }
+}
+
 /* Instructions **************************************************************/
 
 static int
@@ -2249,6 +2383,9 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     if (op <= SLP_OP_FI)
         o->rdx_val = SLP_NONE;
 
+    if (op > SLP_OP_FI && op != SLP_OP_LOAD && op != SLP_OP_STORE
+            && ((r != SLP_NONE && p->vals[r].lanes > 1) || op == SLP_OP_EXTRACT))
+        return _vector(o, ins, s);
     if (o->fl && type == SLP_MAIN && _float_op(op))
         return _float(o, ins, s);
     if (type == SLP_MAIN && o->limb != 0 && o->limb < 64 && (st = _narrow(o, ins, s)) >= 0)
@@ -2631,6 +2768,8 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             }
             x->imm = disp;
             x->aux = 1 + s[load ? 1 : 2];
+            if (p->vals[load ? r : s[0]].lanes > 1)
+                x->vec = SLP_X86_VEC;
             if (o->fl)
                 x->single = (sz == 4);
             else
@@ -3014,6 +3153,7 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
                       == (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA);
     o.evex = o.fl && (o.features & SLP_X86_EVEX) == SLP_X86_EVEX;
     o.single = o.fl && _slp_ctx_float(p->ctx) == 32;
+    o.vec = 0;
     o.limb = _slp_ctx_limb(p->ctx);
     if (o.limb == 0 && !o.fl)
         for (k = 0; k < p->nr_vals; k++)

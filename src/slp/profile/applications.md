@@ -217,7 +217,9 @@ with the kernels each one opens up:
 
 - **SIMD lanes** (NEON/SVE, AVX2/AVX-512): every vectorisable table entry
   above: dot, gemv, GEMM, NTT, sd_fft, CMSIS, 32-bit fields, ML.  Without
-  it, compare at the scalar bound and say so.
+  it, compare at the scalar bound and say so.  (Done for doubles and
+  floats: NEON, and 256 bits on x86-64, there without compares; missing:
+  those, 512 bits, SVE, integers.)
 - **narrow integer types and arrays (8, 16, 32 bits)**: 31-bit fields,
   Q15/Q31, ChaCha/SHA-256/BLAKE3, byte codecs, GF(2^8).  (Done: limbs of
   8, 16 and 32 bits, one width a program, and their arrays.)

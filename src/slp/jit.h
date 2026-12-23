@@ -116,9 +116,10 @@ _slp_set32(slp_buf_ptr b, size_t off, uint32_t x)
                                    of an input array, which nothing writes,
                                    so that _slp_spill may load it again
                                    where its base is */
-#define SLP_VREG_WIDE   16      /* of 16 bytes (a vector): where it is copied,
-                                   all of them are, and it is spilled to two
-                                   slots, the first even */
+#define SLP_VREG_WIDE   16      /* a vector, of 8 m->wide bytes: where it is
+                                   copied, all of them are, and it is spilled
+                                   to m->wide slots, the first a multiple of
+                                   that */
 
 /* Pseudo ops, for every target; the ops of a target follow. */
 typedef enum
@@ -379,7 +380,7 @@ _slp_elem_shift(const slp_t p, slong arr)
 }
 
 /* The size in bytes of what the load or store x moves (each, if a pair). */
-#define _SLP_MINS_SIZE(x) ((x)->width ? (x)->width / 8 : (x)->single ? 4 : 8)
+#define _SLP_MINS_SIZE(x) ((x)->vec ? (x)->vec : (x)->width ? (x)->width / 8 : (x)->single ? 4 : 8)
 
 void _slp_isel_scan_init(slp_ptr_scan_struct * S, const slp_t p, slp_arena_ptr a);
 
@@ -762,6 +763,9 @@ size_t _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry);
 
 /* x86-64 *******************************************************************/
 
+/* The bytes of the vectors of x86-64. */
+#define SLP_X86_VEC 32
+
 /* The ops, with their operands as defs; uses.  Most are two-address: their
  * first def is tied to their first use (SLP_MOP_TIED), and most write the
  * flags, which those named with an S define, as on arm64, and the others
@@ -876,6 +880,17 @@ typedef enum
                                                else fd */
     X86M_VNANK,                             /* fd; fd, fa, fb: fa + fb (a NaN) if
                                                they are unordered, else fd */
+    /* of vectors (ymm, or xmm where said), all with vec */
+    X86M_VBCAST,                            /* fd; fa: the float fa in every lane */
+    X86M_VLOW,                              /* fd; fa: its lane 0, a float */
+    X86M_VHIGH,                             /* fd (xmm); fa: its high half */
+    X86M_VLANE,                             /* fd (xmm); fa, imm: the low half with
+                                               its lanes chosen by imm */
+    X86M_VBLEND,                            /* fd; fa, fb, imm: lane l of fb if bit l
+                                               of imm is set, else of fa (AVX2) */
+    X86M_VBCASTK,                           /* fd; fd, fa, rc: the float fa in the
+                                               lanes l with bit l of rc set, by k1
+                                               (AVX-512) */
     X86M_END
 }
 x86_mop_t;

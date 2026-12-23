@@ -625,6 +625,7 @@ _hash(const slp_mir_struct * m, const slp_mins_struct * x, const uint32_t * rep)
     h = h * 1000003 + x->cc;
     h = h * 1000003 + x->single;
     h = h * 1000003 + x->width;
+    h = h * 1000003 + x->vec;
     h = h * 1000003 + x->aux;
     h = h * 1000003 + (ulong) x->imm;
     for (k = 0; k < x->nr_use; k++)
@@ -640,8 +641,9 @@ _same(const slp_mir_struct * m, const slp_mins_struct * x, const slp_mins_struct
     slong k;
 
     if (x->op != y->op || x->nr_use != y->nr_use || x->cc != y->cc || x->single != y->single
-            || x->width != y->width
-            || x->aux != y->aux || x->imm != y->imm)
+            || x->width != y->width || x->vec != y->vec
+            || x->aux != y->aux || x->imm != y->imm
+            || ((m->vreg[o[0]].flags ^ m->vreg[q[0]].flags) & SLP_VREG_WIDE))
         return 0;
     for (k = 0; k < x->nr_use; k++)
         if (rep[o[x->nr_def + k]] != rep[q[y->nr_def + k]])
@@ -713,7 +715,8 @@ _slp_isel_hoist(slp_mir_ptr m, slong top, slong vtop, slp_arena_ptr a)
 
         moved[ix - top] = gone[ix - top] = 0;
         if (x->op < SLP_MIR_TARGET || x->nr_def != 1 || o[0] < vtop || ndef[o[0] - vtop] != 1
-                || m->vreg[o[0]].reg != SLP_NOREG || m->vreg[o[0]].flags != 0
+                || m->vreg[o[0]].reg != SLP_NOREG
+                || (m->vreg[o[0]].flags & ~SLP_VREG_WIDE) != 0
                 || m->vreg[o[0]].cls == SLP_RC_FLAGS)
             continue;
 
