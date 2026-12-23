@@ -511,6 +511,36 @@ _lower_one_sum(slp_t p, gr_ctx_t ctx, slong nr, int loop, int sub)
     slp_return(p, s);
 }
 
+/* rp, ap, len, a, b -> the sum or difference of the results of nr loops of
+ * len products a b, len being unknown */
+static void
+_lower_many_sums(slp_t p, gr_ctx_t ctx, slong nr, flint_rand_t state)
+{
+    slp_arr rp, ap;
+    slp_val a, b, s, res, sum = SLP_NONE, len;
+    slp_loop l;
+    slong k;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 4 * nr + 8, 8 * nr + 16, 8 * nr);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    len = slp_scalar(p, SLP_Z64);
+    a = slp_scalar(p, SLP_MAIN);
+    b = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, slp_const_z64(p, 1));
+    slp_arr_len(p, ap, slp_const_z64(p, 1));
+    for (k = 0; k < nr; k++)
+    {
+        s = a;
+        l = slp_loop_begin(p, len, 0, 1, 1, &s);
+        s = slp_fma(p, a, b, slp_loop_carried(l, 0));
+        slp_loop_end(p, l, &s, &res);
+        sum = (k == 0) ? res : n_randint(state, 4) ? slp_add(p, sum, res) : slp_sub(p, sum, res);
+    }
+    slp_return(p, sum);
+}
+
 /* ap, len -> the sum of the squares of ap by a loop, with facts on len of
  * kind (< _LOWER_FACTS), that say when compiling the loop that len is at
  * most 2^20 (returning 1), or not */
@@ -816,6 +846,25 @@ TEST_FUNCTION_START(slp_lower, state)
         }
         _lower_check_sums(c, p, q, state, 1, nr);
         _lower_check_sums(c, p, q, state, 0, nr);
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(ctx);
+    }
+
+    /* the results of several loops, each nearly too great to be carried */
+    for (iter = 0; iter < 200 * flint_test_multiplier(); iter++)
+    {
+        ulong n = n_randint(state, 2) ? UWORD_MAX - n_randint(state, 1000) : _slp_randtest_modulus(state);
+        gr_ctx_t ctx;
+        slp_t p, q;
+
+        gr_ctx_init_nmod(ctx, n);
+        _lower_many_sums(p, ctx, 1 + n_randint(state, 8), state);
+        slp_init(q, limb);
+        if (_lower(q, p) != SLP_SUCCESS)
+            _lower_fail(p, q, n, "several sums not lowered");
+        _lower_check_sums(c, p, q, state, 1, 0);
+        _lower_check_sums(c, p, q, state, 0, 0);
         slp_clear(p);
         slp_clear(q);
         gr_ctx_clear(ctx);

@@ -919,7 +919,10 @@ _end_chains(slp_lower_struct * o, slong ix)
 
         for (v = c; v != SLP_NONE; v = _chain_next(o, v, b))
             o->wide[v] = _wide_new(o, bound);
-        if (_is_lazy(o, ins->out0 + k, o->block[ix]))
+        /* (the result only with room for sums of 2^31 such: a program has
+           no more terms) */
+        if (_is_lazy(o, ins->out0 + k, o->block[ix])
+                && FLINT_BIT_COUNT(bound[MAX_WIDE - 1]) <= FLINT_BITS - 32)
             o->wide[ins->out0 + k] = _wide_new(o, bound);
     }
 }
