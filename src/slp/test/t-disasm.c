@@ -533,6 +533,27 @@ static const struct { uint32_t w; const char * s; } _disasm_golden[] = {
         { UINT32_C(0x6e18060f), "mov v15.d[1], v16.d[0]" },
         { UINT32_C(0x6e140651), "mov v17.s[2], v18.s[0]" },
         { UINT32_C(0x4eb41e93), "mov v19.16b, v20.16b" },
+        { UINT32_C(0x4e62e420), "fcmeq v0.2d, v1.2d, v2.2d" },
+        { UINT32_C(0x4e22e420), "fcmeq v0.4s, v1.4s, v2.4s" },
+        { UINT32_C(0x6e65e483), "fcmge v3.2d, v4.2d, v5.2d" },
+        { UINT32_C(0x6ee8e4e6), "fcmgt v6.2d, v7.2d, v8.2d" },
+        { UINT32_C(0x6ea8e4e6), "fcmgt v6.4s, v7.4s, v8.4s" },
+        { UINT32_C(0x4e2b1d49), "and v9.16b, v10.16b, v11.16b" },
+        { UINT32_C(0x4eae1dac), "orr v12.16b, v13.16b, v14.16b" },
+        { UINT32_C(0x6e311e0f), "eor v15.16b, v16.16b, v17.16b" },
+        { UINT32_C(0x6e741e72), "bsl v18.16b, v19.16b, v20.16b" },
+        { UINT32_C(0x6e205ad5), "mvn v21.16b, v22.16b" },
+        { UINT32_C(0x4e080f17), "dup v23.2d, x24" },
+        { UINT32_C(0x4e040f59), "dup v25.4s, w26" },
+        { UINT32_C(0x4e183f9b), "mov x27, v28.d[1]" },
+        { UINT32_C(0x0e1c3fdd), "mov w29, v30.s[3]" },
+        { UINT32_C(0x4e181c3f), "mov v31.d[1], x1" },
+        { UINT32_C(0x4e141c62), "mov v2.s[2], w3" },
+        { UINT32_C(0x6e25e483), "fcmge v3.4s, v4.4s, v5.4s" },
+        { UINT32_C(0x4e631c41), "bic v1.16b, v2.16b, v3.16b" },
+        { UINT32_C(0x4ee31c41), "orn v1.16b, v2.16b, v3.16b" },
+        { UINT32_C(0x6ea31c41), "bit v1.16b, v2.16b, v3.16b" },
+        { UINT32_C(0x6ee31c41), "bif v1.16b, v2.16b, v3.16b" },
         { UINT32_C(0x3dc0056a), "ldr q10, [x11, #16]" },
         { UINT32_C(0x3dbffe51), "str q17, [x18, #65520]" },
         { UINT32_C(0x3cdf81ac), "ldur q12, [x13, #-8]" },
@@ -632,7 +653,8 @@ TEST_FUNCTION_START(slp_disasm, state)
             w[nw++] = a64_rrr(A64_FCMP, 0, a, b);
             {
                 static const uint32_t v2[] = { A64_VFADD, A64_VFSUB, A64_VFMUL, A64_VFDIV, A64_VFMAX, A64_VFMIN,
-                    A64_VFMLA, A64_VFMLS };
+                    A64_VFMLA, A64_VFMLS, A64_VFCMEQ, A64_VFCMGE, A64_VFCMGT };
+                static const uint32_t vb[] = { A64_VAND, A64_VORR, A64_VEOR, A64_VBSL };
                 static const uint32_t v1[] = { A64_VFABS, A64_VFNEG, A64_VFSQRT, A64_VFRINTN, A64_VFRINTP,
                     A64_VFRINTM };
                 static const uint32_t q1[] = { A64_LDURQ, A64_STURQ, A64_LDRQ_POST, A64_STRQ_POST };
@@ -640,7 +662,12 @@ TEST_FUNCTION_START(slp_disasm, state)
                 uint32_t dbl = n_randint(state, 2) ? ~UINT32_C(0) : ~A64_SINGLE;
                 int sz = n_randint(state, 2) ? 4 : 8;
 
-                w[nw++] = a64_rrr(v2[n_randint(state, 8)], d, a, b) & dbl;
+                w[nw++] = a64_rrr(v2[n_randint(state, 11)], d, a, b) & dbl;
+                w[nw++] = a64_rrr(vb[n_randint(state, 4)], d, a, b);
+                w[nw++] = a64_rr(A64_VNOT, d, a);
+                w[nw++] = a64_vdupx(d, a, sz);
+                w[nw++] = a64_vgetx(d, a, n_randint(state, 16 / sz), sz);
+                w[nw++] = a64_vinsx(d, n_randint(state, 16 / sz), a, sz);
                 w[nw++] = a64_rr(v1[n_randint(state, 6)], d, a) & dbl;
                 w[nw++] = a64_vfmov_imm(d, (int) n_randint(state, 256), sz == 4);
                 w[nw++] = a64_vdup(d, a, n_randint(state, 16 / sz), sz);
@@ -714,9 +741,10 @@ TEST_FUNCTION_START(slp_disasm, state)
             UINT32_C(0x9eaf0020),   /* fmov v0.d[1], x1 */
             UINT32_C(0x9eae0041),   /* fmov x1, v2.d[1] */
             UINT32_C(0x0e62d420),   /* (fadd on one double) */
-            UINT32_C(0x4ea21c20),   /* mov v0 = v1 | v2: orr */
+            UINT32_C(0x0ea21c20),   /* orr v0.8b, v1.8b, v2.8b */
             UINT32_C(0x4e010420),   /* dup v0.16b, v1.b[0] */
-            UINT32_C(0x4e080c20),   /* dup v0.2d, x1 */
+            UINT32_C(0x4e020c20),   /* dup v0.8h, w1 */
+            UINT32_C(0x4e180c20),   /* (dup v0.2d, x1 with imm5 of lane 1) */
             UINT32_C(0x50c721ec),   /* adr x12, #-465858 */
             UINT32_C(0xb02429bf),   /* adrp xzr, #1213419520 */
             UINT32_C(0x12156cb8),   /* and w24, w5, #0xfffff87f */

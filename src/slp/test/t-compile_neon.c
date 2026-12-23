@@ -12,6 +12,7 @@
 #include <string.h>
 #include "test_helpers.h"
 #include "ulong_extras.h"
+#include "double_extras.h"
 #include "gr.h"
 #include "dfloat.h"
 #include "slp.h"
@@ -309,6 +310,88 @@ _neon_sums(slp_compiler_t c, int single, slong nr, flint_rand_t state)
     gr_ctx_clear(ctx);
 }
 
+/* Masks: compares of vectors with NaNs, infinities and zeros of both signs
+ * among them, and random ops on their results, which SELs then read, some
+ * carried by a loop, some extracted, and some from words. */
+static void
+_neon_masks(slp_compiler_t c, int single, flint_rand_t state)
+{
+    static const double special[8] = { 0.0, -0.0, 1.0, -1.0, 2.5, D_INF, -D_INF, D_NAN };
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a;
+    slp_val i, len, m, x[4], u[60], v[3], t, f;
+    slp_loop l;
+    double y[64];
+    int64_t n;
+    int w = single ? 4 : 2, op;
+    slong k, nu = 0, nr = 1 + n_randint(state, 3), body = 1 + n_randint(state, 12);
+    void * args[2];
+    size_t size[1] = { sizeof(y) };
+
+    _neon_ring(ctx, single);
+    for (k = 0; k < 64; k++)
+        if (single) ((float *) y)[k] = (float) special[n_randint(state, 8)];
+        else y[k] = special[n_randint(state, 8)];
+    if (single)
+        memset(y + 32, 0, sizeof(y) / 2);
+
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    m = slp_scalar(p, SLP_Z64);
+    len = slp_const_z64(p, 64);
+    slp_arr_len(p, a, len);
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 200, 200, 40);
+    for (k = 0; k < 4; k++)
+        x[k] = slp_load_lanes(p, a, i, (int32_t) (w * k), w);
+    for (k = 0; k < nr; k++)
+        v[k] = (k == 1) ? slp_broadcast(p, slp_ne(p, m, i), w) : slp_le(p, x[k], x[k + 1]);
+    l = slp_loop_begin(p, m, 0, 1, nr, v);
+    for (k = 0; k < nr; k++)
+        u[nu++] = slp_loop_carried(l, k);
+    for (k = 0; k < body; k++)
+    {
+        slp_val b = x[n_randint(state, 4)], d = x[n_randint(state, 4)];
+
+        t = u[n_randint(state, nu)];
+        f = u[n_randint(state, nu)];
+        op = (int) n_randint(state, 14);
+        t = (op == 0) ? slp_eq(p, b, d) : (op == 1) ? slp_ne(p, b, d)
+                : (op == 2) ? slp_lt(p, b, d) : (op == 3) ? slp_le(p, b, d)
+                : (op == 4) ? slp_and(p, t, f) : (op == 5) ? slp_or(p, t, f)
+                : (op == 6) ? slp_xor(p, t, f) : (op == 7) ? slp_eq(p, t, f)
+                : (op == 8) ? slp_ne(p, t, f) : (op == 9) ? slp_not(p, t)
+                : (op == 10) ? slp_sel(p, t, f, u[n_randint(state, nu)])
+                : (op == 11) ? slp_insert(p, t, n_randint(state, w), slp_extract(p, f, n_randint(state, w)))
+                : (op == 12) ? slp_insert(p, t, n_randint(state, w), slp_lt(p, slp_loop_index(l), m))
+                : slp_broadcast(p, slp_extract(p, t, n_randint(state, w)), w);
+        u[nu++] = t;
+        if (n_randint(state, 3) == 0)
+            x[n_randint(state, 4)] = slp_sel(p, t, b, d);
+        /* (as those of x would not be made if none ran) */
+        slp_store(p, a, i, (int32_t) (w * (4 + n_randint(state, 4))), slp_sel(p, t, b, d));
+    }
+    for (k = 0; k < nr; k++)
+        v[k] = u[n_randint(state, nu)];
+    slp_loop_end(p, l, v, v);
+    x[0] = slp_load_lanes(p, a, i, 0, w);
+    x[1] = slp_load_lanes(p, a, i, w, w);
+    for (k = 0; k < nr; k++)
+        slp_store(p, a, i, (int32_t) (w * k), slp_sel(p, v[k], x[0], x[1]));
+    if (slp_verify(NULL, p) != SLP_SUCCESS)
+        flint_throw(FLINT_ERROR, "neon: masks: program not valid\n");
+
+    args[0] = y;
+    args[1] = &n;
+    for (n = 0; n < 4; n++)
+        _neon_check(c, p, args, size, 1, "masks");
+
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
 #define NEON_LEN 6000
 
 /* Loads and stores of vectors and scalars, near and overlapping each other
@@ -438,6 +521,8 @@ TEST_FUNCTION_START(slp_compile_neon, state)
             _neon_copies(c, single, 1 + n_randint(state, (iter % 2) ? 58 : 8), state);
         for (iter = 0; iter < 500 * flint_test_multiplier(); iter++)
             _neon_sums(c, single, 1 + n_randint(state, 4), state);
+        for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
+            _neon_masks(c, single, state);
         for (iter = 0; iter < 500 * flint_test_multiplier(); iter++)
             _neon_memory(c, single, state);
     }
@@ -555,6 +640,43 @@ TEST_FUNCTION_START(slp_compile_neon, state)
         {
             _slp_mir_print(&c->mir);
             TEST_FUNCTION_FAIL("dot product: %wd copies in the loop\n", nr_copy);
+        }
+        slp_clear(p);
+        _compile_drop(c, ctx);
+        gr_ctx_clear(ctx);
+    }
+
+    /* x != y ? x : y, and !(x < y) ? x : y: one compare and one bsl, with no
+       mask negated or copied to a general register */
+    for (n = 0; n < 4; n++)
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_arr a;
+        slp_val i, len, x, y, f;
+        double z[12];
+        void * args[1] = { z };
+        size_t size[1] = { sizeof(z) };
+        int w = (n & 1) ? 4 : 2;
+
+        _neon_ring(ctx, n & 1);
+        _neon_rand(z, 12, n & 1, state);
+        slp_init(p, ctx);
+        a = slp_inplace(p, SLP_MAIN);
+        len = slp_const_z64(p, 12);
+        slp_arr_len(p, a, len);
+        i = slp_const_z64(p, 0);
+        slp_fit_length(p, 20, 20, 20);
+        x = slp_load_lanes(p, a, i, 0, w);
+        y = slp_load_lanes(p, a, i, w, w);
+        f = (n & 2) ? slp_ne(p, x, y) : slp_not(p, slp_lt(p, x, y));
+        slp_store(p, a, i, 2 * w, slp_sel(p, f, x, y));
+        _neon_check(c, p, args, size, 1, "choice");
+        if (_neon_count(c, A64M_VBSL) != 1 || _neon_count(c, A64M_VNOT) != 0 || _neon_count(c, A64M_VGETX) != 0
+                || _neon_count(c, A64M_VFCMEQ) + _neon_count(c, A64M_VFCMGE) + _neon_count(c, A64M_VFCMGT) != 1)
+        {
+            _slp_mir_print(&c->mir);
+            TEST_FUNCTION_FAIL("choice %wd\n", n);
         }
         slp_clear(p);
         _compile_drop(c, ctx);

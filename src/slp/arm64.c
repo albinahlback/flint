@@ -54,7 +54,9 @@ enum
     F_VTIED,                    /* vd; vd, vn, vm */
     F_VMOVI,                    /* vd; imm the imm8 */
     F_VDUP, F_VGET,             /* vd, or dd; vn, imm the lane */
-    F_VINS                      /* vd; vd, dn, imm the lane */
+    F_VINS,                     /* vd; vd, dn, imm the lane */
+    F_VDUPX, F_VGETX,           /* vd; xn, and xd; vn, imm the lane */
+    F_VINSX                     /* vd; vd, xn, imm the lane */
 };
 
 #define LD SLP_MOP_LOAD
@@ -181,9 +183,20 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "dup.2d", 0,         F_VDUP, 1, 1, 0 },
     { "get.2d", 0,         F_VGET, 1, 1, 0 },
     { "ins.2d", 0,         F_VINS, 1, 2, SLP_MOP_TIED },
+    { "fcmeq.2d", A64_VFCMEQ, F_RRR, 1, 2, 0 },
+    { "fcmge.2d", A64_VFCMGE, F_RRR, 1, 2, 0 },
+    { "fcmgt.2d", A64_VFCMGT, F_RRR, 1, 2, 0 },
+    { "dupx.2d", 0,        F_VDUPX, 1, 1, 0 },
+    { "getx.2d", 0,        F_VGETX, 1, 1, 0 },
+    { "insx.2d", 0,        F_VINSX, 1, 2, SLP_MOP_TIED },
     { "fzero", A64_MOVI0, F_FZERO, 1, 0, 0 },
     { "cntb",  A64_CNT_8B, F_RR,  1, 1, 0 },
     { "addvb", A64_ADDV_8B, F_RR, 1, 1, 0 },
+    { "and.16b", A64_VAND, F_RRR, 1, 2, 0 },
+    { "orr.16b", A64_VORR, F_RRR, 1, 2, 0 },
+    { "eor.16b", A64_VEOR, F_RRR, 1, 2, 0 },
+    { "not.16b", A64_VNOT, F_RR, 1, 1, 0 },
+    { "bsl.16b", A64_VBSL, F_VTIED, 1, 3, SLP_MOP_TIED },
 };
 
 #undef LD
@@ -307,6 +320,8 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
         case SLP_OP_FMA: case SLP_OP_DIV: case SLP_OP_INV:
         case SLP_OP_MIN: case SLP_OP_MAX: case SLP_OP_NEG: case SLP_OP_ABS:
         case SLP_OP_SQRT: case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
+        case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
+        case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR:
             return 128 / fl;
         default:
             return 1;
@@ -973,6 +988,12 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_VINS:
                 FLINT_ASSERT(D == U(0));
                 w = a64_vins(D, (unsigned) x->imm, U(1), 0, x->single ? 4 : 8);
+                break;
+            case F_VDUPX: w = a64_vdupx(D, U(0), x->single ? 4 : 8); break;
+            case F_VGETX: w = a64_vgetx(D, U(0), (unsigned) x->imm, x->single ? 4 : 8); break;
+            case F_VINSX:
+                FLINT_ASSERT(D == U(0));
+                w = a64_vinsx(D, (unsigned) x->imm, U(1), x->single ? 4 : 8);
                 break;
             case F_CSET: w = a64_csel(info->base, D, A64_ZR, A64_ZR, A64_INVERT((a64_cond_t) x->cc)); break;
             case F_LD:   w = _ldst(A64_LDR, A64_LDUR, D, U(0), x->imm, sz); break;

@@ -1051,7 +1051,8 @@ slong _slp_widen(slp_t q, const slp_t p, slp_arena_ptr a);
 /* Sets q to p with each value of several lanes split into values that a
  * register holds (see split.c): for op, lanes[op] is the number of lanes
  * of MAIN for which the target has it, or 1, and lanes[SLP_OP_BROADCAST]
- * that of its registers.  An op the target does not have is done on the
+ * that of its registers; if it is lanes[SLP_OP_SEL] too, the target also has
+ * vectors of as many CARRYs.  An op the target does not have is done on the
  * lanes one by one.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if a loop
  * or if would pass on too many values, or an offset is too large.  Scratch
  * memory comes from a.  q must be empty and not p. */

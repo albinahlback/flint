@@ -503,7 +503,8 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
     {
         static const struct { uint32_t w; const char * s; } name[] = {
             { 0x4e20d400, "fadd" }, { 0x4ea0d400, "fsub" }, { 0x6e20dc00, "fmul" }, { 0x6e20fc00, "fdiv" },
-            { 0x4e20f400, "fmax" }, { 0x4ea0f400, "fmin" }, { 0x4e20cc00, "fmla" }, { 0x4ea0cc00, "fmls" } };
+            { 0x4e20f400, "fmax" }, { 0x4ea0f400, "fmin" }, { 0x4e20cc00, "fmla" }, { 0x4ea0cc00, "fmls" },
+            { 0x4e20e400, "fcmeq" }, { 0x6e20e400, "fcmge" }, { 0x6ea0e400, "fcmgt" } };
         const char * t = ((w >> 22) & 1) ? "2d" : "4s";
         size_t k;
 
@@ -534,6 +535,18 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
         snprintf(s, n, "mov v%u.16b, v%u.16b", RD, RN);
         return 1;
     }
+    if ((w & 0xdf20fc00) == 0x4e201c00)
+    {
+        static const char * const name[] = { "and", "bic", "orr", "orn", "eor", "bsl", "bit", "bif" };
+
+        snprintf(s, n, "%s v%u.16b, v%u.16b, v%u.16b", name[((w >> 22) & 3) | ((w >> 27) & 4)], RD, RN, RM);
+        return 1;
+    }
+    if ((w & 0xfffffc00) == 0x6e205800)
+    {
+        snprintf(s, n, "mvn v%u.16b, v%u.16b", RD, RN);
+        return 1;
+    }
     if ((w & 0xdff8fc00) == 0x4f00f400)
     {
         snprintf(s, n, "fmov v%u.%s, #%.8f", RD, ((w >> 29) & 1) ? "2d" : "4s",
@@ -557,6 +570,21 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
         if ((w & 0xffe0fc00) == 0x5e000400)
         {
             snprintf(s, n, "mov %c%u, v%u.%c[%u]", c, RD, RN, c, i);
+            return 1;
+        }
+        if ((w & 0xffe0fc00) == 0x4e000c00 && i == 0)
+        {
+            snprintf(s, n, "dup v%u.%s, %s", RD, d ? "2d" : "4s", d ? _x(&nm, RN, 0) : _w(&nm, RN));
+            return 1;
+        }
+        if ((w & 0xffe0fc00) == (d ? 0x4e003c00 : 0x0e003c00))
+        {
+            snprintf(s, n, "mov %s, v%u.%c[%u]", d ? _x(&nm, RD, 0) : _w(&nm, RD), RN, c, i);
+            return 1;
+        }
+        if ((w & 0xffe0fc00) == 0x4e001c00)
+        {
+            snprintf(s, n, "mov v%u.%c[%u], %s", RD, c, i, d ? _x(&nm, RN, 0) : _w(&nm, RN));
             return 1;
         }
         if ((w & 0xffe08400) == 0x6e000400 && j % sz == 0)

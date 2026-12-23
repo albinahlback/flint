@@ -16,8 +16,9 @@
  *
  * With registers of W lanes of MAIN, a MAIN value of L lanes becomes
  * floor(L / W) values of W lanes (the lanes 0 to W - 1, and so on), and a
- * scalar for each lane left.  Values of other types, for which no target
- * has vectors yet, become L scalars, as MAIN values do if W = 1.
+ * scalar for each lane left; and so does one of CARRY, if the target has SEL
+ * on vectors (its CARRYs are then masks).  Z64 values, for which no target
+ * has vectors yet, become L scalars, as all do if W = 1.
  *
  * An op that the target has on W lanes is done on each part.  Any other is
  * done on each lane, and its result put together by a BROADCAST of the
@@ -35,6 +36,7 @@ typedef struct
     slp_ptr q;
     const uint8_t * lanes;  /* op -> the lanes the target has it on */
     int w;                  /* the lanes of a register */
+    int masks;              /* whether CARRY has vectors */
     slong * at;             /* value of p -> its place in part and lane */
     slp_val * part;         /* its parts */
     slp_val * lane;         /* its lanes where they are scalars of q, or SLP_NONE */
@@ -50,13 +52,20 @@ _slots(slp_srcptr p, slp_ins_srcptr ins)
     return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
 }
 
+/* Whether v of p is of a type that has vectors. */
+static int
+_has_vec(const slp_split_struct * o, slp_val v)
+{
+    int type = o->p->vals[v].type;
+
+    return o->w > 1 && (type == SLP_MAIN || (type == SLP_CARRY && o->masks));
+}
+
 /* The parts of v of p that are vectors, and all its parts. */
 static int
 _nr_vec(const slp_split_struct * o, slp_val v)
 {
-    slp_val_info_srcptr info = o->p->vals + v;
-
-    return (info->type == SLP_MAIN && o->w > 1) ? info->lanes / o->w : 0;
+    return _has_vec(o, v) ? o->p->vals[v].lanes / o->w : 0;
 }
 
 static int
@@ -319,10 +328,11 @@ _instruction(slp_split_struct * o, slong ix)
             break;
     }
 
-    /* on vectors, if the target has the op on them, and all are of MAIN */
-    vec = (o->w > 1 && o->lanes[op] == o->w && ins->nr_out == 1 && p->vals[r].type == SLP_MAIN);
+    /* on vectors, if the target has the op on them, and they are of types
+       that have vectors */
+    vec = (o->lanes[op] == o->w && ins->nr_out == 1 && _has_vec(o, r));
     for (k = 0; k < ins->nr_in; k++)
-        vec &= (p->vals[s[k]].type == SLP_MAIN);
+        vec &= _has_vec(o, s[k]);
 
     FLINT_ASSERT(ins->nr_in <= 4 && slp_ins_nr_slots(ins) == ins->nr_in);
     if (vec)
@@ -399,6 +409,7 @@ _slp_split(slp_t q, const slp_t p, const uint8_t * lanes, slp_arena_ptr a)
     o.a = a;
     o.lanes = lanes;
     o.w = lanes[SLP_OP_BROADCAST];
+    o.masks = (lanes[SLP_OP_SEL] == o.w);
     o.at = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slong));
     for (k = 0; k < p->nr_vals; k++)
     {

@@ -67,6 +67,13 @@ _slots(slp_srcptr p, slp_ins_srcptr ins)
     return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
 }
 
+/* Whether v of p is in a register for MAIN: also a CARRY of several lanes. */
+static int
+_in_freg(slp_srcptr p, slp_val v)
+{
+    return p->vals[v].type == SLP_MAIN || p->vals[v].lanes > 1;
+}
+
 static void
 _match(slp_cost_struct * o, slp_arena_ptr a)
 {
@@ -131,7 +138,7 @@ _pressure(slp_cost_struct * o, slp_arena_ptr a)
             slp_val v = s[k];
             slong to = ix;
 
-            if (v == SLP_NONE || p->vals[v].type != SLP_MAIN)
+            if (v == SLP_NONE || !_in_freg(p, v))
                 continue;
             if (p->vals[v].kind == SLP_VAL_CONST)
             {
@@ -155,7 +162,7 @@ _pressure(slp_cost_struct * o, slp_arena_ptr a)
     }
 
     for (k = 0; k < nv; k++)
-        if (p->vals[k].type == SLP_MAIN && last[k] >= 0 && last[k] >= start[k])
+        if (_in_freg(p, k) && last[k] >= 0 && last[k] >= start[k])
         {
             diff[start[k]]++;
             diff[last[k] + 1]--;
@@ -324,9 +331,12 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
                 break;
         }
 
-        /* the value that says of what the op is */
-        v = (ins->nr_out != 0 && ins->op != SLP_OP_EXTRACT) ? ins->out0 : in[0];
-        o->mach->cost(&c, (slp_op_t) ins->op, p->vals[v].type == SLP_MAIN ? o->fl : 0);
+        /* the value that says of what the op is: an operand of a compare or
+           an EXTRACT (CARRYs of several lanes are in the registers of
+           MAIN) */
+        v = (ins->nr_out != 0 && ins->op != SLP_OP_EXTRACT && ins->op != SLP_OP_EQ && ins->op != SLP_OP_NE
+                && ins->op != SLP_OP_LT && ins->op != SLP_OP_LE) ? ins->out0 : in[0];
+        o->mach->cost(&c, (slp_op_t) ins->op, _in_freg(p, v) ? o->fl : 0);
         s->nr += c.nr;
         s->use[c.unit] += c.use;
         t = _latest(o, in, ins->nr_in) + c.latency;
@@ -334,7 +344,7 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
             o->time[ins->out0 + k] = t;
         s->end = FLINT_MAX(s->end, t);
 
-        if (o->full[ix] && ins->nr_out != 0 && p->vals[ins->out0].type == SLP_MAIN)
+        if (o->full[ix] && ins->nr_out != 0 && _in_freg(p, ins->out0))
         {
             s->nr += 2;
             s->use[SLP_UNIT_LOAD] += 1;

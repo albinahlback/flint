@@ -49,14 +49,14 @@ _cost_program(slp_t p, int kind, slong n)
             slp_store(p, r, i, 0, s);
             break;
         case 1:     /* products, that wait for nothing */
-        case 2:     /* a choice by element, which vectors do not have (yet) */
+        case 2:     /* conversions, which vectors do not have (yet) */
         case 3:     /* quotients */
             l = slp_loop_begin(p, len, 0, 1, 0, NULL);
             i = slp_loop_index(l);
             s = slp_load(p, a, i, 0);
             t = slp_load(p, b, i, 0);
             s = (kind == 1) ? slp_mul(p, s, t) : (kind == 3) ? slp_div(p, s, t)
-                : slp_sel(p, slp_lt(p, s, t), t, s);
+                : slp_add(p, slp_set_z64(p, slp_get_z64(p, s)), slp_set_z64(p, slp_get_z64(p, t)));
             slp_store(p, r, i, 0, s);
             slp_loop_end(p, l, NULL, NULL);
             break;

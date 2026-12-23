@@ -194,6 +194,22 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0x6e18060f, "mov v15.d[1], v16.d[0]" },
     { 0x6e140651, "mov v17.s[2], v18.s[0]" },
     { 0x4eb41e93, "mov v19.16b, v20.16b" },
+    { 0x4e62e420, "fcmeq v0.2d, v1.2d, v2.2d" },
+    { 0x4e22e420, "fcmeq v0.4s, v1.4s, v2.4s" },
+    { 0x6e65e483, "fcmge v3.2d, v4.2d, v5.2d" },
+    { 0x6ee8e4e6, "fcmgt v6.2d, v7.2d, v8.2d" },
+    { 0x6ea8e4e6, "fcmgt v6.4s, v7.4s, v8.4s" },
+    { 0x4e2b1d49, "and v9.16b, v10.16b, v11.16b" },
+    { 0x4eae1dac, "orr v12.16b, v13.16b, v14.16b" },
+    { 0x6e311e0f, "eor v15.16b, v16.16b, v17.16b" },
+    { 0x6e741e72, "bsl v18.16b, v19.16b, v20.16b" },
+    { 0x6e205ad5, "mvn v21.16b, v22.16b" },
+    { 0x4e080f17, "dup v23.2d, x24" },
+    { 0x4e040f59, "dup v25.4s, w26" },
+    { 0x4e183f9b, "mov x27, v28.d[1]" },
+    { 0x0e1c3fdd, "mov w29, v30.s[3]" },
+    { 0x4e181c3f, "mov v31.d[1], x1" },
+    { 0x4e141c62, "mov v2.s[2], w3" },
     { 0x3dc0056a, "ldr q10, [x11, #16]" },
     { 0x3dbffe51, "str q17, [x18, #65520]" },
     { 0x3cdf81ac, "ldur q12, [x13, #-8]" },
@@ -390,6 +406,22 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_vins(15, 1, 16, 0, 8);
     w[n++] = a64_vins(17, 2, 18, 0, 4);
     w[n++] = a64_vmov(19, 20);
+    w[n++] = a64_rrr(A64_VFCMEQ, 0, 1, 2);
+    w[n++] = a64_rrr(A64_VFCMEQ, 0, 1, 2) & ~A64_SINGLE;
+    w[n++] = a64_rrr(A64_VFCMGE, 3, 4, 5);
+    w[n++] = a64_rrr(A64_VFCMGT, 6, 7, 8);
+    w[n++] = a64_rrr(A64_VFCMGT, 6, 7, 8) & ~A64_SINGLE;
+    w[n++] = a64_rrr(A64_VAND, 9, 10, 11);
+    w[n++] = a64_rrr(A64_VORR, 12, 13, 14);
+    w[n++] = a64_rrr(A64_VEOR, 15, 16, 17);
+    w[n++] = a64_rrr(A64_VBSL, 18, 19, 20);
+    w[n++] = a64_rr(A64_VNOT, 21, 22);
+    w[n++] = a64_vdupx(23, 24, 8);
+    w[n++] = a64_vdupx(25, 26, 4);
+    w[n++] = a64_vgetx(27, 28, 1, 8);
+    w[n++] = a64_vgetx(29, 30, 3, 4);
+    w[n++] = a64_vinsx(31, 1, 1, 8);
+    w[n++] = a64_vinsx(2, 2, 3, 4);
     w[n++] = a64_ldst_q(A64_LDRQ, 10, 11, 16);
     w[n++] = a64_ldst_q(A64_STRQ, 17, 18, 65520);
     w[n++] = a64_ldst_unscaled(A64_LDURQ, 12, 13, -8);

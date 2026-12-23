@@ -68,7 +68,11 @@
  * reads them, and others get the value in a register from a cset before
  * them.  Where something writes the flags in between, _slp_flags moves the
  * value.  Other CARRY values are in registers, as 0 or 1, and are compared
- * where flags are needed. */
+ * where flags are needed.
+ *
+ * A CARRY value of several lanes is a mask in a vector register, with all
+ * bits of a lane set where it is 1; or the negation of what is there, for
+ * a NOT or NE, which a SEL takes by exchanging its operands. */
 
 /* A loop or if being made. */
 typedef struct
@@ -105,7 +109,8 @@ typedef struct
     uint32_t * base;            /* array of p -> virtual register of its base */
     a64_block_struct * block;   /* the open blocks */
     slong depth;
-    uint8_t * inv;              /* value of p in flags -> whether it is their negation */
+    uint8_t * inv;              /* value of p in flags, or a mask -> whether it is
+                                   their negation */
     uint8_t * cin;              /* value of p -> whether it is the carry into ADC (1) or SBB (2) */
     uint32_t zero;              /* xzr, or SLP_NONE until used */
     slong ix;                   /* the instruction of p being selected */
@@ -351,6 +356,13 @@ _get(a64_isel_struct * o, slp_val v)
         _op(o, A64M_CSET, 1, 1, OPS(d, o->map[v]))->cc = _cc(o, v);
         return d;
     }
+    if (o->inv[v])
+    {
+        uint32_t d = _vec(o);
+
+        _op(o, A64M_VNOT, 1, 1, OPS(d, o->map[v]));
+        return d;
+    }
     return o->map[v];
 }
 
@@ -573,7 +585,8 @@ _copy(a64_isel_struct * o, const uint32_t * dst, const slp_val * src, slong n,
 
 /* Makes the next values s of p of the nr carried registers c of a loop,
  * whose body starts at MIR instruction top, in c where it can (as
- * _slp_isel_coalesce). */
+ * _slp_isel_coalesce).  (A mask kept as its negation is one of v as well, as
+ * its register is read after the body.) */
 static void
 _coalesce(a64_isel_struct * o, slong top, const uint32_t * c, const slp_val * s, slong nr)
 {
@@ -1107,12 +1120,36 @@ _scale(a64_isel_struct * o, uint32_t y, slp_val n, int div)
     }
 }
 
+/* A register with the scalar CARRY v of p as the lane of a mask. */
+static uint32_t
+_mask_word(a64_isel_struct * o, slp_val v)
+{
+    uint32_t t;
+    uint64_t w;
+
+    if (_const(o, v, &w))
+        return (w == 0) ? _zr(o) : _make(o, ~UINT64_C(0));
+    /* (a value in flags, by csetm) */
+    t = _gpr(o);
+    if (_in_flags(o, v))
+        _op(o, A64M_CSETM, 1, 1, OPS(t, o->map[v]))->cc = _cc(o, v);
+    else
+        _op(o, A64M_NEG, 1, 1, OPS(t, _get(o, v)));
+    return t;
+}
+
 /* A vector register with the scalar v of p in every lane. */
 static uint32_t
 _broadcast(a64_isel_struct * o, slp_val v)
 {
     uint32_t d = _vec(o);
     uint64_t w;
+
+    if (!_isf(o, v))
+    {
+        _op(o, A64M_VDUPX, 1, 1, OPS(d, _mask_word(o, v)));
+        return d;
+    }
 
     if (_const(o, v, &w) && w == 0)
         _op(o, A64M_FZERO, 1, 0, OPS(d));
@@ -1123,8 +1160,104 @@ _broadcast(a64_isel_struct * o, slp_val v)
     return d;
 }
 
-/* An instruction ins of p (operands s) that makes a vector of floats, or
- * is an EXTRACT from one, on vectors of the lanes of a register. */
+/* An instruction ins of p (operands s) that makes a mask, or is an EXTRACT
+ * from one, or a SEL by one. */
+static int
+_mask(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+{
+    slp_op_t op = (slp_op_t) ins->op;
+    slp_val r = ins->out0;
+    uint32_t d, t, a, b;
+    unsigned mop;
+    int inv = 0;
+
+    switch (op)
+    {
+        case SLP_OP_EXTRACT:
+            t = _gpr(o);
+            _op(o, A64M_VGETX, 1, 1, OPS(t, o->map[s[0]]))->imm = s[1];
+            d = _gpr(o);
+            if (o->inv[s[0]])
+            {
+                a = _gpr(o);
+                _op(o, A64M_MVN, 1, 1, OPS(a, t));
+                t = a;
+            }
+            _op(o, A64M_ANDI, 1, 1, OPS(d, t))->imm = 1;
+            break;
+
+        case SLP_OP_MOVE:
+        case SLP_OP_NOT:
+            d = o->map[s[0]];
+            inv = o->inv[s[0]] ^ (op == SLP_OP_NOT);
+            break;
+
+        case SLP_OP_BROADCAST:
+            d = _broadcast(o, s[0]);
+            break;
+
+        case SLP_OP_INSERT:
+            a = _mask_word(o, s[1]);
+            t = _vec(o);
+            _op(o, SLP_MIR_COPY, 1, 1, OPS(t, _get(o, s[0])));
+            d = _vec(o);
+            _op(o, A64M_VINSX, 1, 2, OPS(d, t, a))->imm = s[2];
+            break;
+
+        case SLP_OP_EQ:
+        case SLP_OP_NE:
+        case SLP_OP_XOR:
+            /* (masks are equal where they do not differ, and the negation
+               of an operand is that of the result) */
+            if (!_isf(o, s[0]))
+            {
+                inv = o->inv[s[0]] ^ o->inv[s[1]] ^ (op == SLP_OP_EQ);
+                d = _vec(o);
+                _op(o, A64M_VEOR, 1, 2, OPS(d, o->map[s[0]], o->map[s[1]]));
+                break;
+            }
+            /* (NE holds for unordered values, where EQ does not) */
+            inv = (op == SLP_OP_NE);
+            d = _vec(o);
+            _op(o, A64M_VFCMEQ, 1, 2, OPS(d, _get(o, s[0]), _get(o, s[1])));
+            break;
+
+        case SLP_OP_LT:
+        case SLP_OP_LE:
+            d = _vec(o);
+            mop = (op == SLP_OP_LT) ? A64M_VFCMGT : A64M_VFCMGE;
+            _op(o, mop, 1, 2, OPS(d, _get(o, s[1]), _get(o, s[0])));
+            break;
+
+        case SLP_OP_AND:
+        case SLP_OP_OR:
+            a = _get(o, s[0]);
+            b = _get(o, s[1]);
+            d = _vec(o);
+            _op(o, (op == SLP_OP_AND) ? A64M_VAND : A64M_VORR, 1, 2, OPS(d, a, b));
+            break;
+
+        case SLP_OP_SEL:
+            /* (bsl is into a copy of the mask) */
+            a = _get(o, s[o->inv[s[0]] ? 2 : 1]);
+            b = _get(o, s[o->inv[s[0]] ? 1 : 2]);
+            t = _vec(o);
+            _op(o, SLP_MIR_COPY, 1, 1, OPS(t, o->map[s[0]]));
+            d = _vec(o);
+            _op(o, A64M_VBSL, 1, 3, OPS(d, t, a, b));
+            break;
+
+        default:
+            return SLP_ERR_UNSUPPORTED;
+    }
+
+    o->map[r] = d;
+    o->inv[r] = inv;
+    return SLP_SUCCESS;
+}
+
+/* An instruction ins of p (operands s) that makes a vector, or is an EXTRACT
+ * from one, on vectors of the lanes of a register. */
 static int
 _vector(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
@@ -1132,6 +1265,9 @@ _vector(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     slp_val r = ins->out0;
     uint32_t d, t, a;
     unsigned mop;
+
+    if (op == SLP_OP_SEL || !_isf(o, r))
+        return _mask(o, ins, s);
 
     if (op == SLP_OP_EXTRACT)
     {

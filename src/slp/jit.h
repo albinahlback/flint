@@ -279,7 +279,9 @@ typedef struct
     /* The lanes that a register has of MAIN over a ring that is floats of
        fl bits, or limbs of limb bits (the other 0), for code for t, if it
        has vectors of them on which op is an instruction or a few (for
-       BROADCAST: if it has them at all); else 1. */
+       BROADCAST: if it has them at all); else 1.  If it has SEL, it also has
+       vectors of as many CARRYs, and on those what ops there are; what a
+       compare is asked for is one of MAIN. */
     int (* lanes)(const slp_target_struct * t, int fl, int limb, slp_op_t op);
     /* The machine that code for t is tuned for (NULL if there is none, for
        a target without vectors). */
@@ -706,10 +708,19 @@ typedef enum
     A64M_VDUP,                              /* vd; vn: its lane imm in all */
     A64M_VGET,                              /* dd; vn: its lane imm */
     A64M_VINS,                              /* vd; vd, dn: with dn in lane imm */
+    A64M_VFCMEQ, A64M_VFCMGE, A64M_VFCMGT,  /* vd; vn, vm: all ones in the
+                                               lanes where it holds, else 0 */
+    A64M_VDUPX,                             /* vd; xn: in all lanes */
+    A64M_VGETX,                             /* xd; vn: its lane imm */
+    A64M_VINSX,                             /* vd; vd, xn: with xn in lane imm */
     A64M_FZERO,                             /* dd: +0 (movi), all of vd */
     /* on the bytes of dn */
     A64M_CNTB,                              /* dd; dn: the ones of each */
     A64M_ADDVB,                             /* dd; dn: their sum mod 2^8 */
+    /* on the bits of a vector register */
+    A64M_VAND, A64M_VORR, A64M_VEOR,        /* vd; vn, vm */
+    A64M_VNOT,                              /* vd; vn */
+    A64M_VBSL,                              /* vd; vd, vn, vm: vd ? vn : vm */
     A64M_END
 }
 a64_mop_t;

@@ -470,10 +470,16 @@ _lanes_block(_lanes_gen * g, slong nr, int depth)
         }
         else if (what == 6)
         {
-            a = *_lanes_pick(g, SLP_Z64, vec);
-            b = *_lanes_pick(g, SLP_Z64, vec);
+            /* (of floats too, and of CARRYs, for which there is no order) */
+            int of = (type == SLP_MAIN && !_slp_ctx_float(p->ctx)) ? SLP_Z64 : type;
+            int cmp = n_randint(g->state, (of == SLP_CARRY) ? 3 : 4);
+
+            a = *_lanes_pick(g, of, vec);
+            b = *_lanes_pick(g, of, vec);
             for (l = 0; l < PER(g, &a); l++)
-                r.v[l] = op ? slp_lt(p, a.v[l], b.v[l]) : slp_eq(p, a.v[l], b.v[l]);
+                r.v[l] = (cmp == 0) ? slp_eq(p, a.v[l], b.v[l]) : (cmp == 1) ? slp_ne(p, a.v[l], b.v[l])
+                       : (of == SLP_CARRY) ? slp_not(p, a.v[l])
+                       : (cmp == 2) ? slp_lt(p, a.v[l], b.v[l]) : slp_le(p, a.v[l], b.v[l]);
             *_lanes_push(g, SLP_CARRY, vec) = (r.type = SLP_CARRY, r.vec = vec, r);
         }
         else if (what == 7)
@@ -625,7 +631,8 @@ _lanes_test_program(int w, ulong seed, slp_compiler_t c, flint_rand_t state, gr_
         if (slp_verify(NULL, p[3]) != SLP_SUCCESS)
             LANES_FAIL("split: not valid\n");
         for (k = 0; k < p[3]->nr_vals; k++)
-            if (p[3]->vals[k].lanes != 1 && (p[3]->vals[k].lanes != v || p[3]->vals[k].type != SLP_MAIN))
+            if (p[3]->vals[k].lanes != 1 && (p[3]->vals[k].lanes != v || p[3]->vals[k].type == SLP_Z64
+                        || (p[3]->vals[k].type == SLP_CARRY && lanes[SLP_OP_SEL] != v)))
                 LANES_FAIL("split for %d lanes: a value of %d\n", v, (int) p[3]->vals[k].lanes);
         for (k = 0; k < p[3]->nr_ins; k++)
         {

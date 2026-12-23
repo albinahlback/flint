@@ -211,6 +211,17 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_VFRINTN UINT32_C(0x4e618800)
 #define A64_VFRINTP UINT32_C(0x4ee18800)
 #define A64_VFRINTM UINT32_C(0x4e619800)
+/* all ones where vn = vm, vn >= vm, vn > vm, else 0 */
+#define A64_VFCMEQ  UINT32_C(0x4e60e400)
+#define A64_VFCMGE  UINT32_C(0x6e60e400)
+#define A64_VFCMGT  UINT32_C(0x6ee0e400)
+
+/* on the bits of vd.16b (with a64_rrr or a64_rr; bit 22 is of the op) */
+#define A64_VAND    UINT32_C(0x4e201c00)
+#define A64_VORR    UINT32_C(0x4ea01c00)
+#define A64_VEOR    UINT32_C(0x6e201c00)
+#define A64_VBSL    UINT32_C(0x6e601c00)   /* vd ? vn : vm */
+#define A64_VNOT    UINT32_C(0x6e205800)
 
 /* loads and stores of the 128-bit SIMD&FP register qt (with a64_ldst_q,
    a64_ldst_unscaled, a64_ldst_post, a64_ldst_reg and a64_ldst_pair_q) */
@@ -527,6 +538,27 @@ a64_vins(unsigned rd, unsigned i, unsigned rn, unsigned j, int sz)
 {
     FLINT_ASSERT(j * sz < 16);
     return a64_rr(UINT32_C(0x6e000400), rd, rn) | a64_lane(i, sz) | (uint32_t) (j * sz) << 11;
+}
+
+/* dup vd.2d, xn, or dup vd.4s, wn */
+static inline uint32_t
+a64_vdupx(unsigned rd, unsigned rn, int sz)
+{
+    return a64_rr(UINT32_C(0x4e000c00), rd, rn) | a64_lane(0, sz);
+}
+
+/* mov xd, vn.d[i], or mov wd, vn.s[i] */
+static inline uint32_t
+a64_vgetx(unsigned rd, unsigned rn, unsigned i, int sz)
+{
+    return a64_rr((sz == 8) ? UINT32_C(0x4e003c00) : UINT32_C(0x0e003c00), rd, rn) | a64_lane(i, sz);
+}
+
+/* mov vd.d[i], xn, or mov vd.s[i], wn: in lane i of vd, its others kept */
+static inline uint32_t
+a64_vinsx(unsigned rd, unsigned i, unsigned rn, int sz)
+{
+    return a64_rr(UINT32_C(0x4e001c00), rd, rn) | a64_lane(i, sz);
 }
 
 /* mov vd.16b, vn.16b */
