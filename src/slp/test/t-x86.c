@@ -569,6 +569,16 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 7, { 0x62, 0xf3, 0x4d, 0x20, 0x1e, 0xcb, 0x01 }, "vpcmpltud k1, ymm22, ymm3" },
     { 7, { 0x62, 0xf3, 0x6d, 0x48, 0x1e, 0xcb, 0x02 }, "vpcmpleud k1, zmm2, zmm3" },
     { 7, { 0x62, 0xd3, 0x6d, 0x48, 0x1e, 0xcd, 0x04 }, "vpcmpnequd k1, zmm2, zmm13" },
+    { 4, { 0xc5, 0xed, 0xf4, 0xcb }, "vpmuludq ymm1, ymm2, ymm3" },
+    { 5, { 0xc4, 0x41, 0x1d, 0xf4, 0xcb }, "vpmuludq ymm9, ymm12, ymm11" },
+    { 6, { 0x62, 0xe1, 0xed, 0x28, 0xf4, 0xcb }, "vpmuludq ymm17, ymm2, ymm3" },
+    { 6, { 0x62, 0xf1, 0xcd, 0x40, 0xf4, 0xcb }, "vpmuludq zmm1, zmm22, zmm3" },
+    { 4, { 0xc5, 0xfe, 0x16, 0xca }, "vmovshdup ymm1, ymm2" },
+    { 6, { 0x62, 0xb1, 0x7e, 0x28, 0x16, 0xca }, "vmovshdup ymm1, ymm18" },
+    { 6, { 0x62, 0x61, 0x7e, 0x48, 0x16, 0xfa }, "vmovshdup zmm31, zmm2" },
+    { 5, { 0xc4, 0x41, 0x7e, 0x12, 0xd4 }, "vmovsldup ymm10, ymm12" },
+    { 6, { 0x62, 0xf1, 0x7e, 0x48, 0x12, 0xca }, "vmovsldup zmm1, zmm2" },
+    { 7, { 0x62, 0xf3, 0x6d, 0x48, 0x25, 0xcb, 0xe2 }, "vpternlogd zmm1, zmm2, zmm3, 226" },
 };
 
 static void
@@ -1655,6 +1665,26 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_vx_i8(s, x86_zmm(X86_VPCMPUD), 1, 2, 3, X86_CMPU_LE);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx_i8(s, x86_zmm(X86_VPCMPUD), 1, 2, 13, X86_CMPU_NE);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VPMULUDQ, 1, 2, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VPMULUDQ, 9, 12, 11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VPMULUDQ, 17, 2, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_zmm(X86_VPMULUDQ), 1, 22, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VMOVSHDUP, 1, 0, 2);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VMOVSHDUP, 1, 0, 18);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_zmm(X86_VMOVSHDUP), 31, 0, 2);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VMOVSLDUP, 10, 0, 12);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_zmm(X86_VMOVSLDUP), 1, 0, 2);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_zmm(X86_VPTERNLOGD | X86_SINGLE | X86_L256), 1, 2, 3, 0xe2);
 }
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))

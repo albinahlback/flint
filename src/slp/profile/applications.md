@@ -361,8 +361,9 @@ _slp_split), ifs that lanes take differently as SELs, arms skipped if no lane
 takes them, W chosen by cost.c.  Loose threads, besides those of the cost
 model above:
 
-- **vectors of integers**: Z64, limbs and words of 8 to 32 bits are done lane
-  by lane, so batches of them gain nothing from SIMD.  With them, Z/nZ:
+- **vectors of integers**: limbs of 32 bits are in vectors, but for ADC, SBB,
+  CLZ, CTZ, POPCNT and divisions; Z64 and limbs of 8, 16 and 64 bits are done
+  lane by lane, so batches of them gain nothing from SIMD.  Then Z/nZ:
   _slp_lower_nmod refuses values of several lanes.
 - **layouts of another radix**: a layout can describe digits (radix 2^52 for
   IFMA), but slp_plan refuses it.  Needs the conversions in and out, the
@@ -889,6 +890,11 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
   for 249 and 232 on x86-64, too little; likely for the copies that
   instructions of two operands need (not verified).  For b_zeval no compiler
   finds any.
+- **high halves and full products of 32-bit limbs** (MULHI, MULFULL) in
+  vectors, for Z/nZ to come: two widening products and their halves put
+  together.  Cycles a vector, as measured (MULHI / MULFULL): M4 0.75 / 1.0
+  (4 lanes); Zen 4 1.5 / 2.0 (8 lanes) and 3.0 / 3.6 (16); the Xeon 1.9 / 2.6
+  and 3.1 / 4.2.  No kernel uses them yet.
 - **b_sha256** (a block, added later; 512 bits on x86-64, C as above):
 
   | | W | JIT | JIT, W = 1 | JIT, best (W) | C AoS | C AoSoA |

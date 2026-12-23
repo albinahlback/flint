@@ -568,6 +568,18 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
                 snprintf(s, n, "%s v%u.4s, v%u.4s, v%u.4s", rrr[k].s, RD, RN, RM);
                 return 1;
             }
+        if ((w & 0xbfe0fc00) == 0x2ea0c000)
+        {
+            const char * q = ((w >> 30) & 1) ? "4s" : "2s";
+
+            snprintf(s, n, "umull%s v%u.2d, v%u.%s, v%u.%s", ((w >> 30) & 1) ? "2" : "", RD, RN, q, RM, q);
+            return 1;
+        }
+        if ((w & 0xffe0bc00) == 0x4e801800)
+        {
+            snprintf(s, n, "uzp%u v%u.4s, v%u.4s, v%u.4s", 1 + ((w >> 14) & 1), RD, RN, RM);
+            return 1;
+        }
         if ((w & 0xfffffc00) == 0x6ea0b800)
         {
             snprintf(s, n, "neg v%u.4s, v%u.4s", RD, RN);

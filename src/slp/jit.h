@@ -795,6 +795,10 @@ typedef enum
     A64M_VBSL,                              /* vd; vd, vn, vm: vd ? vn : vm */
     /* on the four words of a vector register */
     A64M_VADD, A64M_VSUB, A64M_VMUL,        /* vd; vn, vm */
+    A64M_VUMULL, A64M_VUMULL2,              /* vd; vn, vm: the products, of 64 bits,
+                                               of words 0 and 1, or 2 and 3 */
+    A64M_VUZP1, A64M_VUZP2,                 /* vd; vn, vm: the even words of vn and
+                                               then vm, or the odd ones */
     A64M_VMLA,                              /* vd; vd, vn, vm: vd + vn vm */
     A64M_VUMAX, A64M_VUMIN,                 /* vd; vn, vm */
     A64M_VCMEQ, A64M_VCMHI, A64M_VCMHS,     /* vd; vn, vm: as A64M_VFCMEQ */
@@ -997,6 +1001,12 @@ typedef enum
     X86M_VPCMPUD,                           /* fd; fa, fb: all ones where predicate
                                                imm holds (X86_CMPU_...), else 0;
                                                without AVX-512, only EQ */
+    X86M_VPMULUDQ,                          /* fd; fa, fb: the products, of 64 bits,
+                                               of the even lanes */
+    X86M_VMOVSHDUP, X86M_VMOVSLDUP,         /* fd; fa: each odd lane also in the even
+                                               one before it, or the converse */
+    X86M_VPICK,                             /* fd; fd, fm, fb: the bits of fd where those
+                                               of fm are set, else of fb (AVX-512) */
     X86M_END
 }
 x86_mop_t;

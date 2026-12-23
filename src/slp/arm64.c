@@ -202,6 +202,10 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "add.4s", A64_VADD,  F_RRR, 1, 2, 0 },
     { "sub.4s", A64_VSUB,  F_RRR, 1, 2, 0 },
     { "mul.4s", A64_VMUL,  F_RRR, 1, 2, 0 },
+    { "umull.2d", A64_VUMULL, F_RRR, 1, 2, 0 },
+    { "umull2.2d", A64_VUMULL2, F_RRR, 1, 2, 0 },
+    { "uzp1.4s", A64_VUZP1, F_RRR, 1, 2, 0 },
+    { "uzp2.4s", A64_VUZP2, F_RRR, 1, 2, 0 },
     { "mla.4s", A64_VMLA,  F_VTIED, 1, 3, SLP_MOP_TIED },
     { "umax.4s", A64_VUMAX, F_RRR, 1, 2, 0 },
     { "umin.4s", A64_VUMIN, F_RRR, 1, 2, 0 },
@@ -333,6 +337,7 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
             case SLP_OP_BROADCAST:
             case SLP_OP_ADD: case SLP_OP_SUB: case SLP_OP_NEG: case SLP_OP_MUL:
             case SLP_OP_MULLO: case SLP_OP_SQR: case SLP_OP_FMA:
+            case SLP_OP_MULHI: case SLP_OP_MULFULL:
             case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP: case SLP_OP_ROTL: case SLP_OP_ROTR:
             case SLP_OP_MIN: case SLP_OP_MAX:
             case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
@@ -420,6 +425,8 @@ static const slp_op_cost_struct _m4_vcost[SLP_OP_COUNT][3] = {
     [SLP_OP_NEG] = { { 1, 1, 2, M4_FP } },
     [SLP_OP_MUL] = { { 1, 1, 3, M4_FP } },
     [SLP_OP_MULLO] = { { 1, 1, 3, M4_FP } },
+    [SLP_OP_MULHI] = { { 3, 3, 5, M4_FP } },
+    [SLP_OP_MULFULL] = { { 4, 4, 5, M4_FP } },
     [SLP_OP_SQR] = { { 1, 1, 3, M4_FP } },
     [SLP_OP_FMA] = { { 1, 1, 3, M4_FP } },
     [SLP_OP_MUL_2EXP] = { { 1, 1, 2, M4_FP } },

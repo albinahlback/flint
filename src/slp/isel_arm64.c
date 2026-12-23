@@ -1375,7 +1375,7 @@ _vlimb(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
     slp_op_t op = (slp_op_t) ins->op;
     slp_val r = ins->out0;
-    uint32_t d, t, a;
+    uint32_t d, e, t, a, b;
     unsigned mop;
 
     if (o->limb != 32)
@@ -1426,6 +1426,25 @@ _vlimb(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             a = _get(o, s[0]);
             d = _vec(o);
             _op(o, A64M_VMUL, 1, 2, OPS(d, a, a));
+            break;
+
+        case SLP_OP_MULHI:
+        case SLP_OP_MULFULL:
+            /* the products of 64 bits, and their halves put together */
+            a = _get(o, s[0]);
+            b = _get(o, s[1]);
+            t = _vec(o);
+            _op(o, A64M_VUMULL, 1, 2, OPS(t, a, b));
+            e = _vec(o);
+            _op(o, A64M_VUMULL2, 1, 2, OPS(e, a, b));
+            d = _vec(o);
+            _op(o, A64M_VUZP2, 1, 2, OPS(d, t, e));
+            if (op == SLP_OP_MULFULL)
+            {
+                o->map[r + 1] = d;
+                d = _vec(o);
+                _op(o, A64M_VUZP1, 1, 2, OPS(d, t, e));
+            }
             break;
 
         case SLP_OP_NEG:

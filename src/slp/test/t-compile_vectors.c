@@ -739,7 +739,7 @@ _vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
     for (k = 0; k < nr_op; k++)
     {
         slong at = (k < n) ? k : (slong) n_randint(state, n);
-        int op = n_randint(state, 20);
+        int op = n_randint(state, 23);
 
         cst = n_randint(state, 2) ? edge[n_randint(state, 6)] : (uint32_t) n_randlimb(state);
         s = slp_const_main(p, &cst);
@@ -769,6 +769,22 @@ _vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
             case 14: x = slp_div_2exp(p, x, y); break;
             case 15: x = slp_insert(p, x, n_randint(state, w), slp_extract(p, f, n_randint(state, w))); break;
             case 16: x = slp_sqr(p, x); break;
+            /* (also by one value in all lanes, and of the same) */
+            case 20:
+            case 21:
+            case 22:
+                y = n_randint(state, 3) ? f : n_randint(state, 4) ? slp_broadcast(p, s, w) : x;
+                if (n_randint(state, 2))
+                    FLINT_SWAP(slp_val, x, y);
+                if (op == 20)
+                    x = slp_mulhi(p, x, y);
+                else
+                {
+                    slp_mulfull(p, &s, &f, x, y);
+                    /* (both halves, or one) */
+                    x = (op == 21) ? slp_xor(p, slp_rotl(p, s, slp_const_z64(p, 7)), f) : n_randint(state, 2) ? s : f;
+                }
+                break;
             default:
                 y = slp_broadcast(p, s, w);
                 y = n_randint(state, 2) ? y : u[n_randint(state, n)];
@@ -934,6 +950,52 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             {
                 _slp_mir_print(&c->mir);
                 TEST_FUNCTION_FAIL("rotations\n");
+            }
+            slp_clear(p);
+            _compile_drop(c, ctx);
+            gr_ctx_clear(ctx);
+        }
+
+        /* the high half of x c, and all of x y: two products each, on x86-64 with
+           the odd lanes moved but for those of c, which are all the same, and
+           one mask for all with AVX-512 */
+        {
+            gr_ctx_t ctx;
+            slp_t p;
+            slp_arr a;
+            slp_val i, x, y, lo, hi, s;
+            uint32_t z[32], cst = 0xfffffffb;
+            int w = _vec_lanes(1), evex = (tgt >= 2);
+            slong k;
+            void * args[1] = { z };
+            size_t size[1] = { sizeof(z) };
+
+            gr_ctx_init_uint(ctx, 32);
+            slp_init(p, ctx);
+            a = slp_inplace(p, SLP_MAIN);
+            for (k = 0; k < 32; k++)
+                z[k] = (k % 5) ? (uint32_t) n_randlimb(state) : UINT32_MAX;
+            slp_arr_len(p, a, slp_const_z64(p, 32));
+            i = slp_const_z64(p, 0);
+            s = slp_const_main(p, &cst);
+            slp_fit_length(p, 20, 20, 0);
+            x = slp_load_lanes(p, a, i, 0, w);
+            y = slp_load_lanes(p, a, i, w, w);
+            x = slp_mulhi(p, slp_broadcast(p, s, w), x);
+            slp_mulfull(p, &lo, &hi, x, y);
+            slp_store(p, a, i, 0, lo);
+            slp_store(p, a, i, w, hi);
+            _vec_check(c, p, args, size, 1, "products");
+            if (arm ? (_vec_count(c, A64M_VUMULL) != 2 || _vec_count(c, A64M_VUMULL2) != 2
+                        || _vec_count(c, A64M_VUZP1) != 1 || _vec_count(c, A64M_VUZP2) != 2
+                        || _vec_count(c, A64M_VGETX) != 0)
+                : _vec_count(c, X86M_VPMULUDQ) != 4 || _vec_count(c, X86M_VMOVSHDUP) != 5
+                    || _vec_count(c, X86M_VMOVSLDUP) != 1 || _vec_count(c, X86M_VPICK) != 3 * evex
+                    || _vec_count(c, X86M_VBLEND) != 3 * !evex || _vec_count(c, X86M_VBCAST) != 1 + evex
+                    || _vec_count(c, X86M_VMOVQ_RX) != 0)
+            {
+                _slp_mir_print(&c->mir);
+                TEST_FUNCTION_FAIL("products\n");
             }
             slp_clear(p);
             _compile_drop(c, ctx);

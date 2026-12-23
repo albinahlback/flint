@@ -77,7 +77,8 @@ static const _op_struct _ops[] = {
     { SLP_OP_SEL, 2, 1 }, { SLP_OP_EQ, 2, 1 }, { SLP_OP_LT, 2, 1 },
     { SLP_OP_NEG, 2, 1 }, { SLP_OP_NOT, 2, 1 }, { SLP_OP_FMA, 2, 1 },
     { SLP_OP_BROADCAST, 2, 2 }, { SLP_OP_EXTRACT, 2, 2 }, { SLP_OP_INSERT, 2, 2 },
-    { SLP_OP_LOAD, 2, 1 }, { SLP_OP_STORE, 2, 1 }
+    { SLP_OP_LOAD, 2, 1 }, { SLP_OP_STORE, 2, 1 },
+    { SLP_OP_MULHI, 2, 1 }, { SLP_OP_MULFULL, 2, 1 }
 };
 
 /* the most units taken to do the same op, more than any machine has, as the
@@ -222,7 +223,7 @@ _put(loop_struct * o, slp_t p, const _op_struct * d)
     /* (one after the other, as in most programs: a machine may do more of
        those at once.  No pass makes pairs of them here.) */
     int32_t at = (int32_t) (w * (o->at[d->op == SLP_OP_STORE]++ % 32));
-    slp_val * u = o->acc;
+    slp_val * u = o->acc, lo, hi;
 
     if (_updates(d))
         u += o->next++ % o->nr_acc;
@@ -243,6 +244,8 @@ _put(loop_struct * o, slp_t p, const _op_struct * d)
         case SLP_OP_ROUND: slp_round(p, x[0]); break;
         case SLP_OP_MUL_2EXP: slp_mul_2exp(p, x[0], (d->fl == 1) ? o->k[2] : o->three); break;
         case SLP_OP_ROTL: slp_rotl(p, x[0], o->three); break;
+        case SLP_OP_MULHI: slp_mulhi(p, x[0], x[1]); break;
+        case SLP_OP_MULFULL: slp_mulfull(p, &lo, &hi, x[0], x[1]); break;
         case SLP_OP_XOR: slp_xor(p, x[0], x[1]); break;
         case SLP_OP_NOT: slp_not(p, x[0]); break;
         case SLP_OP_EQ: slp_eq(p, x[0], x[1]); break;
@@ -267,7 +270,7 @@ _link(loop_struct * o, slp_t p, const _op_struct * d, slp_val v)
 {
     int w = _width(o, d);
     const slp_val * x = !d->fl ? o->k : (w > 1) ? o->x : o->s;
-    slp_val f = !d->fl ? o->f[0] : (w > 1) ? o->f[2] : o->f[1];
+    slp_val f = !d->fl ? o->f[0] : (w > 1) ? o->f[2] : o->f[1], lo, hi;
 
     switch (d->op)
     {
@@ -286,6 +289,8 @@ _link(loop_struct * o, slp_t p, const _op_struct * d, slp_val v)
         case SLP_OP_ROUND: return slp_round(p, v);
         case SLP_OP_MUL_2EXP: return slp_mul_2exp(p, v, (d->fl == 1) ? o->k[2] : o->three);
         case SLP_OP_ROTL: return slp_rotl(p, v, o->three);
+        case SLP_OP_MULHI: return slp_mulhi(p, v, x[1]);
+        case SLP_OP_MULFULL: slp_mulfull(p, &lo, &hi, v, x[1]); return hi;
         case SLP_OP_XOR: return slp_xor(p, v, x[1]);
         case SLP_OP_NOT: return slp_not(p, v);
         case SLP_OP_EQ: return slp_sel(p, slp_eq(p, v, x[1]), x[0], x[2]);

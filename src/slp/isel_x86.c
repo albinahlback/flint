@@ -160,6 +160,8 @@ typedef struct
     int single;                 /* ... of single precision), or limbs of 32
                                    bits, whose vectors take the same ops */
     int vlimb;                  /* there are vectors of limbs of 32 bits */
+    uint32_t odd;               /* a register with ones in the odd ones of their
+                                   lanes (see _mix_lanes), or SLP_NOREG */
     int evex;                   /* those, or floats, with AVX-512 (SLP_X86_EVEX) */
     int bytes;                  /* those of a vector: 32, or 64 (zmm) */
     int vec;                    /* the bytes of the vectors that the
@@ -2480,6 +2482,70 @@ _shift_limbs(x86_isel_struct * o, slp_op_t op, uint32_t a, slp_val n)
     return _vop(o, X86M_VORPD, d, _vop(o, X86M_VPSRLDX, a, c[1 - j]));
 }
 
+/* The value of v of p, a vector of limbs of 32 bits, with each odd lane also in
+ * the even one before it: itself, if all are the same. */
+static uint32_t
+_odd_lanes(x86_isel_struct * o, slp_val v)
+{
+    slp_val_info_srcptr info = o->p->vals + v;
+    uint32_t d, a = _get(o, v);
+
+    if (info->kind == SLP_VAL_INS && o->p->ins[info->aux].op == SLP_OP_BROADCAST)
+        return a;
+    d = _fpr(o);
+    _op(o, X86M_VMOVSHDUP, 1, 1, OPS(d, a));
+    return d;
+}
+
+/* The even lanes of a, and the odd ones of b (with AVX-512 by o->odd, which is
+ * there). */
+static uint32_t
+_mix_lanes(x86_isel_struct * o, uint32_t a, uint32_t b)
+{
+    uint32_t d = _fpr(o);
+
+    if (o->evex)
+        _op(o, X86M_VPICK, 1, 3, OPS(d, b, o->odd, a));
+    else
+        _op(o, X86M_VBLEND, 1, 2, OPS(d, a, b))->imm = 0xaa;
+    return d;
+}
+
+/* The high halves of the products of x and y of p, vectors of limbs of 32 bits,
+ * and if lo is not NULL, the low ones: from the products of 64 bits of the
+ * even lanes, and of the odd ones. */
+static uint32_t
+_mul_limbs(x86_isel_struct * o, slp_val x, slp_val y, uint32_t * lo)
+{
+    uint32_t a, b, e, f, d;
+
+    if (o->evex && o->odd == SLP_NOREG)
+    {
+        int vec = o->vec;
+
+        o->vec = 0;
+        a = _fpr(o);
+        _op(o, X86M_VMOVQ_XR, 1, 1, OPS(a, _make(o, UINT64_C(0xffffffff00000000))))->single = 0;
+        o->vec = vec;
+        o->odd = _fpr(o);
+        _op(o, X86M_VBCAST, 1, 1, OPS(o->odd, a))->single = 0;
+    }
+
+    e = _vop(o, X86M_VPMULUDQ, _get(o, x), _get(o, y));
+    a = _odd_lanes(o, x);
+    b = (x == y) ? a : _odd_lanes(o, y);
+    f = _vop(o, X86M_VPMULUDQ, a, b);
+    if (lo != NULL)
+    {
+        d = _fpr(o);
+        _op(o, X86M_VMOVSLDUP, 1, 1, OPS(d, f));
+        *lo = _mix_lanes(o, e, d);
+    }
+    d = _fpr(o);
+    _op(o, X86M_VMOVSHDUP, 1, 1, OPS(d, e));
+    return _mix_lanes(o, d, f);
+}
+
 /* An arithmetic instruction ins of p (operands s) on vectors of limbs of 32
  * bits. */
 static int
@@ -2519,6 +2585,14 @@ _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_NOT:
             d = _vop(o, X86M_VXORPD, a, _makef(o, _fones(o)));
+            break;
+
+        case SLP_OP_MULHI:
+            d = _mul_limbs(o, s[0], s[1], NULL);
+            break;
+
+        case SLP_OP_MULFULL:
+            o->map[ins->out0 + 1] = _mul_limbs(o, s[0], s[1], &d);
             break;
 
         case SLP_OP_FMA:
@@ -2685,6 +2759,9 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
        range would go around the loop, over other uses of rdx) */
     if (op <= SLP_OP_FI)
         o->rdx_val = SLP_NONE;
+    /* (nor is what was made in an arm) */
+    if (op <= SLP_OP_FI)
+        o->odd = SLP_NOREG;
 
     if (op > SLP_OP_FI && op != SLP_OP_LOAD && op != SLP_OP_STORE
             && ((r != SLP_NONE && p->vals[r].lanes > 1) || op == SLP_OP_EXTRACT || op == SLP_OP_ANY))
@@ -3455,6 +3532,7 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
         && (o.features & (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA))
                       == (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA);
     o.limb = _slp_ctx_limb(p->ctx);
+    o.odd = SLP_NOREG;
     o.vlimb = o.limb == 32 && (o.features & (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA))
                                          == (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA);
     o.evex = (o.fl || o.vlimb) && (o.features & SLP_X86_EVEX) == SLP_X86_EVEX;

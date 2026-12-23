@@ -360,7 +360,9 @@ _instruction(slp_split_struct * o, slong ix)
     /* on vectors, if the target has the op on them, and they are of types
        that have vectors (or a scalar count) */
     count = ((slp_op_info[op].flags & SLP_OP_SHIFT) && p->vals[s[1]].lanes == 1);
-    vec = (o->lanes[op] == o->w && ins->nr_out == 1 && _has_vec(o, r));
+    vec = (o->lanes[op] == o->w);
+    for (k = 0; k < ins->nr_out; k++)
+        vec &= _has_vec(o, r + k);
     for (k = 0; k < ins->nr_in; k++)
         vec &= (_has_vec(o, s[k]) || (k == 1 && count));
 
@@ -371,9 +373,12 @@ _instruction(slp_split_struct * o, slong ix)
         {
             for (k = 0; k < ins->nr_in; k++)
                 t[k] = _part(o, s[k], (k == 1 && count) ? 0 : j);
-            a = _append(o, ins, ins->nr_in, ins->nr_in, t, 1)->out0;
-            _out(o, a, r, _part_lanes(o, r, j, &l));
-            o->part[o->at[r] + j] = a;
+            a = _append(o, ins, ins->nr_in, ins->nr_in, t, ins->nr_out)->out0;
+            for (k = 0; k < ins->nr_out; k++)
+            {
+                _out(o, a + k, r + k, _part_lanes(o, r + k, j, &l));
+                o->part[o->at[r + k] + j] = a + k;
+            }
         }
         return SLP_SUCCESS;
     }

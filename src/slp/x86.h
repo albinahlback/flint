@@ -244,6 +244,13 @@ x86_cond_t;
 #define X86_VPCMPEQD_Y (_X86_VP(1, 0x76) | X86_VEX)       /* all ones or 0 (VEX only) */
 #define X86_VPSLLDX (_X86_VP(1, 0xf2) | X86_VEX)          /* all by the low 64 bits of xmm rm */
 #define X86_VPSRLDX (_X86_VP(1, 0xd2) | X86_VEX)          /* (which from 32 on give 0) */
+#define X86_VPMULUDQ (X86_OP(1, 1, 0xf4, 0) | X86_VEX | X86_L256)       /* the products, of 64
+                                                               bits, of the even lanes */
+#define X86_VMOVSHDUP (X86_OP(2, 1, 0x16, 0) | X86_VEX | X86_SINGLE | X86_L256)      /* reg = rm, each
+                                                               odd lane also in the even one
+                                                               before it, */
+#define X86_VMOVSLDUP (X86_OP(2, 1, 0x12, 0) | X86_VEX | X86_SINGLE | X86_L256)      /* or the
+                                                               converse */
 /* by an imm8 below 32 (x86_vx_shift): vvvv = rm shifted */
 #define X86_VPSLLD  (_X86_VP(1, 0x72) | X86_VEX | X86_EXT(6))
 #define X86_VPSRLD  (_X86_VP(1, 0x72) | X86_VEX | X86_EXT(2))
@@ -260,7 +267,8 @@ x86_cond_t;
 #define X86_VSCALEFSD (X86_OP(1, 2, 0x2d, 1) | X86_EVEX)  /* reg = vvvv 2^floor(rm) */
 #define X86_VPTERNLOGD (X86_OP(1, 3, 0x25, 0) | X86_EVEX) /* with an imm8: the truth
                                                              table (255: all ones; 0xca:
-                                                             bitwise reg ? vvvv : rm) */
+                                                             bitwise reg ? vvvv : rm; 0xe2:
+                                                             vvvv ? reg : rm) */
 #define X86_VMOVSD_RR (X86_OP(3, 1, 0x10, 1) | X86_EVEX)  /* reg = rm (low), vvvv
                                                              (high): under a mask */
 #define X86_VCMPSD_K (X86_OP(3, 1, 0xc2, 1) | X86_EVEX)   /* with an imm8: as vcmpsd,
