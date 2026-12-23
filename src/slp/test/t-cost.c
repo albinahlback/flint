@@ -271,15 +271,15 @@ TEST_FUNCTION_START(slp_cost, state)
 
     /* the lanes chosen, for doubles and floats, on arm64, and x86-64 without
        AVX-512 and with, by vectors of 256 bits and of 512, the latter also
-       as Zen 4 has them (any host) */
-    for (iter = 0; iter < 10; iter++)
+       as Zen 4 has them, and both as Golden Cove does (any host) */
+    for (iter = 0; iter < 14; iter++)
         for (kind = 0; kind < COST_KINDS; kind++)
         {
             gr_ctx_t ctx;
             slp_t p, q;
             slp_plan_t plan;
             double x1, x2;
-            int x86 = (iter >= 2), ring = iter % 2, w = (iter >= 6 ? 8 : x86 ? 4 : 2) << ring, lanes, ok;
+            int x86 = (iter >= 2), ring = iter % 2, zmm = (iter >= 6 && iter < 12), w = (zmm ? 8 : x86 ? 4 : 2) << ring, lanes, ok;
             slong k, nr = 0;
 
             t.arch = x86 ? SLP_ARCH_X86_64 : SLP_ARCH_ARM64;
@@ -287,8 +287,8 @@ TEST_FUNCTION_START(slp_cost, state)
             if (iter >= 4)
                 t.features |= SLP_X86_BMI2 | SLP_X86_AVX512F | SLP_X86_AVX512DQ
                     | SLP_X86_AVX512BW | SLP_X86_AVX512VL;
-            t.vector_bits = (iter >= 6) ? 512 : 0;
-            t.model = (iter >= 8) ? SLP_MODEL_ZEN4 : SLP_MODEL_GENERIC;
+            t.vector_bits = zmm ? 512 : 0;
+            t.model = (iter >= 10) ? SLP_MODEL_GOLDEN_COVE : (iter >= 8) ? SLP_MODEL_ZEN4 : SLP_MODEL_GENERIC;
             mach = _slp_backend(t.arch)->machine(&t);
 
             if (ring) gr_ctx_init_ffloat(ctx);
@@ -304,7 +304,7 @@ TEST_FUNCTION_START(slp_cost, state)
                 TEST_FUNCTION_FAIL("no plan (%d)\n", kind);
             lanes = plan->lanes;
             /* (fewer sums at once fill units that take two cycles for each) */
-            ok = (kind == 0) ? (lanes >= 4 * w / mach->halves)
+            ok = (kind == 0) ? (lanes >= ((zmm && t.model == SLP_MODEL_ZEN4) ? 2 : 4) * w)
                     : (kind == 2 || kind == 6) ? (lanes == 1)
                     : (kind == 4) ? (lanes == w) : (lanes >= w);
             if (!ok || slp_layout_equal(plan->args + 2, plan->args + 0) == 0 || plan->args[2].lanes != lanes)

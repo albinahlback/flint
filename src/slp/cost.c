@@ -75,8 +75,8 @@ typedef struct
     double * time;          /* value -> when it is there */
     char * full;            /* instruction -> whether the registers are */
     /* a Z64 add, which the control of loops and ifs is made of, and the load
-       and store of a register for MAIN */
-    const slp_op_cost_struct * step, * load, * store;
+       and store of a register for MAIN, a scalar and a vector */
+    const slp_op_cost_struct * step, * load[2], * store[2];
     /* the sets of units that the program needs, and the groups: nr units, and
        the sets (a bit each) that lie in them */
     int nr_set, nr_group;
@@ -85,12 +85,15 @@ typedef struct
 }
 slp_cost_struct;
 
-/* The cost of op, on floats of fl bits, or on Z64 if fl is 0. */
+/* The cost of op, on floats of fl bits, or on Z64 if fl is 0, and on several
+ * lanes if vec is not 0. */
 static const slp_op_cost_struct *
-_op_cost(const slp_machine_struct * mach, slp_op_t op, int fl)
+_op_cost(const slp_machine_struct * mach, slp_op_t op, int fl, int vec)
 {
     int k = (fl == 0) ? 0 : (fl == 32) ? 1 : 2;
 
+    if (vec && mach->vcost != NULL && mach->vcost[op][k].nr != 0)
+        return mach->vcost[op] + k;
     return (mach->cost[op][k].nr != 0) ? mach->cost[op] + k : mach->rest + k;
 }
 
@@ -119,7 +122,7 @@ _set_of(const slp_cost_struct * o, uint32_t units)
     return MAX_SETS;
 }
 
-/* Adds n of the ops of cost c, on scalars, or as they are in the table. */
+/* Adds n of the ops of cost c. */
 static void
 _use(const slp_cost_struct * o, slp_cost_sum_struct * s, const slp_op_cost_struct * c, double n)
 {
@@ -136,18 +139,13 @@ _ins_val(const slp_cost_struct * o, slp_ins_srcptr ins)
             && ins->op != SLP_OP_LT && ins->op != SLP_OP_LE) ? ins->out0 : _slots(o->p, ins)[0];
 }
 
-/* How many times as long an op on v takes the units as the table says. */
-static int
-_times(const slp_cost_struct * o, slp_val v)
-{
-    return (o->p->vals[v].lanes > 1) ? o->mach->halves : 1;
-}
-
 /* The cost of instruction ins, not a control op, of the program. */
 static const slp_op_cost_struct *
 _ins_cost(const slp_cost_struct * o, slp_ins_srcptr ins)
 {
-    return _op_cost(o->mach, (slp_op_t) ins->op, _in_freg(o->p, _ins_val(o, ins)) ? o->fl : 0);
+    slp_val v = _ins_val(o, ins);
+
+    return _op_cost(o->mach, (slp_op_t) ins->op, _in_freg(o->p, v) ? o->fl : 0, o->p->vals[v].lanes > 1);
 }
 
 static void
@@ -164,13 +162,19 @@ _units(slp_cost_struct * o)
     slong ix;
     int i, j, k;
 
-    o->step = _op_cost(o->mach, SLP_OP_ADD, 0);
-    o->load = _op_cost(o->mach, SLP_OP_LOAD, o->fl);
-    o->store = _op_cost(o->mach, SLP_OP_STORE, o->fl);
+    o->step = _op_cost(o->mach, SLP_OP_ADD, 0, 0);
+    for (k = 0; k < 2; k++)
+    {
+        o->load[k] = _op_cost(o->mach, SLP_OP_LOAD, o->fl, k);
+        o->store[k] = _op_cost(o->mach, SLP_OP_STORE, o->fl, k);
+    }
     o->nr_set = 0;
     _add_set(o, o->step->units);
-    _add_set(o, o->load->units);
-    _add_set(o, o->store->units);
+    for (k = 0; k < 2; k++)
+    {
+        _add_set(o, o->load[k]->units);
+        _add_set(o, o->store[k]->units);
+    }
     for (ix = 0; ix < o->p->nr_ins; ix++)
         if (o->p->ins[ix].op > SLP_OP_FI && o->p->ins[ix].op != SLP_OP_ASSUME)
             _add_set(o, _ins_cost(o, o->p->ins + ix)->units);
@@ -469,7 +473,7 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
 
         c = _ins_cost(o, ins);
         s->nr += c->nr;
-        _use(o, s, c, _times(o, _ins_val(o, ins)));
+        _use(o, s, c, 1);
         t = _latest(o, in, ins->nr_in) + c->latency;
         for (k = 0; k < ins->nr_out; k++)
             o->time[ins->out0 + k] = t;
@@ -478,8 +482,8 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
         if (o->full[ix] && ins->nr_out != 0 && _in_freg(p, ins->out0))
         {
             s->nr += 2;
-            _use(o, s, o->load, _times(o, ins->out0));
-            _use(o, s, o->store, _times(o, ins->out0));
+            _use(o, s, o->load[o->p->vals[ins->out0].lanes > 1], 1);
+            _use(o, s, o->store[o->p->vals[ins->out0].lanes > 1], 1);
         }
     }
 }

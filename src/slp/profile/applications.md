@@ -290,14 +290,14 @@ throughput:
   To settle: when it runs (on request, or at the first compilation that
   needs it), where the results are kept, and what other targets than the
   host get (the generic table).  Not measured: ops on limbs, FMAs on words,
-  the window, the registers and the cost of a branch.  Also, scalars and
-  vectors have one table between them, though a division of 4 doubles takes a
-  Xeon twice as long as one of 1, and 8 doubles 4 times.
+  the window, the registers and the cost of a branch.  An op that keeps two
+  units busy at once (rounding on the Xeon) is taken to need one.
 - **a better cost model** (cost.c), by more precise figures or by a better
-  scheme.  The W it chose, against the best one, for 70 kernels in doubles
-  and floats, half of them with ifs (2026-12-23): 3% slower on average on
-  the M4, and on Zen 4 4% with AVX-512 and 7% with AVX2 alone.  Known to be
-  off:
+  scheme.  The W it chose, against the best one, for some 70 kernels in
+  doubles and floats, half of them with ifs (2026-12-23): 3% slower on
+  average on the M4; on Zen 4 3% and 4% (vectors of 256 and 512 bits), and
+  7% with AVX2 alone (with the table before the present one); on a Xeon Gold
+  6538Y+ 9% and 11%.  Known to be off:
   - the arms of an if count half each, so that a costly arm taken rarely
     makes it widen where a scalar loop skips the work (4 divisions of
     doubles in 5% of the iterations: 1.9 times slower on Zen 4): needs a
@@ -306,13 +306,12 @@ throughput:
   - a sum of squares of 32 terms, then a square root, on Zen 4 with AVX2
     alone (up to 1.9 times slower; not looked into);
   - ops of several instructions count on one set of units, not on each;
-  - compares and SELs of scalar floats on x86 count as those of vectors;
+  - programs with more live values than registers on the Xeon (up to 1.3
+    times slower);
   - a limit on an op that is not its units' (vucomisd: any of two, but one
     a cycle);
-  - there is no table for Intel, where Zen 4's is used.  On a Xeon Gold
-    6538Y+ vectors of 512 bits run as many a cycle as those of 256 for
-    add, mul, fma and compares, half as many for division and square root,
-    and an add and an fma share the same two units.
+  - Intel models other than Sapphire and Emerald Rapids have no table, and
+    get Zen 4's.
 - **which x86 vectors to use by default**: 256 bits now.  With 512, 54
   kernels in doubles and floats were 10% (arrays aligned to 64 bytes) and
   18% (not aligned) faster on Zen 4 and 29% and 23% on the Xeon, by the

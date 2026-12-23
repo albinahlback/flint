@@ -472,7 +472,8 @@ slp_arch_t;
 typedef enum
 {
     SLP_MODEL_GENERIC,          /* no tuning for a microarchitecture */
-    SLP_MODEL_ZEN4              /* AMD Zen 4 (x86-64) */
+    SLP_MODEL_ZEN4,             /* AMD Zen 4 (x86-64) */
+    SLP_MODEL_GOLDEN_COVE       /* Intel Sapphire and Emerald Rapids (x86-64) */
 }
 slp_model_t;
 

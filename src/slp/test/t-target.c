@@ -127,7 +127,7 @@ TEST_FUNCTION_START(slp_target, state)
                 (ulong) (_target_compiled() & ~f));
     }
 
-    if (t->model != SLP_MODEL_GENERIC && !(t->model == SLP_MODEL_ZEN4 && t->arch == SLP_ARCH_X86_64))
+    if (t->model != SLP_MODEL_GENERIC && !((t->model == SLP_MODEL_ZEN4 || t->model == SLP_MODEL_GOLDEN_COVE) && t->arch == SLP_ARCH_X86_64))
         TEST_FUNCTION_FAIL("model %d\n", (int) t->model);
 
     TEST_FUNCTION_END(state);

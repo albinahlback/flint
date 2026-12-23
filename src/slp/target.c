@@ -190,22 +190,25 @@ _model(void)
     _cpuid(r0, 0, 0);
     _cpuid(r1, 1, 0);
 
-    /* "AuthenticAMD", in ebx, edx, ecx */
-    if (r0[1] != 0x68747541 || r0[3] != 0x69746e65 || r0[2] != 0x444d4163)
-        return SLP_MODEL_GENERIC;
-
     family = (r1[0] >> 8) & 15;
     model = (r1[0] >> 4) & 15;
-    if (family == 15)
-    {
-        family += (r1[0] >> 20) & 255;
+    if (family == 6 || family == 15)
         model |= ((r1[0] >> 16) & 15) << 4;
-    }
+    if (family == 15)
+        family += (r1[0] >> 20) & 255;
 
-    /* family 19h is Zen 3 and Zen 4, by model */
-    if (family == 0x19 && ((model >= 0x10 && model <= 0x1f) || (model >= 0x60 && model <= 0x7f)
-                           || (model >= 0xa0 && model <= 0xaf)))
+    /* "AuthenticAMD", in ebx, edx, ecx: family 19h is Zen 3 and Zen 4, by
+       model */
+    if (r0[1] == 0x68747541 && r0[3] == 0x69746e65 && r0[2] == 0x444d4163
+            && family == 0x19 && ((model >= 0x10 && model <= 0x1f) || (model >= 0x60 && model <= 0x7f)
+                                  || (model >= 0xa0 && model <= 0xaf)))
         return SLP_MODEL_ZEN4;
+
+    /* "GenuineIntel": Sapphire Rapids and Emerald Rapids (not those with slow
+       cores besides, which look the same on both) */
+    if (r0[1] == 0x756e6547 && r0[3] == 0x49656e69 && r0[2] == 0x6c65746e
+            && family == 6 && (model == 0x8f || model == 0xcf))
+        return SLP_MODEL_GOLDEN_COVE;
 
     return SLP_MODEL_GENERIC;
 }
@@ -267,4 +270,6 @@ slp_target_print(const slp_target_t t)
 
     if (t->model == SLP_MODEL_ZEN4)
         flint_printf(", zen4");
+    else if (t->model == SLP_MODEL_GOLDEN_COVE)
+        flint_printf(", golden cove");
 }

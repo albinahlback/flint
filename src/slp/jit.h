@@ -209,14 +209,12 @@ typedef struct
     uint8_t nr_fregs;                   /* registers for MAIN */
     uint8_t branch;                     /* cycles without issue for an if */
     int window;                         /* instructions in flight */
-    uint8_t halves;                     /* an op on a vector takes the units for
-                                           so many times the cycles in the table
-                                           (2 where they are half as wide) */
     /* The cost of an op, not a control op, on Z64 (0), or on floats (1) or
-       doubles (2), a scalar or a vector that a register holds: cost[op], or
-       where its nr is 0 (not given), rest. */
+       doubles (2): cost[op], or where its nr is 0 (not given), rest.  For a
+       vector that a register holds, first vcost[op], unless vcost is NULL. */
     slp_op_cost_struct rest[3];
     const slp_op_cost_struct (* cost)[3];
+    const slp_op_cost_struct (* vcost)[3];
 }
 slp_machine_struct;
 

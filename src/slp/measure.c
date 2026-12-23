@@ -1074,7 +1074,7 @@ _slp_measure(slp_measure_struct * m, slp_compiler_t c, const slp_target_struct *
 
     m->lanes = vectors ? B->lanes(t, 64, 0, SLP_OP_BROADCAST) : 1;
     m->mach = *B->machine(t);
-    m->mach.halves = 1;
+    m->mach.vcost = NULL;
 
     o.c = c;
     o.t = t;
