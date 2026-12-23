@@ -1037,6 +1037,16 @@ slong _slp_unroll(slp_t q, const slp_t p, int carries, int wide, int budget, slp
  * and not p. */
 slong _slp_columns(slp_t q, const slp_t p, int carries, slp_arena_ptr a);
 
+/* Sets q to p with its loops of a constant count from 2 to 64, whose
+ * iterations are said to be independent and which carry nothing, replaced
+ * by their bodies on values of as many lanes, where all lanes take the same
+ * way through it (see widen.c), and returns how many were; if none, q is
+ * left empty.  Of nested loops only the outermost that can be is.  This is
+ * to be done after slp_simplify, and followed by it, which merges what is
+ * made more than once.  Scratch memory comes from a.  q must be empty and
+ * not p. */
+slong _slp_widen(slp_t q, const slp_t p, slp_arena_ptr a);
+
 /* Compiled code *************************************************************/
 
 /* Machine code in memory of its own, which is executable but never writable

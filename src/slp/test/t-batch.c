@@ -208,7 +208,7 @@ TEST_FUNCTION_START(slp_batch, state)
 {
     static const int lanes[] = { 1, 1, 2, 3, 4, 8, 16 };
     slp_compiler_t c;
-    slong iter, nr_ok = 0, nr_run = 0;
+    slong iter, nr_ok = 0, nr_run = 0, nr_lanes = 0, nr_wide = 0;
 
     slp_compiler_init(c);
 
@@ -304,6 +304,39 @@ TEST_FUNCTION_START(slp_batch, state)
                     TEST_FUNCTION_FAIL("mark lost by lowering\n");
                 slp_clear(z);
             }
+
+            /* with its lanes as those of values: as it is, simplified, or
+               lowered; and simplified after that */
+            if (w > 1)
+            {
+                slp_t y, z;
+                int from = n_randint(state, _slp_ctx_nmod(ctx) ? 3 : 2);
+
+                slp_init(z, (from == 2) ? c->limb : ctx);
+                _slp_arena_reset(&c->arena);
+                if (from == 2 && _slp_lower_nmod(z, &c->work, &c->arena) != SLP_SUCCESS)
+                    from = 1;
+                slp_init(y, (from == 2) ? c->limb : ctx);
+                _slp_arena_reset(&c->arena);
+                nr_lanes++;
+                if (_slp_widen(y, (from == 0) ? q : (from == 1) ? &c->work : z, &c->arena) != 0)
+                {
+                    nr_wide++;
+                    for (k = 0; k < 2; k++)
+                    {
+                        if (slp_verify(&where, y) != SLP_SUCCESS)
+                        {
+                            slp_print(y);
+                            TEST_FUNCTION_FAIL("widened (%d, %wd): not valid, at %wd\n", from, k, where);
+                        }
+                        _batch_check(p, y, NULL, spec, plan, 1 + n_randint(state, 2 * w), state);
+                        slp_simplify(y, y);
+                        slp_dce(y, y);
+                    }
+                }
+                slp_clear(y);
+                slp_clear(z);
+            }
             _batch_check(p, &c->work, NULL, spec, plan, 1 + n_randint(state, w), state);
         }
 
@@ -317,6 +350,8 @@ TEST_FUNCTION_START(slp_batch, state)
         gr_ctx_clear(ctx);
     }
 
+    if (nr_wide < nr_lanes / 4)
+        TEST_FUNCTION_FAIL("%wd of %wd batches widened\n", nr_wide, nr_lanes);
     if (nr_ok < iter / 2 || (c->host.arch != SLP_ARCH_UNKNOWN && nr_run < nr_ok / 4))
         TEST_FUNCTION_FAIL("%wd programs, %wd batches, %wd compiled\n", iter, nr_ok, nr_run);
 
