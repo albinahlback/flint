@@ -244,11 +244,8 @@ TEST_FUNCTION_START(slp_cost, state)
             if (slp_plan(plan, c, p, &opts) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("no plan (%d)\n", kind);
             lanes = plan->lanes;
-            /* (x86-64 has no vector compares yet, which ifs become: lanes may
-               pay for those, or not) */
             ok = (kind == 0) ? (lanes >= 4 * w)
                     : (kind == 2 || kind == 6) ? (lanes == 1)
-                    : (x86 && (kind == 5 || kind == 7)) ? (lanes == 1 || lanes >= w)
                     : (kind == 4) ? (lanes == w) : (lanes >= w);
             if (!ok || slp_layout_equal(plan->args + 2, plan->args + 0) == 0 || plan->args[2].lanes != lanes)
                 TEST_FUNCTION_FAIL("%d lanes for program %d, ring %d\n", lanes, kind, ring);

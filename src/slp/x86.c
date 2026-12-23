@@ -64,7 +64,9 @@ enum
     F_VSQRT,                    /* fd; fa: op fd, fa, fa */
     F_VROUND,                   /* fd; fa, imm: op fd, fa, fa, imm */
     F_VFMA,                     /* fd; fd, fa, fb: op fd, fa, fb */
-    F_VCMP,                     /* fd; fa, fb, imm */
+    F_VCMP,                     /* fd; fa, fb, imm: op fd, fa, fb, imm; or for
+                                   vectors in registers from 16 on, op k1,
+                                   fa, fb, imm; vpmovm2q fd, k1 */
     F_VUCOM,                    /* f; fa, fb */
     F_VCVTSI,                   /* fd; rs: vxorps fd, fd, fd; op fd, fd, rs */
     F_VCVTSD,                   /* rd; fa */
@@ -86,7 +88,10 @@ enum
     F_VLOW,                     /* fd; fa: vmovaps fd, fa of xmm registers */
     F_VHIGH,                    /* fd; fa: op fd, fa, 1, fd in rm */
     F_VLANE,                    /* fd; fa, imm: op fd, fa, imm */
-    F_VBCASTK                   /* fd; fd, fa, rc: kmovw k1, rc; op fd {k1}, fa */
+    F_VBCASTK,                  /* fd; fd, fa, rc: kmovw k1, rc; op fd {k1}, fa */
+    F_VONES,                    /* fd: vpcmpeqd fd, fd, fd */
+    F_VBLENDV,                  /* fd; fm, fa, fb: op fd, fb, fa, fm */
+    F_VTERN                     /* fd; fd, fa, fb: op fd, fa, fb, 0xca */
 };
 
 #define LD SLP_MOP_LOAD
@@ -236,6 +241,9 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vlane",  X86_VPERMILPD, F_VLANE, 1, 1, 0 },
     { "vblend", X86_VBLENDPD, F_VCMP, 1, 2, 0 },
     { "vbcastk", X86_VBROADCASTSD, F_VBCASTK, 1, 3, TI },
+    { "vones",  X86_VPCMPEQD, F_VONES, 1, 0, 0 },
+    { "vblendv", X86_VBLENDVPD, F_VBLENDV, 1, 3, 0 },
+    { "vbsl",   X86_VPTERNLOGD, F_VTERN, 1, 3, TI },
 };
 
 #undef LD
@@ -406,8 +414,8 @@ _enters(const slp_target_struct * t)
 
 #define _FEATURES_FP (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA)
 
-/* four doubles or eight floats, in ymm registers (compares, whose results are
-   masks, are done lane by lane so far) */
+/* four doubles or eight floats, in ymm registers, and as many lanes of the
+   masks that compares make */
 static int
 _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
 {
@@ -422,6 +430,8 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
         case SLP_OP_FMA: case SLP_OP_DIV: case SLP_OP_INV:
         case SLP_OP_MIN: case SLP_OP_MAX: case SLP_OP_NEG: case SLP_OP_ABS:
         case SLP_OP_SQRT: case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
+        case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
+        case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR:
             return 256 / fl;
         default:
             return 1;
@@ -481,24 +491,26 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
     [SLP_OP_SET_BITS] = { { 0 }, { 1, 1, 3, Z4_IN }, { 1, 1, 3, Z4_IN } },                       \
     [SLP_OP_GET_Z64] = { { 2, 1, 6, Z4_OUT }, { 0 }, { 0 } },                                    \
     [SLP_OP_GET_BITS] = { { 1, 1, 3, Z4_OUT }, { 0 }, { 0 } },                                   \
-    /* by vucomisd, the bit then made in a general register */                                   \
-    [SLP_OP_EQ] = { { 1, 1, 1, Z4_INT }, { 3, 1, 6, Z4_FADD }, { 3, 1, 6, Z4_FADD } },           \
-    [SLP_OP_NE] = { { 1, 1, 1, Z4_INT }, { 3, 1, 6, Z4_FADD }, { 3, 1, 6, Z4_FADD } },           \
-    [SLP_OP_LT] = { { 1, 1, 1, Z4_INT }, { 3, 1, 6, Z4_FADD }, { 3, 1, 6, Z4_FADD } },           \
-    [SLP_OP_LE] = { { 1, 1, 1, Z4_INT }, { 3, 1, 6, Z4_FADD }, { 3, 1, 6, Z4_FADD } }
+    /* (of vectors; of scalars the flags are there later) */                                     \
+    [SLP_OP_EQ] = { { 1, 1, 1, Z4_INT }, { 1, 1, 2, Z4_FADD }, { 1, 1, 2, Z4_FADD } },           \
+    [SLP_OP_NE] = { { 1, 1, 1, Z4_INT }, { 1, 1, 2, Z4_FADD }, { 1, 1, 2, Z4_FADD } },           \
+    [SLP_OP_LT] = { { 1, 1, 1, Z4_INT }, { 1, 1, 2, Z4_FADD }, { 1, 1, 2, Z4_FADD } },           \
+    [SLP_OP_LE] = { { 1, 1, 1, Z4_INT }, { 1, 1, 2, Z4_FADD }, { 1, 1, 2, Z4_FADD } }
 
-/* a SEL of floats by a cmov, in the general registers */
+/* (SELs are of vectors: those of scalars, by a cmov or a mask register, take
+   2 cycles or more of a unit, and are left out as ifs seldom become them) */
 static const slp_op_cost_struct _zen4_cost[SLP_OP_COUNT][3] = {
     ZEN4_COST,
-    [SLP_OP_SEL] = { { 1, 1, 1, Z4_CMOV }, { 4, 2, 7, Z4_OUT }, { 4, 2, 7, Z4_OUT } },
+    [SLP_OP_SEL] = { { 1, 1, 1, Z4_CMOV }, { 1, 1, 1, Z4_FMUL }, { 1, 1, 1, Z4_FMUL } },
     [SLP_OP_INSERT] = { { 0 }, { 2, 1, 3, Z4_SHUF }, { 2, 1, 3, Z4_SHUF } },
 };
 
-/* by masks, which are moved from the general registers: a cycle for the move,
-   and another that loops with these were measured to take */
+/* a SEL by vpternlogd, on a copy of the mask, and an INSERT by a mask register:
+   a cycle for the move from a general register, and another that loops with
+   these were measured to take */
 static const slp_op_cost_struct _zen4_evex_cost[SLP_OP_COUNT][3] = {
     ZEN4_COST,
-    [SLP_OP_SEL] = { { 1, 1, 1, Z4_CMOV }, { 3, 2, 7, Z4_IN }, { 3, 2, 7, Z4_IN } },
+    [SLP_OP_SEL] = { { 1, 1, 1, Z4_CMOV }, { 2, 1, 1, Z4_FP }, { 2, 1, 1, Z4_FP } },
     [SLP_OP_INSERT] = { { 0 }, { 3, 2, 3, Z4_IN }, { 3, 2, 3, Z4_IN } },
 };
 
@@ -522,7 +534,8 @@ _machine(const slp_target_struct * t)
 static int
 _constant(unsigned op)
 {
-    return op == X86M_MOVI || op == X86M_VZERO || op == X86M_VSIGN || op == X86M_VNOSIGN;
+    return op == X86M_MOVI || op == X86M_VZERO || op == X86M_VSIGN || op == X86M_VNOSIGN
+        || op == X86M_VONES;
 }
 
 /* (the others are tied, or write the flags, as andn) */
@@ -1142,7 +1155,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         /* (an op on floats, and the scale of their index, from those of
            doubles; of a width, at its operand size, or a load of it
            zero-extended, and the scale of its index) */
-        if (x->op == X86M_VZERO || x->op == X86M_VLOW)
+        if (x->op == X86M_VZERO || x->op == X86M_VLOW || x->op == X86M_VONES)
             op = info->base;
         else if (x->vec != 0)
             op = x86_packed(info->base, x->single);
@@ -1267,6 +1280,15 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 break;
             case F_VFMA:  b->len += x86_vx(s, op, D(0), U(1), U(2)); break;
             case F_VCMP:
+                if (x->op == X86M_VCMPSD && (D(0) | U(0) | U(1)) >= 16)
+                {
+                    FLINT_ASSERT(x->vec != 0);
+                    b->len += x86_vx_i8(s, x86_packed(X86_VCMPSD_K, x->single), 1, U(0), U(1),
+                                        (unsigned) x->imm);
+                    b->len += x86_evex(AT(b), x->single ? x86_sized(X86_VPMOVM2Q, 32)
+                                       : X86_VPMOVM2Q, D(0), 0, 1, 0);
+                    break;
+                }
                 b->len += x86_vx_i8(s, op, D(0), U(0), U(1), (unsigned) x->imm);
                 break;
             case F_VUCOM: b->len += x86_vx(s, op, U(0), 0, U(1)); break;
@@ -1320,6 +1342,15 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_VBCASTK:
                 b->len += x86_vex(s, X86_KMOVW_KR, 1, 0, U(2));
                 b->len += x86_evex(AT(b), op, D(0), 0, U(1), 1);
+                break;
+            case F_VONES: b->len += x->vec ? x86_vones_y(s, D(0)) : x86_vones(s, D(0)); break;
+            case F_VBLENDV:
+                FLINT_ASSERT(x->vec != 0 && (D(0) | U(0) | U(1) | U(2)) < 16);
+                b->len += x86_vx_i8(s, op, D(0), U(2), U(1), U(0) << 4);
+                break;
+            case F_VTERN:
+                FLINT_ASSERT(x->vec != 0);
+                b->len += x86_vx_i8(s, op, D(0), U(1), U(2), 0xca);
                 break;
             case F_JMP:
             case F_JCC:

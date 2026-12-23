@@ -487,6 +487,15 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 4, { 0xc5, 0xe5, 0x76, 0xdb }, "vpcmpeqd ymm3, ymm3, ymm3" },
     { 7, { 0x62, 0xa3, 0x7d, 0x20, 0x25, 0xc0, 0xff }, "vpternlogd ymm16, ymm16, ymm16, 255" },
     { 3, { 0xc5, 0xf8, 0x77 }, "vzeroupper" },
+    { 5, { 0xc5, 0xed, 0xc2, 0xcb, 0x11 }, "vcmplt_oqpd ymm1, ymm2, ymm3" },
+    { 5, { 0xc5, 0x1c, 0xc2, 0xcb, 0x12 }, "vcmple_oqps ymm9, ymm12, ymm3" },
+    { 7, { 0x62, 0xf1, 0xed, 0x20, 0xc2, 0xcb, 0x12 }, "vcmple_oqpd k1, ymm18, ymm3" },
+    { 6, { 0xc4, 0xe3, 0x6d, 0x4b, 0xcb, 0x40 }, "vblendvpd ymm1, ymm2, ymm3, ymm4" },
+    { 6, { 0xc4, 0x43, 0x6d, 0x4a, 0xcd, 0xf0 }, "vblendvps ymm9, ymm2, ymm13, ymm15" },
+    { 7, { 0x62, 0xf3, 0x6d, 0x28, 0x25, 0xcb, 0xca }, "vpternlogd ymm1, ymm2, ymm3, 202" },
+    { 7, { 0x62, 0xc3, 0x0d, 0x20, 0x25, 0xc9, 0xca }, "vpternlogd ymm17, ymm30, ymm9, 202" },
+    { 6, { 0x62, 0xe2, 0xfe, 0x28, 0x38, 0xd9 }, "vpmovm2q ymm19, k1" },
+    { 6, { 0x62, 0xf2, 0x7e, 0x28, 0x38, 0xd9 }, "vpmovm2d ymm3, k1" },
 };
 
 static void
@@ -1409,6 +1418,24 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_vones_y(s, 16);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vzeroupper(s);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_packed(X86_VCMPSD, 0), 1, 2, 3, X86_CMP_LT_OQ);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_packed(X86_VCMPSD, 1), 9, 12, 3, X86_CMP_LE_OQ);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_packed(X86_VCMPSD_K, 0), 1, 18, 3, X86_CMP_LE_OQ);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_packed(X86_VBLENDVPD, 0), 1, 2, 3, 4 << 4);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_packed(X86_VBLENDVPD, 1), 9, 2, 13, 15 << 4);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_packed(X86_VPTERNLOGD, 0), 1, 2, 3, 0xca);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_packed(X86_VPTERNLOGD, 1), 17, 30, 9, 0xca);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex(s, X86_VPMOVM2Q, 19, 0, 1, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex(s, x86_sized(X86_VPMOVM2Q, 32), 3, 0, 1, 0);
 }
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))
@@ -1497,6 +1524,13 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 7, { 0x62, 0xa3, 0x7d, 0x00, 0x25, 0xc0, 0x96 } },  /* vpternlogd 0x96 */
     { 7, { 0x62, 0xf1, 0xf7, 0x08, 0xc2, 0xca, 0x08 } },  /* vcmpeq_uqsd k1 */
     { 6, { 0x62, 0xf1, 0x75, 0x08, 0x76, 0xc2 } },  /* vpcmpeqd k0 */
+    { 5, { 0xc5, 0xed, 0xc2, 0xcb, 0x10 } },        /* vcmpeq_ospd */
+    { 5, { 0xc5, 0xeb, 0xc2, 0xcb, 0x11 } },        /* vcmplt_oqsd */
+    { 6, { 0xc4, 0xe3, 0x6d, 0x4b, 0xcb, 0x41 } },  /* vblendvpd, low bits of the imm8 */
+    { 6, { 0xc4, 0xe3, 0xed, 0x4b, 0xcb, 0x40 } },  /* (W 1) */
+    { 7, { 0x62, 0xf3, 0x6d, 0x28, 0x25, 0xcb, 0x96 } },    /* vpternlogd ymm, 0x96 */
+    { 6, { 0x62, 0xe2, 0xfe, 0x08, 0x38, 0xd9 } },  /* vpmovm2q xmm */
+    { 6, { 0x62, 0xc2, 0xfe, 0x28, 0x38, 0xd9 } },  /* (k1 with a high bit) */
     { 10, { 0x62, 0xe1, 0xff, 0x08, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00 } },  /* vmovsd [rip] */
     { 6, { 0x62, 0xe1, 0xf5, 0x08, 0x54, 0x02 } },  /* vandpd from memory */
     { 5, { 0xc4, 0xe1, 0xf8, 0x92, 0xc8 } },      /* kmovq k1, rax */

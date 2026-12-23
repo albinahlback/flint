@@ -295,16 +295,17 @@ throughput:
 - **a better cost model** (cost.c), by more precise figures or by a better
   scheme.  The W it chose, against the best one, for 70 kernels in doubles
   and floats, half of them with ifs (2026-12-23): 3% slower on average on
-  the M4; on Zen 4, 4% (AVX-512) and 7% (AVX2) without ifs, but 26% with.
-  Known to be off:
+  the M4, and on Zen 4 4% with AVX-512 and 7% with AVX2 alone.  Known to be
+  off:
   - the arms of an if count half each, so that a costly arm taken rarely
-    (5%) makes it widen where a scalar loop skips the work (at worst 3
-    times slower): needs a hint of how likely a condition is, a profile, or
-    code that tests whether any lane takes the arm;
-  - many long ops at once: 32 lanes of 4 divisions each on Zen 4 are taken
-    for 160 cycles, and take 252 (not understood; perhaps the schedulers
-    fill up, which one window for all does not see);
+    makes it widen where a scalar loop skips the work (4 divisions of
+    doubles in 5% of the iterations: 1.9 times slower on Zen 4): needs a
+    hint of how likely a condition is, a profile, or code that tests
+    whether any lane takes the arm;
+  - a sum of squares of 32 terms, then a square root, on Zen 4 with AVX2
+    alone (up to 1.9 times slower; not looked into);
   - ops of several instructions count on one set of units, not on each;
+  - compares and SELs of scalar floats on x86 count as those of vectors;
   - a limit on an op that is not its units' (vucomisd: any of two, but one
     a cycle).
 

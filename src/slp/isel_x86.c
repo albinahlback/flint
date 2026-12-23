@@ -39,8 +39,10 @@
  * Floats are in xmm registers.  Values of several lanes, which _slp_split
  * has made as many as a ymm register holds, are in those (vregs marked
  * SLP_VREG_WIDE), and the ops on them are those on scalars, with vec set (see
- * _vector); with AVX-512 too, vectors are of 256 bits so far.  A CARRY is
- * never one: compares and SELs are done lane by lane.
+ * _vector); with AVX-512 too, vectors are of 256 bits so far.  A CARRY of
+ * several lanes is a mask in such a register, with all bits of a lane set
+ * where it is 1; or the negation of what is there, for a NOT or EQ of
+ * masks, which a SEL takes by exchanging its operands.
  *
  * As on arm64, a CARRY value made in the flags (by a compare, or as the
  * carry of ADC or SBB) is those flags, with the condition that is the
@@ -232,9 +234,10 @@ _isf(const x86_isel_struct * o, slp_val v)
 static uint32_t
 _new(x86_isel_struct * o, slp_val v)
 {
-    uint32_t r = _slp_mir_vreg(o->m, _isf(o, v) ? SLP_RC_FPR : SLP_RC_GPR);
+    int wide = (o->p->vals[v].lanes > 1);
+    uint32_t r = _slp_mir_vreg(o->m, (wide || _isf(o, v)) ? SLP_RC_FPR : SLP_RC_GPR);
 
-    if (o->p->vals[v].lanes > 1)
+    if (wide)
         o->m->vreg[r].flags = SLP_VREG_WIDE;
     return r;
 }
@@ -303,6 +306,13 @@ _const(const x86_isel_struct * o, slp_val v, uint64_t * w)
     return 1;
 }
 
+/* The bits of a float, all set. */
+static uint64_t
+_fones(const x86_isel_struct * o)
+{
+    return o->single ? UINT32_MAX : UINT64_MAX;
+}
+
 static int
 _fits32(int64_t c)
 {
@@ -363,8 +373,8 @@ _fsign(const x86_isel_struct * o)
     return o->single ? UINT64_C(1) << 31 : UINT64_C(1) << 63;
 }
 
-/* An xmm register made equal to the float with bits w: +0, the sign bit
- * and all bits but it by ops of their own, others through a GPR.  (Of a
+/* An xmm register made equal to the float with bits w: +0, the sign bit,
+ * all bits but it and all bits by ops of their own, others through a GPR.  (Of a
  * float, the bits above its 32 are not set alike, and are never read.)  With
  * o->vec, a vector of them. */
 static uint32_t
@@ -378,6 +388,8 @@ _makef(x86_isel_struct * o, uint64_t w)
         _op(o, X86M_VSIGN, 1, 0, OPS(r));
     else if (w == _fsign(o) - 1)
         _op(o, X86M_VNOSIGN, 1, 0, OPS(r));
+    else if (w == _fones(o))
+        _op(o, X86M_VONES, 1, 0, OPS(r));
     else
     {
         int vec = o->vec;
@@ -439,6 +451,18 @@ _get(x86_isel_struct * o, slp_val v)
         uint32_t d = _gpr(o);
 
         _op(o, X86M_SETCC, 1, 1, OPS(d, o->map[v]))->cc = _cc(o, v);
+        return d;
+    }
+    if (o->inv[v])
+    {
+        /* (a mask) */
+        int vec = o->vec;
+        uint32_t d;
+
+        o->vec = SLP_X86_VEC;
+        d = _fpr(o);
+        _op(o, X86M_VXORPD, 1, 2, OPS(d, o->map[v], _makef(o, _fones(o))));
+        o->vec = vec;
         return d;
     }
     return o->map[v];
@@ -2250,6 +2274,95 @@ _float(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     return SLP_SUCCESS;
 }
 
+/* The scalar v of p in an xmm register: a float, or as the lane of a mask, a
+ * CARRY. */
+static uint32_t
+_lane(x86_isel_struct * o, slp_val v)
+{
+    uint32_t t;
+    uint64_t w;
+
+    if (_isf(o, v))
+        return _get(o, v);
+    if (_const(o, v, &w))
+        return _makef(o, (w == 0) ? 0 : _fones(o));
+    t = _fpr(o);
+    _op(o, X86M_VMOVQ_XR, 1, 1, OPS(t, _unary(o, X86M_NEG, _get(o, v))));
+    return t;
+}
+
+/* An instruction ins of p (operands s) that makes a mask by lanes, or is a
+ * SEL by one. */
+static int
+_mask(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+{
+    slp_op_t op = (slp_op_t) ins->op;
+    slp_val r = ins->out0;
+    uint32_t d, t, a, b;
+    int inv = 0, x;
+
+    switch (op)
+    {
+        case SLP_OP_MOVE:
+        case SLP_OP_NOT:
+            d = o->map[s[0]];
+            inv = o->inv[s[0]] ^ (op == SLP_OP_NOT);
+            break;
+
+        case SLP_OP_EQ:
+        case SLP_OP_NE:
+        case SLP_OP_XOR:
+            /* (masks are equal where they do not differ, and the negation
+               of an operand is that of the result) */
+            if (!_isf(o, s[0]))
+            {
+                inv = o->inv[s[0]] ^ o->inv[s[1]] ^ (op == SLP_OP_EQ);
+                d = _vop(o, X86M_VXORPD, o->map[s[0]], o->map[s[1]]);
+                break;
+            }
+            /* fall through */
+        case SLP_OP_LT:
+        case SLP_OP_LE:
+            a = _get(o, s[0]);
+            b = _get(o, s[1]);
+            d = _fpr(o);
+            _op(o, X86M_VCMPSD, 1, 2, OPS(d, a, b))->imm = (op == SLP_OP_EQ) ? X86_CMP_EQ_OQ
+                : (op == SLP_OP_NE) ? X86_CMP_NEQ_UQ : (op == SLP_OP_LT) ? X86_CMP_LT_OQ : X86_CMP_LE_OQ;
+            break;
+
+        case SLP_OP_AND:
+        case SLP_OP_OR:
+            a = _get(o, s[0]);
+            d = _vop(o, (op == SLP_OP_AND) ? X86M_VANDPD : X86M_VORPD, a, _get(o, s[1]));
+            break;
+
+        case SLP_OP_SEL:
+            x = o->inv[s[0]];
+            a = _get(o, s[1 + x]);
+            b = _get(o, s[2 - x]);
+            if (o->evex)
+            {
+                /* (into a copy of the mask) */
+                t = _copy(o, o->map[s[0]], SLP_NOREG);
+                d = _fpr(o);
+                _op(o, X86M_VBSL, 1, 3, OPS(d, t, a, b));
+            }
+            else
+            {
+                d = _fpr(o);
+                _op(o, X86M_VBLENDV, 1, 3, OPS(d, o->map[s[0]], a, b));
+            }
+            break;
+
+        default:
+            return SLP_ERR_UNSUPPORTED;
+    }
+
+    o->map[r] = d;
+    o->inv[r] = inv;
+    return SLP_SUCCESS;
+}
+
 /* An instruction ins of p (operands s) that makes a vector, or is an EXTRACT
  * from one. */
 static int
@@ -2260,8 +2373,14 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     uint32_t a, b, d;
     uint64_t c;
 
-    if (!_isf(o, r))
-        return SLP_ERR_UNSUPPORTED;
+    if (ins->op == SLP_OP_SEL || (!_isf(o, r) && ins->op != SLP_OP_EXTRACT
+                && ins->op != SLP_OP_BROADCAST && ins->op != SLP_OP_INSERT))
+    {
+        o->vec = SLP_X86_VEC;
+        st = _mask(o, ins, s);
+        o->vec = 0;
+        return st;
+    }
 
     /* (floats made in here are vectors, and those that are not, xmm
        registers, are made with o->vec = 0, by ops marked with vec) */
@@ -2292,6 +2411,13 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 o->m->ins[o->m->nr_ins - 1].vec = SLP_X86_VEC;
                 a = d;
             }
+            if (!_isf(o, r))
+            {
+                /* (a bit of the lane of a mask) */
+                d = _gpr(o);
+                _op(o, X86M_VMOVQ_RX, 1, 1, OPS(d, a));
+                a = _unary_imm(o, X86M_ANDI, d, 1);
+            }
             o->map[r] = a;
             return SLP_SUCCESS;
         }
@@ -2304,11 +2430,11 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             if (_const(o, s[0], &c))
             {
                 o->vec = SLP_X86_VEC;
-                o->map[r] = _makef(o, c);
+                o->map[r] = _makef(o, _isf(o, r) ? c : (c == 0) ? 0 : _fones(o));
                 o->vec = 0;
                 return SLP_SUCCESS;
             }
-            a = _get(o, s[0]);
+            a = _lane(o, s[0]);
             o->vec = SLP_X86_VEC;
             d = _fpr(o);
             _op(o, X86M_VBCAST, 1, 1, OPS(d, a));
@@ -2321,7 +2447,7 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                with AVX-512, whose registers from 16 on that does not reach,
                under a mask */
             a = _get(o, s[0]);
-            b = _get(o, s[1]);
+            b = _lane(o, s[1]);
             o->vec = SLP_X86_VEC;
             if (o->evex)
             {

@@ -673,6 +673,15 @@ static const char * _ymm[32] = {
 /* the predicates of vcmpsd, as LLVM names them */
 static const char * _vcmp[8] = { "eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord" };
 
+/* those of vcmppd: also the quiet lt and le (17, 18) */
+static const char *
+_vcmpp(_dis * d, unsigned imm)
+{
+    if (imm >= 8 && imm != 17 && imm != 18)
+        d->ok = 0;
+    return (imm == 17) ? "lt_oq" : (imm == 18) ? "le_oq" : _vcmp[imm & 7];
+}
+
 /* The rm operand as an xmm register or a qword in memory (a dword, of a
  * float f). */
 static const char *
@@ -696,6 +705,14 @@ _ymm_op(_dis * d, char * s, size_t n, int evex, unsigned map, unsigned pp, unsig
     const char * sx;
     char b[80];
     unsigned imm;
+
+    if (map == 2 && pp == 2 && evex && op == 0x38)
+    {
+        if (mem || k[0] != 0 || vvvv != 0 || rm >= 8)
+            return 0;
+        _out(s, n, "vpmovm2%s %s, k%u", w ? "q" : "d", _ymm[reg], rm);
+        return 1;
+    }
 
     /* W is that of the size of the lanes for the FMAs, and with EVEX for all
        (vpternlogd as one on floats); else it is 0 */
@@ -739,10 +756,8 @@ _ymm_op(_dis * d, char * s, size_t n, int evex, unsigned map, unsigned pp, unsig
         char t[8];
 
         imm = _byte(d);
-        if (imm >= 8)
-            d->ok = 0;
         snprintf(t, sizeof(t), "k%u", reg);
-        _out(s, n, "vcmp%s%s %s, %s, %s", _vcmp[imm & 7], sx, evex ? t : _ymm[reg], _ymm[vvvv], b);
+        _out(s, n, "vcmp%s%s %s, %s, %s", _vcmpp(d, imm), sx, evex ? t : _ymm[reg], _ymm[vvvv], b);
     }
     else if (map == 3 && pp == 1 && !evex && (op == 0x0c || op == 0x0d))
     {
@@ -755,9 +770,18 @@ _ymm_op(_dis * d, char * s, size_t n, int evex, unsigned map, unsigned pp, unsig
         _out(s, n, "vscalef%s %s, %s, %s", f ? "ps" : "pd", _ymm[reg], _ymm[vvvv], b);
     else if (map == 3 && pp == 1 && evex && op == 0x25)
     {
-        if (_byte(d) != 255)
+        imm = _byte(d);
+        if (imm != 255 && imm != 0xca)
             d->ok = 0;
-        _out(s, n, "vpternlogd %s, %s, %s, 255", _ymm[reg], _ymm[vvvv], b);
+        _out(s, n, "vpternlogd %s, %s, %s, %u", _ymm[reg], _ymm[vvvv], b, imm);
+    }
+    else if (map == 3 && pp == 1 && !evex && (op == 0x4a || op == 0x4b))
+    {
+        /* (the mask in the high half of an imm8) */
+        imm = _byte(d);
+        if (imm & 15)
+            d->ok = 0;
+        _out(s, n, "vblendv%s %s, %s, %s, %s", sx, _ymm[reg], _ymm[vvvv], b, _ymm[imm >> 4]);
     }
     else if (vvvv != 0)
         return 0;

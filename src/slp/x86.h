@@ -216,15 +216,24 @@ x86_cond_t;
 #define X86_VBLENDPD (X86_OP(1, 3, 0x0d, 0) | X86_VEX | X86_L256)       /* reg = rm in the lanes
                                                                set in imm8, else vvvv (VEX only) */
 
+#define X86_VBLENDVPD (X86_OP(1, 3, 0x4b, 0) | X86_VEX | X86_L256)      /* reg = rm in the lanes
+                                                               whose sign bit is set in the
+                                                               register imm8 / 16, else vvvv
+                                                               (VEX only) */
+
 /* AVX-512 (F), in x86_evex and x86_evex_m: as the
    above, with xmm0 to xmm31 and the mask register aaa (0 for none) */
 #define X86_VSCALEFSD (X86_OP(1, 2, 0x2d, 1) | X86_EVEX)  /* reg = vvvv 2^floor(rm) */
 #define X86_VPTERNLOGD (X86_OP(1, 3, 0x25, 0) | X86_EVEX) /* with an imm8: the truth
-                                                             table (255: all ones) */
+                                                             table (255: all ones; 0xca:
+                                                             bitwise reg ? vvvv : rm) */
 #define X86_VMOVSD_RR (X86_OP(3, 1, 0x10, 1) | X86_EVEX)  /* reg = rm (low), vvvv
                                                              (high): under a mask */
 #define X86_VCMPSD_K (X86_OP(3, 1, 0xc2, 1) | X86_EVEX)   /* with an imm8: as vcmpsd,
                                                              into bit 0 of k reg */
+#define X86_VPMOVM2Q (X86_OP(2, 2, 0x38, 1) | X86_EVEX | X86_L256)      /* ymm reg = all ones in the
+                                                               lanes set in the mask register
+                                                               rm, else 0 (DQ) */
 /* mask registers, in x86_vex (VEX, L = 0): reg the k register or GPR (32
    bits) written, rm the other */
 #define X86_KMOVW_KR (X86_OP(0, 1, 0x92, 0) | X86_VEX)
@@ -234,6 +243,8 @@ x86_cond_t;
 #define X86_CMP_EQ_OQ   0
 #define X86_CMP_UNORD_Q 3
 #define X86_CMP_NEQ_UQ  4
+#define X86_CMP_LT_OQ   17
+#define X86_CMP_LE_OQ   18
 
 /* how vroundsd rounds (raising no inexact exception) */
 #define X86_ROUND_NEAREST 8     /* ties to even */
@@ -610,12 +621,14 @@ x86_packed(uint32_t op, int single)
 
     if (map == 3)
     {
-        /* (vroundpd and vblendpd, each one after that of floats, and
-           vpermilpd, of an xmm register) */
+        /* (vroundpd, vblendpd and vblendvpd, each one after that of floats,
+           and vpermilpd, of an xmm register) */
         if (opc == 0x0b)
             return (op & ~0xffu) | (single ? 0x08 : 0x09) | X86_L256;
-        if (opc == 0x0d || opc == 0x05)
+        if (opc == 0x0d || opc == 0x05 || opc == 0x4b)
             return op - (single != 0);
+        if (opc == 0x25)                                /* vpternlogd */
+            return op | X86_L256;
         FLINT_ASSERT(opc == 0x19);
         return op;
     }

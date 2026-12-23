@@ -452,7 +452,7 @@ _vec_masks(slp_compiler_t c, int single, flint_rand_t state)
     double y[64];
     int64_t n;
     int w = _vec_lanes(single), op;
-    slong k, nu = 0, nr = 1 + n_randint(state, 3), body = 1 + n_randint(state, 12);
+    slong k, nu = 0, nr = 1 + n_randint(state, 3), body = 1 + n_randint(state, n_randint(state, 3) ? 12 : 50);
     void * args[2];
     size_t size[1] = { sizeof(y) };
 
@@ -469,7 +469,7 @@ _vec_masks(slp_compiler_t c, int single, flint_rand_t state)
     len = slp_const_z64(p, 64);
     slp_arr_len(p, a, len);
     i = slp_const_z64(p, 0);
-    slp_fit_length(p, 200, 200, 40);
+    slp_fit_length(p, 500, 500, 40);
     for (k = 0; k < 4; k++)
         x[k] = slp_load_lanes(p, a, i, (int32_t) (w * k), w);
     for (k = 0; k < nr; k++)
@@ -871,24 +871,25 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             gr_ctx_clear(ctx);
         }
 
-        /* x != y ? x : y, and !(x < y) ? x : y: one compare and one bsl, with no
-           mask negated or copied to a general register (on arm64) */
-        for (n = 0; n < 4 && arm; n++)
+        /* x != y ? x : y, and !(x < y) ? x : y: one compare and one bsl (a
+           blend), with no mask negated or copied to a general register */
+        for (n = 0; n < 4; n++)
         {
             gr_ctx_t ctx;
             slp_t p;
             slp_arr a;
             slp_val i, len, x, y, f;
             double z[12];
+            slong nr = (n & 1) ? 24 : 12;
             void * args[1] = { z };
             size_t size[1] = { sizeof(z) };
-            int w = (n & 1) ? 4 : 2;
+            int w = _vec_lanes(n & 1);
 
             _vec_ring(ctx, n & 1);
-            _vec_rand(z, 12, n & 1, state);
+            _vec_rand(z, nr, n & 1, state);
             slp_init(p, ctx);
             a = slp_inplace(p, SLP_MAIN);
-            len = slp_const_z64(p, 12);
+            len = slp_const_z64(p, nr);
             slp_arr_len(p, a, len);
             i = slp_const_z64(p, 0);
             slp_fit_length(p, 20, 20, 20);
@@ -897,8 +898,13 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             f = (n & 2) ? slp_ne(p, x, y) : slp_not(p, slp_lt(p, x, y));
             slp_store(p, a, i, 2 * w, slp_sel(p, f, x, y));
             _vec_check(c, p, args, size, 1, "choice");
-            if (_vec_count(c, A64M_VBSL) != 1 || _vec_count(c, A64M_VNOT) != 0 || _vec_count(c, A64M_VGETX) != 0
-                    || _vec_count(c, A64M_VFCMEQ) + _vec_count(c, A64M_VFCMGE) + _vec_count(c, A64M_VFCMGT) != 1)
+            if (arm ? (_vec_count(c, A64M_VBSL) != 1 || _vec_count(c, A64M_VNOT) != 0
+                        || _vec_count(c, A64M_VGETX) != 0
+                        || _vec_count(c, A64M_VFCMEQ) + _vec_count(c, A64M_VFCMGE)
+                            + _vec_count(c, A64M_VFCMGT) != 1)
+                    : (_vec_count(c, X86M_VBSL) + _vec_count(c, X86M_VBLENDV) != 1
+                        || _vec_count(c, X86M_VXORPD) != 0 || _vec_count(c, X86M_VMOVQ_RX) != 0
+                        || _vec_count(c, X86M_VCMPSD) != 1))
             {
                 _slp_mir_print(&c->mir);
                 TEST_FUNCTION_FAIL("choice %wd\n", n);
