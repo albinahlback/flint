@@ -798,8 +798,8 @@ size_t _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry);
 /* x86-64 *******************************************************************/
 
 /* The bytes of the vectors in code for the target t of x86-64 (with AVX2 and
- * FMA): of ymm registers, or of zmm registers if t asks for vectors of 512
- * bits and has AVX-512. */
+ * FMA): of ymm registers, or, if t has AVX-512, of zmm registers where it asks
+ * for vectors of 512 bits, or for none and its model is best with them. */
 int _slp_x86_vec(const slp_target_struct * t);
 
 /* The ops, with their operands as defs; uses.  Most are two-address: their

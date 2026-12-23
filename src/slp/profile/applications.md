@@ -218,8 +218,8 @@ with the kernels each one opens up:
 - **SIMD lanes** (NEON/SVE, AVX2/AVX-512): every vectorisable table entry
   above: dot, gemv, GEMM, NTT, sd_fft, CMSIS, 32-bit fields, ML.  Without
   it, compare at the scalar bound and say so.  (Done for doubles and
-  floats: NEON, and 256 bits on x86-64, or 512 if the target asks for
-  them (vector_bits); see "SIMD and batching: what is left" below.)
+  floats: NEON, and 256 bits on x86-64, or 512 on Golden Cove or if the
+  target asks for them (vector_bits); see "SIMD and batching: what is left" below.)
 - **narrow integer types and arrays (8, 16, 32 bits)**: 31-bit fields,
   Q15/Q31, ChaCha/SHA-256/BLAKE3, byte codecs, GF(2^8).  (Done: limbs of
   8, 16 and 32 bits, one width a program, and their arrays.)
@@ -337,7 +337,8 @@ throughput:
     a cycle);
   - Intel models other than Sapphire and Emerald Rapids have no table, and
     get Zen 4's.
-- **which x86 vectors to use by default**: 256 bits now.  With 512, 54
+- **which x86 vectors to use by default**: 512 bits on Golden Cove, 256
+  elsewhere, Zen 4 among them, which does 512 in two halves.  With 512, 54
   kernels in doubles and floats were 10% (arrays aligned to 64 bytes) and
   18% (not aligned) faster on Zen 4 and 29% and 23% on the Xeon, by the
   geometric mean, and at worst 1.2 times slower.  Older Intel models, which
@@ -838,7 +839,8 @@ day, the C columns the best of the compilers.  The JIT uses 256 bits; on Zen
 (One of three runs on Zen 4 had b_lorenz at 444 and b_fft at 13.7: the
 throttling of its floating-point units.)
 
-With vectors of 512 bits asked for (SLP_BENCH_BITS=512), the JIT's code for
+With vectors of 512 bits (SLP_BENCH_BITS=512; since then the default on the
+Xeon, where the table above has 256), the JIT's code for
 the W chosen, two runs each (b_chacha and b_zeval have no vectors):
 
 | Kernel | Zen 4: 256 bits | 512 (W) | best W | Xeon: 256 bits | 512 (W) | best W |

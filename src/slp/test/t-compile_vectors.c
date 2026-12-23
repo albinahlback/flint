@@ -665,8 +665,8 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             _vec_runs = 0;
         }
 
-        if (tgt == 3)
-            _vec_target.vector_bits = 512;
+        if (!arm)
+            _vec_target.vector_bits = (tgt == 3) ? 512 : 256;
 
         /* (less where the code is only made) */
         mult = flint_test_multiplier() * (_vec_runs ? 1 : 0.2);

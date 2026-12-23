@@ -254,7 +254,8 @@ _cost_missed(slp_compiler_t c, const slp_machine_struct * mach)
     gr_ctx_clear(ctx);
 }
 
-/* Vectors of 512 bits: only where asked for and with AVX-512, and on Zen 4 at
+/* Vectors of 512 bits: only with AVX-512, and where asked for or, if nothing
+ * is, on Golden Cove, and on Zen 4 at
  * twice the cost, where the units are what limits a program (butterflies). */
 static void
 _cost_512(slp_compiler_t c)
@@ -271,15 +272,18 @@ _cost_512(slp_compiler_t c)
     memset(&t, 0, sizeof(t));
     opts.target = &t;
     t.arch = SLP_ARCH_X86_64;
-    for (k = 0; k < 6; k++)
+    for (k = 0; k < 18; k++)
     {
+        static const slp_model_t models[] = { SLP_MODEL_GOLDEN_COVE, SLP_MODEL_ZEN4, SLP_MODEL_GENERIC };
         int evex = k % 2;
 
         t.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | (evex ? SLP_X86_EVEX : 0);
-        t.vector_bits = 256 * (k / 2);
-        if (_slp_x86_vec(&t) != ((evex && t.vector_bits == 512) ? 64 : 32))
-            flint_throw(FLINT_ERROR, "vectors of %d bytes, %d bits asked for (%d)\n",
-                    _slp_x86_vec(&t), t.vector_bits, evex);
+        t.vector_bits = 256 * (k / 2 % 3);
+        t.model = models[k / 6];
+        if (_slp_x86_vec(&t) != ((evex && (t.vector_bits == 512
+                            || (t.vector_bits == 0 && t.model == SLP_MODEL_GOLDEN_COVE))) ? 64 : 32))
+            flint_throw(FLINT_ERROR, "vectors of %d bytes, %d bits asked for (%d, model %d)\n",
+                    _slp_x86_vec(&t), t.vector_bits, evex, (int) t.model);
     }
 
     GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
@@ -460,7 +464,7 @@ TEST_FUNCTION_START(slp_cost, state)
             if (iter >= 4)
                 t.features |= SLP_X86_BMI2 | SLP_X86_AVX512F | SLP_X86_AVX512DQ
                     | SLP_X86_AVX512BW | SLP_X86_AVX512VL;
-            t.vector_bits = zmm ? 512 : 0;
+            t.vector_bits = zmm ? 512 : x86 ? 256 : 0;
             t.model = (iter >= 10) ? SLP_MODEL_GOLDEN_COVE : (iter >= 8) ? SLP_MODEL_ZEN4 : SLP_MODEL_GENERIC;
             mach = _slp_backend(t.arch)->machine(&t);
             if (kind == 0 && ring)

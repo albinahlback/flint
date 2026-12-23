@@ -419,10 +419,17 @@ _enters(const slp_target_struct * t)
 
 #define _FEATURES_FP (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA)
 
+/* (by default, 512 bits only where the units are as wide: Zen 4 does such
+   instructions in two halves, which seldom gains anything) */
 int
 _slp_x86_vec(const slp_target_struct * t)
 {
-    return (t != NULL && t->vector_bits == 512 && (t->features & SLP_X86_EVEX) == SLP_X86_EVEX) ? 64 : 32;
+    int bits;
+
+    if (t == NULL || (t->features & SLP_X86_EVEX) != SLP_X86_EVEX)
+        return 32;
+    bits = (t->vector_bits != 0) ? t->vector_bits : (t->model == SLP_MODEL_GOLDEN_COVE) ? 512 : 256;
+    return (bits == 512) ? 64 : 32;
 }
 
 /* four doubles or eight floats, in ymm registers, or twice as many in zmm
