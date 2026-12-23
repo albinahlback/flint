@@ -167,7 +167,7 @@ _choose_lanes(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, int fixed
     }
 
     for (k = 0; k < nr; k++)
-        if (cost[k] <= 1.1 * best)
+        if (cost[k] <= 1.05 * best)
         {
             plan->lanes = lanes[k];
             return cost[k];

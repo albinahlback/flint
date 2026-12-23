@@ -292,10 +292,11 @@ throughput:
   `SLP_BENCH_COSTS=FILE` for p-bench).  Without that: the tables, and the
   generic one for models that have none.  Took 3 to 11 seconds on the M4, Zen 4
   and the Xeon.  For the 7 float batch kernels slp_plan then chose as by the
-  tables, but for b_bschol (3% slower on the M4, and 14% on Zen 4 after one of
-  two measurements), b_raytri (4% on Zen 4, after one of two), and b_lorenz and
-  b_biquad on the Xeon (36% and 25%).  Those two are near ties: of 16 and 32
-  lanes estimated within 10% of each other the fewer are taken.  Not measured:
+  tables, or as well, but for b_bschol (3% slower on the M4) and, after one of
+  two measurements on Zen 4, b_bschol and b_raytri (17% and 18%, vectors of 256
+  bits).  This is with the fewest lanes estimated within 5% of the best; with
+  10%, b_lorenz and b_biquad got half the lanes on the Xeon, and were 36% and
+  25% slower.  Not measured:
   ops on limbs, FMAs on words, the window, the registers and the cost of a
   branch.  The units of scalars and those of vectors are measured apart, and
   may not be numbered alike.  An op that keeps two units busy at once (rounding
