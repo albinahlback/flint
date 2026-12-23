@@ -481,7 +481,9 @@ typedef struct
     slp_arch_t arch;
     uint64_t features;
     slp_model_t model;
-    int vector_bits;            /* of SVE vectors; 0 without SVE */
+    int vector_bits;            /* of SVE vectors, 0 without SVE; for x86-64,
+                                   of the vectors to use: 512 with AVX-512,
+                                   or 0 or 256 */
 }
 slp_target_struct;
 

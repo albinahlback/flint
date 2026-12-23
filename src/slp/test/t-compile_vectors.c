@@ -29,7 +29,7 @@ static int _vec_runs;
 static int
 _vec_lanes(int single)
 {
-    return ((_vec_target.arch == SLP_ARCH_ARM64) ? 2 : 4) << (single != 0);
+    return ((_vec_target.arch == SLP_ARCH_ARM64) ? 2 : _slp_x86_vec(&_vec_target) / 8) << (single != 0);
 }
 
 /* Whether each vector in slots of c is at a multiple of its size, and each ret
@@ -152,16 +152,14 @@ _vec_pressure(slp_compiler_t c, int single, slong n, slong nr_word, flint_rand_t
     slp_t p;
     slp_arr a, b, z;
     slp_val i, len, v[64], w[40], s, t;
-    double x[512], y[10];
+    double x[512], y[18];
     int64_t zz[40];
     void * args[3];
     slong k, nr_wide = 0;
     int l = _vec_lanes(single);
 
     _vec_ring(ctx, single);
-    _vec_rand(x, 512, single, state);
-    if (single)
-        memset(x + 256, 0, sizeof(x) / 2);
+    _vec_rand(x, single ? 1024 : 512, single, state);
     memset(y, 0, sizeof(y));
     for (k = 0; k < 40; k++)
         zz[k] = (int64_t) n_randbits(state, 30);
@@ -173,9 +171,9 @@ _vec_pressure(slp_compiler_t c, int single, slong n, slong nr_word, flint_rand_t
     a = slp_input(p, SLP_MAIN);
     b = slp_output(p, SLP_MAIN);
     z = slp_inplace(p, SLP_Z64);
-    len = slp_const_z64(p, 512);
+    len = slp_const_z64(p, single ? 1024 : 512);
     slp_arr_len(p, a, len);
-    len = slp_const_z64(p, 10);
+    len = slp_const_z64(p, 18);
     slp_arr_len(p, b, len);
     len = slp_const_z64(p, 40);
     slp_arr_len(p, z, len);
@@ -187,7 +185,7 @@ _vec_pressure(slp_compiler_t c, int single, slong n, slong nr_word, flint_rand_t
     /* (a scalar first, whose sign mask is not that of the vectors; then every
        fifth is one; and of an input some are only read, which may be read
        again instead of spilled) */
-    slp_store(p, b, i, 9, slp_neg(p, slp_load(p, a, i, 3)));
+    slp_store(p, b, i, 17, slp_neg(p, slp_load(p, a, i, 3)));
     for (k = 0; k < n; k++)
     {
         v[k] = slp_load_lanes(p, a, i, (int32_t) (l * k), (k % 5 == 4) ? 1 : l);
@@ -203,7 +201,7 @@ _vec_pressure(slp_compiler_t c, int single, slong n, slong nr_word, flint_rand_t
         else s = slp_sub(p, slp_min(p, v[k], s), v[(k + 1) % 5 == 4 ? 0 : (k + 1) % n]);
     slp_store(p, b, i, 0, s);
     if (t != SLP_NONE)
-        slp_store(p, b, i, 8, t);
+        slp_store(p, b, i, 16, t);
     for (k = 0; k < nr_word; k++)
         slp_store(p, z, i, (int32_t) k, slp_sub(p, w[k], w[(k + 1) % nr_word]));
 
@@ -233,7 +231,7 @@ _vec_overlap(slp_compiler_t c, int single, slong n, flint_rand_t state)
     slp_t p;
     slp_arr a, b, z;
     slp_val i, len, v[40], u[40];
-    double x[48], y[48];
+    double x[96], y[96];
     int64_t zz[40];
     void * args[3] = { x, y, zz };
     size_t size[3] = { sizeof(x), sizeof(y), sizeof(zz) };
@@ -241,16 +239,16 @@ _vec_overlap(slp_compiler_t c, int single, slong n, flint_rand_t state)
     slong k;
 
     _vec_ring(ctx, single);
-    _vec_rand(x, single ? 96 : 48, single, state);
-    _vec_rand(y, single ? 96 : 48, single, state);
+    _vec_rand(x, single ? 192 : 96, single, state);
+    _vec_rand(y, single ? 192 : 96, single, state);
     for (k = 0; k < 40; k++)
-        zz[k] = (int64_t) n_randbits(state, 20);
+        zz[k] = (int64_t) n_randbits(state, 16);     /* (whose products below stay in a word) */
 
     slp_init(p, ctx);
     a = slp_inplace(p, SLP_MAIN);
     b = slp_inplace(p, SLP_MAIN);
     z = slp_inplace(p, SLP_Z64);
-    len = slp_const_z64(p, single ? 96 : 48);
+    len = slp_const_z64(p, single ? 192 : 96);
     slp_arr_len(p, a, len);
     slp_arr_len(p, b, len);
     len = slp_const_z64(p, 40);
@@ -294,14 +292,14 @@ _vec_copies(slp_compiler_t c, int single, slong n, flint_rand_t state)
     slp_arr a, z;
     slp_val i, len, nt, v[60];
     slp_loop l;
-    double x0[240];
+    double x0[480];
     int64_t zz[60], m;
     int kind[60], wl = _vec_lanes(single);
     slong perm[60], k, j;
     void * args[3];
 
     _vec_ring(ctx, single);
-    _vec_rand(x0, single ? 480 : 240, single, state);
+    _vec_rand(x0, single ? 960 : 480, single, state);
     for (k = 0; k < 60; k++)
         zz[k] = k;
 
@@ -457,16 +455,14 @@ _vec_masks(slp_compiler_t c, int single, flint_rand_t state)
     size_t size[1] = { sizeof(y) };
 
     _vec_ring(ctx, single);
-    for (k = 0; k < 64; k++)
+    for (k = 0; k < (single ? 128 : 64); k++)
         if (single) ((float *) y)[k] = (float) special[n_randint(state, 8)];
         else y[k] = special[n_randint(state, 8)];
-    if (single)
-        memset(y + 32, 0, sizeof(y) / 2);
 
     slp_init(p, ctx);
     a = slp_inplace(p, SLP_MAIN);
     m = slp_scalar(p, SLP_Z64);
-    len = slp_const_z64(p, 64);
+    len = slp_const_z64(p, single ? 128 : 64);
     slp_arr_len(p, a, len);
     i = slp_const_z64(p, 0);
     slp_fit_length(p, 500, 500, 40);
@@ -642,8 +638,9 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
 
     slp_compiler_init(c);
 
-    /* arm64, and x86-64 with AVX2 alone and with AVX-512 */
-    for (tgt = 0; tgt < 3; tgt++)
+    /* arm64, and x86-64 with AVX2 alone and with AVX-512, by vectors of 256 bits
+       and of 512 */
+    for (tgt = 0; tgt < 4; tgt++)
     {
         int arm = (tgt == 0);
 
@@ -661,11 +658,14 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
         /* (only made, on x86-64 hosts without them) */
         _vec_runs = (host.arch == _vec_target.arch);
         if (!arm && ((_vec_target.features & _COMPILE_X86_FP) != _COMPILE_X86_FP
-                    || (tgt == 2 && (_vec_target.features & SLP_X86_EVEX) != SLP_X86_EVEX)))
+                    || (tgt >= 2 && (_vec_target.features & SLP_X86_EVEX) != SLP_X86_EVEX)))
         {
-            _vec_target.features = _COMPILE_X86_FP | ((tgt == 2) ? SLP_X86_EVEX : 0);
+            _vec_target.features = _COMPILE_X86_FP | ((tgt >= 2) ? SLP_X86_EVEX : 0);
             _vec_runs = 0;
         }
+
+        if (tgt == 3)
+            _vec_target.vector_bits = 512;
 
         /* (less where the code is only made) */
         mult = flint_test_multiplier() * (_vec_runs ? 1 : 0.2);
@@ -687,7 +687,7 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
                 _vec_memory(c, single, state);
         }
 
-        /* y[i] += a x[i] for blocks of 8: vectors only, loaded and stored in
+        /* y[i] += a x[i] for blocks of 8 (or 16, if a register has them): vectors only, loaded and stored in
            pairs, with one copy of a in all lanes made before the loop; and
            with -a, fmls (or vfnmadd) */
         for (n = 0; n < 4; n++)
@@ -698,26 +698,28 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             slp_val a, m, len, i, t;
             slp_loop l;
             slong nr_op;
+            int w;
 
             single = n / 2;
+            w = FLINT_MAX(8, _vec_lanes(single));
             _vec_ring(ctx, single);
             slp_init(p, ctx);
             x = slp_input(p, SLP_MAIN);
             y = slp_inplace(p, SLP_MAIN);
             a = slp_scalar(p, SLP_MAIN);
             m = slp_scalar(p, SLP_Z64);
-            len = slp_const_z64(p, 32);
+            len = slp_const_z64(p, 4 * w);
             slp_fit_length(p, 20, 20, 20);
             slp_arr_len(p, x, len);
             slp_arr_len(p, y, len);
             l = slp_loop_begin(p, m, 0, 1, 0, NULL);
-            i = slp_const_z64(p, 3);
+            i = slp_const_z64(p, (w == 16) ? 4 : 3);
             slp_fit_length(p, 20, 20, 20);
             i = slp_mul_2exp(p, slp_loop_index(l), i);
-            t = slp_load_lanes(p, x, i, 0, 8);
+            t = slp_load_lanes(p, x, i, 0, w);
             if (n % 2)
                 t = slp_neg(p, t);
-            t = slp_fma(p, t, slp_broadcast(p, a, 8), slp_load_lanes(p, y, i, 0, 8));
+            t = slp_fma(p, t, slp_broadcast(p, a, w), slp_load_lanes(p, y, i, 0, w));
             slp_store(p, y, i, 0, t);
             slp_loop_end(p, l, NULL, NULL);
 
@@ -728,8 +730,8 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
                 void * args[4];
                 size_t size[2] = { sizeof(xs), sizeof(ys) };
 
-                _vec_rand(xs, 32, single, state);
-                _vec_rand(ys, 32, single, state);
+                _vec_rand(xs, single ? 64 : 32, single, state);
+                _vec_rand(ys, single ? 64 : 32, single, state);
                 _vec_rand(as, 1, single, state);
                 args[0] = xs;
                 args[1] = ys;
@@ -740,7 +742,7 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
 
             nr_op = _vec_count(c, arm ? ((n % 2) ? A64M_VFMLS : A64M_VFMLA)
                                       : ((n % 2) ? X86M_VFNMADD : X86M_VFMADD));
-            if (nr_op != 8 / _vec_lanes(single) || _vec_count(c, arm ? A64M_VDUP : X86M_VBCAST) != 1
+            if (nr_op != w / _vec_lanes(single) || _vec_count(c, arm ? A64M_VDUP : X86M_VBCAST) != 1
                     || _vec_count(c, arm ? A64M_VFNEG : X86M_VXORPD) != 0 || c->mir.nr_slot != 0
                     || (arm && _vec_count(c, A64M_LDR) + _vec_count(c, A64M_STR) != 0))
             {
@@ -753,7 +755,7 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
         }
 
         /* r += a[i] b[i] (n = 0), or two such products an iteration, in 4 lanes
-           of doubles: the sums are kept in one register each, with no copies in
+           of doubles (or 8, if a register has them): the sums are kept in one register each, with no copies in
            the loop */
         for (n = 0; n < 2; n++)
         {
@@ -762,29 +764,31 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             slp_arr a;
             slp_val i, len, m, s;
             slp_loop l;
-            double x[72];
+            double x[144];
             int64_t ms = 8;
             void * args[2] = { x, &ms };
             size_t size[1] = { sizeof(x) };
             slong k, nr_copy = 0, nr = 0, in = 0;
+            int w = FLINT_MAX(4, _vec_lanes(0));
 
             _vec_ring(ctx, 0);
-            _vec_rand(x, 72, 0, state);
+            _vec_rand(x, 144, 0, state);
             slp_init(p, ctx);
             a = slp_inplace(p, SLP_MAIN);
             m = slp_scalar(p, SLP_Z64);
-            len = slp_const_z64(p, 72);
+            len = slp_const_z64(p, 144);
             slp_arr_len(p, a, len);
             i = slp_const_z64(p, 0);
             slp_fit_length(p, 20, 20, 20);
-            s = slp_load_lanes(p, a, i, 0, 4);
+            s = slp_load_lanes(p, a, i, 0, w);
             l = slp_loop_begin(p, m, 0, 1, 1, &s);
-            i = slp_const_z64(p, 2);
+            i = slp_const_z64(p, (w == 8) ? 3 : 2);
             slp_fit_length(p, 20, 20, 20);
             i = slp_mul_2exp(p, slp_loop_index(l), i);
             s = slp_loop_carried(l, 0);
             for (k = 0; k <= n; k++)
-                s = slp_fma(p, slp_load_lanes(p, a, i, 4, 4), slp_load_lanes(p, a, i, 36 + (int32_t) k, 4), s);
+                s = slp_fma(p, slp_load_lanes(p, a, i, w, w),
+                            slp_load_lanes(p, a, i, 9 * w + (int32_t) k, w), s);
             slp_loop_end(p, l, &s, &s);
             i = slp_const_z64(p, 0);
             slp_fit_length(p, 1, 0, 0);
@@ -879,8 +883,8 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             slp_t p;
             slp_arr a;
             slp_val i, len, x, y, f;
-            double z[12];
-            slong nr = (n & 1) ? 24 : 12;
+            double z[24];
+            slong nr = (n & 1) ? 48 : 24;
             void * args[1] = { z };
             size_t size[1] = { sizeof(z) };
             int w = _vec_lanes(n & 1);
@@ -924,22 +928,22 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             slp_t p;
             slp_arr a, b;
             slp_val i, len, v, u;
-            double x[24], y[24];
+            double x[48], y[48];
             void * args[2];
             size_t size[2] = { sizeof(x), sizeof(y) };
             slong k;
             int w = _vec_lanes(single);
 
             _vec_ring(ctx, single);
-            _vec_rand(x, single ? 48 : 24, single, state);
-            _vec_rand(y, single ? 48 : 24, single, state);
+            _vec_rand(x, single ? 96 : 48, single, state);
+            _vec_rand(y, single ? 96 : 48, single, state);
             args[0] = x;
             args[1] = y;
 
             slp_init(p, ctx);
             a = slp_inplace(p, SLP_MAIN);
             b = slp_inplace(p, SLP_MAIN);
-            len = slp_const_z64(p, single ? 48 : 24);
+            len = slp_const_z64(p, single ? 96 : 48);
             slp_arr_len(p, a, len);
             slp_arr_len(p, b, len);
             i = slp_const_z64(p, 0);
@@ -957,7 +961,7 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             slp_init(p, ctx);
             a = slp_inplace(p, SLP_MAIN);
             b = slp_inplace(p, SLP_MAIN);
-            len = slp_const_z64(p, single ? 48 : 24);
+            len = slp_const_z64(p, single ? 96 : 48);
             slp_arr_len(p, a, len);
             slp_arr_len(p, b, len);
             i = slp_const_z64(p, 0);

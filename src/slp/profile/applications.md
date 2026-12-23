@@ -218,8 +218,8 @@ with the kernels each one opens up:
 - **SIMD lanes** (NEON/SVE, AVX2/AVX-512): every vectorisable table entry
   above: dot, gemv, GEMM, NTT, sd_fft, CMSIS, 32-bit fields, ML.  Without
   it, compare at the scalar bound and say so.  (Done for doubles and
-  floats: NEON, and 256 bits on x86-64, there without compares; missing:
-  those, 512 bits, SVE, integers.)
+  floats: NEON, and 256 bits on x86-64, or 512 if the target asks for
+  them (vector_bits); missing: SVE, integers.)
 - **narrow integer types and arrays (8, 16, 32 bits)**: 31-bit fields,
   Q15/Q31, ChaCha/SHA-256/BLAKE3, byte codecs, GF(2^8).  (Done: limbs of
   8, 16 and 32 bits, one width a program, and their arrays.)
@@ -307,7 +307,18 @@ throughput:
   - ops of several instructions count on one set of units, not on each;
   - compares and SELs of scalar floats on x86 count as those of vectors;
   - a limit on an op that is not its units' (vucomisd: any of two, but one
-    a cycle).
+    a cycle);
+  - there is no table for Intel, where Zen 4's is used.  On a Xeon Gold
+    6538Y+ vectors of 512 bits run as many a cycle as those of 256 for
+    add, mul, fma and compares, half as many for division and square root,
+    and an add and an fma share the same two units.
+- **which x86 vectors to use by default**: 256 bits now.  With 512, 54
+  kernels in doubles and floats were 10% (arrays aligned to 64 bytes) and
+  18% (not aligned) faster on Zen 4 and 29% and 23% on the Xeon, by the
+  geometric mean, and at worst 1.2 times slower.  Older Intel models, which
+  may lower their clock for them, were not measured.
+- **slots of 64 bytes**: the stack is not aligned to them, so that a zmm
+  register spilled crosses a cache line.
 
 ## Division by divisor
 

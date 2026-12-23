@@ -39,7 +39,7 @@
  * Floats are in xmm registers.  Values of several lanes, which _slp_split
  * has made as many as a ymm register holds, are in those (vregs marked
  * SLP_VREG_WIDE), and the ops on them are those on scalars, with vec set (see
- * _vector); with AVX-512 too, vectors are of 256 bits so far.  A CARRY of
+ * _vector).  With AVX-512 it may be zmm registers instead.  A CARRY of
  * several lanes is a mask in such a register, with all bits of a lane set
  * where it is 1; or the negation of what is there, for a NOT or EQ of
  * masks, which a SEL takes by exchanging its operands.
@@ -159,6 +159,7 @@ typedef struct
     int fl;                     /* MAIN values are floats (doubles, or ... */
     int single;                 /* ... of single precision) */
     int evex;                   /* ... with AVX-512 (SLP_X86_EVEX) */
+    int bytes;                  /* those of a vector: 32, or 64 (zmm) */
     int vec;                    /* the bytes of the vectors that the
                                    instruction being selected is on, or 0:
                                    then floats made are such vectors */
@@ -459,7 +460,7 @@ _get(x86_isel_struct * o, slp_val v)
         int vec = o->vec;
         uint32_t d;
 
-        o->vec = SLP_X86_VEC;
+        o->vec = o->bytes;
         d = _fpr(o);
         _op(o, X86M_VXORPD, 1, 2, OPS(d, o->map[v], _makef(o, _fones(o))));
         o->vec = vec;
@@ -2369,14 +2370,14 @@ static int
 _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
     slp_val r = ins->out0;
-    int w = o->single ? 8 : 4, st = SLP_SUCCESS;
+    int q = o->single ? 4 : 2, st = SLP_SUCCESS;
     uint32_t a, b, d;
     uint64_t c;
 
     if (ins->op == SLP_OP_SEL || (!_isf(o, r) && ins->op != SLP_OP_EXTRACT
                 && ins->op != SLP_OP_BROADCAST && ins->op != SLP_OP_INSERT))
     {
-        o->vec = SLP_X86_VEC;
+        o->vec = o->bytes;
         st = _mask(o, ins, s);
         o->vec = 0;
         return st;
@@ -2391,24 +2392,27 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             int l = (int) s[1];
 
             a = _get(o, s[0]);
-            if (l >= w / 2)
+            FLINT_ASSERT(l < q * o->bytes / 16);
+            if (l >= q)
             {
+                /* (128 bits, of q lanes) */
                 d = _fpr(o);
-                _op(o, X86M_VHIGH, 1, 1, OPS(d, a))->vec = SLP_X86_VEC;
+                _op(o, X86M_VHIGH, 1, 1, OPS(d, a))->imm = l / q;
+                o->m->ins[o->m->nr_ins - 1].vec = o->bytes;
                 a = d;
-                l -= w / 2;
+                l %= q;
             }
             else if (l == 0)
             {
                 d = _fpr(o);
-                _op(o, X86M_VLOW, 1, 1, OPS(d, a))->vec = SLP_X86_VEC;
+                _op(o, X86M_VLOW, 1, 1, OPS(d, a))->vec = o->bytes;
                 a = d;
             }
             if (l != 0)
             {
                 d = _fpr(o);
                 _op(o, X86M_VLANE, 1, 1, OPS(d, a))->imm = l;
-                o->m->ins[o->m->nr_ins - 1].vec = SLP_X86_VEC;
+                o->m->ins[o->m->nr_ins - 1].vec = o->bytes;
                 a = d;
             }
             if (!_isf(o, r))
@@ -2429,13 +2433,13 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_BROADCAST:
             if (_const(o, s[0], &c))
             {
-                o->vec = SLP_X86_VEC;
+                o->vec = o->bytes;
                 o->map[r] = _makef(o, _isf(o, r) ? c : (c == 0) ? 0 : _fones(o));
                 o->vec = 0;
                 return SLP_SUCCESS;
             }
             a = _lane(o, s[0]);
-            o->vec = SLP_X86_VEC;
+            o->vec = o->bytes;
             d = _fpr(o);
             _op(o, X86M_VBCAST, 1, 1, OPS(d, a));
             o->vec = 0;
@@ -2448,7 +2452,7 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                under a mask */
             a = _get(o, s[0]);
             b = _lane(o, s[1]);
-            o->vec = SLP_X86_VEC;
+            o->vec = o->bytes;
             if (o->evex)
             {
                 a = _copy(o, a, SLP_NOREG);
@@ -2470,7 +2474,7 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         default:
             if (!_float_op((slp_op_t) ins->op))
                 return SLP_ERR_UNSUPPORTED;
-            o->vec = SLP_X86_VEC;
+            o->vec = o->bytes;
             st = _float(o, ins, s);
             o->vec = 0;
             return st;
@@ -2895,7 +2899,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             x->imm = disp;
             x->aux = 1 + s[load ? 1 : 2];
             if (p->vals[load ? r : s[0]].lanes > 1)
-                x->vec = SLP_X86_VEC;
+                x->vec = o->bytes;
             if (o->fl)
                 x->single = (sz == 4);
             else
@@ -3280,6 +3284,8 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
     o.evex = o.fl && (o.features & SLP_X86_EVEX) == SLP_X86_EVEX;
     o.single = o.fl && _slp_ctx_float(p->ctx) == 32;
     o.vec = 0;
+    o.bytes = _slp_x86_vec(t);
+    m->wide = o.bytes / 8;
     o.limb = _slp_ctx_limb(p->ctx);
     if (o.limb == 0 && !o.fl)
         for (k = 0; k < p->nr_vals; k++)

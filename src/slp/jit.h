@@ -209,6 +209,9 @@ typedef struct
     uint8_t nr_fregs;                   /* registers for MAIN */
     uint8_t branch;                     /* cycles without issue for an if */
     int window;                         /* instructions in flight */
+    uint8_t halves;                     /* an op on a vector takes the units for
+                                           so many times the cycles in the table
+                                           (2 where they are half as wide) */
     /* The cost of an op, not a control op, on Z64 (0), or on floats (1) or
        doubles (2), a scalar or a vector that a register holds: cost[op], or
        where its nr is 0 (not given), rest. */
@@ -754,8 +757,10 @@ size_t _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry);
 
 /* x86-64 *******************************************************************/
 
-/* The bytes of the vectors of x86-64. */
-#define SLP_X86_VEC 32
+/* The bytes of the vectors in code for the target t of x86-64 (with AVX2 and
+ * FMA): of ymm registers, or of zmm registers if t asks for vectors of 512
+ * bits and has AVX-512. */
+int _slp_x86_vec(const slp_target_struct * t);
 
 /* The ops, with their operands as defs; uses.  Most are two-address: their
  * first def is tied to their first use (SLP_MOP_TIED), and most write the
@@ -874,7 +879,7 @@ typedef enum
     /* of vectors (ymm, or xmm where said), all with vec */
     X86M_VBCAST,                            /* fd; fa: the float fa in every lane */
     X86M_VLOW,                              /* fd; fa: its lane 0, a float */
-    X86M_VHIGH,                             /* fd (xmm); fa: its high half */
+    X86M_VHIGH,                             /* fd (xmm); fa, imm: its 128 bits imm (> 0) */
     X86M_VLANE,                             /* fd (xmm); fa, imm: the low half with
                                                its lanes chosen by imm */
     X86M_VBLEND,                            /* fd; fa, fb, imm: lane l of fb if bit l

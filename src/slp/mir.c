@@ -96,7 +96,7 @@ _slp_mir_reset(slp_mir_ptr m, slp_arch_t arch)
     m->nr_vreg = 0;
     m->nr_label = 0;
     m->nr_slot = 0;
-    m->wide = (arch == SLP_ARCH_X86_64) ? 4 : 2;
+    m->wide = (arch == SLP_ARCH_X86_64) ? 4 : 2;    /* (x86-64: 8 with zmm, set by isel) */
 }
 
 static slong

@@ -65,7 +65,7 @@ enum
     F_VROUND,                   /* fd; fa, imm: op fd, fa, fa, imm */
     F_VFMA,                     /* fd; fd, fa, fb: op fd, fa, fb */
     F_VCMP,                     /* fd; fa, fb, imm: op fd, fa, fb, imm; or for
-                                   vectors in registers from 16 on, op k1,
+                                   zmm registers, or any from 16 on, op k1,
                                    fa, fb, imm; vpmovm2q fd, k1 */
     F_VUCOM,                    /* f; fa, fb */
     F_VCVTSI,                   /* fd; rs: vxorps fd, fd, fd; op fd, fd, rs */
@@ -86,7 +86,7 @@ enum
                                    op fd {k1}, fa, fb */
     F_VRR,                      /* fd; fa: op fd, fa */
     F_VLOW,                     /* fd; fa: vmovaps fd, fa of xmm registers */
-    F_VHIGH,                    /* fd; fa: op fd, fa, 1, fd in rm */
+    F_VHIGH,                    /* fd; fa, imm: op fd, fa, imm, fd in rm */
     F_VLANE,                    /* fd; fa, imm: op fd, fa, imm */
     F_VBCASTK,                  /* fd; fd, fa, rc: kmovw k1, rc; op fd {k1}, fa */
     F_VONES,                    /* fd: vpcmpeqd fd, fd, fd */
@@ -414,8 +414,14 @@ _enters(const slp_target_struct * t)
 
 #define _FEATURES_FP (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA)
 
-/* four doubles or eight floats, in ymm registers, and as many lanes of the
-   masks that compares make */
+int
+_slp_x86_vec(const slp_target_struct * t)
+{
+    return (t != NULL && t->vector_bits == 512 && (t->features & SLP_X86_EVEX) == SLP_X86_EVEX) ? 64 : 32;
+}
+
+/* four doubles or eight floats, in ymm registers, or twice as many in zmm
+   registers, and as many lanes of the masks that compares make */
 static int
 _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
 {
@@ -432,7 +438,7 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
         case SLP_OP_SQRT: case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
         case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
         case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR:
-            return 256 / fl;
+            return 8 * _slp_x86_vec(t) / fl;
         default:
             return 1;
     }
@@ -518,16 +524,24 @@ static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct zen4 = {
-        6, 14, 2, 200,
+        6, 14, 2, 200, 1,
         { { 1, 1, 1, Z4_INT }, { 1, 1, 3, Z4_FADD }, { 1, 1, 3, Z4_FADD } },
         _zen4_cost
     };
     static const slp_machine_struct zen4_evex = {
-        6, 30, 2, 200,
+        6, 30, 2, 200, 1,
+        { { 1, 1, 1, Z4_INT }, { 1, 1, 3, Z4_FADD }, { 1, 1, 3, Z4_FADD } },
+        _zen4_evex_cost
+    };
+    /* (512 bits in two halves, by the same units one after the other) */
+    static const slp_machine_struct zen4_zmm = {
+        6, 30, 2, 200, 2,
         { { 1, 1, 1, Z4_INT }, { 1, 1, 3, Z4_FADD }, { 1, 1, 3, Z4_FADD } },
         _zen4_evex_cost
     };
 
+    if (_slp_x86_vec(t) == 64 && t->model == SLP_MODEL_ZEN4)
+        return &zen4_zmm;
     return (t != NULL && (t->features & SLP_X86_EVEX) == SLP_X86_EVEX) ? &zen4_evex : &zen4;
 }
 
@@ -574,12 +588,28 @@ typedef struct
                                    registers */
     int vex;                    /* xmm registers are moved by VEX (AVX)
                                    ops, as the program has doubles */
-    int ymm;                    /* some are ymm registers */
+    int ymm;                    /* some are ymm registers, */
+    int zmm;                    /* ... or zmm registers, not ymm */
 }
 x86_emit_struct;
 
 /* where the next instruction goes */
 #define AT(b) ((b)->data + (b)->len)
+
+/* The op on ymm registers, or on zmm registers, of one on xmm registers. */
+static uint32_t
+_packed(uint32_t op, int single, int zmm)
+{
+    op = x86_packed(op, single);
+    return zmm ? x86_zmm(op) : op;
+}
+
+/* all ones in xmm register d, or in a vector of vec bytes */
+static unsigned
+_ones(uint8_t * s, unsigned d, int vec)
+{
+    return (vec == 64) ? x86_vones_z(s, d) : (vec != 0) ? x86_vones_y(s, d) : x86_vones(s, d);
+}
 
 /* Slot k. */
 static x86_mem
@@ -714,7 +744,7 @@ _parallel_copy(slp_buf_ptr b, uint32_t * dst, uint32_t * src, slong n)
 
 /* A location of a copy: a GPR below 16, xmm register k as SLP_FPR0 + k
  * (xmm15, for breaking cycles, as _LOC_C), or slot k as _LOC_S + k, with
- * _LOC_W added if it and the next three hold a vector. */
+ * _LOC_W added if it and those after it hold a vector. */
 #define _LOC_C (SLP_FPR0 + _XMM_CYCLE)
 #define _LOC_S 64
 #define _LOC_W (UINT32_C(1) << 24)
@@ -753,22 +783,22 @@ _stx(const x86_emit_struct * e, unsigned x, x86_mem m)
         b->len += x86_rm(AT(b), X86_MOVQ_MX, x, m);
 }
 
-/* ymm x = [m], or [m] = ymm x */
+/* ymm x = [m], or [m] = ymm x (zmm if e->zmm) */
 static void
 _ldy(const x86_emit_struct * e, unsigned x, x86_mem m)
 {
-    e->b->len += x86_vx_m(AT(e->b), x86_packed(X86_VMOVSD_XM, 0), x, 0, m);
+    e->b->len += x86_vx_m(AT(e->b), _packed(X86_VMOVSD_XM, 0, e->zmm), x, 0, m);
 }
 
 static void
 _sty(const x86_emit_struct * e, unsigned x, x86_mem m)
 {
-    e->b->len += x86_vx_m(AT(e->b), x86_packed(X86_VMOVSD_MX, 0), x, 0, m);
+    e->b->len += x86_vx_m(AT(e->b), _packed(X86_VMOVSD_MX, 0, e->zmm), x, 0, m);
 }
 
 /* d = s, for locations; from slot to slot through xmm14.  Between a slot and
  * a register or another slot, what is moved is of the size of the slot; from
- * an xmm register to another, all of the ymm register if wide. */
+ * an xmm register to another, all of the ymm (or zmm) register if wide. */
 static void
 _move(const x86_emit_struct * e, uint32_t d, uint32_t s, int wide)
 {
@@ -804,7 +834,9 @@ _move(const x86_emit_struct * e, uint32_t d, uint32_t s, int wide)
         else if (s < _LOC_S)
         {
             FLINT_ASSERT(e->vex);
-            if (wide)
+            if (wide && e->zmm)
+                b->len += x86_vmovaps_z(AT(b), d - SLP_FPR0, s - SLP_FPR0);
+            else if (wide)
                 b->len += x86_vmovaps_y(AT(b), d - SLP_FPR0, s - SLP_FPR0);
             else
                 _movx(b, d - SLP_FPR0, s - SLP_FPR0);
@@ -1005,7 +1037,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             e.vex = 1;
             e.ymm |= (m->vreg[k].flags & SLP_VREG_WIDE) != 0;
         }
-    FLINT_ASSERT(!e.ymm || m->wide == 4);
+    e.zmm = (m->wide == 8);
 
     /* the callee-saved registers to save */
     for (k = 0; k < m->nr_vreg; k++)
@@ -1158,7 +1190,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         if (x->op == X86M_VZERO || x->op == X86M_VLOW || x->op == X86M_VONES)
             op = info->base;
         else if (x->vec != 0)
-            op = x86_packed(info->base, x->single);
+            op = _packed(info->base, x->single, x->vec == 64);
         else
             op = x->single ? x86_single(info->base) : info->base;
         sc = x->single ? 2 : 3;
@@ -1280,13 +1312,13 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 break;
             case F_VFMA:  b->len += x86_vx(s, op, D(0), U(1), U(2)); break;
             case F_VCMP:
-                if (x->op == X86M_VCMPSD && (D(0) | U(0) | U(1)) >= 16)
+                if (x->op == X86M_VCMPSD && (x->vec == 64 || (D(0) | U(0) | U(1)) >= 16))
                 {
                     FLINT_ASSERT(x->vec != 0);
-                    b->len += x86_vx_i8(s, x86_packed(X86_VCMPSD_K, x->single), 1, U(0), U(1),
-                                        (unsigned) x->imm);
-                    b->len += x86_evex(AT(b), x->single ? x86_sized(X86_VPMOVM2Q, 32)
-                                       : X86_VPMOVM2Q, D(0), 0, 1, 0);
+                    b->len += x86_vx_i8(s, _packed(X86_VCMPSD_K, x->single, x->vec == 64), 1,
+                                        U(0), U(1), (unsigned) x->imm);
+                    op = x->single ? x86_sized(X86_VPMOVM2Q, 32) : X86_VPMOVM2Q;
+                    b->len += x86_evex(AT(b), (x->vec == 64) ? x86_zmm(op) : op, D(0), 0, 1, 0);
                     break;
                 }
                 b->len += x86_vx_i8(s, op, D(0), U(0), U(1), (unsigned) x->imm);
@@ -1301,7 +1333,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_VMOVRX: b->len += x86_vx(s, op, U(0), 0, D(0)); break;
             case F_VZERO: b->len += x86_vx(s, op, D(0), D(0), D(0)); break;
             case F_VMASK:
-                b->len += x->vec ? x86_vones_y(s, D(0)) : x86_vones(s, D(0));
+                b->len += _ones(s, D(0), x->vec);
                 b->len += x86_vx_shift(AT(b), op, D(0), D(0),
                         (x->op == X86M_VSIGN) ? (x->single ? 31 : 63) : 1);
                 break;
@@ -1327,7 +1359,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 b->len += x86_evex(AT(b), op, D(0), D(0), U(1), 1);
                 break;
             case F_VNANK:
-                b->len += x86_vx_i8(s, x->vec ? x86_packed(X86_VCMPSD_K, x->single)
+                b->len += x86_vx_i8(s, x->vec ? _packed(X86_VCMPSD_K, x->single, x->vec == 64)
                         : x->single ? x86_single(X86_VCMPSD_K) : X86_VCMPSD_K,
                         1, U(1), U(2), X86_CMP_UNORD_Q);
                 b->len += x86_evex(AT(b), op, D(0), U(1), U(2), 1);
@@ -1337,13 +1369,13 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 if (D(0) != U(0))
                     _movx(b, D(0), U(0));
                 break;
-            case F_VHIGH: b->len += x86_vx_i8(s, op, U(0), 0, D(0), 1); break;
+            case F_VHIGH: b->len += x86_vx_i8(s, op, U(0), 0, D(0), (unsigned) x->imm); break;
             case F_VLANE: b->len += x86_vx_i8(s, op, D(0), 0, U(0), (unsigned) x->imm); break;
             case F_VBCASTK:
                 b->len += x86_vex(s, X86_KMOVW_KR, 1, 0, U(2));
                 b->len += x86_evex(AT(b), op, D(0), 0, U(1), 1);
                 break;
-            case F_VONES: b->len += x->vec ? x86_vones_y(s, D(0)) : x86_vones(s, D(0)); break;
+            case F_VONES: b->len += _ones(s, D(0), x->vec); break;
             case F_VBLENDV:
                 FLINT_ASSERT(x->vec != 0 && (D(0) | U(0) | U(1) | U(2)) < 16);
                 b->len += x86_vx_i8(s, op, D(0), U(2), U(1), U(0) << 4);

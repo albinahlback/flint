@@ -119,23 +119,35 @@ _set_of(const slp_cost_struct * o, uint32_t units)
     return MAX_SETS;
 }
 
+/* Adds n of the ops of cost c, on scalars, or as they are in the table. */
 static void
 _use(const slp_cost_struct * o, slp_cost_sum_struct * s, const slp_op_cost_struct * c, double n)
 {
     s->use[_set_of(o, c->units)] += n * c->use;
 }
 
+/* The value that says of what ins is: an operand of a compare or an EXTRACT
+ * (CARRYs of several lanes are in the registers of MAIN), else what it
+ * makes. */
+static slp_val
+_ins_val(const slp_cost_struct * o, slp_ins_srcptr ins)
+{
+    return (ins->nr_out != 0 && ins->op != SLP_OP_EXTRACT && ins->op != SLP_OP_EQ && ins->op != SLP_OP_NE
+            && ins->op != SLP_OP_LT && ins->op != SLP_OP_LE) ? ins->out0 : _slots(o->p, ins)[0];
+}
+
+/* How many times as long an op on v takes the units as the table says. */
+static int
+_times(const slp_cost_struct * o, slp_val v)
+{
+    return (o->p->vals[v].lanes > 1) ? o->mach->halves : 1;
+}
+
 /* The cost of instruction ins, not a control op, of the program. */
 static const slp_op_cost_struct *
 _ins_cost(const slp_cost_struct * o, slp_ins_srcptr ins)
 {
-    /* the value that says of what the op is: an operand of a compare or
-       an EXTRACT (CARRYs of several lanes are in the registers of
-       MAIN) */
-    slp_val v = (ins->nr_out != 0 && ins->op != SLP_OP_EXTRACT && ins->op != SLP_OP_EQ && ins->op != SLP_OP_NE
-            && ins->op != SLP_OP_LT && ins->op != SLP_OP_LE) ? ins->out0 : _slots(o->p, ins)[0];
-
-    return _op_cost(o->mach, (slp_op_t) ins->op, _in_freg(o->p, v) ? o->fl : 0);
+    return _op_cost(o->mach, (slp_op_t) ins->op, _in_freg(o->p, _ins_val(o, ins)) ? o->fl : 0);
 }
 
 static void
@@ -457,7 +469,7 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
 
         c = _ins_cost(o, ins);
         s->nr += c->nr;
-        _use(o, s, c, 1);
+        _use(o, s, c, _times(o, _ins_val(o, ins)));
         t = _latest(o, in, ins->nr_in) + c->latency;
         for (k = 0; k < ins->nr_out; k++)
             o->time[ins->out0 + k] = t;
@@ -466,8 +478,8 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
         if (o->full[ix] && ins->nr_out != 0 && _in_freg(p, ins->out0))
         {
             s->nr += 2;
-            _use(o, s, o->load, 1);
-            _use(o, s, o->store, 1);
+            _use(o, s, o->load, _times(o, ins->out0));
+            _use(o, s, o->store, _times(o, ins->out0));
         }
     }
 }

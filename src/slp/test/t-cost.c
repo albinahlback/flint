@@ -200,6 +200,61 @@ _cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const i
     gr_ctx_clear(ctx);
 }
 
+/* Vectors of 512 bits: only where asked for and with AVX-512, and on Zen 4 at
+ * twice the cost, where the units are what limits a program (butterflies). */
+static void
+_cost_512(slp_compiler_t c)
+{
+    slp_target_struct t;
+    slp_opts_struct opts = { NULL, 0, SLP_OBJECTIVE_DEFAULT };
+    gr_ctx_t ctx;
+    slp_t p, q;
+    slp_plan_t plan;
+    slp_layout_t l;
+    double x[2];
+    int k;
+
+    memset(&t, 0, sizeof(t));
+    opts.target = &t;
+    t.arch = SLP_ARCH_X86_64;
+    for (k = 0; k < 6; k++)
+    {
+        int evex = k % 2;
+
+        t.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | (evex ? SLP_X86_EVEX : 0);
+        t.vector_bits = 256 * (k / 2);
+        if (_slp_x86_vec(&t) != ((evex && t.vector_bits == 512) ? 64 : 32))
+            flint_throw(FLINT_ERROR, "vectors of %d bytes, %d bits asked for (%d)\n",
+                    _slp_x86_vec(&t), t.vector_bits, evex);
+    }
+
+    GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+    slp_init(p, ctx);
+    _cost_program(p, 4, 32);
+    slp_plan_init(plan, p, 1);
+    GR_MUST_SUCCEED(slp_layout_native(l, SLP_MAIN, ctx, 8));
+    slp_plan_fix(plan, 0, l);
+    slp_init(q, ctx);
+    if (slp_plan(plan, c, p, &opts) != SLP_SUCCESS || slp_batch(q, p, plan) != SLP_SUCCESS)
+        flint_throw(FLINT_ERROR, "512 bits: no batch\n");
+    _slp_compiler_optimize(c, q, 0);
+    if (_slp_compiler_widen(c, &t, 0) != SLP_SUCCESS)
+        flint_throw(FLINT_ERROR, "512 bits: not widened\n");
+    for (k = 0; k < 2; k++)
+    {
+        t.model = k ? SLP_MODEL_ZEN4 : SLP_MODEL_GENERIC;
+        _slp_arena_reset(&c->arena);
+        x[k] = _slp_cost(&c->work, _slp_backend(t.arch)->machine(&t), &c->arena);
+    }
+    if (!(x[1] > 1.5 * x[0] && x[1] < 2.01 * x[0]))
+        flint_throw(FLINT_ERROR, "512 bits: costs %f and %f\n", x[0], x[1]);
+
+    slp_clear(q);
+    slp_plan_clear(plan);
+    slp_clear(p);
+    gr_ctx_clear(ctx);
+}
+
 TEST_FUNCTION_START(slp_cost, state)
 {
     slp_compiler_t c;
@@ -210,19 +265,21 @@ TEST_FUNCTION_START(slp_cost, state)
     int kind;
 
     slp_compiler_init(c);
+    _cost_512(c);
     memset(&t, 0, sizeof(t));
     opts.target = &t;
 
     /* the lanes chosen, for doubles and floats, on arm64, and x86-64 without
-       AVX-512 and with (any host) */
-    for (iter = 0; iter < 6; iter++)
+       AVX-512 and with, by vectors of 256 bits and of 512, the latter also
+       as Zen 4 has them (any host) */
+    for (iter = 0; iter < 10; iter++)
         for (kind = 0; kind < COST_KINDS; kind++)
         {
             gr_ctx_t ctx;
             slp_t p, q;
             slp_plan_t plan;
             double x1, x2;
-            int x86 = (iter >= 2), ring = iter % 2, w = (x86 ? 4 : 2) << ring, lanes, ok;
+            int x86 = (iter >= 2), ring = iter % 2, w = (iter >= 6 ? 8 : x86 ? 4 : 2) << ring, lanes, ok;
             slong k, nr = 0;
 
             t.arch = x86 ? SLP_ARCH_X86_64 : SLP_ARCH_ARM64;
@@ -230,6 +287,8 @@ TEST_FUNCTION_START(slp_cost, state)
             if (iter >= 4)
                 t.features |= SLP_X86_BMI2 | SLP_X86_AVX512F | SLP_X86_AVX512DQ
                     | SLP_X86_AVX512BW | SLP_X86_AVX512VL;
+            t.vector_bits = (iter >= 6) ? 512 : 0;
+            t.model = (iter >= 8) ? SLP_MODEL_ZEN4 : SLP_MODEL_GENERIC;
             mach = _slp_backend(t.arch)->machine(&t);
 
             if (ring) gr_ctx_init_ffloat(ctx);
@@ -244,7 +303,8 @@ TEST_FUNCTION_START(slp_cost, state)
             if (slp_plan(plan, c, p, &opts) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("no plan (%d)\n", kind);
             lanes = plan->lanes;
-            ok = (kind == 0) ? (lanes >= 4 * w)
+            /* (fewer sums at once fill units that take two cycles for each) */
+            ok = (kind == 0) ? (lanes >= 4 * w / mach->halves)
                     : (kind == 2 || kind == 6) ? (lanes == 1)
                     : (kind == 4) ? (lanes == w) : (lanes >= w);
             if (!ok || slp_layout_equal(plan->args + 2, plan->args + 0) == 0 || plan->args[2].lanes != lanes)
