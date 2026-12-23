@@ -189,6 +189,41 @@ typedef struct
 }
 slp_mop_info_struct;
 
+/* The kinds of execution units told apart by _slp_cost. */
+typedef enum
+{
+    SLP_UNIT_INT,
+    SLP_UNIT_FP,                /* of floats and vectors */
+    SLP_UNIT_LOAD,
+    SLP_UNIT_STORE,
+    SLP_UNIT_COUNT
+}
+slp_unit_t;
+
+/* What an instruction of the IR takes: nr machine instructions, for use
+ * cycles of one unit, their result being there after latency cycles. */
+typedef struct
+{
+    uint8_t nr;
+    uint8_t unit;
+    uint8_t use;
+    uint8_t latency;
+}
+slp_op_cost_struct;
+
+/* A machine, as far as _slp_cost knows it. */
+typedef struct
+{
+    uint8_t issue;                      /* instructions a cycle */
+    uint8_t units[SLP_UNIT_COUNT];      /* how many there are of each kind */
+    uint8_t nr_fregs;                   /* registers for MAIN */
+    int window;                         /* instructions in flight */
+    /* Sets c to the cost of op, not a control op, on Z64 (fl = 0), or on
+       floats of fl bits, a scalar or a vector that a register holds. */
+    void (* cost)(slp_op_cost_struct * c, slp_op_t op, int fl);
+}
+slp_machine_struct;
+
 /* What the passes that are not of a target need of it. */
 typedef struct
 {
@@ -246,6 +281,9 @@ typedef struct
        has vectors of them on which op is an instruction or a few (for
        BROADCAST: if it has them at all); else 1. */
     int (* lanes)(const slp_target_struct * t, int fl, int limb, slp_op_t op);
+    /* The machine that code for t is tuned for (NULL if there is none, for
+       a target without vectors). */
+    const slp_machine_struct * (* machine)(const slp_target_struct * t);
     /* Instruction selection (NULL if there is none yet), emission and the
        boxed entry, as _slp_arm64_isel, _slp_arm64_emit and
        _slp_arm64_boxed. */
@@ -578,6 +616,11 @@ int _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a);
  * spilling what it evicts and assigning again, for a few rounds.  Returns
  * SLP_SUCCESS or SLP_ERR_UNSUPPORTED. */
 int _slp_regalloc(slp_mir_ptr m, slp_arena_ptr a);
+
+/* An estimate of the cycles that p takes on the machine mach (see cost.c),
+ * for comparing programs.  p must have no SEAMs, and values of no more lanes
+ * than a register has.  Scratch memory comes from a. */
+double _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a);
 
 /* arm64 *********************************************************************/
 

@@ -1,0 +1,367 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+/* An estimate of the cycles that a program takes, to choose between ways of
+ * doing the same: it is only good for comparing programs for one machine.
+ *
+ * The instructions of a loop body take at least
+ *
+ *  - the cycles that its busiest unit needs for them, or that it takes to
+ *    issue them all;
+ *  - the cycles that a value carried from one iteration to the next needs
+ *    from one to the other (as a sum does, of the latency of the add);
+ *  - the length of the longest chain of dependent instructions in the body,
+ *    if the body fills the window of instructions that the machine looks
+ *    at; of a body that fills a part of it, that part of the length, as so
+ *    many iterations then overlap;
+ *
+ * and an iteration is taken to need the most of these.  Loops of a count
+ * not known are taken to run TRIPS times, and of the arms of an if, each
+ * half the time.  Where more values of MAIN are live than there are
+ * registers, each one made is taken to put one in memory and get it back.
+ *
+ * Not seen are dependencies through memory, caches, branches mispredicted,
+ * and what instruction selection makes of several ops together. */
+
+#include <string.h>
+#include "gr.h"
+#include "jit.h"
+
+#define TRIPS 64
+
+/* Loops in more loops than this are gone over once, not twice. */
+#define MAX_TWICE 4
+
+/* What a range of instructions takes. */
+typedef struct
+{
+    double nr;                      /* instructions */
+    double use[SLP_UNIT_COUNT];     /* cycles of each kind of unit */
+    double end;                     /* when the last result is there */
+}
+slp_cost_sum_struct;
+
+typedef struct
+{
+    slp_srcptr p;
+    const slp_machine_struct * mach;
+    int fl;
+    slong * match;          /* LOOP_BEGIN and DO_BEGIN -> the END; IF -> its
+                               ELSE or FI, ELSE -> its FI */
+    double * time;          /* value -> when it is there */
+    char * full;            /* instruction -> whether the registers are */
+}
+slp_cost_struct;
+
+static const uint32_t *
+_slots(slp_srcptr p, slp_ins_srcptr ins)
+{
+    return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
+}
+
+static void
+_match(slp_cost_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    slong * stack = _slp_arena_alloc(a, FLINT_MAX(p->nr_ins, 1) * sizeof(slong));
+    slong ix, depth = 0;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        switch (p->ins[ix].op)
+        {
+            case SLP_OP_LOOP_BEGIN:
+            case SLP_OP_DO_BEGIN:
+            case SLP_OP_IF:
+                stack[depth++] = ix;
+                break;
+            case SLP_OP_ELSE:
+                o->match[stack[depth - 1]] = ix;
+                stack[depth - 1] = ix;
+                break;
+            case SLP_OP_LOOP_END:
+            case SLP_OP_DO_END:
+            case SLP_OP_FI:
+                o->match[stack[--depth]] = ix;
+                break;
+            default:
+                break;
+        }
+}
+
+/* Sets o->full.  A value is live from where it is made to its last use, or
+ * to the end of the outermost loop with a use of it in which it is not made;
+ * a constant, only in loops (elsewhere it is made where it is used). */
+static void
+_pressure(slp_cost_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    slong n = p->nr_ins, nv = p->nr_vals, ix, k, j, depth = 0, live = 0;
+    slong * start, * last, * loop, * diff;
+
+    start = _slp_arena_alloc(a, 2 * (nv + n + 1) * sizeof(slong));
+    last = start + nv;
+    loop = last + nv;
+    diff = loop + n + 1;
+
+    for (k = 0; k < nv; k++)
+    {
+        start[k] = (p->vals[k].kind == SLP_VAL_CONST) ? -1 : 0;
+        last[k] = -1;
+    }
+    for (ix = 0; ix <= n; ix++)
+        diff[ix] = 0;
+
+    for (ix = 0; ix < n; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = _slots(p, ins);
+
+        if (ins->op == SLP_OP_LOOP_END || ins->op == SLP_OP_DO_END)
+            depth--;
+        for (k = 0; k < ins->nr_in; k++)
+        {
+            slp_val v = s[k];
+            slong to = ix;
+
+            if (v == SLP_NONE || p->vals[v].type != SLP_MAIN)
+                continue;
+            if (p->vals[v].kind == SLP_VAL_CONST)
+            {
+                if (depth == 0)
+                    continue;
+                if (start[v] < 0)
+                    start[v] = loop[0];
+            }
+            for (j = 0; j < depth; j++)
+                if (loop[j] >= start[v])
+                {
+                    to = o->match[loop[j]];
+                    break;
+                }
+            last[v] = FLINT_MAX(last[v], to);
+        }
+        for (k = 0; k < ins->nr_out; k++)
+            start[ins->out0 + k] = ix + 1;
+        if (ins->op == SLP_OP_LOOP_BEGIN || ins->op == SLP_OP_DO_BEGIN)
+            loop[depth++] = ix;
+    }
+
+    for (k = 0; k < nv; k++)
+        if (p->vals[k].type == SLP_MAIN && last[k] >= 0 && last[k] >= start[k])
+        {
+            diff[start[k]]++;
+            diff[last[k] + 1]--;
+        }
+
+    /* (live at ix: what it reads, or passes on) */
+    for (ix = 0; ix < n; ix++)
+    {
+        live += diff[ix];
+        o->full[ix] = (live > o->mach->nr_fregs);
+    }
+}
+
+static double
+_cycles(const slp_cost_struct * o, const slp_cost_sum_struct * s)
+{
+    double t = s->nr / o->mach->issue;
+    int k;
+
+    for (k = 0; k < SLP_UNIT_COUNT; k++)
+        t = FLINT_MAX(t, s->use[k] / o->mach->units[k]);
+    return t;
+}
+
+/* Adds c times what x takes to s, but for its end. */
+static void
+_add(slp_cost_sum_struct * s, const slp_cost_sum_struct * x, double c)
+{
+    int k;
+
+    s->nr += c * x->nr;
+    for (k = 0; k < SLP_UNIT_COUNT; k++)
+        s->use[k] += c * x->use[k];
+}
+
+static double
+_latest(const slp_cost_struct * o, const uint32_t * s, slong nr)
+{
+    double t = 0;
+    slong k;
+
+    for (k = 0; k < nr; k++)
+        if (s[k] != SLP_NONE)
+            t = FLINT_MAX(t, o->time[s[k]]);
+    return t;
+}
+
+static void _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct * s);
+
+/* The loop beginning at ix, starting once all before it is done (as far as
+ * iterations of a loop around it overlap, so do these). */
+static void
+_loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
+{
+    slp_srcptr p = o->p;
+    slp_ins_srcptr top = p->ins + ix, bot = p->ins + o->match[ix];
+    int is_do = (top->op == SLP_OP_DO_BEGIN);
+    const uint32_t * in = _slots(p, top), * next = _slots(p, bot) + is_do;
+    slong nr = top->nr_in - !is_do, k;
+    slp_val c = top->out0 + !is_do;
+    slp_cost_sum_struct x[2];
+    double trips = TRIPS, start = s->end, step = 1, body, prev;
+    int pass, nr_pass = (depth < MAX_TWICE && nr != 0) ? 2 : 1;
+
+    if (!is_do && p->vals[in[0]].kind == SLP_VAL_CONST)
+        trips = (double) (int64_t) p->cst64[p->vals[in[0]].aux];
+    if (trips <= 0)
+        trips = 0;
+
+    for (k = 0; k < top->nr_out; k++)
+        o->time[top->out0 + k] = start;
+
+    for (pass = 0; pass < nr_pass; pass++)
+    {
+        memset(x + pass, 0, sizeof(slp_cost_sum_struct));
+        x[pass].end = start;
+        _range(o, ix + 1, o->match[ix], depth + 1, x + pass);
+
+        for (k = 0; k < nr; k++)
+        {
+            prev = o->time[c + k];
+            if (pass == nr_pass - 1)
+                step = FLINT_MAX(step, o->time[next[k]] - prev);
+        }
+        /* (all at once, as they may be passed around) */
+        if (pass == 0 && nr_pass == 2)
+        {
+            double * t = o->time + bot->out0;
+
+            for (k = 0; k < nr; k++)
+                t[k] = o->time[next[k]];
+            for (k = 0; k < nr; k++)
+                o->time[c + k] = t[k];
+        }
+    }
+
+    /* (the end of the loop is one instruction, a branch) */
+    x[0].nr += 1;
+    x[0].use[SLP_UNIT_INT] += 1;
+    body = x[0].end - start;
+    step = FLINT_MAX(step, _cycles(o, x));
+    step = FLINT_MAX(step, body * FLINT_MIN(1, x[0].nr / o->mach->window));
+
+    _add(s, x, trips);
+    if (trips > 0)
+        s->end = start + (trips - 1) * step + FLINT_MAX(body, step);
+    for (k = 0; k < bot->nr_out; k++)
+        o->time[bot->out0 + k] = s->end;
+}
+
+/* Adds to s what the instructions from lo to hi - 1 take. */
+static void
+_range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct * s)
+{
+    slp_srcptr p = o->p;
+    slong ix, k;
+
+    for (ix = lo; ix < hi; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * in = _slots(p, ins);
+        slp_op_cost_struct c;
+        slp_val v;
+        double t;
+
+        switch (ins->op)
+        {
+            case SLP_OP_LOOP_BEGIN:
+            case SLP_OP_DO_BEGIN:
+                _loop(o, ix, depth, s);
+                ix = o->match[ix];
+                continue;
+
+            case SLP_OP_IF:
+            {
+                slong mid = o->match[ix], end = mid;
+                slp_cost_sum_struct x;
+
+                memset(&x, 0, sizeof(x));
+                x.nr = 2;
+                x.use[SLP_UNIT_INT] = 2;
+                x.end = s->end;
+                _range(o, ix + 1, mid, depth, &x);
+                if (p->ins[mid].op == SLP_OP_ELSE)
+                {
+                    end = o->match[mid];
+                    _range(o, mid + 1, end, depth, &x);
+                }
+                _add(s, &x, 0.5);
+                s->end = x.end;
+                for (k = 0; k < p->ins[end].nr_out; k++)
+                {
+                    t = o->time[_slots(p, p->ins + end)[k]];
+                    if (end != mid)
+                        t = FLINT_MAX(t, o->time[_slots(p, p->ins + mid)[k]]);
+                    o->time[p->ins[end].out0 + k] = t;
+                }
+                ix = end;
+                continue;
+            }
+
+            case SLP_OP_ASSUME:
+            case SLP_OP_RETURN:
+                continue;
+            default:
+                break;
+        }
+
+        /* the value that says of what the op is */
+        v = (ins->nr_out != 0 && ins->op != SLP_OP_EXTRACT) ? ins->out0 : in[0];
+        o->mach->cost(&c, (slp_op_t) ins->op, p->vals[v].type == SLP_MAIN ? o->fl : 0);
+        s->nr += c.nr;
+        s->use[c.unit] += c.use;
+        t = _latest(o, in, ins->nr_in) + c.latency;
+        for (k = 0; k < ins->nr_out; k++)
+            o->time[ins->out0 + k] = t;
+        s->end = FLINT_MAX(s->end, t);
+
+        if (o->full[ix] && ins->nr_out != 0 && p->vals[ins->out0].type == SLP_MAIN)
+        {
+            s->nr += 2;
+            s->use[SLP_UNIT_LOAD] += 1;
+            s->use[SLP_UNIT_STORE] += 1;
+        }
+    }
+}
+
+double
+_slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
+{
+    slp_cost_struct o;
+    slp_cost_sum_struct s;
+    slong k, nr_ins = FLINT_MAX(p->nr_ins, 1), nr_vals = FLINT_MAX(p->nr_vals, 1);
+
+    o.p = p;
+    o.mach = mach;
+    o.fl = _slp_ctx_float(p->ctx);
+    o.match = _slp_arena_alloc(a, nr_ins * sizeof(slong));
+    o.time = _slp_arena_alloc(a, nr_vals * sizeof(double));
+    o.full = _slp_arena_alloc(a, nr_ins);
+    for (k = 0; k < p->nr_vals; k++)
+        o.time[k] = 0;
+    _match(&o, a);
+    _pressure(&o, a);
+
+    memset(&s, 0, sizeof(s));
+    _range(&o, 0, p->nr_ins, 0, &s);
+    return FLINT_MAX(s.end, _cycles(&o, &s));
+}

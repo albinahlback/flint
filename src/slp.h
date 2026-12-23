@@ -507,7 +507,7 @@ void slp_target_print(const slp_target_t t);
 /* What the code is to be best at.  A single instance is computed at least
  * latency on general registers in many cases where many instances take the
  * least time each by SIMD, maybe by another algorithm, on data laid out for
- * it (see slp_layout_struct).  (Not read yet.) */
+ * it (see slp_layout_struct).  (Read by slp_plan only.) */
 typedef enum
 {
     SLP_OBJECTIVE_DEFAULT,      /* throughput for a batch, else latency */
@@ -959,6 +959,7 @@ typedef struct
     slp_arena_struct arena;     /* reset at the start of each compilation */
     slp_struct work;            /* the program being transformed */
     slp_struct tmp;             /* the output of a pass, before work */
+    slp_struct alt;             /* work done in another way */
     slp_mir_struct mir;
     slp_buf_struct code;        /* the machine code of the last compilation */
     slp_target_struct host;     /* detected at init */
@@ -1056,6 +1057,13 @@ slong _slp_widen(slp_t q, const slp_t p, slp_arena_ptr a);
  * memory comes from a.  q must be empty and not p. */
 int _slp_split(slp_t q, const slp_t p, const uint8_t * lanes, slp_arena_ptr a);
 
+/* Of c->work, optimised (by _slp_compiler_optimize), makes the program that
+ * registers of the target t can hold: widens its loops if that is estimated
+ * to take less time, and if t has registers of several lanes of its ring, and
+ * splits the values of several lanes.  Returns SLP_SUCCESS, or as _slp_split
+ * does. */
+int _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp);
+
 /* Compiled code *************************************************************/
 
 /* Machine code in memory of its own, which is executable but never writable
@@ -1142,9 +1150,14 @@ void slp_plan_fix(slp_plan_t plan, slong k, const slp_layout_t l);
 void slp_plan_fix_native(slp_plan_t plan, slong k);
 
 /* Chooses what is not fixed in plan, which must be of p, for the options
- * opts (which may be NULL).  May be called again, for other options.  For
- * now, the lanes are those of the layouts fixed that are not shared, which
- * must agree, and 1 if there are none.  Returns SLP_SUCCESS, or
+ * opts (which may be NULL).  May be called again, for other options.  The
+ * lanes are those of the layouts fixed that are not shared, which must
+ * agree.  If there are none, they are chosen for the least time an instance
+ * that is estimated for the program of slp_batch on the target (see
+ * cost.c), from 1 and the first few powers of 2 times the lanes of a
+ * register: more than those of one let several instances be done at once
+ * where each waits for its own results.  They are 1 if the target has no
+ * vectors for the ring, or the objective is latency.  Returns SLP_SUCCESS, or
  *
  *   - SLP_ERR_ARG if plan is not of p, or a layout is not valid for its
  *     argument (0 lanes, of other words, shared with more than one lane, or

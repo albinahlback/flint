@@ -103,6 +103,7 @@ slp_compiler_init(slp_compiler_t c)
     _slp_arena_init(&c->arena);
     slp_init(&c->work, NULL);
     slp_init(&c->tmp, NULL);
+    slp_init(&c->alt, NULL);
     _slp_mir_init(&c->mir);
     c->code.data = NULL;
     c->code.len = 0;
@@ -117,6 +118,7 @@ slp_compiler_clear(slp_compiler_t c)
     _slp_arena_clear(&c->arena);
     slp_clear(&c->work);
     slp_clear(&c->tmp);
+    slp_clear(&c->alt);
     _slp_mir_clear(&c->mir);
     flint_free(c->code.data);
     gr_ctx_clear(c->limb);
@@ -182,14 +184,19 @@ slp_compiler_optimize(slp_compiler_t c, const slp_t p)
     _slp_compiler_optimize(c, p, 0);
 }
 
-/* Splits the values of several lanes of c->work into those that registers
- * of the target t hold (see _slp_split). */
+/* Splits the values of several lanes of c->work, if there are any, into
+ * those that registers of the target t hold (see _slp_split). */
 static int
 _split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t)
 {
     gr_ctx_struct * ctx = c->work.ctx;
     uint8_t lanes[SLP_OP_COUNT];
+    slong v;
     int k, status;
+
+    for (v = 0; v < c->work.nr_vals && c->work.vals[v].lanes == 1; v++) ;
+    if (v == c->work.nr_vals)
+        return SLP_SUCCESS;
 
     for (k = 0; k < SLP_OP_COUNT; k++)
         lanes[k] = (uint8_t) B->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), (slp_op_t) k);
@@ -204,6 +211,52 @@ _split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
     slp_dce(&c->tmp, &c->tmp);
     FLINT_SWAP(slp_struct, c->work, c->tmp);
     return SLP_SUCCESS;
+}
+
+int
+_slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
+{
+    const slp_backend_struct * B = _slp_backend(t->arch);
+    gr_ctx_struct * ctx = c->work.ctx;
+    double cost = 0, cost0 = 0;
+    int status, status0;
+
+    if (B->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), SLP_OP_BROADCAST) == 1)
+        return _split(c, B, t);
+
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->tmp, ctx);
+    if (_slp_widen(&c->tmp, &c->work, &c->arena) == 0)
+        return _split(c, B, t);
+    _check(&c->tmp, "_slp_widen");
+
+    /* alt: as it was; work: widened */
+    FLINT_SWAP(slp_struct, c->alt, c->work);
+    FLINT_SWAP(slp_struct, c->work, c->tmp);
+    _optimize_again(c, fp);
+    status = _split(c, B, t);
+    if (status == SLP_SUCCESS)
+    {
+        _slp_arena_reset(&c->arena);
+        cost = _slp_cost(&c->work, B->machine(t), &c->arena);
+    }
+
+    FLINT_SWAP(slp_struct, c->alt, c->work);
+    status0 = _split(c, B, t);
+    if (status0 == SLP_SUCCESS)
+    {
+        _slp_arena_reset(&c->arena);
+        cost0 = _slp_cost(&c->work, B->machine(t), &c->arena);
+    }
+
+    if (status == SLP_SUCCESS && (status0 != SLP_SUCCESS || cost < cost0))
+        FLINT_SWAP(slp_struct, c->alt, c->work);
+    else
+        status = status0;
+
+    /* (the ring may be gone when alt is used next) */
+    _slp_reset(&c->alt, c->limb);
+    return status;
 }
 
 int
@@ -224,16 +277,11 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
             return SLP_ERR_UNSUPPORTED;
     _slp_compiler_optimize(c, p, (opts != NULL) ? opts->fp : 0);
 
-    /* values of several lanes, split into those of registers (over
-       Z/nZ, into scalars, which is all that is lowered below) */
-    for (ix = 0; ix < c->work.nr_vals; ix++)
-        if (c->work.vals[ix].lanes > 1)
-        {
-            status = _split(c, B, t);
-            if (status != SLP_SUCCESS)
-                return status;
-            break;
-        }
+    /* values of the lanes that registers have (over Z/nZ, scalars, which
+       is all that is lowered below) */
+    status = _slp_compiler_widen(c, t, (opts != NULL) ? opts->fp : 0);
+    if (status != SLP_SUCCESS)
+        return status;
 
     /* over Z/nZ, simplify has folded and merged what it can there, and now
        does so with the limb arithmetic */

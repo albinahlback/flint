@@ -422,7 +422,7 @@ _remake(unsigned op)
 const slp_backend_struct _slp_x86_backend = {
     _slp_x86_mop_info, X86M_END, _gpr, sizeof(_gpr), _fpr, sizeof(_fpr), 14, SLP_X86_EVEX, _reg_name, _cond_name,
     X86M_SETCC, X86_NE, X86_B, X86_O, _slp_x86_no_flags, _slp_x86_narrow, _test, _negate,
-    _carries, _wide, _enters, _lanes, _slp_x86_isel, _slp_x86_fold, _slp_x86_peep, _slp_x86_folded,
+    _carries, _wide, _enters, _lanes, NULL, _slp_x86_isel, _slp_x86_fold, _slp_x86_peep, _slp_x86_folded,
     _constant, _remake, _slp_x86_emit, _slp_x86_boxed
 };
 

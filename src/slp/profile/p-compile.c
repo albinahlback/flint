@@ -55,6 +55,20 @@
  *     code      _slp_code_set, reusing the mapping (on hosts of the target)
  *     compile   slp_compile, end to end, with a reused compiler
  *
+ * Then the passes for batches, on programs over the doubles, for arm64 (any
+ * host), in nanoseconds per instruction of the program of one instance:
+ *
+ *     batch     slp_batch alone, for 8 lanes
+ *     widen     _slp_widen alone, on the program from slp_batch, optimised,
+ *               reusing its output and arena
+ *     split     _slp_split alone, on the program from _slp_widen, optimised,
+ *               reusing its output and arena
+ *     cost      _slp_cost alone, on the program from _slp_split
+ *     plan      slp_plan, which does all of these, and the optimising, for
+ *               each number of lanes that it tries
+ *
+ * wide is the share of batches widened.
+ *
  * fail is the share of generated programs not compiled (for needing more
  * stack slots than there may be), mins the machine instructions (after
  * spilling) and bytes the length of the code, per instruction.  Pass a seed as the argument for
@@ -64,6 +78,7 @@
 #include <string.h>
 #include "profiler.h"
 #include "ulong_extras.h"
+#include "dfloat.h"
 #include "gr.h"
 #include "slp.h"
 #include "../jit.h"
@@ -109,6 +124,139 @@ _walk(const slp_t p)
     }
 
     return h;
+}
+
+/* The table of the passes for batches. */
+static void
+_batches(flint_rand_t state, slp_compiler_t c)
+{
+    static const char * names[] = { "straight", "loop", "mixed" };
+    static const int presets[] = { SLP_RAND_STRAIGHT, SLP_RAND_LOOP, SLP_RAND_MIXED };
+    static const slong sizes[] = { 30, 300 };
+    const slp_backend_struct * B = _slp_backend(SLP_ARCH_ARM64);
+    slp_target_struct t;
+    slp_opts_struct opts = { NULL, 0 };
+    slp_arena_struct a;
+    uint8_t lanes[SLP_OP_COUNT];
+    gr_ctx_t ctx;
+    slp_layout_t l;
+    slp_t q;
+    slong i, j, k;
+
+    memset(&t, 0, sizeof(t));
+    t.arch = SLP_ARCH_ARM64;
+    opts.target = &t;
+    for (k = 0; k < SLP_OP_COUNT; k++)
+        lanes[k] = (uint8_t) B->lanes(&t, 64, 0, (slp_op_t) k);
+    GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+    GR_MUST_SUCCEED(slp_layout_native(l, SLP_MAIN, ctx, 8));
+    _slp_arena_init(&a);
+    slp_init(q, ctx);
+
+    flint_printf("\nbatches over the doubles, ns per instruction (of one instance)\n\n");
+    flint_printf("%-9s %6s %8s %6s %9s %9s %9s %9s %9s\n", "preset", "size", "ins", "wide",
+            "batch", "widen", "split", "cost", "plan");
+
+    for (i = 0; i < 3; i++)
+        for (j = 0; j < 2; j++)
+        {
+            slp_t p[NR_PROGS], b[NR_PROGS], w[NR_PROGS], v[NR_PROGS];
+            slp_plan_t plan[NR_PROGS], fixed[NR_PROGS];
+            slp_randtest_opts_struct o;
+            slp_randtest_spec_t spec;
+            slong nr_ins = 0, nr_wide = 0;
+            double tcpu, tbatch, twiden, tsplit, tcost, tplan;
+            volatile double h = 0;
+
+            slp_randtest_spec_init(spec);
+            slp_randtest_opts_init(&o, ctx, presets[i]);
+            o.nr_ins = sizes[j];
+            o.nr_ret = 1;
+            o.w_op[SLP_OP_RETURN] = 0;
+
+            for (k = 0; k < NR_PROGS; k++)
+            {
+                slong g;
+
+                slp_init(p[k], ctx);
+                slp_init(b[k], ctx);
+                slp_init(w[k], ctx);
+                slp_init(v[k], ctx);
+                slp_randtest(p[k], spec, state, &o);
+                nr_ins += p[k]->nr_ins;
+
+                slp_plan_init(plan[k], p[k], 1);
+                slp_plan_init(fixed[k], p[k], 1);
+                for (g = 0; g < p[k]->nr_args; g++)
+                    if (p[k]->args[g].is_array && p[k]->arrs[p[k]->args[g].idx].type == SLP_MAIN)
+                        slp_plan_fix(fixed[k], g, l);
+                GR_MUST_SUCCEED(slp_plan(fixed[k], c, p[k], &opts));
+                /* (if there are no such arrays) */
+                fixed[k]->lanes = 8;
+
+                GR_MUST_SUCCEED(slp_batch(q, p[k], fixed[k]));
+                slp_compiler_optimize(c, q);
+                _slp_reset(q, ctx);
+                _slp_arena_reset(&a);
+                _slp_dce(b[k], &c->work, &a);
+                _slp_arena_reset(&a);
+                if (_slp_widen(q, b[k], &a) != 0)
+                {
+                    slp_compiler_optimize(c, q);
+                    nr_wide++;
+                }
+                _slp_reset(q, ctx);
+                _slp_arena_reset(&a);
+                _slp_dce(w[k], &c->work, &a);
+                _slp_arena_reset(&a);
+                /* (left empty if too many values go around a loop) */
+                if (_slp_split(v[k], w[k], lanes, &a) != SLP_SUCCESS)
+                    _slp_reset(v[k], ctx);
+            }
+
+#define TIME(x, code) \
+            TIMEIT_START \
+            for (k = 0; k < NR_PROGS; k++) \
+            { \
+                _slp_arena_reset(&a); \
+                _slp_reset(q, ctx); \
+                code; \
+            } \
+            TIMEIT_STOP_VALUES(tcpu, x)
+
+            TIME(tbatch, h += slp_batch(q, p[k], fixed[k]));
+            TIME(twiden, h += _slp_widen(q, b[k], &a));
+            TIME(tsplit, h += _slp_split(q, w[k], lanes, &a));
+            TIME(tcost, h += _slp_cost(v[k], B->machine(&t), &a));
+            TIME(tplan, h += slp_plan(plan[k], c, p[k], &opts));
+#undef TIME
+
+            (void) tcpu;
+            (void) h;
+
+#define NS(t) (1e9 * (t) / nr_ins)
+            flint_printf("%-9s %6wd %8.0f %5.0f%% %9.2f %9.2f %9.2f %9.2f %9.2f\n",
+                    names[i], sizes[j], (double) nr_ins / NR_PROGS, 100.0 * nr_wide / NR_PROGS,
+                    NS(tbatch), NS(twiden), NS(tsplit), NS(tcost), NS(tplan));
+#undef NS
+
+            for (k = 0; k < NR_PROGS; k++)
+            {
+                slp_plan_clear(plan[k]);
+                slp_plan_clear(fixed[k]);
+                slp_clear(p[k]);
+                slp_clear(b[k]);
+                slp_clear(w[k]);
+                slp_clear(v[k]);
+            }
+            slp_randtest_spec_clear(spec);
+        }
+
+    slp_clear(q);
+    _slp_arena_clear(&a);
+    _slp_reset(&c->work, c->limb);
+    _slp_reset(&c->tmp, c->limb);
+    gr_ctx_clear(ctx);
 }
 
 /* The table of the back end for arch. */
@@ -692,6 +840,7 @@ main(int argc, char ** argv)
 
     _back_end(state, ctx, c, SLP_ARCH_ARM64);
     _back_end(state, ctx, c, SLP_ARCH_X86_64);
+    _batches(state, c);
 
     slp_clear(q);
     _slp_arena_clear(&a);

@@ -313,6 +313,72 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
     }
 }
 
+/* Of the Apple M4 (its performance cores), measured by short loops of one
+ * instruction; scalars and vectors take the same.  The window is that of the
+ * floating-point schedulers rather than all there may be in flight.  (Used
+ * for all of arm64, until there are tables of others, or measurements at run
+ * time.) */
+static void
+_cost(slp_op_cost_struct * c, slp_op_t op, int fl)
+{
+    c->nr = 1;
+    c->unit = (fl != 0) ? SLP_UNIT_FP : SLP_UNIT_INT;
+    c->use = 1;
+    c->latency = (fl != 0) ? 2 : 1;
+
+    switch (op)
+    {
+        case SLP_OP_LOAD:
+            c->unit = SLP_UNIT_LOAD;
+            c->latency = 4;
+            break;
+        case SLP_OP_STORE:
+            c->unit = SLP_UNIT_STORE;
+            c->latency = 1;
+            break;
+        case SLP_OP_MUL: case SLP_OP_SQR: case SLP_OP_FMA:
+        case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
+            c->latency = 3;
+            break;
+        case SLP_OP_DIV: case SLP_OP_REM: case SLP_OP_DIVREM: case SLP_OP_INV:
+            /* (one of the four units divides) */
+            c->use = (fl != 0) ? 4 : 6;
+            c->latency = (fl == 64) ? 10 : 8;
+            break;
+        case SLP_OP_SQRT:
+            c->use = 8;
+            c->latency = (fl == 64) ? 13 : 10;
+            break;
+        /* (by several instructions, on both sides) */
+        case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP:
+            if (fl != 0)
+            {
+                c->nr = 8;
+                c->use = 4;
+                c->latency = 10;
+            }
+            break;
+        case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
+            break;
+        /* (to or from the general registers) */
+        case SLP_OP_SET_Z64: case SLP_OP_GET_Z64: case SLP_OP_GET_BITS: case SLP_OP_SET_BITS:
+            c->unit = SLP_UNIT_FP;
+            c->latency = 4;
+            break;
+        default:
+            break;
+    }
+}
+
+static const slp_machine_struct *
+_machine(const slp_target_struct * t)
+{
+    static const slp_machine_struct m4 = { 10, { 6, 4, 3, 2 }, 31, 300, _cost };
+
+    (void) t;
+    return &m4;
+}
+
 static int
 _constant(unsigned op)
 {
@@ -342,7 +408,7 @@ _remake(unsigned op)
 const slp_backend_struct _slp_arm64_backend = {
     _slp_arm64_mop_info, A64M_END, _gpr, sizeof(_gpr), _fpr, sizeof(_fpr), sizeof(_fpr), 0, _reg_name, _cond_name,
     A64M_CSET, A64_NE, A64_HS, -1, _slp_arm64_no_flags, NULL, _test, _negate,
-    _carries, _wide, _enters, _lanes, _slp_arm64_isel, NULL, NULL, NULL, _constant, _remake,
+    _carries, _wide, _enters, _lanes, _machine, _slp_arm64_isel, NULL, NULL, NULL, _constant, _remake,
     _slp_arm64_emit, _slp_arm64_boxed
 };
 

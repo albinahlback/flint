@@ -208,7 +208,7 @@ TEST_FUNCTION_START(slp_batch, state)
 {
     static const int lanes[] = { 1, 1, 2, 3, 4, 8, 16 };
     slp_compiler_t c, c2;
-    slong iter, nr_ok = 0, nr_run = 0, nr_lanes = 0, nr_wide = 0, nr_wide_run = 0;
+    slong iter, nr_ok = 0, nr_run = 0, nr_lanes = 0, nr_wide = 0, nr_wide_run = 0, nr_chosen = 0;
 
     slp_compiler_init(c);
     slp_compiler_init(c2);
@@ -223,7 +223,7 @@ TEST_FUNCTION_START(slp_batch, state)
         slp_code_t f;
         slp_val r;
         slong k, where;
-        int status, w = lanes[n_randint(state, 7)], compiled;
+        int status, w = lanes[n_randint(state, 7)], compiled, chosen;
 
         switch (n_randint(state, 6))
         {
@@ -248,6 +248,7 @@ TEST_FUNCTION_START(slp_batch, state)
         /* any sharing that is allowed, but that Z64 scalars, among them
            lengths and what those are derived from, stay shared */
         slp_plan_init(plan, p, 1);
+        chosen = (n_randint(state, 4) == 0);
         for (k = 0; k < p->nr_args; k++)
         {
             int arr = p->args[k].is_array;
@@ -263,12 +264,16 @@ TEST_FUNCTION_START(slp_batch, state)
                 slp_plan_share(plan, k, 1);
                 continue;
             }
-            /* (this gives the lanes) */
+            /* (this gives the lanes, or else slp_plan chooses them) */
+            if (chosen)
+                continue;
             GR_MUST_SUCCEED(slp_layout_native(l, type == SLP_CARRY ? SLP_Z64 : type, ctx, w));
             slp_plan_fix(plan, k, l);
         }
         if (slp_plan(plan, c, p, NULL) != SLP_SUCCESS)
             TEST_FUNCTION_FAIL("no plan\n");
+        w = plan->lanes;
+        nr_chosen += (chosen && w > 1);
 
         status = slp_batch(q, p, plan);
         for (k = 0, r = 0; k < p->nr_ins - 1; k++)
@@ -362,6 +367,8 @@ TEST_FUNCTION_START(slp_batch, state)
         TEST_FUNCTION_FAIL("%wd of %wd batches widened\n", nr_wide, nr_lanes);
     if (c->host.arch != SLP_ARCH_UNKNOWN && nr_wide_run < nr_wide / 2)
         TEST_FUNCTION_FAIL("%wd of %wd times widened compiled\n", nr_wide_run, 2 * nr_wide);
+    if (c->host.arch == SLP_ARCH_ARM64 && nr_chosen < iter / 100)
+        TEST_FUNCTION_FAIL("%wd plans choosing several lanes\n", nr_chosen);
     if (nr_ok < iter / 2 || (c->host.arch != SLP_ARCH_UNKNOWN && nr_run < nr_ok / 4))
         TEST_FUNCTION_FAIL("%wd programs, %wd batches, %wd compiled\n", iter, nr_ok, nr_run);
 
