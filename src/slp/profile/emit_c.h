@@ -59,6 +59,11 @@ slp_emit_c_prelude(FILE * out)
         "#include <string.h>\n"
         "#include <math.h>\n"
         "\n"
+        "/* defined before as restrict, if the arrays are distinct */\n"
+        "#ifndef SLP_C_RESTRICT\n"
+        "# define SLP_C_RESTRICT\n"
+        "#endif\n"
+        "\n"
         "typedef struct { uint64_t r0, r1; } slp_c_ret;\n"
         "\n"
         "static inline uint64_t slp_c_clz(uint64_t a) { return a ? (uint64_t) __builtin_clzll(a) : 64; }\n"
@@ -347,7 +352,7 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
         if (k > 0)
             fputs(", ", out);
         if (a->is_array)
-            fprintf(out, "%s * A%u", _c_type(p, p->arrs[a->idx].type), (unsigned) a->idx);
+            fprintf(out, "%s * SLP_C_RESTRICT A%u", _c_type(p, p->arrs[a->idx].type), (unsigned) a->idx);
         else
             fprintf(out, "%s v%u", _c_type(p, p->vals[a->idx].type), (unsigned) a->idx);
     }

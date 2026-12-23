@@ -380,8 +380,9 @@ model above:
   either from.
 - **the code**: fmla by element and ld1r on arm64; SVE; gathers for loads at
   addresses that are not consecutive.
-- **batch kernels in p-bench**: it has none.  The timings so far are from
-  programs of their own, on random data, not kept in the tree.
+- **what the batch kernels show** (see "Batch kernels in p-bench"): the
+  choice of W for b_chol and b_lorenz, and code for many lanes that does
+  not fit in registers.
 
 ## Division by divisor
 
@@ -783,6 +784,100 @@ ChaCha (on M4), siphash and xoshiro are at their chains.  Found:
 - **udiv7 on Zen 4**: every version takes twice the bound, which assumes
   a high product a cycle: to confirm by microbenchmark.
 
+## Batch kernels in p-bench
+
+Programs of one instance, done for a batch (p-bench batch), by the W that
+slp_plan chooses and by every other:
+
+| Kernel | Where it is used | What it tries |
+|---|---|---|
+| b_mat4: 4 x 4 product, doubles | graphics, robotics | straight-line FMAs, more values than registers |
+| b_fft: 16 complex points, floats | signal processing | the same, long, with constants |
+| b_chol: solve A x = b, A 6 x 6 positive definite, doubles | Kalman filters, finite elements, batched LAPACK | square roots, divisions, long dependencies |
+| b_lorenz: 32 steps of RK4 for Lorenz's system, each with its own rho, doubles | ensembles of ODEs, parameter sweeps | a loop in the instance with a carried state, a scalar that varies |
+| b_biquad: 2 second-order sections on 32 samples, floats | audio of many channels | a loop over arrays, shared coefficients, state updated in place |
+| b_raytri: a ray against triangles (Moller-Trumbore), floats | ray tracing, collisions | nested ifs, a shared ray, a returned value |
+| b_bschol: Black-Scholes call and put, doubles | finance (PARSEC) | exp and log by the bits of doubles: Z64 ops between vector ops |
+| b_chacha: ChaCha20 blocks, 32-bit limbs | stream ciphers | integers only: no SIMD yet |
+| b_zeval: a polynomial of 16 terms at many points, mod a 32-bit prime | multipoint evaluation, coding theory | Z/nZ: no SIMD yet |
+
+The programs new here are checked against independent C (doubles, libm),
+the others as elsewhere in p-bench.
+
+M4, cycles per instance (2026-12-23; Apple clang and gcc 16, on instances one
+after the other, "AoS", and on Wc interleaved, "AoSoA"):
+
+| Kernel | W | JIT | JIT, W = 1 | JIT, best (W) | clang AoS | gcc AoS | clang AoSoA | gcc AoSoA |
+|---|---|---|---|---|---|---|---|---|
+| b_mat4 | 2 | 10.7 | 16.2 | 10.7 (2) | 9.0 | 17.7 | 16.3 | 17.8 |
+| b_fft | 4 | 12.5 | 43.5 | 12.5 (4) | 42.4 | 26.8 | 50.5 | 12.6 |
+| b_chol | 8 | 43.7 | 51.5 | 33.4 (2) | 45.7 | 38.6 | 25.5 | 32.0 |
+| b_lorenz | 4 | 485 | 1287 | 424 (16) | 1258 | 662 | 1257 | 659 |
+| b_biquad | 8 | 54.8 | 214 | 52.3 (16) | 216 | 221 | 213 | 222 |
+| b_raytri | 4 | 4.5 | 36.9 | 4.4 (8) | 6.9 | 31.6 | 25.9 | 31.9 |
+| b_bschol | 8 | 27.5 | 53.9 | 27.5 (8) | 36.1 | 48.9 | 35.1 | 48.9 |
+| b_chacha | 1 | 248 | 248 | 248 (1) | 247 | 145 | 153 (16) | 138 (16) |
+| b_zeval | 1 | 93.7 | 93.7 | 93.4 (64) | 88.5 | 106 | 89.1 (8) | 108 (8) |
+
+Zen 4 (ifma; clang 18, gcc 14) and Emerald Rapids (odefix; gcc 13), the same
+day, the C columns the best of the compilers.  The JIT uses 256 bits; on Zen
+4 the compilers took 512 in the entries marked *, on the Xeon never:
+
+| Kernel | Zen 4: W | JIT | JIT, best (W) | C AoS | C AoSoA | Xeon: W | JIT | JIT, best (W) | C AoS | C AoSoA |
+|---|---|---|---|---|---|---|---|---|---|---|
+| b_mat4 | 4 | 7.4 | 7.4 (4) | 14.0* | 7.1 | 4 | 8.0 | 8.0 (4) | 16.0 | 8.0 |
+| b_fft | 8 | 9.8 | 9.8 (8) | 38.1* | 7.2 | 8 | 9.6 | 9.6 (8) | 79.0 | 8.1 |
+| b_chol | 16 | 36.3 | 36.3 (16) | 65.2* | 19.7* | 16 | 38.0 | 35.7 (4) | 104 | 34.2 |
+| b_lorenz | 8 | 286 | 235 (16) | 180* | 178* | 8 | 298 | 257 (16) | 1946 | 1897 |
+| b_biquad | 16 | 24.5 | 23.4 (32) | 332 | 333 | 16 | 30.9 | 24.4 (32) | 283 | 288 |
+| b_raytri | 8 | 3.0 | 2.9 (16) | 12.5* | 2.2 | 8 | 6.1 | 4.5 (32) | 58.6 | 61.4 |
+| b_bschol | 8 | 31.9 | 31.9 (8) | 22.0* | 16.6* | 16 | 34.0 | 34.0 (16) | 117 | 28.4 |
+| b_chacha | 1 | 309 | 306 (16) | 50.3* | 34.6* | 1 | 350 | 336 (32) | 84.3 | 50.1 |
+| b_zeval | 1 | 126 | 122 (32) | 115 | 115 | 1 | 135 | 135 (1) | 114 | 115 |
+
+(One of three runs on Zen 4 had b_lorenz at 444 and b_fft at 13.7: the
+throttling of its floating-point units.)
+
+With vectors of 512 bits asked for (SLP_BENCH_BITS=512), the JIT's code for
+the W chosen, two runs each (b_chacha and b_zeval have no vectors):
+
+| Kernel | Zen 4: 256 bits | 512 (W) | best W | Xeon: 256 bits | 512 (W) | best W |
+|---|---|---|---|---|---|---|
+| b_mat4 | 7.3, 7.9 | 8.4, 8.0 (8) | | 8.0 | 5.8, 5.9 (8) | |
+| b_fft | 9.7, 9.9 | 11.9, 11.2 (16) | | 10.6, 9.6 | 6.7, 6.6 (16) | |
+| b_chol | 33.4, 34.3 | 52.3, 51.8 (16) | 28.5 (8) | 38.8, 40.5 | 36.1, 36.2 (16) | 34.7 (8) |
+| b_lorenz | 290, 294 | 193, 202 (8) | | 298 | 169 (16) | |
+| b_biquad | 24.5, 25.2 | 17.4, 26.0 (32) | | 30.9 | 16.9 (32) | 15.7 (64) |
+| b_raytri | 3.0, 3.2 | 2.5, 2.6 (16) | | 6.1 | 5.8 (16) | 3.3 (32) |
+| b_bschol | 31.9, 32.3 | 25.9, 26.5 (8) | | 35.2 | 32.1 (16) | |
+
+On the Xeon they are better for all; on Zen 4, whose units are 256 bits wide,
+for the loops, b_raytri and b_bschol, but not for b_mat4 and b_fft, nor for
+b_chol by the W chosen (16, 1.8 times as slow as 8).
+
+- **Loops in the instance** are where a batch gains most over C: of b_biquad
+  no compiler vectorizes the loop over the lanes, and the JIT is 3.9 times as
+  fast on M4, 14 on Zen 4 and 9 on the Xeon.  Of b_lorenz gcc 14 and 16 do,
+  clang and gcc 13 do not: on Zen 4 gcc is then faster (512 bits).
+- **b_chol**: on M4 the W chosen takes 31% longer than the best, and clang's
+  code for the same 8 lanes takes 25.5 against 43.7.  With 8 lanes each value
+  is 4 registers there, so spills are the first thing to look at, both in the
+  code and in what cost.c takes them to cost.  On Zen 4 C takes 0.54 of the
+  JIT's time, but with 512 bits; on the Xeon, with 256, 0.90.
+- **b_lorenz**: 14 to 22% lost by the choice of W on all three: cost.c does
+  not see what 16 lanes gain in a loop that waits for its own results.  On
+  the Xeon b_biquad and b_raytri lose 27 and 37% too, where 32 lanes are best.
+- **b_mat4**: on M4 clang does better by vectorizing inside of one instance
+  (rows by broadcast elements), which needs no other layout: 9.0, about the 8
+  that 64 FMAs take on 4 units of 2 lanes.
+- **b_bschol**: the Z64 ops of exp and log are done lane by lane.  Slower than
+  C on x86, by 1.2 with vectors as wide (Xeon) and by 1.9 against 512 bits.
+- **b_chacha**: the most to gain by vectors of integers: C takes 0.56 of the
+  JIT's time on M4, 0.14 on the Xeon and 0.11 on Zen 4.  For b_zeval no
+  compiler finds any.
+- 64 lanes of b_fft and b_bschol are refused, for the slots of the spiller
+  (SLP_MAX_SLOTS).
+
 ## Plan
 
 Kernels to add to p-bench first, each with its bounds: one or two from
@@ -810,3 +905,4 @@ to lose or where strict IEEE matters.
 6. (Done, against plain C.) Integers: ChaCha20 and SHA-256 over limbs of
    32 bits, SipHash, xoshiro256**, PCG64, Keccak-f, a 16-element sorting
    network, division by a constant.
+7. (Done.) Batches: see "Batch kernels in p-bench".

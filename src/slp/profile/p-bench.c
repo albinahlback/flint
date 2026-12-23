@@ -47,11 +47,16 @@
  * The C compilers are taken from SLP_BENCH_CC, as "label=command;...",
  * by default "clang=clang;gcc=gcc"; they get -O3, the host's CPU and
  * -ffp-contract=off (slp's floats round each op).
+ * The vectors of the JIT's code for batches are of SLP_BENCH_BITS bits, if set
+ * (256, or 512 where the host has AVX-512), else of the default of the host.
  * References outside FLINT are loaded where given: blst's field
  * multiplications from the shared library at SLP_BENCH_BLST (see _blst).
  *
- *     p-bench            the kernels
- *     p-bench NAME...    the kernels named
+ * After these, kernels done for batches of instances (see _bench_batches).
+ *
+ *     p-bench            the kernels, and the batches
+ *     p-bench NAME...    the kernels and batches named
+ *     p-bench batch      the batches
  *     p-bench check N    checks the C emitter: N random programs of each
  *                        preset, compiled by the first compiler, against
  *                        slp_run
@@ -3029,6 +3034,345 @@ _build_orient2d(slp_t p, gr_ctx_t ctx, slong n)
     slp_loop_end(p, lp, NULL, NULL);
 }
 
+/* Programs for batches *******************************************************************/
+
+/* Programs of one instance, for _bench_batches to make batches of. */
+
+/* ap, bp, xp -> xp = A^(-1) b, for A symmetric positive definite, n x n,
+ * its lower triangle by rows in ap: by Cholesky's A = L L^T and two
+ * triangular solves (n square roots and divisions) */
+#define CHOL_MAX 8
+
+static void
+_build_cholsolve(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr ap, bp, xp;
+    slp_val i0, a[CHOL_MAX][CHOL_MAX], d[CHOL_MAX], x[CHOL_MAX], len;
+    slong i, j, k;
+
+    FLINT_ASSERT(n <= CHOL_MAX);
+    slp_init(p, ctx);
+    slp_fit_length(p, n * n * n + 8 * n * n, n * n * n + 8 * n * n, 8);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    xp = slp_output(p, SLP_MAIN);
+    len = slp_const_z64(p, n);
+    slp_arr_len(p, ap, slp_const_z64(p, n * (n + 1) / 2));
+    slp_arr_len(p, bp, len);
+    slp_arr_len(p, xp, len);
+    i0 = slp_const_z64(p, 0);
+
+    /* L below the diagonal of a, and d = the inverses of its diagonal */
+    for (i = 0; i < n; i++)
+        for (j = 0; j <= i; j++)
+        {
+            a[i][j] = slp_load(p, ap, i0, (int32_t) (i * (i + 1) / 2 + j));
+            for (k = 0; k < j; k++)
+                a[i][j] = slp_sub(p, a[i][j], slp_mul(p, a[i][k], a[j][k]));
+            if (j < i)
+                a[i][j] = slp_mul(p, a[i][j], d[j]);
+            else
+                d[i] = slp_inv(p, slp_sqrt(p, a[i][i]));
+        }
+
+    for (i = 0; i < n; i++)
+    {
+        x[i] = slp_load(p, bp, i0, (int32_t) i);
+        for (k = 0; k < i; k++)
+            x[i] = slp_sub(p, x[i], slp_mul(p, a[i][k], x[k]));
+        x[i] = slp_mul(p, x[i], d[i]);
+    }
+    for (i = n - 1; i >= 0; i--)
+    {
+        for (k = i + 1; k < n; k++)
+            x[i] = slp_sub(p, x[i], slp_mul(p, a[k][i], x[k]));
+        x[i] = slp_mul(p, x[i], d[i]);
+        slp_store(p, xp, i0, (int32_t) i, x[i]);
+    }
+}
+
+/* Lorenz's system, with its usual sigma and beta */
+#define LORENZ_SIGMA 10.0
+#define LORENZ_BETA (8.0 / 3.0)
+#define LORENZ_H 0.01
+
+static void
+_lorenz(slp_t p, slp_val * f, const slp_val * y, slp_val rho)
+{
+    f[0] = slp_mul(p, _cf(p, LORENZ_SIGMA), slp_sub(p, y[1], y[0]));
+    f[1] = slp_sub(p, slp_mul(p, y[0], slp_sub(p, rho, y[2])), y[1]);
+    f[2] = slp_sub(p, slp_mul(p, y[0], y[1]), slp_mul(p, _cf(p, LORENZ_BETA), y[2]));
+}
+
+/* yp, rho, n -> yp = the state yp (x, y, z) after n steps of length
+ * LORENZ_H of the classical Runge-Kutta method */
+static void
+_build_lorenz(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr yp;
+    slp_val rho, nv, i0, y[3], t[3], k[4][3], s, res[3];
+    slp_loop l;
+    slong i, j;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 128, 128, 16);
+    yp = slp_inplace(p, SLP_MAIN);
+    rho = slp_scalar(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, yp, slp_const_z64(p, 3));
+    i0 = slp_const_z64(p, 0);
+
+    for (i = 0; i < 3; i++)
+        y[i] = slp_load(p, yp, i0, (int32_t) i);
+    l = slp_loop_begin(p, nv, 1, 1, 3, y);
+    for (i = 0; i < 3; i++)
+        t[i] = y[i] = slp_loop_carried(l, i);
+    for (j = 0; j < 4; j++)
+    {
+        _lorenz(p, k[j], t, rho);
+        for (i = 0; i < 3 && j < 3; i++)
+            t[i] = slp_add(p, y[i], slp_mul(p, _cf(p, (j == 2) ? LORENZ_H : LORENZ_H / 2), k[j][i]));
+    }
+    for (i = 0; i < 3; i++)
+    {
+        s = slp_add(p, k[1][i], k[2][i]);
+        s = slp_add(p, slp_add(p, k[0][i], k[3][i]), slp_add(p, s, s));
+        t[i] = slp_add(p, y[i], slp_mul(p, _cf(p, LORENZ_H / 6), s));
+    }
+    slp_loop_end(p, l, t, res);
+    for (i = 0; i < 3; i++)
+        slp_store(p, yp, i0, (int32_t) i, res[i]);
+}
+
+/* xp, yp, cp, sp, n -> yp = the n samples xp after BIQUADS second-order
+ * sections, one after the other, with coefficients b0, b1, b2, a1, a2 each
+ * in cp, and two words of state each in sp, updated (transposed direct form
+ * II) */
+#define BIQUADS 2
+
+static void
+_build_biquad(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr xp, yp, cp, sp;
+    slp_val nv, i0, c[5 * BIQUADS], s[2 * BIQUADS], next[2 * BIQUADS], res[2 * BIQUADS], x, y;
+    slp_loop l;
+    slong k;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 64, 16);
+    xp = slp_input(p, SLP_MAIN);
+    yp = slp_output(p, SLP_MAIN);
+    cp = slp_input(p, SLP_MAIN);
+    sp = slp_inplace(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, xp, nv);
+    slp_arr_len(p, yp, nv);
+    slp_arr_len(p, cp, slp_const_z64(p, 5 * BIQUADS));
+    slp_arr_len(p, sp, slp_const_z64(p, 2 * BIQUADS));
+    i0 = slp_const_z64(p, 0);
+
+    for (k = 0; k < 5 * BIQUADS; k++)
+        c[k] = slp_load(p, cp, i0, (int32_t) k);
+    for (k = 0; k < 2 * BIQUADS; k++)
+        s[k] = slp_load(p, sp, i0, (int32_t) k);
+    l = slp_loop_begin(p, nv, 1, 1, 2 * BIQUADS, s);
+    x = slp_load(p, xp, l.index, 0);
+    for (k = 0; k < BIQUADS; k++)
+    {
+        const slp_val * b = c + 5 * k;
+        slp_val s0 = slp_loop_carried(l, 2 * k), s1 = slp_loop_carried(l, 2 * k + 1);
+
+        y = slp_add(p, slp_mul(p, b[0], x), s0);
+        next[2 * k] = slp_add(p, slp_sub(p, slp_mul(p, b[1], x), slp_mul(p, b[3], y)), s1);
+        next[2 * k + 1] = slp_sub(p, slp_mul(p, b[2], x), slp_mul(p, b[4], y));
+        x = y;
+    }
+    slp_store(p, yp, l.index, 0, x);
+    slp_loop_end(p, l, next, res);
+    for (k = 0; k < 2 * BIQUADS; k++)
+        slp_store(p, sp, i0, (int32_t) k, res[k]);
+}
+
+static void
+_cross(slp_t p, slp_val * r, const slp_val * a, const slp_val * b)
+{
+    slong i;
+
+    for (i = 0; i < 3; i++)
+    {
+        slong j = (i + 1) % 3, k = (i + 2) % 3;
+
+        r[i] = slp_sub(p, slp_mul(p, a[j], b[k]), slp_mul(p, a[k], b[j]));
+    }
+}
+
+static slp_val
+_dot3(slp_t p, const slp_val * a, const slp_val * b)
+{
+    slp_val s = slp_mul(p, a[0], b[0]);
+
+    s = slp_add(p, s, slp_mul(p, a[1], b[1]));
+    return slp_add(p, s, slp_mul(p, a[2], b[2]));
+}
+
+/* tp, rp -> the t > 0 for which the ray o + t d (o, d in rp) meets the
+ * triangle tp (three points), or -1 if it does not: Moller and Trumbore's
+ * test, given up as soon as a barycentric coordinate is out of range */
+static void
+_build_raytri(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr tp, rp;
+    slp_val i0, a[9], r[6], e1[3], e2[3], pv[3], tv[3], qv[3], inv, u, v, t, zero, one, miss;
+    slp_cond h, g;
+    slong k;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 128, 128, 16);
+    tp = slp_input(p, SLP_MAIN);
+    rp = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, tp, slp_const_z64(p, 9));
+    slp_arr_len(p, rp, slp_const_z64(p, 6));
+    i0 = slp_const_z64(p, 0);
+    zero = _cf(p, 0);
+    one = _cf(p, 1);
+    miss = _cf(p, -1);
+
+    for (k = 0; k < 9; k++)
+        a[k] = slp_load(p, tp, i0, (int32_t) k);
+    for (k = 0; k < 6; k++)
+        r[k] = slp_load(p, rp, i0, (int32_t) k);
+    for (k = 0; k < 3; k++)
+    {
+        e1[k] = slp_sub(p, a[3 + k], a[k]);
+        e2[k] = slp_sub(p, a[6 + k], a[k]);
+        tv[k] = slp_sub(p, r[k], a[k]);
+    }
+    _cross(p, pv, r + 3, e2);
+    /* (infinite if the ray is parallel to the triangle: then u is infinite
+       or NaN, and this is a miss) */
+    inv = slp_inv(p, _dot3(p, e1, pv));
+    u = slp_mul(p, _dot3(p, tv, pv), inv);
+
+    h = slp_if(p, slp_and(p, slp_le(p, zero, u), slp_le(p, u, one)), 1);
+    _cross(p, qv, tv, e1);
+    v = slp_mul(p, _dot3(p, r + 3, qv), inv);
+    g = slp_if(p, slp_and(p, slp_le(p, zero, v), slp_le(p, slp_add(p, u, v), one)), 1);
+    t = slp_mul(p, _dot3(p, e2, qv), inv);
+    t = slp_sel(p, slp_lt(p, zero, t), t, miss);
+    slp_else(p, g, &t);
+    slp_fi(p, g, &miss, &t);
+    slp_else(p, h, &t);
+    slp_fi(p, h, &miss, &t);
+    slp_return(p, t);
+}
+
+/* e^x for doubles |x| < 700: x = k log(2) + r, a Taylor polynomial of
+ * e^r, and 2^k by its bits (k from those of x / log(2) + 1.5 2^52) */
+static slp_val
+_exp(slp_t p, slp_val x)
+{
+    double shift = 0x1.8p52, f = 1;
+    slp_val t, k, r, y;
+    int64_t w;
+    slong i;
+
+    memcpy(&w, &shift, 8);
+    t = slp_add(p, slp_mul(p, x, _cf(p, 1.4426950408889634)), _cf(p, shift));
+    k = slp_sub(p, slp_get_bits(p, t), slp_const_z64(p, w));
+    t = slp_neg(p, slp_sub(p, t, _cf(p, shift)));
+    r = slp_fma(p, t, _cf(p, 0x1.62e42fefa39efp-1), x);
+    r = slp_fma(p, t, _cf(p, 0x1.abc9e3b39803fp-56), r);
+    for (i = 2; i <= 13; i++)
+        f *= (double) i;
+    y = _cf(p, 1 / f);
+    for (i = 13; i >= 1; i--)
+    {
+        f /= (double) i;
+        y = slp_add(p, slp_mul(p, y, r), _cf(p, 1 / f));
+    }
+    k = slp_mul_2exp(p, slp_add(p, k, slp_const_z64(p, 1023)), slp_const_z64(p, 52));
+    return slp_mul(p, y, slp_set_bits(p, k));
+}
+
+/* log(x) for normal doubles x > 0: x = 2^e m by its bits, m from sqrt(1/2)
+ * to sqrt(2), and the series of 2 atanh((m - 1) / (m + 1)) */
+static slp_val
+_log(slp_t p, slp_val x)
+{
+    slp_val w = slp_get_bits(p, x), e, m, c, one = _cf(p, 1), z, z2, y;
+    slong i;
+
+    e = slp_sub(p, slp_div_2exp(p, w, slp_const_z64(p, 52)), slp_const_z64(p, 1023));
+    m = slp_and(p, w, slp_const_z64(p, (INT64_C(1) << 52) - 1));
+    m = slp_set_bits(p, slp_or(p, m, slp_const_z64(p, INT64_C(1023) << 52)));
+    e = slp_set_z64(p, e);
+    c = slp_lt(p, _cf(p, 1.4142135623730951), m);
+    m = slp_sel(p, c, slp_mul(p, m, _cf(p, 0.5)), m);
+    e = slp_sel(p, c, slp_add(p, e, one), e);
+    z = slp_div(p, slp_sub(p, m, one), slp_add(p, m, one));
+    z2 = slp_mul(p, z, z);
+    y = _cf(p, 2.0 / 21);
+    for (i = 19; i >= 1; i -= 2)
+        y = slp_add(p, slp_mul(p, y, z2), _cf(p, 2.0 / (double) i));
+    return slp_add(p, slp_mul(p, y, z), slp_mul(p, e, _cf(p, 0.6931471805599453)));
+}
+
+/* The normal distribution function by Abramowitz and Stegun's 26.2.17 (to
+ * 7.5e-8), as PARSEC's blackscholes: with q its value at -|x|. */
+static const double _cndf_c[5] = { 0.319381530, -0.356563782, 1.781477937, -1.821255978, 1.330274429 };
+#define CNDF_K 0.2316419
+#define CNDF_S 0.3989422804014327      /* 1 / sqrt(2 pi) */
+
+static slp_val
+_cndf(slp_t p, slp_val x)
+{
+    slp_val one = _cf(p, 1), k, q, d;
+    slong i;
+
+    k = slp_inv(p, slp_add(p, one, slp_mul(p, _cf(p, CNDF_K), slp_abs(p, x))));
+    q = _cf(p, _cndf_c[4]);
+    for (i = 3; i >= 0; i--)
+        q = slp_add(p, slp_mul(p, q, k), _cf(p, _cndf_c[i]));
+    d = slp_mul(p, _cf(p, CNDF_S), _exp(p, slp_mul(p, _cf(p, -0.5), slp_mul(p, x, x))));
+    q = slp_mul(p, slp_mul(p, q, k), d);
+    return slp_sel(p, slp_lt(p, x, _cf(p, 0)), q, slp_sub(p, one, q));
+}
+
+/* ap, rp -> rp = the prices of a call and a put by Black and Scholes, for
+ * the price, the strike, the years left, the rate and the volatility ap */
+static void
+_build_bscholes(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr ap, rp;
+    slp_val i0, a[5], s, d1, d2, k, call;
+    slong i;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 512, 512, 16);
+    ap = slp_input(p, SLP_MAIN);
+    rp = slp_output(p, SLP_MAIN);
+    slp_arr_len(p, ap, slp_const_z64(p, 5));
+    slp_arr_len(p, rp, slp_const_z64(p, 2));
+    i0 = slp_const_z64(p, 0);
+
+    for (i = 0; i < 5; i++)
+        a[i] = slp_load(p, ap, i0, (int32_t) i);
+    s = slp_mul(p, a[4], slp_sqrt(p, a[2]));
+    d1 = slp_add(p, a[3], slp_mul(p, _cf(p, 0.5), slp_mul(p, a[4], a[4])));
+    d1 = slp_add(p, _log(p, slp_div(p, a[0], a[1])), slp_mul(p, d1, a[2]));
+    d1 = slp_div(p, d1, s);
+    d2 = slp_sub(p, d1, s);
+    k = slp_mul(p, a[1], _exp(p, slp_neg(p, slp_mul(p, a[3], a[2]))));
+    call = slp_sub(p, slp_mul(p, a[0], _cndf(p, d1)), slp_mul(p, k, _cndf(p, d2)));
+    slp_store(p, rp, i0, 0, call);
+    /* (by the parity of calls and puts) */
+    slp_store(p, rp, i0, 1, slp_add(p, slp_sub(p, call, a[0]), k));
+}
+
 /* A function of blst (github.com/supranational/blst), from the shared
  * library at SLP_BENCH_BLST (built as cc -O2 -fno-builtin -fPIC -shared
  * src/server.c build/assembly.S, with -D__ADX__ on x86-64 with ADX), or
@@ -4336,6 +4680,888 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
     gr_ctx_clear(flt);
 }
 
+/* Batches *******************************************************************/
+
+/* Each kernel here is the program of one instance, done for m of them, in
+ * cycles per instance: by the JIT's code for the plan that slp_plan makes
+ * and for each other number W of lanes, and by the C compilers' for the
+ * programs that slp_batch makes, for the instances one after the other
+ * (W = 1) and interleaved for the W of the plan (or that of 512 bits if it is
+ * 1, for what the JIT leaves to scalars).  The arrays are said to be distinct
+ * (restrict).
+ *
+ * What is timed is some calls (about 20 us) on the same data, which fits in
+ * L1 or nearly; of a kernel with ifs, one call on more instances, whose data
+ * is new each time and was just laid out, so that its branches are not
+ * learned. */
+
+typedef enum
+{
+    BATCH_IN,           /* array of len elements an instance */
+    BATCH_OUT,
+    BATCH_INOUT,
+    BATCH_SHARED,       /* the same array for all instances */
+    BATCH_SCALAR,       /* a MAIN scalar for each instance */
+    BATCH_N             /* the size n */
+}
+batch_kind;
+
+typedef struct
+{
+    batch_kind kind;
+    int len;            /* of an array: times n, or -len, if len < 0 */
+}
+batch_arg;
+
+/* the W tried: 1, 2, 4, ..., 64 */
+#define BATCH_WS 7
+#define BATCH_ARGS 6
+/* the sets of data */
+#define BATCH_SETS 16
+
+typedef struct
+{
+    const char * name;
+    void (* build)(slp_t p, gr_ctx_t ctx, slong n);
+    slong n;
+    slong m;            /* a multiple of 64, the most lanes */
+    int nr_args;
+    batch_arg args[BATCH_ARGS];
+    int nr_ret;         /* 0 or 1, a MAIN value */
+    int flt;            /* as of kernel, */
+    uint32_t fp;
+    int bits;
+    const ulong * mod;  /* and over Z/nZ for n = mod[0] if not NULL */
+    int fresh;          /* whether to time one call for each set of data */
+    /* Makes the inputs of an instance, x[k] being argument k, out of random
+       numbers in [0, 1) (floats), below n or below 2^bits, or NULL. */
+    void (* make)(double ** x, slong n);
+    /* The same in C (of doubles), for checking the program: sets the outputs
+       in x, and the value returned, to within tol (1 + |y|), or NULL. */
+    void (* ref)(double ** x, double * ret, slong n);
+    double tol;
+}
+batch_kernel;
+
+static void
+_make_sym(double ** x, slong n)
+{
+    slong k;
+
+    (void) n;
+    for (k = 0; k < 32; k++)
+        x[0][k] = 2 * x[0][k] - 1;
+}
+
+/* A = L L^T + 1, for a random L */
+static void
+_make_cholsolve(double ** x, slong n)
+{
+    double l[CHOL_MAX][CHOL_MAX];
+    slong i, j, k;
+
+    for (i = 0; i < n; i++)
+        for (j = 0; j <= i; j++)
+            l[i][j] = 2 * x[0][i * (i + 1) / 2 + j] - 1;
+    for (i = 0; i < n; i++)
+        for (j = 0; j <= i; j++)
+        {
+            double s = (i == j);
+
+            for (k = 0; k <= j; k++)
+                s += l[i][k] * l[j][k];
+            x[0][i * (i + 1) / 2 + j] = s;
+        }
+}
+
+/* (by Gauss and Jordan's elimination) */
+static void
+_ref_cholsolve(double ** x, double * ret, slong n)
+{
+    double a[CHOL_MAX][CHOL_MAX + 1];
+    slong i, j, k;
+
+    (void) ret;
+    for (i = 0; i < n; i++)
+    {
+        for (j = 0; j <= i; j++)
+            a[i][j] = a[j][i] = x[0][i * (i + 1) / 2 + j];
+        a[i][n] = x[1][i];
+    }
+    for (k = 0; k < n; k++)
+        for (i = 0; i < n; i++)
+        {
+            double f = a[i][k] / a[k][k];
+
+            for (j = k; j <= n && i != k; j++)
+                a[i][j] -= f * a[k][j];
+        }
+    for (i = 0; i < n; i++)
+        x[2][i] = a[i][n] / a[i][i];
+}
+
+static void
+_make_lorenz(double ** x, slong n)
+{
+    (void) n;
+    x[0][0] = 20 * x[0][0] - 10;
+    x[0][1] = 20 * x[0][1] - 10;
+    x[0][2] = 20 + 10 * x[0][2];
+    x[1][0] = 20 + 10 * x[1][0];
+}
+
+static void
+_ref_lorenz(double ** x, double * ret, slong n)
+{
+    static const double c[4] = { 0, 0.5, 0.5, 1 }, w[4] = { 1, 2, 2, 1 };
+    double * y = x[0], rho = x[1][0], k[3], t[3], s[3];
+    slong i, j;
+
+    (void) ret;
+    while (n-- > 0)
+    {
+        k[0] = k[1] = k[2] = 0;
+        s[0] = s[1] = s[2] = 0;
+        for (j = 0; j < 4; j++)
+        {
+            for (i = 0; i < 3; i++)
+                t[i] = y[i] + LORENZ_H * c[j] * k[i];
+            k[0] = LORENZ_SIGMA * (t[1] - t[0]);
+            k[1] = t[0] * (rho - t[2]) - t[1];
+            k[2] = t[0] * t[1] - LORENZ_BETA * t[2];
+            for (i = 0; i < 3; i++)
+                s[i] += w[j] * k[i];
+        }
+        for (i = 0; i < 3; i++)
+            y[i] += LORENZ_H / 6 * s[i];
+    }
+}
+
+/* Samples in [-1, 1), and Butterworth's low pass of order 4, at a tenth of
+ * the rate of the samples */
+static void
+_make_biquad(double ** x, slong n)
+{
+    static const double q[BIQUADS] = { 0.5411961001461969, 1.3065629648763766 };
+    double w = 2 * PI / 10, a, b;
+    slong k;
+
+    for (k = 0; k < n; k++)
+        x[0][k] = 2 * x[0][k] - 1;
+    for (k = 0; k < BIQUADS; k++)
+    {
+        a = sin(w) / (2 * q[k]);
+        b = (1 - cos(w)) / 2 / (1 + a);
+        x[2][5 * k] = b;
+        x[2][5 * k + 1] = 2 * b;
+        x[2][5 * k + 2] = b;
+        x[2][5 * k + 3] = -2 * cos(w) / (1 + a);
+        x[2][5 * k + 4] = (1 - a) / (1 + a);
+    }
+}
+
+/* (section by section) */
+static void
+_ref_biquad(double ** x, double * ret, slong n)
+{
+    slong i, k;
+
+    (void) ret;
+    for (i = 0; i < n; i++)
+        x[1][i] = x[0][i];
+    for (k = 0; k < BIQUADS; k++)
+    {
+        const double * c = x[2] + 5 * k;
+        double * s = x[3] + 2 * k;
+
+        for (i = 0; i < n; i++)
+        {
+            double u = x[1][i], y = c[0] * u + s[0];
+
+            s[0] = c[1] * u - c[3] * y + s[1];
+            s[1] = c[2] * u - c[4] * y;
+            x[1][i] = y;
+        }
+    }
+}
+
+/* Triangles in [-1, 1)^3, and a ray from below, nearly along the z axis */
+static void
+_make_raytri(double ** x, slong n)
+{
+    static const double ray[6] = { 0.1, -0.05, -2, -0.02, 0.03, 1 };
+    slong k;
+
+    (void) n;
+    for (k = 0; k < 9; k++)
+        x[0][k] = 2 * x[0][k] - 1;
+    for (k = 0; k < 6; k++)
+        x[1][k] = ray[k];
+}
+
+/* (by the sides of the edges that the ray passes on, in the plane z = 0 of
+ * coordinates with the ray as the z axis) */
+static void
+_ref_raytri(double ** x, double * ret, slong n)
+{
+    const double * o = x[1], * d = x[1] + 3;
+    double px[3], py[3], w[3], s;
+    slong k;
+
+    (void) n;
+    /* the ray is where z = o_z + t (d_z = 1): x and y less those of it */
+    for (k = 0; k < 3; k++)
+    {
+        const double * v = x[0] + 3 * k;
+
+        px[k] = v[0] - o[0] - (v[2] - o[2]) * d[0];
+        py[k] = v[1] - o[1] - (v[2] - o[2]) * d[1];
+    }
+    for (k = 0; k < 3; k++)
+    {
+        slong i = (k + 1) % 3, j = (k + 2) % 3;
+
+        w[k] = px[i] * py[j] - px[j] * py[i];
+    }
+    s = w[0] + w[1] + w[2];
+    ret[0] = -1;
+    if ((w[0] >= 0 && w[1] >= 0 && w[2] >= 0) || (w[0] <= 0 && w[1] <= 0 && w[2] <= 0))
+        ret[0] = (w[0] * x[0][2] + w[1] * x[0][5] + w[2] * x[0][8]) / s - o[2];
+}
+
+static void
+_make_bscholes(double ** x, slong n)
+{
+    static const double lo[5] = { 50, 50, 0.1, 0.01, 0.1 }, hi[5] = { 150, 150, 2, 0.1, 0.6 };
+    slong k;
+
+    (void) n;
+    for (k = 0; k < 5; k++)
+        x[0][k] = lo[k] + (hi[k] - lo[k]) * x[0][k];
+}
+
+static double
+_ref_cndf(double x)
+{
+    double k = 1 / (1 + CNDF_K * fabs(x)), q = 0;
+    int i;
+
+    for (i = 4; i >= 0; i--)
+        q = (q + _cndf_c[i]) * k;
+    q *= CNDF_S * exp(-0.5 * x * x);
+    return (x < 0) ? q : 1 - q;
+}
+
+static void
+_ref_bscholes(double ** x, double * ret, slong n)
+{
+    const double * a = x[0];
+    double s = a[4] * sqrt(a[2]), d1 = (log(a[0] / a[1]) + (a[3] + a[4] * a[4] / 2) * a[2]) / s, d2 = d1 - s;
+    double k = a[1] * exp(-a[3] * a[2]);
+
+    (void) ret;
+    (void) n;
+    x[1][0] = a[0] * _ref_cndf(d1) - k * _ref_cndf(d2);
+    x[1][1] = x[1][0] - a[0] + k;
+}
+
+static const batch_kernel batch_kernels[] = {
+    { "b_mat4", _build_mat_flt, 4, 64, 3, { { BATCH_IN, -16 }, { BATCH_IN, -16 }, { BATCH_OUT, -16 } },
+        0, 64, SLP_FP_CONTRACT, 0, NULL, 0, NULL, NULL, 0 },
+    { "b_fft", _build_fft, 16, 64, 2, { { BATCH_IN, 2 }, { BATCH_OUT, 2 } },
+        0, 32, SLP_FP_CONTRACT, 0, NULL, 0, _make_sym, NULL, 0 },
+    { "b_chol", _build_cholsolve, 6, 64, 3, { { BATCH_IN, -21 }, { BATCH_IN, 1 }, { BATCH_OUT, 1 } },
+        0, 64, SLP_FP_CONTRACT, 0, NULL, 0, _make_cholsolve, _ref_cholsolve, 1e-10 },
+    { "b_lorenz", _build_lorenz, 32, 64, 3, { { BATCH_INOUT, -3 }, { BATCH_SCALAR, 0 }, { BATCH_N, 0 } },
+        0, 64, SLP_FP_CONTRACT, 0, NULL, 0, _make_lorenz, _ref_lorenz, 1e-10 },
+    { "b_biquad", _build_biquad, 32, 64, 5, { { BATCH_IN, 1 }, { BATCH_OUT, 1 }, { BATCH_SHARED, -5 * BIQUADS },
+        { BATCH_INOUT, -2 * BIQUADS }, { BATCH_N, 0 } },
+        0, 32, SLP_FP_CONTRACT, 0, NULL, 0, _make_biquad, _ref_biquad, 1e-5 },
+    { "b_raytri", _build_raytri, 1, 2048, 2, { { BATCH_IN, -9 }, { BATCH_SHARED, -6 } },
+        1, 32, 0, 0, NULL, 1, _make_raytri, _ref_raytri, 1e-3 },
+    { "b_bschol", _build_bscholes, 1, 512, 2, { { BATCH_IN, -5 }, { BATCH_OUT, -2 } },
+        0, 64, SLP_FP_CONTRACT, 0, NULL, 0, _make_bscholes, _ref_bscholes, 1e-11 },
+    { "b_chacha", _build_chacha, 20, 64, 2, { { BATCH_OUT, -16 }, { BATCH_IN, -16 } },
+        0, 0, 0, 32, NULL, 0, NULL, NULL, 0 },
+    { "b_zeval", _build_zn_horner, 16, 256, 3, { { BATCH_SHARED, 1 }, { BATCH_N, 0 }, { BATCH_SCALAR, 0 } },
+        1, 0, 0, 0, _nm32, 0, NULL, NULL, 0 },
+};
+
+#define NR_BATCH_KERNELS ((slong) (sizeof(batch_kernels) / sizeof(batch_kernels[0])))
+
+/* The data of a kernel, of words of sz bytes, the instances one after the
+ * other: argument k, of len[k] elements an instance, and the value returned
+ * after the arguments. */
+typedef struct
+{
+    const batch_kernel * K;
+    slong sz;
+    slong len[BATCH_ARGS + 1];
+    char * in[BATCH_SETS][BATCH_ARGS + 1];
+    char * want[BATCH_ARGS + 1];        /* what set 0 gives */
+}
+batch_data;
+
+/* Code for the layouts of plan, its data, and arguments as words. */
+typedef struct
+{
+    const slp_plan_struct * plan;
+    bench_fn fn;
+    void * buf[BATCH_ARGS + 1];
+    uint64_t word[8];
+    double t;
+}
+batch_version;
+
+static int
+_batch_written(const batch_kernel * K, slong k)
+{
+    return k == K->nr_args || K->args[k].kind == BATCH_OUT || K->args[k].kind == BATCH_INOUT;
+}
+
+/* Whether there is anything at k: an array, or a scalar that varies. */
+static int
+_batch_is_data(const batch_kernel * K, slong k)
+{
+    return (k == K->nr_args) ? K->nr_ret != 0 : K->args[k].kind != BATCH_N;
+}
+
+static void
+_put(char * x, double v, const batch_kernel * K)
+{
+    if (K->flt == 64)
+        memcpy(x, &v, 8);
+    else if (K->flt == 32)
+    {
+        float f = (float) v;
+
+        memcpy(x, &f, 4);
+    }
+    else
+        _slp_word_set(x, (uint64_t) v, (K->bits != 0) ? K->bits / 8 : 8);
+}
+
+static double
+_get_flt(const char * x, int flt)
+{
+    double d;
+    float f;
+
+    if (flt == 32)
+    {
+        memcpy(&f, x, 4);
+        return f;
+    }
+    memcpy(&d, x, 8);
+    return d;
+}
+
+static void
+_batch_data_init(batch_data * D, const batch_kernel * K, const slp_t p, flint_rand_t state)
+{
+    double * x[BATCH_ARGS], * y[BATCH_ARGS];
+    slong s, j, k, i;
+
+    FLINT_ASSERT(K->bits == 0 || K->bits == 32);
+    D->K = K;
+    D->sz = p->ctx->sizeof_elem;
+    for (k = 0; k <= K->nr_args; k++)
+    {
+        int len = (k == K->nr_args) ? 0 : K->args[k].len;
+
+        D->len[k] = !_batch_is_data(K, k) ? 0 : (len == 0) ? 1 : (len < 0) ? -len : len * K->n;
+        D->want[k] = flint_calloc(D->len[k] * K->m + 1, D->sz);
+        for (s = 0; s < BATCH_SETS; s++)
+            D->in[s][k] = flint_calloc(D->len[k] * K->m + 1, D->sz);
+        if (k < K->nr_args)
+        {
+            x[k] = flint_calloc(D->len[k] + 32, sizeof(double));
+            y[k] = flint_calloc(D->len[k] + 32, sizeof(double));
+        }
+    }
+
+    for (s = 0; s < BATCH_SETS; s++)
+        for (j = 0; j < K->m; j++)
+        {
+            void * ptr[BATCH_ARGS];
+            int64_t n = K->n;
+            uint64_t ret[2] = { 0, 0 };
+            double r = 0;
+
+            for (k = 0; k < K->nr_args; k++)
+                for (i = 0; i < D->len[k] && (K->args[k].kind != BATCH_SHARED || j == 0); i++)
+                {
+                    ulong top = (K->mod != NULL) ? K->mod[0] : UWORD(1) << 32;
+
+                    x[k][i] = (K->args[k].kind == BATCH_OUT) ? 0
+                            : (K->flt != 0) ? (double) (n_randlimb(state) >> 11) * 0x1p-53
+                            : (double) n_randint(state, top);
+                }
+            if (K->make != NULL)
+                K->make(x, K->n);
+            for (k = 0; k < K->nr_args; k++)
+                for (i = 0; i < D->len[k]; i++)
+                {
+                    char * e = D->in[s][k] + ((K->args[k].kind == BATCH_SHARED ? 0 : j * D->len[k]) + i) * D->sz;
+
+                    _put(e, x[k][i], K);
+                    y[k][i] = (K->flt != 0) ? _get_flt(e, K->flt) : 0;
+                }
+            if (s != 0)
+                continue;
+
+            /* what it should do */
+            for (k = 0; k < K->nr_args; k++)
+            {
+                slong at = (K->args[k].kind == BATCH_SHARED) ? 0 : j * D->len[k] * D->sz;
+
+                ptr[k] = (K->args[k].kind == BATCH_N) ? (void *) &n : D->want[k] + at;
+                memcpy(D->want[k] + at, D->in[0][k] + at, D->len[k] * D->sz);
+            }
+            if (slp_run(ret, p, ptr, SLP_RUN_DEBUG) != GR_SUCCESS)
+            {
+                flint_printf("%s: slp_run failed\n", K->name);
+                flint_abort();
+            }
+            if (K->nr_ret != 0)
+                _slp_word_set(D->want[K->nr_args] + j * D->sz, ret[0], D->sz);
+
+            if (K->ref == NULL)
+                continue;
+            K->ref(y, &r, K->n);
+            for (k = 0; k <= K->nr_args; k++)
+                for (i = 0; i < D->len[k] && _batch_written(K, k); i++)
+                {
+                    double u = _get_flt(D->want[k] + (j * D->len[k] + i) * D->sz, K->flt);
+                    double v = (k == K->nr_args) ? r : y[k][i];
+
+                    if (!(fabs(u - v) <= K->tol * (1 + fabs(v))))
+                    {
+                        flint_printf("%s: the program disagrees with its reference: %.17g, not %.17g "
+                                "(instance %wd, argument %wd, element %wd)\n", K->name, u, v, j, k, i);
+                        flint_abort();
+                    }
+                }
+        }
+
+    for (k = 0; k < K->nr_args; k++)
+    {
+        flint_free(x[k]);
+        flint_free(y[k]);
+    }
+}
+
+static void
+_batch_data_clear(batch_data * D)
+{
+    slong s, k;
+
+    for (k = 0; k <= D->K->nr_args; k++)
+    {
+        flint_free(D->want[k]);
+        for (s = 0; s < BATCH_SETS; s++)
+            flint_free(D->in[s][k]);
+    }
+}
+
+static slp_layout_srcptr
+_batch_layout(const batch_version * V, slong k)
+{
+    return (k == V->plan->nr_args) ? V->plan->ret : V->plan->args + k;
+}
+
+/* Sets V to the code f, for the layouts of plan. */
+static void
+_batch_version_init(batch_version * V, const slp_plan_t plan, void * f, const batch_data * D)
+{
+    const batch_kernel * K = D->K;
+    slong k, nr = 0;
+
+    memset(V, 0, sizeof(*V));
+    V->plan = plan;
+    V->t = 1e300;
+    for (k = 0; k <= K->nr_args; k++)
+    {
+        if (_batch_is_data(K, k))
+        {
+            size_t size = slp_layout_size(_batch_layout(V, k), D->len[k], K->m);
+
+            /* (in whole lines of cache) */
+            V->buf[k] = flint_aligned_alloc(64, (size + 63) / 64 * 64);
+            memset(V->buf[k], 0, size);
+            V->word[nr++] = (uint64_t) (uintptr_t) V->buf[k];
+        }
+        else if (k < K->nr_args)
+            V->word[nr++] = (uint64_t) K->n;
+    }
+    V->word[nr++] = (uint64_t) K->m;
+    V->fn.f = f;
+    V->fn.k = (int) nr;
+}
+
+static void
+_batch_version_clear(batch_version * V)
+{
+    slong k;
+
+    for (k = 0; k <= BATCH_ARGS; k++)
+        if (V->buf[k] != NULL)
+            flint_aligned_free(V->buf[k]);
+}
+
+static void
+_batch_set(batch_version * V, const batch_data * D, slong s, gr_ctx_struct * ctx)
+{
+    slong k;
+
+    for (k = 0; k <= D->K->nr_args; k++)
+        if (V->buf[k] != NULL)
+            slp_pack(V->buf[k], _batch_layout(V, k), D->in[s][k], D->len[k], D->len[k], D->K->m, ctx);
+}
+
+/* Whether V does set 0 as slp_run did. */
+static int
+_batch_agrees(batch_version * V, const batch_data * D, gr_ctx_struct * ctx)
+{
+    const batch_kernel * K = D->K;
+    slong k;
+    int ok = 1;
+
+    _batch_set(V, D, 0, ctx);
+    _run(&V->fn, V->word, 1);
+    for (k = 0; k <= K->nr_args; k++)
+    {
+        bench_result got, want;
+
+        if (V->buf[k] == NULL || !_batch_written(K, k))
+            continue;
+        want.w = D->want[k];
+        want.len = got.len = D->len[k] * K->m * D->sz;
+        got.w = flint_malloc(got.len);
+        slp_unpack(got.w, D->len[k], V->buf[k], _batch_layout(V, k), D->len[k], K->m, ctx);
+        ok &= (K->fp != 0) ? _result_close(&got, &want, K->flt) : _result_equal(&got, &want);
+        flint_free(got.w);
+    }
+    return ok;
+}
+
+/* Nanoseconds, finer than _now where that is only of whole microseconds. */
+static double
+_now_fine(void)
+{
+#if defined(__APPLE__)
+    return (double) clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    return _now();
+#endif
+}
+
+/* The nanoseconds that taking the time takes. */
+static double
+_clock_time(void)
+{
+    double t0 = _now_fine();
+    slong i;
+
+    for (i = 0; i < 100000; i++)
+        (void) _now_fine();
+    return (_now_fine() - t0) / 100000;
+}
+
+/* V[j].t = the nanoseconds an instance takes: the best of some rounds, in
+ * each of which every version does all the sets, in turns. */
+static void
+_batch_time(batch_version * V, slong nr, const batch_data * D, gr_ctx_struct * ctx)
+{
+    slong r, j, s, reps[BATCH_WS + 2 * MAX_CC];
+    double clock;
+
+    _warm_up(200);
+    clock = _clock_time();
+    for (j = 0; j < nr; j++)
+        for (reps[j] = 1; !D->K->fresh; reps[j] *= 2)
+        {
+            double t0;
+
+            _batch_set(V + j, D, 0, ctx);
+            t0 = _now_fine();
+            _run(&V[j].fn, V[j].word, reps[j]);
+            if (_now_fine() - t0 > 2e4)
+                break;
+        }
+
+    for (r = 0; r < 15; r++)
+        for (j = 0; j < nr; j++)
+        {
+            double t = 0;
+
+            for (s = 0; s < BATCH_SETS; s++)
+            {
+                double t0;
+
+                _batch_set(V + j, D, s, ctx);
+                t0 = _now_fine();
+                _run(&V[j].fn, V[j].word, reps[j]);
+                t += _now_fine() - t0 - clock;
+            }
+            V[j].t = FLINT_MIN(V[j].t, t / (double) (BATCH_SETS * D->K->m * reps[j]));
+        }
+}
+
+/* Prints the program of the batch as C, that over Z/nZ lowered to limbs. */
+static void
+_batch_emit(const char * src, const slp_t p, const slp_plan_t plan, gr_ctx_struct * limb)
+{
+    FILE * out = fopen(src, "w");
+    slp_t q, r;
+
+    if (out == NULL)
+        flint_abort();
+    fprintf(out, "#define SLP_C_RESTRICT restrict\n");
+    slp_emit_c_prelude(out);
+    slp_init(q, p->ctx);
+    if (slp_batch(q, p, plan) != SLP_SUCCESS)
+        flint_abort();
+    if (_slp_ctx_nmod(p->ctx))
+    {
+        slp_arena_struct a;
+
+        _slp_arena_init(&a);
+        slp_init(r, limb);
+        if (_slp_lower_nmod(r, q, &a) != SLP_SUCCESS)
+            flint_abort();
+        if (slp_emit_c(out, r, "kernel") != 0)
+            flint_abort();
+        slp_clear(r);
+        _slp_arena_clear(&a);
+    }
+    else if (slp_emit_c(out, q, "kernel") != 0)
+        flint_abort();
+    slp_clear(q);
+    fclose(out);
+}
+
+static void
+_plan_init(slp_plan_t plan, const batch_kernel * K, const slp_t p, int w)
+{
+    slong k;
+
+    slp_plan_init(plan, p, 1);
+    for (k = 0; k < K->nr_args; k++)
+    {
+        if (K->args[k].kind == BATCH_SHARED)
+            slp_plan_share(plan, k, 1);
+        else if (w != 0 && K->args[k].kind != BATCH_N)
+        {
+            slp_layout_t l;
+
+            if (slp_layout_native(l, SLP_MAIN, p->ctx, w) != SLP_SUCCESS)
+                flint_abort();
+            slp_plan_fix(plan, k, l);
+        }
+    }
+}
+
+static void
+_bench_batch(const char * dir, const batch_kernel * K, const compiler * cc, int nr_cc, slp_compiler_t comp,
+        double unit, flint_rand_t state)
+{
+    gr_ctx_t ctx, limb;
+    slp_t p;
+    slp_opts_struct opts[1];
+    slp_target_struct target;
+    slp_plan_t plan, plans[BATCH_WS + 1];
+    slp_code_t code[BATCH_WS];
+    batch_data D[1];
+    batch_version V[BATCH_WS + 2 * MAX_CC];
+    void * lib[2 * MAX_CC];
+    slong nr = 0, k, r;
+    int at[2 * MAX_CC], jat[BATCH_WS], j, best = 0, wc, chosen = -1;
+    double tplan = 0, tcomp = 0;
+
+    gr_ctx_init_limb(limb);
+    if (K->mod != NULL) gr_ctx_init_nmod(ctx, K->mod[0]);
+    else if (K->flt == 64) GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+    else if (K->flt == 32) gr_ctx_init_ffloat(ctx);
+    else gr_ctx_init_uint(ctx, K->bits);
+    K->build(p, ctx, K->n);
+    _batch_data_init(D, K, p, state);
+
+    target = comp->host;
+    if (getenv("SLP_BENCH_BITS") != NULL)
+        target.vector_bits = atoi(getenv("SLP_BENCH_BITS"));
+    opts->target = &target;
+    opts->fp = K->fp;
+    opts->objective = SLP_OBJECTIVE_DEFAULT;
+
+    /* the plan */
+    _plan_init(plan, K, p, 0);
+    for (r = 0; r <= 20; r++)
+    {
+        slp_code_t f;
+        double t0 = _now(), t1;
+
+        slp_code_init(f);
+        if (slp_plan(plan, comp, p, opts) != SLP_SUCCESS)
+        {
+            flint_printf("%s: no plan\n", K->name);
+            flint_abort();
+        }
+        t1 = _now();
+        if (slp_compile_plan(f, comp, p, plan) != SLP_SUCCESS)
+        {
+            flint_printf("%s: not compiled\n", K->name);
+            flint_abort();
+        }
+        /* (not the first, on cold caches) */
+        if (r > 0)
+        {
+            tplan += (t1 - t0) / 20 / 1e3;
+            tcomp += (_now() - t1) / 20 / 1e3;
+        }
+        slp_code_clear(f);
+    }
+
+    /* the JIT, for each W */
+    for (k = 0; k < BATCH_WS; k++)
+    {
+        int w = 1 << k;
+
+        _plan_init(plans[k], K, p, w);
+        slp_code_init(code[k]);
+        jat[k] = -1;
+        if (slp_plan(plans[k], comp, p, opts) != SLP_SUCCESS)
+            flint_abort();
+        if (slp_compile_plan(code[k], comp, p, plans[k]) != SLP_SUCCESS)
+            continue;
+        _batch_version_init(V + nr, plans[k], code[k]->entry, D);
+        if (!_batch_agrees(V + nr, D, ctx))
+        {
+            flint_printf("%s: the JIT's code for %d lanes disagrees\n", K->name, w);
+            flint_abort();
+        }
+        if (w == plan->lanes)
+            chosen = (int) k;
+        jat[k] = (int) nr++;
+    }
+    if (chosen < 0 || jat[0] < 0)
+        flint_abort();
+
+    /* the C compilers, for W = 1 and wc */
+    wc = (plan->lanes > 1) ? plan->lanes : 64 / (int) D->sz;
+    _plan_init(plans[BATCH_WS], K, p, wc);
+    if (slp_plan(plans[BATCH_WS], comp, p, opts) != SLP_SUCCESS)
+        flint_abort();
+    for (k = 0; k < 2; k++)
+    {
+        const slp_plan_struct * pl = (k == 0) ? plans[0] : plans[BATCH_WS];
+        char src[512], so[1024];
+
+        snprintf(src, sizeof(src), "%s/%s_%d.c", dir, K->name, pl->lanes);
+        _batch_emit(src, p, pl, limb);
+        for (j = 0; j < nr_cc; j++)
+        {
+            slong i = 2 * j + k;
+            void * f = NULL;
+
+            snprintf(so, sizeof(so), "%s/%s_%d_%s.so", dir, K->name, pl->lanes, cc[j].label);
+            at[i] = -1;
+            lib[i] = NULL;
+            if (_cc(cc + j, src, so, K->fp) < 0)
+                continue;
+            if ((lib[i] = dlopen(so, RTLD_NOW | RTLD_LOCAL)) == NULL || (f = dlsym(lib[i], "kernel")) == NULL)
+            {
+                flint_printf("%s: %s\n", K->name, dlerror());
+                flint_abort();
+            }
+            _batch_version_init(V + nr, pl, f, D);
+            if (!_batch_agrees(V + nr, D, ctx))
+            {
+                flint_printf("%s: %s's code for %d lanes disagrees\n", K->name, cc[j].label, pl->lanes);
+                flint_abort();
+            }
+            at[i] = (int) nr++;
+        }
+    }
+
+    _batch_time(V, nr, D, ctx);
+    for (k = 1; k < BATCH_WS; k++)
+        if (jat[k] >= 0 && V[jat[k]].t < V[jat[best]].t)
+            best = (int) k;
+
+    flint_printf("%-9s %4wd %3d %9.2f %9.2f %9.2f %4d", K->name, K->n, plan->lanes, V[jat[chosen]].t * unit,
+            V[jat[0]].t * unit, V[jat[best]].t * unit, 1 << best);
+    for (k = 0; k < 2; k++)
+    {
+        if (k == 1)
+            flint_printf(" %4d", wc);
+        for (j = 0; j < nr_cc; j++)
+        {
+            if (at[2 * j + k] >= 0)
+                flint_printf(" %9.2f", V[at[2 * j + k]].t * unit);
+            else
+                flint_printf(" %9s", "-");
+        }
+    }
+    flint_printf(" %9.0f %9.0f", tplan, tcomp);
+    for (k = 0; k < BATCH_WS; k++)
+        if (jat[k] < 0)
+            flint_printf("  (W = %d not compiled)", 1 << k);
+    flint_printf("\n");
+
+    for (k = 0; k < nr; k++)
+        _batch_version_clear(V + k);
+    for (k = 0; k < 2 * nr_cc; k++)
+        if (lib[k] != NULL)
+            dlclose(lib[k]);
+    for (k = 0; k < BATCH_WS; k++)
+        slp_code_clear(code[k]);
+    for (k = 0; k <= BATCH_WS; k++)
+        slp_plan_clear(plans[k]);
+    slp_plan_clear(plan);
+    _batch_data_clear(D);
+    slp_clear(p);
+    gr_ctx_clear(ctx);
+    gr_ctx_clear(limb);
+}
+
+static void
+_bench_batches(const char * dir, flint_rand_t state, int nr_only, char * const * only)
+{
+    compiler cc[MAX_CC];
+    int nr_cc = _compilers(cc, MAX_CC), j, k;
+    double ghz = _ghz(), unit = (ghz > 0) ? ghz : 1;
+    slp_compiler_t comp;
+    slong ki;
+
+    slp_compiler_init(comp);
+    flint_printf("batches: %s per instance", (ghz > 0) ? "cycles" : "nanoseconds");
+    if (ghz > 0)
+        flint_printf(", at %.2f GHz", ghz);
+    flint_printf(";\nW: the lanes planned; best: the fastest of W = 1, 2, 4, ..., 64; then the C\n"
+                 "compilers, on instances one after the other and on Wc interleaved; the times to\n"
+                 "plan and to compile in us\n\n");
+
+    flint_printf("%-9s %4s %3s %9s %9s %9s %4s", "kernel", "n", "W", "jit", "jit W=1", "jit best", "at W");
+    for (k = 0; k < 2; k++)
+    {
+        if (k == 1)
+            flint_printf(" %4s", "Wc");
+        for (j = 0; j < nr_cc; j++)
+            flint_printf(" %5.5s%s", cc[j].label, (k == 0) ? " W=1" : "  Wc");
+    }
+    flint_printf(" %9s %9s\n", "plan us", "jit us");
+
+    for (ki = 0; ki < NR_BATCH_KERNELS; ki++)
+    {
+        for (j = 0; j < nr_only && strcmp(only[j], batch_kernels[ki].name) != 0; j++)
+            ;
+        if (nr_only == 0 || j < nr_only)
+            _bench_batch(dir, batch_kernels + ki, cc, nr_cc, comp, unit, state);
+    }
+    slp_compiler_clear(comp);
+}
+
 /* Checking the C emitter ****************************************************/
 
 typedef void (* boxed_fn)(uint64_t *, void * const *);
@@ -4514,8 +5740,23 @@ main(int argc, char ** argv)
 
     if (argc > 1 && strcmp(argv[1], "check") == 0)
         _check(dir, (argc > 2) ? strtol(argv[2], NULL, 10) : 100, state);
+    else if (argc == 2 && strcmp(argv[1], "batch") == 0)
+        _bench_batches(dir, state, 0, NULL);
     else
-        _bench(dir, state, argc - 1, argv + 1);
+    {
+        int j, nr_batch = 0;
+        slong k;
+
+        for (j = 1; j < argc; j++)
+            for (k = 0; k < NR_BATCH_KERNELS; k++)
+                nr_batch += (strcmp(argv[j], batch_kernels[k].name) == 0);
+        if (argc == 1 || nr_batch < argc - 1)
+            _bench(dir, state, argc - 1, argv + 1);
+        if (argc == 1)
+            flint_printf("\n");
+        if (argc == 1 || nr_batch > 0)
+            _bench_batches(dir, state, argc - 1, argv + 1);
+    }
 
     flint_printf("\n(the C files and libraries are in %s)\n", dir);
     flint_rand_clear(state);
