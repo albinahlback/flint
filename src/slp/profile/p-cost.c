@@ -1,0 +1,81 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+/* The costs of ops on this machine, as _slp_measure finds them, as a table in
+ * C to put into arm64.c or x86.c, with the times and latencies it was rounded
+ * from.
+ *
+ *     p-cost [bits]
+ *
+ * for vectors of so many bits (0, the default, for those the target has, and
+ * 1 for scalars).  It is best run a few times, on a machine doing nothing
+ * else, and pinned to one core where that can be done. */
+
+#include <ctype.h>
+#include <stdlib.h>
+#include "slp.h"
+#include "jit.h"
+
+static void
+_print_cost(const slp_op_cost_struct * e)
+{
+    if (e->nr == 0) flint_printf("{ 0 }");
+    else flint_printf("{ %d, %d, %d, 0x%04wx }", e->nr, e->use, e->latency, (ulong) e->units);
+}
+
+int
+main(int argc, char ** argv)
+{
+    static slp_measure_struct m;
+    slp_compiler_t c;
+    slp_target_t t;
+    const char * s;
+    int bits = (argc > 1) ? atoi(argv[1]) : 0, op, k;
+
+    slp_target_host(t);
+    if (bits > 1 && t->arch == SLP_ARCH_X86_64)
+        t->vector_bits = bits;
+    slp_compiler_init(c);
+    if (_slp_measure(&m, c, t, bits != 1, 30) != SLP_SUCCESS)
+    {
+        flint_printf("not measured\n");
+        slp_compiler_clear(c);
+        return 1;
+    }
+
+    flint_printf("/* ");
+    slp_target_print(t);
+    flint_printf(", %d bits, %.2f GHz, %d instructions a cycle */\n", 64 * m.lanes, m.ghz, m.mach.issue);
+    if (!m.steady)
+        flint_printf("/* NOT STEADY: something else ran, or the machine slowed down */\n");
+    for (op = 0; op < SLP_OP_COUNT; op++)
+    {
+        if (m.cost[op][0].nr == 0 && m.cost[op][1].nr == 0 && m.cost[op][2].nr == 0)
+            continue;
+        flint_printf("    [SLP_OP_");
+        for (s = slp_op_info[op].name; *s != 0; s++)
+            flint_printf("%c", toupper((unsigned char) *s));
+        flint_printf("] = { ");
+        for (k = 0; k < 3; k++)
+        {
+            _print_cost(m.cost[op] + k);
+            flint_printf((k < 2) ? ", " : " },  /*");
+        }
+        for (k = 0; k < 3; k++)
+            if (m.cost[op][k].nr == 0) flint_printf(" -");
+            else flint_printf(" %.2f:%.1f", m.time[op][k], m.latency[op][k]);
+        flint_printf(" */\n");
+    }
+
+    slp_compiler_clear(c);
+    flint_cleanup_master();
+    return 0;
+}

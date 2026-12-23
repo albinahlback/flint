@@ -284,14 +284,15 @@ For choosing between ways of doing the same (radices, SIMD or general
 registers, the divisions below), for an objective of latency or of
 throughput:
 
-- **costs measured at run time**: the latencies and throughputs of the few
-  instructions that decide are to come from tables by model, but we cannot
-  measure every model, nor those to come.  On a model without a table, the
-  JIT is to measure them on the host, by short loops that it makes itself,
-  so that such machines get the best parameters too.  To settle: when it
-  measures (on request, or at the first compilation that needs it), where
-  the results are kept, how noise and cores of different kinds are dealt
-  with, and what other targets than the host get (the generic table).
+- **costs measured at run time**: we cannot have tables for every model, nor
+  for those to come.  `_slp_measure` (measure.c) finds the table of the host
+  by loops that the JIT makes, in 2 to 7 seconds (`p-cost` prints it as C).
+  To settle: when it runs (on request, or at the first compilation that
+  needs it), where the results are kept, and what other targets than the
+  host get (the generic table).  Not measured: ops on limbs, FMAs on words,
+  the window, the registers and the cost of a branch.  Also, scalars and
+  vectors have one table between them, though a division of 4 doubles takes a
+  Xeon twice as long as one of 1, and 8 doubles 4 times.
 - **a better cost model** (cost.c), by more precise figures or by a better
   scheme.  The W it chose, against the best one, for 70 kernels in doubles
   and floats, half of them with ifs (2026-12-23): 3% slower on average on

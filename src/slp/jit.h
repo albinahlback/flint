@@ -620,6 +620,36 @@ int _slp_regalloc(slp_mir_ptr m, slp_arena_ptr a);
  * than a register has.  Scratch memory comes from a. */
 double _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a);
 
+/* The machine that this runs on, as _slp_measure found it.  mach is as those
+ * of the targets, its table being cost (so that the struct may not be moved
+ * or copied without setting mach.cost again); time and latency are what
+ * cost was rounded from: the cycles between two results of an op, and those
+ * until a result is there. */
+typedef struct
+{
+    slp_machine_struct mach;
+    slp_op_cost_struct cost[SLP_OP_COUNT][3];
+    double time[SLP_OP_COUNT][3];
+    double latency[SLP_OP_COUNT][3];
+    double ghz;                 /* the clock, roughly */
+    int lanes;                  /* of the doubles measured */
+    int steady;                 /* whether all was timed at full speed; if not,
+                                   not to be trusted */
+}
+slp_measure_struct;
+
+/* Measures the costs of ops in code for the target t (see measure.c), whose
+ * features the host must have: of floats and doubles, scalars, or if vectors
+ * is not 0, vectors, and of words with them.  It runs for a few seconds, in
+ * which nothing else should, and on a machine with cores of several kinds,
+ * measures the one that it runs on.  Where the machine slows down on the way,
+ * it rests for a second and goes on, at most rests times (0 for a quick look;
+ * 30 are plenty).  Not measured are the registers, the window and the
+ * branches, which are left as t has them, and ops that only limbs have.
+ * Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if t has no vectors of floats,
+ * is not the host, or no code can be run. */
+int _slp_measure(slp_measure_struct * m, slp_compiler_t c, const slp_target_struct * t, int vectors, int rests);
+
 /* arm64 *********************************************************************/
 
 /* The ops, with their operands as defs; uses.  A flags operand f is a

@@ -1,0 +1,1114 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+/* for clock_gettime and nanosleep */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+# define _POSIX_C_SOURCE 200809L
+#endif
+
+#if defined(_WIN32)
+# include <windows.h>
+#else
+# include <time.h>
+#endif
+#include <limits.h>
+#include <string.h>
+#include "gr.h"
+#include "dfloat.h"
+#include "jit.h"
+
+/* The costs of ops (see _slp_cost), measured on the host.
+ *
+ * What is timed are loops that the back end makes, of programs that no pass
+ * has simplified, and without removing what is not used.  So a loop can have
+ * any number of an op on the same operands, none waiting for another, which
+ * gives the cycles that each takes of the units; and a chain of them, each
+ * on the result of the last, gives the latency.  An op that is several
+ * instructions is timed as such.  The clock is a chain of additions of words,
+ * of a cycle each, timed next to every loop.
+ *
+ * An op of one instruction that takes 1/n cycles is said to have n units,
+ * and one that takes n >= 1 cycles, one unit for n cycles.  (Whether it is
+ * two units for 2 n cycles cannot be seen, and makes no difference.)  Then
+ * every two ops are timed together, as many of each as fill their units for
+ * as long.  How much longer that takes than either alone tells how many
+ * units they share.  Last, sets of units are chosen, op by op, that share as
+ * many as was seen.  An op of several instructions gets the set of the op
+ * that it slows down the most. */
+
+/* The ops *******************************************************************/
+
+/* in the order in which their sets are chosen, those of the first kind (on
+   Z64) before those on floats; an op whose chain has another op in it comes
+   after that */
+typedef struct
+{
+    uint8_t op;
+    uint8_t fl;                 /* on (or of) floats, as in the cost table */
+    uint8_t vec;                /* 0: always of scalars; 1: of scalars or
+                                   vectors; 2: only if there are vectors */
+}
+_op_struct;
+
+static const _op_struct _ops[] = {
+    { SLP_OP_ADD, 0, 0 }, { SLP_OP_MUL, 0, 0 }, { SLP_OP_MUL_2EXP, 0, 0 },
+    { SLP_OP_DIV, 0, 0 }, { SLP_OP_REM, 0, 0 }, { SLP_OP_SEL, 0, 0 },
+    { SLP_OP_LT, 0, 0 }, { SLP_OP_LOAD, 0, 0 }, { SLP_OP_STORE, 0, 0 },
+    { SLP_OP_ADD, 1, 1 }, { SLP_OP_MUL, 1, 1 }, { SLP_OP_FMA, 1, 1 },
+    { SLP_OP_DIV, 1, 1 }, { SLP_OP_INV, 1, 1 }, { SLP_OP_SQRT, 1, 1 },
+    { SLP_OP_NEG, 1, 1 }, { SLP_OP_ABS, 1, 1 }, { SLP_OP_ROUND, 1, 1 },
+    { SLP_OP_SEL, 1, 1 }, { SLP_OP_LT, 1, 1 },
+    { SLP_OP_GET_BITS, 0, 0 }, { SLP_OP_SET_BITS, 1, 0 },
+    { SLP_OP_GET_Z64, 0, 0 }, { SLP_OP_SET_Z64, 1, 0 },
+    { SLP_OP_LOAD, 1, 1 }, { SLP_OP_STORE, 1, 1 },
+    { SLP_OP_BROADCAST, 1, 2 }, { SLP_OP_EXTRACT, 1, 2 }, { SLP_OP_INSERT, 1, 2 },
+    { SLP_OP_MIN, 1, 1 }, { SLP_OP_MAX, 1, 1 }, { SLP_OP_MUL_2EXP, 1, 1 }
+};
+
+/* the most units taken to do the same op, more than any machine has, as the
+   sets are of 32 */
+#define MAX_UNITS 12
+
+#define NR_OPS ((int) (sizeof(_ops) / sizeof(_ops[0])))
+
+/* ops taken to cost what another does */
+static const struct { uint8_t op, as; } _same[] = {
+    { SLP_OP_SUB, SLP_OP_ADD }, { SLP_OP_SQR, SLP_OP_MUL }, { SLP_OP_DIVREM, SLP_OP_REM },
+    { SLP_OP_EQ, SLP_OP_LT }, { SLP_OP_NE, SLP_OP_LT }, { SLP_OP_LE, SLP_OP_LT },
+    { SLP_OP_FLOOR, SLP_OP_ROUND }, { SLP_OP_CEIL, SLP_OP_ROUND },
+    { SLP_OP_DIV_2EXP, SLP_OP_MUL_2EXP }
+};
+
+static const _op_struct *
+_find(int op, int fl)
+{
+    int k;
+
+    for (k = 0; _ops[k].op != op || _ops[k].fl != fl; k++)
+        ;
+    return _ops + k;
+}
+
+/* Loops *********************************************************************/
+
+/* The bytes of the arrays that loops load from and store to, and the most
+ * ops in a loop. */
+#define MEM 16384
+#define MAX_BODY 160
+#define CHAIN 16
+
+/* The most values that a loop updates in turn, enough for an fma to wait for
+ * none on four units with a latency of 3 cycles, or two with 5. */
+#define MAX_ACC 12
+
+/* The loads in a cycle of them. */
+#define CYCLE 128
+
+typedef struct
+{
+    slp_compiler_ptr c;
+    const slp_target_struct * t;
+    gr_ctx_struct * ctx;
+    int w;                      /* lanes of the values */
+    char * mem;                 /* three arrays of MEM bytes */
+    slp_code_t clock;           /* CHAIN additions, one after the other, */
+    int64_t nr_clock;           /* and the iterations it is timed for */
+    slp_code_t mixed;           /* a mix of ops on floats */
+    double full;                /* its cycles at full speed */
+    int nr_rests;               /* how often to rest still */
+    int steady;                 /* whether all was timed at full speed */
+    slong nr;                   /* the instructions of the last loop made */
+
+    /* in the program being made */
+    slp_arr a, b, z;            /* floats loaded, floats stored, words */
+    slp_val i;                  /* the index 0 */
+    slp_val x[3], s[3], k[3];   /* values, scalars and words, not known */
+    slp_val f[3];               /* conditions, on words, scalars and values
+                                   (the first two made in the loop, once, as
+                                   they may be flags) */
+    slp_val three;
+    slp_val acc[MAX_ACC];       /* values that the loop passes on, and those that
+                                   there are for an op that is to be on one */
+    int nr_acc, next;
+    slong at[2];                /* what the next load and store are of */
+}
+_slp_measure_loop_struct;
+
+typedef _slp_measure_loop_struct loop_struct;
+
+static double
+_now(void)
+{
+#if defined(_WIN32)
+    LARGE_INTEGER t, f;
+
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&f);
+    return (double) t.QuadPart / (double) f.QuadPart;
+#else
+    struct timespec t;
+
+#if defined(__APPLE__)
+    /* (the other counts microseconds) */
+    clock_gettime(CLOCK_UPTIME_RAW, &t);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
+    return (double) t.tv_sec + 1e-9 * (double) t.tv_nsec;
+#endif
+}
+
+/* The lanes of the values that d is on: one where the target does not have it
+ * on vectors. */
+static int
+_width(const loop_struct * o, const _op_struct * d)
+{
+    int fl = _slp_ctx_float(o->ctx);
+
+    if (d->vec == 0 || (d->vec == 1 && d->op != SLP_OP_LOAD && d->op != SLP_OP_STORE
+                && _slp_backend(o->t->arch)->lanes(o->t, fl, 0, (slp_op_t) d->op) == 1))
+        return 1;
+    return o->w;
+}
+
+/* Whether d mostly takes the place of its operand (so that on others a copy
+ * would be timed too). */
+static int
+_updates(const _op_struct * d)
+{
+    return d->op == SLP_OP_FMA || d->op == SLP_OP_INSERT;
+}
+
+/* The op d in p, on the values that are there. */
+static void
+_put(loop_struct * o, slp_t p, const _op_struct * d)
+{
+    int w = _width(o, d);
+    const slp_val * x = !d->fl ? o->k : (w > 1) ? o->x : o->s;
+    slp_val f = !d->fl ? o->f[0] : (w > 1) ? o->f[2] : o->f[1];
+    /* (one after the other, as in most programs: a machine may do more of
+       those at once.  No pass makes pairs of them here.) */
+    int32_t at = (int32_t) (w * (o->at[d->op == SLP_OP_STORE]++ % 32));
+    slp_val * u = o->acc;
+
+    if (_updates(d))
+        u += o->next++ % o->nr_acc;
+
+    switch (d->op)
+    {
+        case SLP_OP_ADD: slp_add(p, x[0], x[1]); break;
+        case SLP_OP_MUL: slp_mul(p, x[0], x[1]); break;
+        case SLP_OP_FMA: *u = slp_fma(p, x[0], x[1], *u); break;
+        case SLP_OP_DIV: slp_div(p, x[0], x[1]); break;
+        case SLP_OP_REM: slp_rem(p, x[0], x[1]); break;
+        case SLP_OP_INV: slp_inv(p, x[0]); break;
+        case SLP_OP_SQRT: slp_sqrt(p, x[0]); break;
+        case SLP_OP_MIN: slp_min(p, x[0], x[1]); break;
+        case SLP_OP_MAX: slp_max(p, x[0], x[1]); break;
+        case SLP_OP_NEG: slp_neg(p, x[0]); break;
+        case SLP_OP_ABS: slp_abs(p, x[0]); break;
+        case SLP_OP_ROUND: slp_round(p, x[0]); break;
+        case SLP_OP_MUL_2EXP: slp_mul_2exp(p, x[0], d->fl ? o->k[2] : o->three); break;
+        case SLP_OP_SEL: slp_sel(p, f, x[0], x[1]); break;
+        case SLP_OP_LT: slp_lt(p, x[0], x[1]); break;
+        case SLP_OP_LOAD: slp_load_lanes(p, d->fl ? o->a : o->z, o->i, at, w); break;
+        case SLP_OP_STORE: slp_store(p, d->fl ? o->b : o->z, o->i, at + (d->fl ? 0 : 600), x[0]); break;
+        case SLP_OP_SET_Z64: slp_set_z64(p, o->k[0]); break;
+        case SLP_OP_GET_Z64: slp_get_z64(p, o->s[0]); break;
+        case SLP_OP_SET_BITS: slp_set_bits(p, o->k[0]); break;
+        case SLP_OP_GET_BITS: slp_get_bits(p, o->s[0]); break;
+        case SLP_OP_BROADCAST: slp_broadcast(p, o->s[0], w); break;
+        case SLP_OP_EXTRACT: slp_extract(p, x[0], w - 1); break;
+        default: *u = slp_insert(p, *u, w - 1, o->s[0]);
+    }
+}
+
+/* The op d in p on v, then what makes of its result a value as v, which is
+ * returned; _latency takes away what else than d there is. */
+static slp_val
+_link(loop_struct * o, slp_t p, const _op_struct * d, slp_val v)
+{
+    int w = _width(o, d);
+    const slp_val * x = !d->fl ? o->k : (w > 1) ? o->x : o->s;
+    slp_val f = !d->fl ? o->f[0] : (w > 1) ? o->f[2] : o->f[1];
+
+    switch (d->op)
+    {
+        case SLP_OP_ADD: return slp_add(p, v, x[1]);
+        case SLP_OP_MUL: return slp_mul(p, v, x[1]);
+        case SLP_OP_FMA: return slp_fma(p, x[0], x[1], v);
+        /* (x / v and v by turns) */
+        case SLP_OP_DIV: return slp_div(p, x[0], v);
+        case SLP_OP_REM: return slp_or(p, slp_rem(p, x[0], v), x[1]);
+        case SLP_OP_INV: return slp_inv(p, v);
+        case SLP_OP_SQRT: return slp_sqrt(p, slp_mul(p, v, x[0]));
+        case SLP_OP_MIN: return slp_min(p, v, x[1]);
+        case SLP_OP_MAX: return slp_max(p, v, x[1]);
+        case SLP_OP_NEG: return slp_neg(p, v);
+        case SLP_OP_ABS: return slp_abs(p, v);
+        case SLP_OP_ROUND: return slp_round(p, v);
+        case SLP_OP_MUL_2EXP: return slp_mul_2exp(p, v, d->fl ? o->k[2] : o->three);
+        case SLP_OP_SEL: return slp_sel(p, f, v, x[1]);
+        case SLP_OP_LT: return slp_sel(p, slp_lt(p, v, x[1]), x[0], x[2]);
+        case SLP_OP_LOAD:
+            /* (each word loaded is where the next is, in an order that the
+               processor should not guess) */
+            if (!d->fl)
+                return slp_load(p, o->z, v, 0);
+            v = slp_load_lanes(p, o->a, v, 512, w);
+            if (w > 1)
+                v = slp_extract(p, v, 0);
+            return slp_get_bits(p, v);
+        case SLP_OP_SET_Z64: case SLP_OP_GET_Z64: return slp_set_z64(p, slp_get_z64(p, v));
+        case SLP_OP_SET_BITS: case SLP_OP_GET_BITS: return slp_set_bits(p, slp_get_bits(p, v));
+        case SLP_OP_BROADCAST: case SLP_OP_EXTRACT: return slp_broadcast(p, slp_extract(p, v, w - 1), w);
+        default: return slp_insert(p, v, w - 1, o->s[0]);
+    }
+}
+
+/* Compiles p as it is, and sets o->nr to its instructions.  Returns
+ * SLP_SUCCESS, or as slp_compile does. */
+static int
+_compile(loop_struct * o, slp_code_t f, const slp_t p)
+{
+    slp_compiler_ptr c = o->c;
+    const slp_backend_struct * B = _slp_backend(o->t->arch);
+    size_t boxed;
+    slong k;
+    int status;
+
+    _slp_arena_reset(&c->arena);
+    _slp_mir_reset(&c->mir, o->t->arch);
+    c->mir.features = o->t->features;
+    c->mir.model = o->t->model;
+    status = B->isel(&c->mir, p, o->t, &c->arena);
+    if (status == SLP_SUCCESS)
+        status = _slp_flags(&c->mir, &c->arena);
+    /* (copies are left out, as those of programs mostly go away) */
+    o->nr = 0;
+    for (k = 0; k < c->mir.nr_ins; k++)
+        o->nr += (c->mir.ins[k].op >= SLP_MIR_TARGET);
+    if (status == SLP_SUCCESS)
+        status = _slp_regalloc(&c->mir, &c->arena);
+    if (status != SLP_SUCCESS)
+        return status;
+
+    c->code.len = 0;
+    B->emit(&c->code, &c->mir, &c->arena);
+    boxed = B->boxed(&c->code, p, 0);
+    return _slp_code_set(f, c->code.data, c->code.len, (slong) boxed);
+}
+
+/* Compiles into f a loop of n[0] times op d[0] and n[1] times op d[1] (if n[1]
+ * is not 0), mixed evenly; or if chain, of a chain of CHAIN times d[0]. */
+static int
+_make(loop_struct * o, slp_code_t f, const _op_struct * const * d, const int * n, int chain)
+{
+    slp_t p;
+    slp_val m, len, u = SLP_NONE;
+    slp_loop l;
+    slong k;
+    int status, done[2] = { 0, 0 };
+
+    slp_init(p, o->ctx);
+    slp_fit_length(p, 100 + 6 * MAX_BODY, 100 + 6 * MAX_BODY, 40);
+    o->a = slp_input(p, SLP_MAIN);
+    o->b = slp_output(p, SLP_MAIN);
+    o->z = slp_inplace(p, SLP_Z64);
+    m = slp_scalar(p, SLP_Z64);
+    len = slp_const_z64(p, MEM / (_slp_ctx_float(o->ctx) / 8));
+    slp_arr_len(p, o->a, len);
+    slp_arr_len(p, o->b, len);
+    slp_arr_len(p, o->z, slp_const_z64(p, MEM / 8));
+    o->i = slp_const_z64(p, 0);
+    o->three = slp_const_z64(p, 3);
+    o->at[0] = o->at[1] = 0;
+    o->next = o->nr_acc = 0;
+    slp_fit_length(p, 100 + 6 * MAX_BODY, 100 + 6 * MAX_BODY, 40);
+    for (k = 0; k < 3; k++)
+    {
+        o->k[k] = slp_load(p, o->z, o->i, (int32_t) (512 + k));
+        o->s[k] = slp_load(p, o->a, o->i, (int32_t) (256 + 16 * k));
+        o->x[k] = (o->w > 1) ? slp_load_lanes(p, o->a, o->i, (int32_t) (256 + 16 * k), o->w) : o->s[k];
+    }
+    if (o->w > 1)
+        o->f[2] = slp_lt(p, o->x[0], o->x[1]);
+
+    if (chain)
+    {
+        int idx = (d[0]->op == SLP_OP_LOAD);
+
+        u = (idx || (!d[0]->fl && d[0]->op != SLP_OP_GET_Z64 && d[0]->op != SLP_OP_GET_BITS))
+            ? o->k[idx ? 2 : 0] : (_width(o, d[0]) > 1) ? o->x[2] : o->s[2];
+    }
+
+    else if (_updates(d[0]) || _updates(d[1]))
+    {
+        o->nr_acc = (_slp_backend(o->t->arch)->machine(o->t)->nr_fregs < 16) ? 9 : MAX_ACC;
+        for (k = 0; k < o->nr_acc; k++)
+            o->acc[k] = (o->w > 1) ? o->x[1] : o->s[1];
+    }
+
+    l = slp_loop_begin(p, m, 1, 1, chain ? 1 : o->nr_acc, chain ? &u : o->acc);
+    for (k = 0; k < o->nr_acc; k++)
+        o->acc[k] = slp_loop_carried(l, k);
+    for (k = 0; k < 2; k++)
+        if (d[k]->op == SLP_OP_SEL && _width(o, d[k]) == 1)
+            o->f[d[k]->fl] = d[k]->fl ? slp_lt(p, o->s[0], o->s[1]) : slp_lt(p, o->k[0], o->k[1]);
+    if (chain)
+    {
+        u = slp_loop_carried(l, 0);
+        for (k = 0; k < CHAIN; k++)
+            u = _link(o, p, d[0], u);
+    }
+    else
+        for (k = 0; k < n[0] + n[1]; k++)
+        {
+            int j = ((slong) (done[0] + 1) * n[1] > (slong) (done[1] + 1) * n[0]);
+
+            if (done[j] == n[j])
+                j = 1 - j;
+            _put(o, p, d[j]);
+            done[j]++;
+        }
+    slp_loop_end(p, l, chain ? &u : o->acc, chain ? &u : o->acc);
+    for (k = 0; k < o->nr_acc; k++)
+        slp_store(p, o->b, o->i, (int32_t) (600 + 16 * k), o->acc[k]);
+    if (chain && p->vals[u].type == SLP_MAIN)
+        slp_store(p, o->b, o->i, 512, u);
+    else if (chain)
+        slp_store(p, o->z, o->i, 1000, u);
+    FLINT_ASSERT(slp_verify(NULL, p) == SLP_SUCCESS);
+
+    status = _compile(o, f, p);
+    slp_clear(p);
+    return status;
+}
+
+/* The seconds that n iterations of f take. */
+static double
+_seconds(const loop_struct * o, const slp_code_t f, int64_t n)
+{
+    void * args[4];
+    double t;
+
+    args[0] = o->mem;
+    args[1] = o->mem + MEM;
+    args[2] = o->mem + 2 * MEM;
+    args[3] = &n;
+    t = _now();
+    ((void (*)(void *, void **)) f->boxed)(NULL, args);
+    return _now() - t;
+}
+
+/* The least of the seconds that n iterations of f take, of a few times. */
+static double
+_least(const loop_struct * o, const slp_code_t f, int64_t n, int times)
+{
+    double t = 1e30;
+
+    for (; times > 0; times--)
+    {
+        double s = _seconds(o, f, n);
+
+        t = FLINT_MIN(t, s);
+    }
+    return t;
+}
+
+/* The iterations of f that take some TIME seconds, which is much more than
+ * reading the time does, and mostly less than until something interrupts. */
+#define TIME 1e-5
+
+static int64_t
+_count(const loop_struct * o, const slp_code_t f)
+{
+    int64_t n = 16;
+
+    while (n < (INT64_C(1) << 30) && _least(o, f, n, 3) < TIME)
+        n *= 2;
+    return n;
+}
+
+/* The cycles of an iteration of f: the first quartile of some times of f (as
+ * most that goes wrong takes time), each over that of the clock just before
+ * and after it, as the frequency may change at any time.  Where the middle
+ * half of them do not agree, as something else ran, all are taken again, a few
+ * times, and those that agree best kept. */
+#define TIMES 16
+
+static double
+_ratio(const loop_struct * o, const slp_code_t f)
+{
+    int64_t n = _count(o, f);
+    double r = 0, spread = 1e30;
+    int k, j, tries;
+
+    for (tries = 0; tries < 5 && spread > 0.02; tries++)
+    {
+        double s[TIMES], c = _seconds(o, o->clock, o->nr_clock), e;
+
+        for (k = 0; k < TIMES; k++)
+        {
+            double t = _seconds(o, f, n), c1 = _seconds(o, o->clock, o->nr_clock);
+
+            t = 2 * t / (c + c1);
+            c = c1;
+            for (j = k; j > 0 && s[j - 1] > t; j--)
+                s[j] = s[j - 1];
+            s[j] = t;
+        }
+        e = s[3 * TIMES / 4] / s[TIMES / 4] - 1;
+        if (e < spread)
+        {
+            spread = e;
+            r = s[TIMES / 4] * CHAIN * (double) o->nr_clock / (double) n;
+        }
+    }
+    return r;
+}
+
+/* Lets the processor rest for a second, and then speed up again.  Not on
+ * Apple's, which let a thread go on on a slow core after that. */
+static void
+_rest(const loop_struct * o)
+{
+    double s;
+
+#if defined(_WIN32)
+    Sleep(1000);
+#elif !defined(__APPLE__)
+    struct timespec t = { 1, 0 };
+
+    nanosleep(&t, NULL);
+#endif
+    s = _now();
+    while (_now() - s < 0.05)
+        (void) _seconds(o, o->clock, 1000);
+}
+
+/* How far the mix may be from its time at full speed.  (Apple's change their
+ * frequency so often that times are off by some percent; the slow cores take a
+ * third longer.  A Xeon takes 4% longer at times, which no rest changes.) */
+#if defined(__APPLE__)
+# define SLOWER 0.15
+#else
+# define SLOWER 0.06
+#endif
+
+/* The cycles of an iteration of f at full speed.  The clock alone does not
+ * show whether it is: after half a second of work a Zen 4 raises its frequency,
+ * and then starts as few as half as many ops on floats a cycle, until it had
+ * some rest.  So the mix is timed after f, and if it took longer than it
+ * should, f is timed again after a rest. */
+static double
+_cycles(loop_struct * o, const slp_code_t f)
+{
+    while (1)
+    {
+        double r = _ratio(o, f), s = _ratio(o, o->mixed);
+
+        if (s < (1 - SLOWER) * o->full)
+        {
+            /* what was taken for full speed was not */
+            o->full = s;
+            o->steady = 0;
+        }
+        if (s < (1 + SLOWER) * o->full)
+            return r;
+        if (o->nr_rests == 0)
+        {
+            o->steady = 0;
+            return r;
+        }
+        o->nr_rests--;
+        _rest(o);
+    }
+}
+
+/* Sets t to the cycles of n[0] times op d[0] and n[1] times op d[1], as those
+ * of a loop of twice as many less those of one of these, so that what the
+ * loop takes does not count, and nr to their instructions.  *most becomes the
+ * instructions a cycle of the longer loop, if those are more. */
+static int
+_mix(double * t, int * nr, double * most, loop_struct * o, const _op_struct * const * d, const int * n)
+{
+    slp_code_t f[2];
+    double s[2];
+    int k, status = SLP_SUCCESS, m[2] = { 0, 0 };
+
+    slp_code_init(f[0]);
+    slp_code_init(f[1]);
+    *nr = 0;
+    for (k = 0; k < 2 && status == SLP_SUCCESS; k++)
+    {
+        m[0] += n[0];
+        m[1] += n[1];
+        status = _make(o, f[k], d, m, 0);
+        *nr = (int) o->nr - *nr;
+    }
+    if (status == SLP_SUCCESS)
+    {
+        /* (the longer takes about twice as long, but if something else ran,
+           or the thread moved to another core) */
+        k = 0;
+        do
+        {
+            s[0] = _cycles(o, f[0]);
+            s[1] = _cycles(o, f[1]);
+        }
+        while (s[1] < 1.25 * s[0] && ++k < 4);
+        *t = (k < 4) ? s[1] - s[0] : s[1] / 2;
+        /* (the longer loop has the instructions twice) */
+        *most = FLINT_MAX(*most, 2 * *nr / s[1]);
+    }
+    slp_code_clear(f[0]);
+    slp_code_clear(f[1]);
+    return status;
+}
+
+/* Sets t to the cycles of a chain of op d[0]. */
+static int
+_chain(double * t, loop_struct * o, const _op_struct * const * d)
+{
+    static const int n[2] = { 0, 0 };
+    slp_code_t f;
+    int status;
+
+    slp_code_init(f);
+    status = _make(o, f, d, n, 1);
+    if (status == SLP_SUCCESS)
+        *t = _cycles(o, f);
+    slp_code_clear(f);
+    return status;
+}
+
+/* Units *********************************************************************/
+
+/* Two ops timed together. */
+typedef struct
+{
+    uint8_t n[2];               /* how many of each */
+    double nr;                  /* instructions, */
+    double t;                   /* cycles */
+}
+pair_struct;
+
+/* What was measured of an op. */
+typedef struct
+{
+    int ok;                     /* whether it could be */
+    int nr;                     /* instructions */
+    double time;                /* cycles of its units, */
+    double latency;
+    int nr_unit;                /* how many those are, for ops of one */
+    int use;                    /* instruction, and the cycles in one */
+    uint32_t units;             /* the set chosen */
+}
+found_struct;
+
+/* The number of units in a set. */
+static int
+_nr_units(uint32_t u)
+{
+    int n = 0;
+
+    for (; u != 0; u &= u - 1)
+        n++;
+    return n;
+}
+
+/* The cycles for ops that take a cycles of any of m units, and others that
+ * take b cycles of any of n, j units being in both sets, if it takes c to
+ * issue them. */
+static double
+_together(double a, int m, double b, int n, int j, double c)
+{
+    double t = FLINT_MAX(a / m, b / n);
+
+    t = FLINT_MAX(t, (a + b) / (m + n - j));
+    return FLINT_MAX(t, c);
+}
+
+/* The units that ops x and y, of one instruction each, share, for which the
+ * cycles they would take together are nearest to those that they do.  Where
+ * that is all the same, as the machine cannot issue more, the fewest. */
+static int
+_shared(const found_struct * x, const found_struct * y, const pair_struct * q, int issue)
+{
+    double a = (double) q->n[0] * x->use, b = (double) q->n[1] * y->use, best = 1e30;
+    int j, r = 0;
+
+    for (j = 0; j <= FLINT_MIN(x->nr_unit, y->nr_unit); j++)
+    {
+        double t = fabs(_together(a, x->nr_unit, b, y->nr_unit, j, q->nr / issue) - q->t);
+
+        if (t < best - 1e-6)
+        {
+            best = t;
+            r = j;
+        }
+    }
+    return r;
+}
+
+/* Whether ops x and y, of as many units, take together what they do one after
+ * the other, and that is not for the machine to issue them.  Then these are
+ * the same units, whatever other pairs say (as an op may get in the way of
+ * others by more than its units: a Zen 4 has the third operand of some FMAs
+ * read by the units of additions). */
+static int
+_same_units(const found_struct * x, const found_struct * y, const pair_struct * q, int issue)
+{
+    double t = (double) (q->n[0] * x->use + q->n[1] * y->use) / x->nr_unit;
+
+    return x->nr_unit == y->nr_unit && q->t > 0.95 * t && t > 1.2 * q->nr / issue;
+}
+
+typedef struct
+{
+    uint32_t group[33];         /* units that the sets so far do not tell
+                                   apart, the last those of none */
+    int nr_group;
+    const uint32_t * set;       /* the sets so far, */
+    const int * share;          /* and how many units to share with each */
+    int nr;
+    uint32_t best;
+    int error;
+}
+search_struct;
+
+/* Tries for a set all ways to add n units to u from groups g on. */
+static void
+_search(search_struct * s, int g, int n, uint32_t u)
+{
+    uint32_t left;
+    int k, e = 0;
+
+    if (n == 0)
+    {
+        for (k = 0; k < s->nr; k++)
+        {
+            int d = _nr_units(u & s->set[k]) - s->share[k];
+
+            e += d * d;
+        }
+        if (e < s->error)
+        {
+            s->error = e;
+            s->best = u;
+        }
+        return;
+    }
+    if (g == s->nr_group)
+        return;
+
+    _search(s, g + 1, n, u);
+    for (left = s->group[g]; left != 0 && n > 0; n--)
+    {
+        u |= left & -left;
+        left &= left - 1;
+        _search(s, g + 1, n - 1, u);
+    }
+}
+
+/* A set of n units sharing share[k] with set[k], for all k < nr, as nearly as
+ * there is one. */
+static uint32_t
+_choose(const uint32_t * set, const int * share, int nr, int n)
+{
+    search_struct s;
+    uint32_t all = 0;
+    int k, j;
+
+    s.set = set;
+    s.share = share;
+    s.nr = nr;
+    s.nr_group = 0;
+    s.best = 0;
+    s.error = INT_MAX;
+    for (k = 0; k < nr; k++)
+        all |= set[k];
+    for (k = 0; k < 32; k++)
+    {
+        uint32_t b = UINT32_C(1) << k;
+
+        if (!(all & b))
+            continue;
+        /* with the first unit in the same sets, or alone */
+        for (j = 0; j < s.nr_group; j++)
+        {
+            uint32_t c = s.group[j] & -s.group[j];
+            int i;
+
+            for (i = 0; i < nr && !(set[i] & b) == !(set[i] & c); i++)
+                ;
+            if (i == nr)
+                break;
+        }
+        if (j == s.nr_group)
+            s.group[s.nr_group++] = 0;
+        s.group[j] |= b;
+    }
+    if (~all != 0)
+        s.group[s.nr_group++] = ~all;
+    _search(&s, 0, n, 0);
+    return s.best;
+}
+
+/* The routine ***************************************************************/
+
+/* Measures op k of _ops alone: its instructions, time and latency. */
+static int
+_alone(found_struct * r, double * most, loop_struct * o, int k)
+{
+    const _op_struct * d[2];
+    int n[2] = { 48, 0 }, j, nr;
+    double t;
+
+    d[0] = d[1] = _ops + k;
+    r[k].ok = 0;
+    if (_ops[k].vec == 2 && o->w == 1)
+        return SLP_SUCCESS;
+    j = _mix(&t, &nr, most, o, d, n);
+    if (j != SLP_SUCCESS)
+        return j;
+    r[k].ok = 1;
+    r[k].nr = (int) FLINT_MAX(1, (nr + n[0] / 2) / n[0]);
+    r[k].time = t / n[0];
+
+    r[k].latency = 1;
+    if (_ops[k].op == SLP_OP_STORE)
+        return SLP_SUCCESS;
+    j = _chain(&t, o, d);
+    r[k].latency = t / CHAIN;
+    return j;
+}
+
+/* The latency of op of _ops, on floats if fl, measured before. */
+static double
+_known(const found_struct * r, int op, int fl)
+{
+    r += _find(op, fl) - _ops;
+    return r->ok ? r->latency : 0;
+}
+
+/* Takes away from the latency of op k that of what else its chain has. */
+static void
+_latency(found_struct * r, int k)
+{
+    double t = r[k].latency;
+    int fl = _ops[k].fl;
+
+    switch (_ops[k].op)
+    {
+        case SLP_OP_REM: t -= 1; break;
+        case SLP_OP_SQRT: t -= _known(r, SLP_OP_MUL, 1); break;
+        case SLP_OP_LT: t -= _known(r, SLP_OP_SEL, fl); break;
+        case SLP_OP_LOAD: t -= fl ? _known(r, SLP_OP_GET_BITS, 0) : 0; break;
+        /* (there and back) */
+        case SLP_OP_BROADCAST: case SLP_OP_EXTRACT:
+        case SLP_OP_GET_BITS: case SLP_OP_SET_BITS:
+        case SLP_OP_GET_Z64: case SLP_OP_SET_Z64: t /= 2; break;
+        default: break;
+    }
+    r[k].latency = FLINT_MAX(t, 0);
+}
+
+/* The time that two ops are to take, each in units of its own, and how many
+ * of each that is. */
+static void
+_balance(int * n, const found_struct * x, const found_struct * y)
+{
+    double m = FLINT_MAX(x->time, y->time), c;
+
+    /* (as many times that as there is room for) */
+    c = m * (x->nr / x->time + y->nr / y->time);
+    if (c < 64)
+        m *= floor(64 / c);
+    n[0] = (int) FLINT_MAX(1, FLINT_MIN(floor(m / x->time + 0.5), MAX_BODY / 4));
+    n[1] = (int) FLINT_MAX(1, FLINT_MIN(floor(m / y->time + 0.5), MAX_BODY / 4));
+}
+
+/* Sets the units of all ops, and *issue, by the times of pairs, and the most
+ * instructions a cycle seen before. */
+static int
+_units(found_struct * r, int * issue, double most, loop_struct * o)
+{
+    pair_struct * q = flint_malloc(NR_OPS * NR_OPS * sizeof(pair_struct));
+    uint32_t set[NR_OPS], bit[32], old = 0;
+    int share[NR_OPS], n[2], j, k, i, nr, status = SLP_SUCCESS;
+
+    for (k = 0; k < NR_OPS && status == SLP_SUCCESS; k++)
+        for (j = 0; j < k && status == SLP_SUCCESS; j++)
+        {
+            pair_struct * u = q + k * NR_OPS + j;
+            const _op_struct * d[2];
+
+            if (!r[k].ok || !r[j].ok || (r[k].nr > 1 && r[j].nr > 1))
+                continue;
+            d[0] = _ops + k;
+            d[1] = _ops + j;
+            _balance(n, r + k, r + j);
+            u->n[0] = (uint8_t) n[0];
+            u->n[1] = (uint8_t) n[1];
+            status = _mix(&u->t, &i, &most, o, d, n);
+            u->nr = i;
+        }
+    *issue = (int) (most + 0.5);
+
+    /* the ops of one instruction */
+    for (k = 0; k < NR_OPS && status == SLP_SUCCESS; k++)
+    {
+        if (!r[k].ok || r[k].nr > 1)
+            continue;
+        for (j = nr = 0; j < k; j++)
+            if (r[j].ok && r[j].nr == 1)
+            {
+                if (_same_units(r + k, r + j, q + k * NR_OPS + j, *issue))
+                    break;
+                set[nr] = r[j].units;
+                share[nr++] = _shared(r + k, r + j, q + k * NR_OPS + j, *issue);
+            }
+        r[k].units = (j < k) ? r[j].units : _choose(set, share, nr, r[k].nr_unit);
+    }
+
+    /* the others: the set, of those there are, by which the times with each
+       of these are explained best */
+    for (k = 0; k < NR_OPS && status == SLP_SUCCESS; k++)
+    {
+        double best = 1e30;
+
+        if (!r[k].ok || r[k].nr == 1)
+            continue;
+        for (j = 0; j < NR_OPS; j++)
+        {
+            double e = 0;
+
+            if (!r[j].ok || r[j].nr > 1)
+                continue;
+            for (i = 0; i < NR_OPS; i++)
+                if (r[i].ok && r[i].nr == 1)
+                {
+                    const pair_struct * u = q + FLINT_MAX(i, k) * NR_OPS + FLINT_MIN(i, k);
+                    double s = _together(u->n[i > k] * r[k].time * r[j].nr_unit, r[j].nr_unit,
+                            (double) u->n[i < k] * r[i].use, r[i].nr_unit,
+                            _nr_units(r[i].units & r[j].units), u->nr / *issue);
+
+                    s = (s - u->t) / u->t;
+                    e += s * s;
+                }
+            if (e < best - 1e-6)
+            {
+                best = e;
+                r[k].units = r[j].units;
+            }
+        }
+        r[k].use = (int) FLINT_MAX(1, r[k].time * _nr_units(r[k].units) + 0.5);
+    }
+
+    /* the units by the order in which ops need them */
+    for (k = nr = 0; k < NR_OPS; k++)
+        for (; (old & r[k].units) != r[k].units; nr++)
+        {
+            bit[nr] = (r[k].units & ~old) & -(r[k].units & ~old);
+            old |= bit[nr];
+        }
+    for (k = 0; k < NR_OPS; k++)
+    {
+        uint32_t s = 0;
+
+        for (j = 0; j < nr; j++)
+            if (r[k].units & bit[j])
+                s |= UINT32_C(1) << j;
+        r[k].units = s;
+    }
+
+    flint_free(q);
+    return status;
+}
+
+static int
+_byte(double x)
+{
+    return (int) FLINT_MIN(x + 0.5, 255);
+}
+
+/* Measures over floats of fl bits.  The units are those found for doubles,
+ * if first is not NULL. */
+static int
+_ring(slp_measure_struct * m, loop_struct * o, int fl, const found_struct * first, found_struct * r)
+{
+    gr_ctx_t ctx;
+    int n[2] = { 0, 0 }, k, j, col = (fl == 32) ? 1 : 2, issue = 0, status = SLP_SUCCESS;
+    const _op_struct * d[2] = { _ops, _ops };
+    /* (additions and products of floats) */
+    const _op_struct * e2[2] = { _find(SLP_OP_ADD, 1), _find(SLP_OP_MUL, 1) };
+    int next[CYCLE], n2[2] = { 32, 32 };
+    uint32_t x = 1;
+    double most = 1;
+
+    if (fl == 32)
+        gr_ctx_init_ffloat(ctx);
+    else
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+    o->ctx = ctx;
+    o->w = (m->lanes == 1) ? 1 : m->lanes * 64 / fl;
+
+    /* the arrays: zeros, and values whose products and quotients stay
+       near 1 */
+    memset(o->mem, 0, 3 * MEM);
+    for (k = 0; k < 48; k++)
+    {
+        static const double v[3] = { 1.6180339887498949, 1.0000000000000002, 0.57721566490153286 };
+
+        if (fl == 32) ((float *) o->mem)[256 + k] = (float) v[k / 16] + (k / 16 == 1) * 1e-7f;
+        else ((double *) o->mem)[256 + k] = v[k / 16];
+    }
+    ((int64_t *) (o->mem + 2 * MEM))[512] = INT64_C(1234567890123);
+    ((int64_t *) (o->mem + 2 * MEM))[513] = 1234567;
+
+    /* the cycles that loads follow, in words of z, and in floats of a from 512
+       on, whose bits are such words (for each lane 0) */
+    for (k = 0; k < CYCLE; k++)
+        next[k] = k;
+    for (k = CYCLE - 1; k > 0; k--)
+    {
+        x = 69069 * x + 1;
+        j = (int) ((x >> 16) % (uint32_t) k);
+        FLINT_SWAP(int, next[k], next[j]);
+    }
+    for (k = 0; k < CYCLE; k++)
+    {
+        ((int64_t *) (o->mem + 2 * MEM))[k] = next[k];
+        if (fl == 32) ((uint32_t *) o->mem)[512 + o->w * k] = (uint32_t) (o->w * next[k]);
+        else ((uint64_t *) o->mem)[512 + o->w * k] = (uint64_t) (o->w * next[k]);
+    }
+
+    status = _make(o, o->clock, d, n, 1);
+    if (status == SLP_SUCCESS)
+        status = _make(o, o->mixed, e2, n2, 0);
+    if (status == SLP_SUCCESS)
+    {
+        double s;
+
+        if (o->nr_rests > 0)
+            _rest(o);
+        o->nr_clock = _count(o, o->clock);
+        s = _least(o, o->clock, o->nr_clock, 10);
+        m->ghz = 1e-9 * CHAIN * (double) o->nr_clock / s;
+        o->full = _ratio(o, o->mixed);
+    }
+
+    for (k = 0; k < NR_OPS && status == SLP_SUCCESS; k++)
+        if (first == NULL || _ops[k].fl)
+        {
+            status = _alone(r, &most, o, k);
+            if (r[k].ok)
+            {
+                r[k].nr_unit = (int) FLINT_MAX(1, FLINT_MIN(1 / r[k].time, MAX_UNITS) + 0.5);
+                r[k].use = (int) FLINT_MAX(1, r[k].time + 0.5);
+            }
+        }
+    for (k = 0; k < NR_OPS; k++)
+        if (r[k].ok && (first == NULL || _ops[k].fl))
+            _latency(r, k);
+
+    if (status == SLP_SUCCESS && first == NULL)
+    {
+        status = _units(r, &issue, most, o);
+        m->mach.issue = (uint8_t) issue;
+    }
+
+    for (k = 0; k < NR_OPS && status == SLP_SUCCESS; k++)
+        if (r[k].ok && (first == NULL || _ops[k].fl))
+        {
+            int c = _ops[k].fl ? col : 0;
+            slp_op_cost_struct * e = m->cost[_ops[k].op] + c;
+
+            if (first != NULL)
+            {
+                r[k].units = first[k].units;
+                r[k].use = (int) FLINT_MAX(1, r[k].time * _nr_units(r[k].units) + 0.5);
+            }
+            m->time[_ops[k].op][c] = r[k].time;
+            m->latency[_ops[k].op][c] = r[k].latency;
+            e->nr = (uint8_t) FLINT_MIN(r[k].nr, 255);
+            e->use = (uint8_t) FLINT_MIN(r[k].use, 255);
+            e->latency = (uint8_t) FLINT_MAX(1, _byte(r[k].latency));
+            e->units = r[k].units;
+        }
+    for (j = 0; j < (int) (sizeof(_same) / sizeof(_same[0])); j++)
+        for (k = (first == NULL) ? 0 : col; k <= col; k++)
+        {
+            m->cost[_same[j].op][k] = m->cost[_same[j].as][k];
+            m->time[_same[j].op][k] = m->time[_same[j].as][k];
+            m->latency[_same[j].op][k] = m->latency[_same[j].as][k];
+        }
+
+    gr_ctx_clear(ctx);
+    return status;
+}
+
+int
+_slp_measure(slp_measure_struct * m, slp_compiler_t c, const slp_target_struct * t, int vectors, int rests)
+{
+    const slp_backend_struct * B = _slp_backend(t->arch);
+    found_struct * r;
+    loop_struct o;
+    char * mem;
+    int k, status;
+
+    memset(m, 0, sizeof(slp_measure_struct));
+    if (B == NULL || B->isel == NULL || t->arch != c->host.arch || (t->features & ~c->host.features)
+            || B->lanes(t, 64, 0, SLP_OP_BROADCAST) == 1)
+        return SLP_ERR_UNSUPPORTED;
+
+    m->lanes = vectors ? B->lanes(t, 64, 0, SLP_OP_BROADCAST) : 1;
+    m->mach = *B->machine(t);
+    m->mach.halves = 1;
+
+    o.c = c;
+    o.t = t;
+    mem = flint_malloc(3 * MEM + 64);
+    o.mem = mem + (64 - (uintptr_t) mem % 64) % 64;
+    slp_code_init(o.clock);
+    slp_code_init(o.mixed);
+    r = flint_calloc(2 * NR_OPS, sizeof(found_struct));
+
+    /* (again if full speed was faster than it seemed at first) */
+    o.nr_rests = rests;
+    for (k = 0; k < 3; k++)
+    {
+        o.steady = 1;
+        status = _ring(m, &o, 64, NULL, r);
+        if (status != SLP_SUCCESS)
+            break;
+        if (!o.steady && o.nr_rests > 0 && k < 2)
+            continue;
+        memcpy(r + NR_OPS, r, NR_OPS * sizeof(found_struct));
+        status = _ring(m, &o, 32, r, r + NR_OPS);
+        if (status != SLP_SUCCESS || o.steady || o.nr_rests == 0)
+            break;
+    }
+    m->steady = o.steady;
+
+    /* (of an op that is not there: as an addition) */
+    for (k = 0; k < 3; k++)
+        m->mach.rest[k] = m->cost[SLP_OP_ADD][k];
+    m->mach.cost = (const slp_op_cost_struct (*)[3]) m->cost;
+
+    slp_code_clear(o.clock);
+    slp_code_clear(o.mixed);
+    flint_free(mem);
+    flint_free(r);
+    return status;
+}
