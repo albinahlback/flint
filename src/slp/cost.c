@@ -14,9 +14,9 @@
  *
  * The instructions of a loop body take at least
  *
- *  - the cycles that its busiest unit needs for them, or that it takes to
- *    issue them all, and those that it loses at ifs (a branch that is
- *    taken, or mispredicted now and then);
+ *  - the cycles that its busiest units need for them (see below), or that it
+ *    takes to issue them all, and those that it loses at ifs (a branch that
+ *    is taken, or mispredicted now and then);
  *  - the cycles that a value carried from one iteration to the next needs
  *    from one to the other (as a sum does, of the latency of the add);
  *  - the length of the longest chain of dependent instructions in the body,
@@ -28,6 +28,14 @@
  * not known are taken to run TRIPS times, and of the arms of an if, each
  * half the time.  Where more values of MAIN are live than there are
  * registers, each one made is taken to put one in memory and get it back.
+ *
+ * Each op is done by any of a set of units, and the sets overlap: of six
+ * units, say, all may add, three of them compare, and two multiply.  Any group
+ * of units takes at least the cycles of the ops that no other unit may do,
+ * shared evenly; the least time in which all can be done (if they may be
+ * split at will) is the most that this is, over all groups.  Only the unions
+ * of sets need be looked at, and only of sets that overlap: that of two that do
+ * not takes no longer than the one of them that takes longer.
  *
  * Not seen are dependencies through memory, caches, how well a branch is
  * predicted, and what instruction selection makes of several ops together. */
@@ -41,12 +49,18 @@
 /* Loops in more loops than this are gone over once, not twice. */
 #define MAX_TWICE 4
 
+/* The sets of units told apart, and the groups of them, at most (sets and
+ * groups past these are not seen; a machine has about ten of each). */
+#define MAX_SETS 16
+#define MAX_GROUPS 48
+
 /* What a range of instructions takes. */
 typedef struct
 {
     double nr;                      /* instructions */
     double lost;                    /* cycles in which none are issued */
-    double use[SLP_UNIT_COUNT];     /* cycles of each kind of unit */
+    double use[MAX_SETS + 1];       /* cycles of each set of units (of those
+                                       not seen, the last) */
     double end;                     /* when the last result is there */
 }
 slp_cost_sum_struct;
@@ -60,6 +74,14 @@ typedef struct
                                ELSE or FI, ELSE -> its FI */
     double * time;          /* value -> when it is there */
     char * full;            /* instruction -> whether the registers are */
+    /* a Z64 add, which the control of loops and ifs is made of, and the load
+       and store of a register for MAIN */
+    const slp_op_cost_struct * step, * load, * store;
+    /* the sets of units that the program needs, and the groups: nr units, and
+       the sets (a bit each) that lie in them */
+    int nr_set, nr_group;
+    uint32_t set[MAX_SETS];
+    struct { uint32_t units, sets; int nr; } group[MAX_GROUPS];
 }
 slp_cost_struct;
 
@@ -83,6 +105,89 @@ static int
 _in_freg(slp_srcptr p, slp_val v)
 {
     return p->vals[v].type == SLP_MAIN || p->vals[v].lanes > 1;
+}
+
+/* The number of a set of units, MAX_SETS if it is not one of o. */
+static int
+_set_of(const slp_cost_struct * o, uint32_t units)
+{
+    int k;
+
+    for (k = 0; k < o->nr_set; k++)
+        if (o->set[k] == units)
+            return k;
+    return MAX_SETS;
+}
+
+static void
+_use(const slp_cost_struct * o, slp_cost_sum_struct * s, const slp_op_cost_struct * c, double n)
+{
+    s->use[_set_of(o, c->units)] += n * c->use;
+}
+
+/* The cost of instruction ins, not a control op, of the program. */
+static const slp_op_cost_struct *
+_ins_cost(const slp_cost_struct * o, slp_ins_srcptr ins)
+{
+    /* the value that says of what the op is: an operand of a compare or
+       an EXTRACT (CARRYs of several lanes are in the registers of
+       MAIN) */
+    slp_val v = (ins->nr_out != 0 && ins->op != SLP_OP_EXTRACT && ins->op != SLP_OP_EQ && ins->op != SLP_OP_NE
+            && ins->op != SLP_OP_LT && ins->op != SLP_OP_LE) ? ins->out0 : _slots(o->p, ins)[0];
+
+    return _op_cost(o->mach, (slp_op_t) ins->op, _in_freg(o->p, v) ? o->fl : 0);
+}
+
+static void
+_add_set(slp_cost_struct * o, uint32_t units)
+{
+    if (o->nr_set < MAX_SETS && _set_of(o, units) == MAX_SETS)
+        o->set[o->nr_set++] = units;
+}
+
+/* Sets the sets of units that the program needs, and their groups. */
+static void
+_units(slp_cost_struct * o)
+{
+    slong ix;
+    int i, j, k;
+
+    o->step = _op_cost(o->mach, SLP_OP_ADD, 0);
+    o->load = _op_cost(o->mach, SLP_OP_LOAD, o->fl);
+    o->store = _op_cost(o->mach, SLP_OP_STORE, o->fl);
+    o->nr_set = 0;
+    _add_set(o, o->step->units);
+    _add_set(o, o->load->units);
+    _add_set(o, o->store->units);
+    for (ix = 0; ix < o->p->nr_ins; ix++)
+        if (o->p->ins[ix].op > SLP_OP_FI && o->p->ins[ix].op != SLP_OP_ASSUME)
+            _add_set(o, _ins_cost(o, o->p->ins + ix)->units);
+
+    for (i = 0; i < o->nr_set; i++)
+        o->group[i].units = o->set[i];
+    o->nr_group = o->nr_set;
+    for (i = 0; i < o->nr_group; i++)
+        for (j = 0; j < o->nr_set; j++)
+        {
+            uint32_t u = o->group[i].units | o->set[j];
+
+            if (!(o->group[i].units & o->set[j]))
+                continue;
+            for (k = 0; k < o->nr_group && o->group[k].units != u; k++)
+                ;
+            if (k == o->nr_group && k < MAX_GROUPS)
+                o->group[o->nr_group++].units = u;
+        }
+    for (i = 0; i < o->nr_group; i++)
+    {
+        o->group[i].nr = 0;
+        for (k = 0; k < 32; k++)
+            o->group[i].nr += (o->group[i].units >> k) & 1;
+        o->group[i].sets = 0;
+        for (j = 0; j < o->nr_set; j++)
+            if (!(o->set[j] & ~o->group[i].units))
+                o->group[i].sets |= UINT32_C(1) << j;
+    }
 }
 
 static void
@@ -191,10 +296,17 @@ static double
 _cycles(const slp_cost_struct * o, const slp_cost_sum_struct * s)
 {
     double t = s->nr / o->mach->issue + s->lost;
-    int k;
+    int i, k;
 
-    for (k = 0; k < SLP_UNIT_COUNT; k++)
-        t = FLINT_MAX(t, s->use[k] / o->mach->units[k]);
+    for (i = 0; i < o->nr_group; i++)
+    {
+        double u = 0;
+
+        for (k = 0; k < o->nr_set; k++)
+            if (o->group[i].sets >> k & 1)
+                u += s->use[k];
+        t = FLINT_MAX(t, u / o->group[i].nr);
+    }
     return t;
 }
 
@@ -206,7 +318,7 @@ _add(slp_cost_sum_struct * s, const slp_cost_sum_struct * x, double c)
 
     s->nr += c * x->nr;
     s->lost += c * x->lost;
-    for (k = 0; k < SLP_UNIT_COUNT; k++)
+    for (k = 0; k < MAX_SETS; k++)
         s->use[k] += c * x->use[k];
 }
 
@@ -273,7 +385,7 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
 
     /* (the end of the loop is one instruction, a branch) */
     x[0].nr += 1;
-    x[0].use[SLP_UNIT_INT] += 1;
+    _use(o, x, o->step, 1);
     body = x[0].end - start;
     step = FLINT_MAX(step, _cycles(o, x));
     step = FLINT_MAX(step, body * FLINT_MIN(1, x[0].nr / o->mach->window));
@@ -297,7 +409,6 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
         slp_ins_srcptr ins = p->ins + ix;
         const uint32_t * in = _slots(p, ins);
         const slp_op_cost_struct * c;
-        slp_val v;
         double t;
 
         switch (ins->op)
@@ -315,7 +426,7 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
 
                 memset(&x, 0, sizeof(x));
                 x.nr = 2;
-                x.use[SLP_UNIT_INT] = 2;
+                _use(o, &x, o->step, 2);
                 x.end = s->end;
                 _range(o, ix + 1, mid, depth, &x);
                 if (p->ins[mid].op == SLP_OP_ELSE)
@@ -344,14 +455,9 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
                 break;
         }
 
-        /* the value that says of what the op is: an operand of a compare or
-           an EXTRACT (CARRYs of several lanes are in the registers of
-           MAIN) */
-        v = (ins->nr_out != 0 && ins->op != SLP_OP_EXTRACT && ins->op != SLP_OP_EQ && ins->op != SLP_OP_NE
-                && ins->op != SLP_OP_LT && ins->op != SLP_OP_LE) ? ins->out0 : in[0];
-        c = _op_cost(o->mach, (slp_op_t) ins->op, _in_freg(p, v) ? o->fl : 0);
+        c = _ins_cost(o, ins);
         s->nr += c->nr;
-        s->use[c->unit] += c->use;
+        _use(o, s, c, 1);
         t = _latest(o, in, ins->nr_in) + c->latency;
         for (k = 0; k < ins->nr_out; k++)
             o->time[ins->out0 + k] = t;
@@ -360,8 +466,8 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
         if (o->full[ix] && ins->nr_out != 0 && _in_freg(p, ins->out0))
         {
             s->nr += 2;
-            s->use[SLP_UNIT_LOAD] += 1;
-            s->use[SLP_UNIT_STORE] += 1;
+            _use(o, s, o->load, 1);
+            _use(o, s, o->store, 1);
         }
     }
 }
@@ -381,6 +487,7 @@ _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
     o.full = _slp_arena_alloc(a, nr_ins);
     for (k = 0; k < p->nr_vals; k++)
         o.time[k] = 0;
+    _units(&o);
     _match(&o, a);
     _pressure(&o, a);
 

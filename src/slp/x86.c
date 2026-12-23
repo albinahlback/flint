@@ -428,54 +428,92 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
     }
 }
 
-/* Of Zen 4, scalars and vectors alike, but for ops of several instructions.
- * Of the four floating-point units two add and two multiply, each counted
- * here as one that does both.  (Used for all of x86-64, until there are
- * tables of others, or measurements at run time.) */
+/* Of Zen 4, measured by short loops of one instruction, or of two kinds, to
+ * see which units they share; scalars and vectors take the same.  Two of the
+ * four floating-point units add, the others multiply.  (Used for all of
+ * x86-64, until there are tables of others, or measurements at run time.) */
+#define Z4_INT     0x000f
+#define Z4_CMOV    0x0009
+#define Z4_SHIFT   0x0006
+#define Z4_MUL     0x0002
+#define Z4_DIV     0x0004
+#define Z4_FP      0x00f0     /* bitwise ops */
+#define Z4_FMUL    0x0030     /* and blends */
+#define Z4_FADD    0x00c0     /* min, compares, rounding, conversions */
+#define Z4_SHUF    0x0060     /* between lanes */
+#define Z4_IN      0x0080     /* moves from general registers */
+#define Z4_OUT     0x1000     /* moves to general registers */
+#define Z4_FDIV    0x0100     /* and square roots */
+#define Z4_LOAD    0x0e00
+#define Z4_VLOAD   0x0600     /* to vector registers */
+#define Z4_STORE   0x0c00
+#define Z4_VSTORE  0x0800
+
+/* (but for what AVX-512 has other instructions for) */
+#define ZEN4_COST \
+    [SLP_OP_LOAD] = { { 1, 1, 4, Z4_LOAD }, { 1, 1, 7, Z4_VLOAD }, { 1, 1, 7, Z4_VLOAD } },      \
+    [SLP_OP_STORE] = { { 1, 1, 1, Z4_STORE }, { 1, 1, 1, Z4_VSTORE }, { 1, 1, 1, Z4_VSTORE } },  \
+    [SLP_OP_MUL] = { { 1, 1, 3, Z4_MUL }, { 1, 1, 3, Z4_FMUL }, { 1, 1, 3, Z4_FMUL } },          \
+    [SLP_OP_SQR] = { { 1, 1, 3, Z4_MUL }, { 1, 1, 3, Z4_FMUL }, { 1, 1, 3, Z4_FMUL } },          \
+    [SLP_OP_MULLO] = { { 1, 1, 3, Z4_MUL }, { 0 }, { 0 } },                                      \
+    [SLP_OP_MULHI] = { { 1, 1, 3, Z4_MUL }, { 0 }, { 0 } },                                      \
+    [SLP_OP_MULFULL] = { { 1, 1, 3, Z4_MUL }, { 0 }, { 0 } },                                    \
+    [SLP_OP_FMA] = { { 2, 1, 4, Z4_MUL }, { 1, 1, 4, Z4_FMUL }, { 1, 1, 4, Z4_FMUL } },          \
+    [SLP_OP_DIV] = { { 1, 7, 12, Z4_DIV }, { 1, 3, 11, Z4_FDIV }, { 1, 5, 13, Z4_FDIV } },       \
+    [SLP_OP_INV] = { { 1, 7, 12, Z4_DIV }, { 1, 3, 11, Z4_FDIV }, { 1, 5, 13, Z4_FDIV } },       \
+    [SLP_OP_REM] = { { 1, 7, 12, Z4_DIV }, { 0 }, { 0 } },                                       \
+    [SLP_OP_DIVREM] = { { 1, 7, 12, Z4_DIV }, { 0 }, { 0 } },                                    \
+    [SLP_OP_SQRT] = { { 0 }, { 1, 5, 15, Z4_FDIV }, { 1, 8, 21, Z4_FDIV } },                     \
+    /* made as IEEE 754-2019 has them */                                                         \
+    [SLP_OP_MIN] = { { 0 }, { 3, 2, 3, Z4_FADD }, { 3, 2, 3, Z4_FADD } },                        \
+    [SLP_OP_MAX] = { { 0 }, { 5, 3, 4, Z4_FADD }, { 5, 3, 4, Z4_FADD } },                        \
+    /* by several instructions, on both sides */                                                 \
+    [SLP_OP_MUL_2EXP] = { { 1, 1, 1, Z4_SHIFT }, { 8, 4, 12, Z4_FMUL }, { 8, 4, 12, Z4_FMUL } }, \
+    [SLP_OP_DIV_2EXP] = { { 1, 1, 1, Z4_SHIFT }, { 8, 4, 12, Z4_FMUL }, { 8, 4, 12, Z4_FMUL } }, \
+    [SLP_OP_ROTL] = { { 1, 1, 1, Z4_SHIFT }, { 0 }, { 0 } },                                     \
+    [SLP_OP_ROTR] = { { 1, 1, 1, Z4_SHIFT }, { 0 }, { 0 } },                                     \
+    [SLP_OP_NEG] = { { 0 }, { 1, 1, 1, Z4_FP }, { 1, 1, 1, Z4_FP } },                            \
+    [SLP_OP_ABS] = { { 0 }, { 1, 1, 1, Z4_FP }, { 1, 1, 1, Z4_FP } },                            \
+    [SLP_OP_BROADCAST] = { { 0 }, { 1, 1, 1, Z4_SHUF }, { 1, 1, 1, Z4_SHUF } },                  \
+    [SLP_OP_EXTRACT] = { { 0 }, { 2, 1, 3, Z4_SHUF }, { 2, 1, 3, Z4_SHUF } },                    \
+    /* to or from the general registers */                                                       \
+    [SLP_OP_SET_Z64] = { { 0 }, { 2, 1, 6, Z4_IN }, { 2, 1, 6, Z4_IN } },                        \
+    [SLP_OP_SET_BITS] = { { 0 }, { 1, 1, 3, Z4_IN }, { 1, 1, 3, Z4_IN } },                       \
+    [SLP_OP_GET_Z64] = { { 2, 1, 6, Z4_OUT }, { 0 }, { 0 } },                                    \
+    [SLP_OP_GET_BITS] = { { 1, 1, 3, Z4_OUT }, { 0 }, { 0 } },                                   \
+    /* by vucomisd, the bit then made in a general register */                                   \
+    [SLP_OP_EQ] = { { 1, 1, 1, Z4_INT }, { 3, 1, 6, Z4_FADD }, { 3, 1, 6, Z4_FADD } },           \
+    [SLP_OP_NE] = { { 1, 1, 1, Z4_INT }, { 3, 1, 6, Z4_FADD }, { 3, 1, 6, Z4_FADD } },           \
+    [SLP_OP_LT] = { { 1, 1, 1, Z4_INT }, { 3, 1, 6, Z4_FADD }, { 3, 1, 6, Z4_FADD } },           \
+    [SLP_OP_LE] = { { 1, 1, 1, Z4_INT }, { 3, 1, 6, Z4_FADD }, { 3, 1, 6, Z4_FADD } }
+
+/* a SEL of floats by a cmov, in the general registers */
 static const slp_op_cost_struct _zen4_cost[SLP_OP_COUNT][3] = {
-    [SLP_OP_LOAD] = { { 1, SLP_UNIT_LOAD, 1, 4 }, { 1, SLP_UNIT_LOAD, 1, 7 }, { 1, SLP_UNIT_LOAD, 1, 7 } },
-    [SLP_OP_STORE] = { { 1, SLP_UNIT_STORE, 1, 1 }, { 1, SLP_UNIT_STORE, 1, 1 }, { 1, SLP_UNIT_STORE, 1, 1 } },
-    [SLP_OP_MUL] = { { 1, SLP_UNIT_INT, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
-    [SLP_OP_SQR] = { { 1, SLP_UNIT_INT, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
-    [SLP_OP_FMA] = { { 1, SLP_UNIT_INT, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
-    /* one unit divides, a double in 5 cycles, a float in 3 */
-    [SLP_OP_DIV] = { { 1, SLP_UNIT_INT, 28, 12 }, { 1, SLP_UNIT_FP, 6, 10 }, { 1, SLP_UNIT_FP, 10, 13 } },
-    [SLP_OP_REM] = { { 1, SLP_UNIT_INT, 28, 12 }, { 1, SLP_UNIT_FP, 6, 10 }, { 1, SLP_UNIT_FP, 10, 13 } },
-    [SLP_OP_DIVREM] = { { 1, SLP_UNIT_INT, 28, 12 }, { 1, SLP_UNIT_FP, 6, 10 }, { 1, SLP_UNIT_FP, 10, 13 } },
-    [SLP_OP_INV] = { { 1, SLP_UNIT_INT, 28, 12 }, { 1, SLP_UNIT_FP, 6, 10 }, { 1, SLP_UNIT_FP, 10, 13 } },
-    [SLP_OP_SQRT] = { { 0 }, { 1, SLP_UNIT_FP, 10, 15 }, { 1, SLP_UNIT_FP, 18, 21 } },
-    /* made as IEEE 754-2019 has them */
-    [SLP_OP_MIN] = { { 0 }, { 3, SLP_UNIT_FP, 2, 4 }, { 3, SLP_UNIT_FP, 2, 4 } },
-    [SLP_OP_MAX] = { { 0 }, { 5, SLP_UNIT_FP, 3, 4 }, { 5, SLP_UNIT_FP, 3, 4 } },
-    /* by several instructions, on both sides */
-    [SLP_OP_MUL_2EXP] = { { 0 }, { 8, SLP_UNIT_FP, 4, 12 }, { 8, SLP_UNIT_FP, 4, 12 } },
-    [SLP_OP_DIV_2EXP] = { { 0 }, { 8, SLP_UNIT_FP, 4, 12 }, { 8, SLP_UNIT_FP, 4, 12 } },
-    /* through the general registers */
-    [SLP_OP_SEL] = { { 0 }, { 4, SLP_UNIT_FP, 2, 6 }, { 4, SLP_UNIT_FP, 2, 6 } },
-    [SLP_OP_NEG] = { { 0 }, { 1, SLP_UNIT_FP, 1, 1 }, { 1, SLP_UNIT_FP, 1, 1 } },
-    [SLP_OP_ABS] = { { 0 }, { 1, SLP_UNIT_FP, 1, 1 }, { 1, SLP_UNIT_FP, 1, 1 } },
-    [SLP_OP_BROADCAST] = { { 0 }, { 1, SLP_UNIT_FP, 1, 1 }, { 1, SLP_UNIT_FP, 1, 1 } },
-    [SLP_OP_INSERT] = { { 2, SLP_UNIT_INT, 1, 3 }, { 2, SLP_UNIT_FP, 1, 3 }, { 2, SLP_UNIT_FP, 1, 3 } },
-    [SLP_OP_EXTRACT] = { { 2, SLP_UNIT_INT, 1, 3 }, { 2, SLP_UNIT_FP, 1, 3 }, { 2, SLP_UNIT_FP, 1, 3 } },
-    /* to or from the general registers */
-    [SLP_OP_SET_Z64] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
-    [SLP_OP_GET_Z64] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
-    [SLP_OP_GET_BITS] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
-    [SLP_OP_SET_BITS] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
+    ZEN4_COST,
+    [SLP_OP_SEL] = { { 1, 1, 1, Z4_CMOV }, { 4, 2, 7, Z4_OUT }, { 4, 2, 7, Z4_OUT } },
+    [SLP_OP_INSERT] = { { 0 }, { 2, 1, 3, Z4_SHUF }, { 2, 1, 3, Z4_SHUF } },
+};
+
+/* by masks, which are moved from the general registers: a cycle for the move,
+   and another that loops with these were measured to take */
+static const slp_op_cost_struct _zen4_evex_cost[SLP_OP_COUNT][3] = {
+    ZEN4_COST,
+    [SLP_OP_SEL] = { { 1, 1, 1, Z4_CMOV }, { 3, 2, 7, Z4_IN }, { 3, 2, 7, Z4_IN } },
+    [SLP_OP_INSERT] = { { 0 }, { 3, 2, 3, Z4_IN }, { 3, 2, 3, Z4_IN } },
 };
 
 static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct zen4 = {
-        6, { 4, 2, 2, 1 }, 14, 2, 200,
-        { { 1, SLP_UNIT_INT, 1, 1 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
+        6, 14, 2, 200,
+        { { 1, 1, 1, Z4_INT }, { 1, 1, 3, Z4_FADD }, { 1, 1, 3, Z4_FADD } },
         _zen4_cost
     };
     static const slp_machine_struct zen4_evex = {
-        6, { 4, 2, 2, 1 }, 30, 2, 200,
-        { { 1, SLP_UNIT_INT, 1, 1 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
-        _zen4_cost
+        6, 30, 2, 200,
+        { { 1, 1, 1, Z4_INT }, { 1, 1, 3, Z4_FADD }, { 1, 1, 3, Z4_FADD } },
+        _zen4_evex_cost
     };
 
     return (t != NULL && (t->features & SLP_X86_EVEX) == SLP_X86_EVEX) ? &zen4_evex : &zen4;

@@ -102,6 +102,104 @@ _cost_program(slp_t p, int kind, slong n)
     }
 }
 
+/* The least time for ops that are done by any unit of the set units[k], use[k]
+ * cycles of them, of a machine with n units: the most, over all groups of
+ * units, of the cycles that must be done in it, shared evenly. */
+static double
+_cost_units(const uint32_t * units, const slong * use, slong nr, int n)
+{
+    double most = 0;
+    uint32_t g, h;
+    slong k, sum;
+
+    for (g = 1; g < (UINT32_C(1) << n); g++)
+    {
+        for (sum = k = 0; k < nr; k++)
+            if (!(units[k] & ~g))
+                sum += use[k];
+        for (k = 0, h = g; h != 0; h &= h - 1)
+            k++;
+        most = FLINT_MAX(most, (double) sum / k);
+    }
+    return most;
+}
+
+/* A straight run of nr[0] adds, nr[1] ands, nr[2] xors and nr[3]
+ * products of words, none waiting for another, on a machine where units[k] do
+ * those of kind k in use[k] cycles; or if trips is not 0, a loop of so many
+ * iterations with this in it, each of which takes an add more. */
+static void
+_cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const int * use, int n, slong trips)
+{
+    static const slp_op_t ops[4] = { SLP_OP_ADD, SLP_OP_AND, SLP_OP_XOR, SLP_OP_MUL };
+    slp_op_cost_struct cost[SLP_OP_COUNT][3];
+    slp_machine_struct m;
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_val x, y;
+    slp_loop l = { 0 };
+    slong k, j, total[4];
+    double t, expect;
+
+    memset(cost, 0, sizeof(cost));
+    memset(&m, 0, sizeof(m));
+    m.issue = 255;
+    m.nr_fregs = 32;
+    m.window = 1000;
+    for (k = 0; k < 3; k++)
+    {
+        m.rest[k].nr = m.rest[k].use = m.rest[k].latency = 1;
+        m.rest[k].units = UINT32_C(1) << 31;
+    }
+    for (k = 0; k < 4; k++)
+    {
+        cost[ops[k]][0].nr = 1;
+        cost[ops[k]][0].use = (uint8_t) use[k];
+        cost[ops[k]][0].latency = 1;
+        cost[ops[k]][0].units = units[k];
+        total[k] = nr[k] * use[k];
+    }
+    m.cost = (const slp_op_cost_struct (*)[3]) cost;
+
+    gr_ctx_init_limb(ctx);
+    slp_init(p, ctx);
+    x = slp_scalar(p, SLP_Z64);
+    y = slp_scalar(p, SLP_Z64);
+    slp_fit_length(p, nr[0] + nr[1] + nr[2] + nr[3] + 3, nr[0] + nr[1] + nr[2] + nr[3] + 3, 8);
+    if (trips != 0)
+    {
+        l = slp_loop_begin(p, slp_const_z64(p, trips), trips, trips, 0, NULL);
+        total[0] += use[0];
+    }
+    for (k = 0; k < 4; k++)
+        for (j = 0; j < nr[k]; j++)
+        {
+            if (k == 0) slp_add(p, x, y);
+            else if (k == 1) slp_and(p, x, y);
+            else if (k == 2) slp_xor(p, x, y);
+            else slp_mul(p, x, y);
+        }
+    if (trips != 0)
+        slp_loop_end(p, l, NULL, NULL);
+
+    expect = _cost_units(units, total, 4, n);
+    expect = FLINT_MAX(expect, (double) (nr[0] + nr[1] + nr[2] + nr[3]) / m.issue);
+    if (trips != 0)
+        expect = (trips - 1) * expect + FLINT_MAX(expect, 1);
+    else
+        expect = FLINT_MAX(expect, (nr[0] + nr[1] + nr[2] + nr[3] != 0));
+    _slp_arena_reset(&c->arena);
+    t = _slp_cost(p, &m, &c->arena);
+    if (!(t > 0.999 * expect && t < 1.001 * expect))
+    {
+        for (k = 0; k < 4; k++)
+            flint_printf("%wd ops of %d cycles by units %wx\n", nr[k], use[k], (ulong) units[k]);
+        flint_throw(FLINT_ERROR, "shared units: %f, expected %f\n", t, expect);
+    }
+    slp_clear(p);
+    gr_ctx_clear(ctx);
+}
+
 TEST_FUNCTION_START(slp_cost, state)
 {
     slp_compiler_t c;
@@ -115,9 +213,9 @@ TEST_FUNCTION_START(slp_cost, state)
     memset(&t, 0, sizeof(t));
     opts.target = &t;
 
-    /* the lanes chosen, for doubles and floats, on arm64 and x86-64 (any
-       host) */
-    for (iter = 0; iter < 4; iter++)
+    /* the lanes chosen, for doubles and floats, on arm64, and x86-64 without
+       AVX-512 and with (any host) */
+    for (iter = 0; iter < 6; iter++)
         for (kind = 0; kind < COST_KINDS; kind++)
         {
             gr_ctx_t ctx;
@@ -129,6 +227,9 @@ TEST_FUNCTION_START(slp_cost, state)
 
             t.arch = x86 ? SLP_ARCH_X86_64 : SLP_ARCH_ARM64;
             t.features = x86 ? SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA : 0;
+            if (iter >= 4)
+                t.features |= SLP_X86_BMI2 | SLP_X86_AVX512F | SLP_X86_AVX512DQ
+                    | SLP_X86_AVX512BW | SLP_X86_AVX512VL;
             mach = _slp_backend(t.arch)->machine(&t);
 
             if (ring) gr_ctx_init_ffloat(ctx);
@@ -143,9 +244,11 @@ TEST_FUNCTION_START(slp_cost, state)
             if (slp_plan(plan, c, p, &opts) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("no plan (%d)\n", kind);
             lanes = plan->lanes;
-            /* (x86-64 has no vector compares yet, which ifs become) */
+            /* (x86-64 has no vector compares yet, which ifs become: lanes may
+               pay for those, or not) */
             ok = (kind == 0) ? (lanes >= 4 * w)
-                    : (kind == 2 || kind == 6 || (x86 && (kind == 5 || kind == 7))) ? (lanes == 1)
+                    : (kind == 2 || kind == 6) ? (lanes == 1)
+                    : (x86 && (kind == 5 || kind == 7)) ? (lanes == 1 || lanes >= w)
                     : (kind == 4) ? (lanes == w) : (lanes >= w);
             if (!ok || slp_layout_equal(plan->args + 2, plan->args + 0) == 0 || plan->args[2].lanes != lanes)
                 TEST_FUNCTION_FAIL("%d lanes for program %d, ring %d\n", lanes, kind, ring);
@@ -220,6 +323,33 @@ TEST_FUNCTION_START(slp_cost, state)
             slp_clear(p);
             gr_ctx_clear(ctx);
         }
+
+    /* six units, all of which add, three do the ands and two others multiply:
+       12 products take 6 cycles, and leave room for 12 ands and 12 adds, but
+       not more; and any units */
+    {
+        static const uint32_t units[4] = { 0x3f, 0x07, 0x07, 0x30 };
+        static const int use[4] = { 1, 1, 1, 1 };
+        static const slong nr[5][4] = { { 60, 0, 0, 0 }, { 0, 60, 0, 0 }, { 0, 0, 0, 60 },
+            { 12, 12, 0, 12 }, { 30, 12, 0, 12 } };
+
+        for (iter = 0; iter < 5; iter++)
+            _cost_shared(c, nr[iter], units, use, 6, 0);
+    }
+    for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
+    {
+        uint32_t units[4];
+        slong nr[4], k;
+        int use[4], n = 1 + n_randint(state, 8);
+
+        for (k = 0; k < 4; k++)
+        {
+            units[k] = 1 + n_randint(state, (UWORD(1) << n) - 1);
+            nr[k] = n_randint(state, 50);
+            use[k] = 1 + n_randint(state, 4);
+        }
+        _cost_shared(c, nr, units, use, n, n_randint(state, 2) ? 0 : 1 + n_randint(state, 100));
+    }
 
     /* any program */
     for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)

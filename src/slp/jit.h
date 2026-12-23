@@ -190,27 +190,15 @@ typedef struct
 }
 slp_mop_info_struct;
 
-/* The kinds of execution units told apart by _slp_cost. */
-typedef enum
-{
-    SLP_UNIT_INT,
-    SLP_UNIT_FP,                /* of floats and vectors */
-    SLP_UNIT_LOAD,
-    SLP_UNIT_STORE,
-    SLP_UNIT_COUNT
-}
-slp_unit_t;
-
 /* What an instruction of the IR takes: nr machine instructions, for use
- * cycles of one unit, their result being there after latency cycles.
- * (Any unit of its kind is taken to do it; of an op that only some do, use
- * is more, such that so many cycles of all come to the same.) */
+ * cycles in all of the execution units in the set units (a bit each), any of
+ * which will do, their result being there after latency cycles. */
 typedef struct
 {
     uint8_t nr;
-    uint8_t unit;
     uint8_t use;
     uint8_t latency;
+    uint32_t units;
 }
 slp_op_cost_struct;
 
@@ -218,7 +206,6 @@ slp_op_cost_struct;
 typedef struct
 {
     uint8_t issue;                      /* instructions a cycle */
-    uint8_t units[SLP_UNIT_COUNT];      /* how many there are of each kind */
     uint8_t nr_fregs;                   /* registers for MAIN */
     uint8_t branch;                     /* cycles without issue for an if */
     int window;                         /* instructions in flight */

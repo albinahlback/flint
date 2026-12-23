@@ -329,42 +329,63 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
 }
 
 /* Of the Apple M4 (its performance cores), measured by short loops of one
- * instruction; scalars and vectors take the same.  The window is that of the
- * floating-point schedulers rather than all there may be in flight, and an
- * if costs what one on random data was measured to, at least.  (Used
+ * instruction, or of two kinds, to see which units they share; scalars and
+ * vectors take the same.  One unit both loads and stores.  The window is that
+ * of the floating-point schedulers rather than all there may be in flight,
+ * and an if costs what one on random data was measured to, at least.  (Used
  * for all of arm64, until there are tables of others, or measurements at run
  * time.) */
+#define M4_INT     0x00ff
+#define M4_FLAGS   0x000f     /* flags, csel */
+#define M4_MUL     0x0070
+#define M4_DIV     0x0080
+#define M4_FP      0x0f00
+#define M4_FMOV    0x0c00     /* to a general register, fcmp */
+#define M4_FDIV    0x0800     /* and square roots */
+#define M4_LOAD    0x7000     /* and moves from general registers */
+#define M4_STORE   0xc000
+
 static const slp_op_cost_struct _m4_cost[SLP_OP_COUNT][3] = {
-    [SLP_OP_LOAD] = { { 1, SLP_UNIT_LOAD, 1, 4 }, { 1, SLP_UNIT_LOAD, 1, 4 }, { 1, SLP_UNIT_LOAD, 1, 4 } },
-    [SLP_OP_STORE] = { { 1, SLP_UNIT_STORE, 1, 1 }, { 1, SLP_UNIT_STORE, 1, 1 }, { 1, SLP_UNIT_STORE, 1, 1 } },
-    [SLP_OP_MUL] = { { 1, SLP_UNIT_INT, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
-    [SLP_OP_SQR] = { { 1, SLP_UNIT_INT, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
-    [SLP_OP_FMA] = { { 1, SLP_UNIT_INT, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
-    [SLP_OP_ROUND] = { { 0 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
-    [SLP_OP_FLOOR] = { { 0 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
-    [SLP_OP_CEIL] = { { 0 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
-    /* one of the four floating-point units divides */
-    [SLP_OP_DIV] = { { 1, SLP_UNIT_INT, 6, 8 }, { 1, SLP_UNIT_FP, 4, 8 }, { 1, SLP_UNIT_FP, 4, 10 } },
-    [SLP_OP_REM] = { { 1, SLP_UNIT_INT, 6, 8 }, { 1, SLP_UNIT_FP, 4, 8 }, { 1, SLP_UNIT_FP, 4, 10 } },
-    [SLP_OP_DIVREM] = { { 1, SLP_UNIT_INT, 6, 8 }, { 1, SLP_UNIT_FP, 4, 8 }, { 1, SLP_UNIT_FP, 4, 10 } },
-    [SLP_OP_INV] = { { 1, SLP_UNIT_INT, 6, 8 }, { 1, SLP_UNIT_FP, 4, 8 }, { 1, SLP_UNIT_FP, 4, 10 } },
-    [SLP_OP_SQRT] = { { 0 }, { 1, SLP_UNIT_FP, 8, 10 }, { 1, SLP_UNIT_FP, 8, 13 } },
+    [SLP_OP_LOAD] = { { 1, 1, 4, M4_LOAD }, { 1, 1, 4, M4_LOAD }, { 1, 1, 4, M4_LOAD } },
+    [SLP_OP_STORE] = { { 1, 1, 1, M4_STORE }, { 1, 1, 1, M4_STORE }, { 1, 1, 1, M4_STORE } },
+    [SLP_OP_MUL] = { { 1, 1, 3, M4_MUL }, { 1, 1, 3, M4_FP }, { 1, 1, 3, M4_FP } },
+    [SLP_OP_SQR] = { { 1, 1, 3, M4_MUL }, { 1, 1, 3, M4_FP }, { 1, 1, 3, M4_FP } },
+    [SLP_OP_FMA] = { { 1, 1, 3, M4_MUL }, { 1, 1, 3, M4_FP }, { 1, 1, 3, M4_FP } },
+    [SLP_OP_MULLO] = { { 1, 1, 3, M4_MUL }, { 0 }, { 0 } },
+    [SLP_OP_MULHI] = { { 1, 1, 3, M4_MUL }, { 0 }, { 0 } },
+    [SLP_OP_MULFULL] = { { 2, 2, 3, M4_MUL }, { 0 }, { 0 } },
+    [SLP_OP_ADC] = { { 1, 1, 1, M4_FLAGS }, { 0 }, { 0 } },
+    [SLP_OP_SBB] = { { 1, 1, 1, M4_FLAGS }, { 0 }, { 0 } },
+    [SLP_OP_SEL] = { { 1, 1, 1, M4_FLAGS }, { 0 }, { 0 } },
+    [SLP_OP_EQ] = { { 1, 1, 1, M4_FLAGS }, { 0 }, { 0 } },
+    [SLP_OP_NE] = { { 1, 1, 1, M4_FLAGS }, { 0 }, { 0 } },
+    [SLP_OP_LT] = { { 1, 1, 1, M4_FLAGS }, { 0 }, { 0 } },
+    [SLP_OP_LE] = { { 1, 1, 1, M4_FLAGS }, { 0 }, { 0 } },
+    [SLP_OP_ROUND] = { { 0 }, { 1, 1, 3, M4_FP }, { 1, 1, 3, M4_FP } },
+    [SLP_OP_FLOOR] = { { 0 }, { 1, 1, 3, M4_FP }, { 1, 1, 3, M4_FP } },
+    [SLP_OP_CEIL] = { { 0 }, { 1, 1, 3, M4_FP }, { 1, 1, 3, M4_FP } },
+    [SLP_OP_DIV] = { { 1, 2, 7, M4_DIV }, { 1, 1, 8, M4_FDIV }, { 1, 1, 10, M4_FDIV } },
+    [SLP_OP_INV] = { { 1, 2, 7, M4_DIV }, { 1, 1, 8, M4_FDIV }, { 1, 1, 10, M4_FDIV } },
+    [SLP_OP_REM] = { { 2, 2, 10, M4_DIV }, { 0 }, { 0 } },
+    [SLP_OP_DIVREM] = { { 2, 2, 10, M4_DIV }, { 0 }, { 0 } },
+    [SLP_OP_SQRT] = { { 0 }, { 1, 2, 10, M4_FDIV }, { 1, 2, 13, M4_FDIV } },
     /* by several instructions, on both sides */
-    [SLP_OP_MUL_2EXP] = { { 0 }, { 8, SLP_UNIT_FP, 4, 10 }, { 8, SLP_UNIT_FP, 4, 10 } },
-    [SLP_OP_DIV_2EXP] = { { 0 }, { 8, SLP_UNIT_FP, 4, 10 }, { 8, SLP_UNIT_FP, 4, 10 } },
-    /* to or from the general registers */
-    [SLP_OP_SET_Z64] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
-    [SLP_OP_GET_Z64] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
-    [SLP_OP_GET_BITS] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
-    [SLP_OP_SET_BITS] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
+    [SLP_OP_MUL_2EXP] = { { 0 }, { 8, 4, 10, M4_FP }, { 8, 4, 10, M4_FP } },
+    [SLP_OP_DIV_2EXP] = { { 0 }, { 8, 4, 10, M4_FP }, { 8, 4, 10, M4_FP } },
+    /* to or from the general registers (scvtf takes a unit of M4_LOAD too,
+       fcvtzs two of M4_FP) */
+    [SLP_OP_SET_Z64] = { { 0 }, { 1, 1, 8, M4_FP }, { 1, 1, 8, M4_FP } },
+    [SLP_OP_SET_BITS] = { { 0 }, { 1, 1, 5, M4_LOAD }, { 1, 1, 5, M4_LOAD } },
+    [SLP_OP_GET_Z64] = { { 1, 2, 8, M4_FP }, { 0 }, { 0 } },
+    [SLP_OP_GET_BITS] = { { 1, 1, 5, M4_FMOV }, { 0 }, { 0 } },
 };
 
 static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct m4 = {
-        10, { 6, 4, 3, 2 }, 31, 2, 300,
-        { { 1, SLP_UNIT_INT, 1, 1 }, { 1, SLP_UNIT_FP, 1, 2 }, { 1, SLP_UNIT_FP, 1, 2 } },
+        10, 31, 2, 300,
+        { { 1, 1, 1, M4_INT }, { 1, 1, 2, M4_FP }, { 1, 1, 2, M4_FP } },
         _m4_cost
     };
 
