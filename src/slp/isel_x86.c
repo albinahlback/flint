@@ -143,11 +143,27 @@ typedef struct
     slong u;                    /* the copies of a loop entered between
                                    them (else 1), whose labels follow head */
     slong seam;                 /* ... the SEAMs made so far */
+    uint32_t * from2;           /* what its carried registers in pairs are
+                                   copied from before it (see _pairs), or NULL */
     const uint32_t * carry;     /* ... its carried registers, */
     uint32_t * alt;             /* ... the second of each (or SLP_NONE), */
     uint32_t trip;              /* ... and the register of its trip count */
 }
 x86_block_struct;
+
+/* A vector of limbs of 32 bits that is a half of numbers of 64, held as those of
+ * the even lanes and those of the odd ones, each a vector of lanes of 64 bits. */
+typedef struct
+{
+    slp_val lo;                 /* for a high half, the low one; or SLP_NONE */
+    uint32_t even, odd;         /* ... and the numbers */
+    uint32_t low[2];            /* the value itself in the low halves of lanes of
+                                   64 bits (with anything above it), the even
+                                   lanes and the odd ones; or SLP_NONE */
+    slp_val next;               /* the high half carried with a low one */
+    uint8_t ban;                /* carried by itself */
+}
+x86_pair_struct;
 
 typedef struct
 {
@@ -161,7 +177,7 @@ typedef struct
                                    bits, whose vectors take the same ops */
     int vlimb;                  /* there are vectors of limbs of 32 bits */
     uint32_t odd;               /* a register with ones in the odd ones of their
-                                   lanes (see _mix_lanes), or SLP_NOREG */
+                                   lanes (see _odd_ones), or SLP_NOREG */
     int evex;                   /* those, or floats, with AVX-512 (SLP_X86_EVEX) */
     int bytes;                  /* those of a vector: 32, or 64 (zmm) */
     int vec;                    /* the bytes of the vectors that the
@@ -195,8 +211,21 @@ typedef struct
     uint8_t * start;            /* instruction of p -> how its chain of
                                    carries starts (see _starts), or 0 */
     uint32_t over0;             /* OF clear, for the chain to start in it */
+    x86_pair_struct * pair;     /* value of p -> its products (see _pairs), or
+                                   NULL if there are none */
+    uint8_t * paired;           /* instruction of p -> what _pairs makes of it */
+    const uint32_t * from2;     /* registers to copy into the carried ones of a
+                                   loop in place of its values, for those that
+                                   are not SLP_NONE; or NULL */
 }
 x86_isel_struct;
+
+/* what an instruction is on pairs (see _pairs); _X: with its operands the other
+ * way round */
+enum { PAIR_NONE, PAIR_SKIP, PAIR_SUM, PAIR_SUM_X, PAIR_MIN, PAIR_MIN_X, PAIR_SHIFT };
+
+static uint32_t * _pairs_in(x86_isel_struct * o, slp_val in, const slp_val * s, slong nr);
+static void _pairs_set(x86_isel_struct * o, slp_val r, slp_val in, const uint32_t * c, slong nr);
 
 /* Helpers *******************************************************************/
 
@@ -1042,7 +1071,9 @@ _copy_in(x86_isel_struct * o, const uint32_t * dst, const slp_val * src, slong n
     for (k = 0; k < n; k++)
     {
         opnd[k] = dst[k];
-        if (o->m->vreg[dst[k]].cls == SLP_RC_FPR)
+        if (o->from2 != NULL && o->from2[k] != SLP_NONE)
+            opnd[m + k] = o->from2[k];
+        else if (o->m->vreg[dst[k]].cls == SLP_RC_FPR)
             opnd[m + k] = _get(o, src[k]);
         else if (o->m->vreg[dst[k]].cls == SLP_RC_GPR)
         {
@@ -1316,20 +1347,24 @@ _count_down(x86_isel_struct * o, x86_block_struct * B)
 
 /* Makes the next values s of p of the nr carried registers c of a loop,
  * whose body starts at MIR instruction top and reads them from in (or c,
- * if NULL), in c where it can (as _slp_isel_coalesce). */
+ * if NULL), in c where it can (as _slp_isel_coalesce).  Those in from2, if it
+ * is not NULL, are made from that, which is updated. */
 static void
 _coalesce(x86_isel_struct * o, slong top, const uint32_t * in, const uint32_t * c,
-        const slp_val * s, slong nr)
+        const slp_val * s, slong nr, uint32_t * from2)
 {
     uint32_t * v = _slp_arena_alloc(o->a, FLINT_MAX(nr, 1) * sizeof(uint32_t));
     uint64_t w;
     slong k;
 
     for (k = 0; k < nr; k++)
-        v[k] = _const(o, s[k], &w) ? SLP_NONE : o->map[s[k]];
+        v[k] = (from2 != NULL && from2[k] != SLP_NONE) ? from2[k]
+             : _const(o, s[k], &w) ? SLP_NONE : o->map[s[k]];
     _slp_isel_coalesce(o->m, top, in, c, v, nr);
     for (k = 0; k < nr; k++)
-        if (v[k] != SLP_NONE)
+        if (from2 != NULL && from2[k] != SLP_NONE)
+            from2[k] = v[k];
+        else if (v[k] != SLP_NONE)
             o->map[s[k]] = v[k];
 }
 
@@ -1625,7 +1660,8 @@ _schedule(x86_isel_struct * o, x86_block_struct * B, const uint32_t * c, const s
 
     for (k = 0; k < nr; k++)
     {
-        out[k] = _const(o, s[k], &w) ? SLP_NONE : o->map[s[k]];
+        out[k] = (o->from2 != NULL && o->from2[k] != SLP_NONE) ? o->from2[k]
+               : _const(o, s[k], &w) ? SLP_NONE : o->map[s[k]];
         if (o->m->vreg[c[k]].cls == SLP_RC_FLAGS)
             cin[nr_cin++] = c[k];
     }
@@ -2548,68 +2584,493 @@ _carries(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     o->inv[ins->out0 + 1] = inv;
 }
 
-/* The value of v of p, a vector of limbs of 32 bits, with each odd lane also in
- * the even one before it: itself, if all are the same. */
+/* A vector register with w in all lanes of 64 bits. */
 static uint32_t
-_odd_lanes(x86_isel_struct * o, slp_val v)
+_lanes_64(x86_isel_struct * o, uint64_t w)
 {
-    slp_val_info_srcptr info = o->p->vals + v;
-    uint32_t d, a = _get(o, v);
+    uint32_t a, d;
+    int vec = o->vec;
 
-    if (info->kind == SLP_VAL_INS && o->p->ins[info->aux].op == SLP_OP_BROADCAST)
-        return a;
+    o->vec = 0;
+    a = _fpr(o);
+    _op(o, X86M_VMOVQ_XR, 1, 1, OPS(a, _make(o, w)))->single = 0;
+    o->vec = vec;
     d = _fpr(o);
-    _op(o, X86M_VMOVSHDUP, 1, 1, OPS(d, a));
+    _op(o, X86M_VBCAST, 1, 1, OPS(d, a))->single = 0;
     return d;
 }
 
-/* The even lanes of a, and the odd ones of b (with AVX-512 by o->odd, which is
- * there). */
+/* A register with ones in the odd lanes of 32 bits and zeros in the others. */
+static uint32_t
+_odd_ones(x86_isel_struct * o)
+{
+    if (o->odd == SLP_NOREG)
+        o->odd = _lanes_64(o, UINT64_C(0xffffffff00000000));
+    return o->odd;
+}
+
+/* The even lanes of a, and the odd ones of b. */
 static uint32_t
 _mix_lanes(x86_isel_struct * o, uint32_t a, uint32_t b)
 {
     uint32_t d = _fpr(o);
 
     if (o->evex)
-        _op(o, X86M_VPICK, 1, 3, OPS(d, b, o->odd, a));
+        _op(o, X86M_VPICK, 1, 3, OPS(d, _copy(o, b, SLP_NOREG), _odd_ones(o), a));
     else
         _op(o, X86M_VBLEND, 1, 2, OPS(d, a, b))->imm = 0xaa;
     return d;
 }
 
-/* The high halves of the products of x and y of p, vectors of limbs of 32 bits,
- * and if lo is not NULL, the low ones: from the products of 64 bits of the
- * even lanes, and of the odd ones. */
 static uint32_t
-_mul_limbs(x86_isel_struct * o, slp_val x, slp_val y, uint32_t * lo)
+_vunary(x86_isel_struct * o, unsigned op, uint32_t a, int imm)
 {
-    uint32_t a, b, e, f, d;
+    uint32_t d = _fpr(o);
 
-    if (o->evex && o->odd == SLP_NOREG)
+    _op(o, op, 1, 1, OPS(d, a))->imm = imm;
+    return d;
+}
+
+/* Sets low to v of p, a vector of limbs of 32 bits, in the low halves of lanes
+ * of 64: its even lanes, and its odd ones. */
+static void
+_low_halves(x86_isel_struct * o, uint32_t * low, slp_val v)
+{
+    slp_val_info_srcptr info = o->p->vals + v;
+    const x86_pair_struct * x = o->pair + v;
+    int factor = (o->nr_mul[v] == o->nr_use[v]);
+
+    /* (a low half is there; others are made only for a value that is but a
+       factor, and so not needed as one vector too) */
+    if (x->low[0] != SLP_NONE && (factor || o->paired[info->aux] != PAIR_SHIFT))
     {
-        int vec = o->vec;
+        low[0] = x->low[0];
+        low[1] = x->low[1];
+    }
+    else if (x->lo != SLP_NONE && factor)
+    {
+        low[0] = _vunary(o, X86M_VMOVSHDUP, x->even, 0);
+        low[1] = _vunary(o, X86M_VMOVSHDUP, x->odd, 0);
+    }
+    else
+    {
+        low[0] = low[1] = _get(o, v);
+        if (info->kind != SLP_VAL_INS || o->p->ins[info->aux].op != SLP_OP_BROADCAST)
+            low[1] = _vunary(o, X86M_VMOVSHDUP, low[0], 0);
+    }
+}
 
-        o->vec = 0;
-        a = _fpr(o);
-        _op(o, X86M_VMOVQ_XR, 1, 1, OPS(a, _make(o, UINT64_C(0xffffffff00000000))))->single = 0;
-        o->vec = vec;
-        o->odd = _fpr(o);
-        _op(o, X86M_VBCAST, 1, 1, OPS(o->odd, a))->single = 0;
+/* The high and low halves of numbers of 64 bits, those of the even lanes in e
+ * and of the odd ones in f, as limbs. */
+static uint32_t
+_high_limbs(x86_isel_struct * o, uint32_t e, uint32_t f)
+{
+    return _mix_lanes(o, _vunary(o, X86M_VMOVSHDUP, e, 0), f);
+}
+
+static uint32_t
+_low_limbs(x86_isel_struct * o, uint32_t e, uint32_t f)
+{
+    return _mix_lanes(o, e, _vunary(o, X86M_VMOVSLDUP, f, 0));
+}
+
+/* Makes the halves lo (unless SLP_NONE) and hi of p from the numbers e and f,
+ * and keeps those.  What is not used of all this is left to _slp_mir_dce. */
+static void
+_set_pair(x86_isel_struct * o, slp_val lo, slp_val hi, uint32_t e, uint32_t f)
+{
+    x86_pair_struct * x = o->pair + hi;
+
+    if (lo != SLP_NONE)
+        o->map[lo] = _low_limbs(o, e, f);
+    o->map[hi] = _high_limbs(o, e, f);
+    if (lo == SLP_NONE)
+        return;
+    x->even = e;
+    x->odd = f;
+    o->pair[lo].low[0] = e;
+    o->pair[lo].low[1] = f;
+}
+
+/* Pairs *********************************************************************/
+
+/* A product of limbs of 32 bits is made as two vectors of 64-bit products, and
+ * joining those into its high and low halves takes four instructions.  These
+ * ops on a pair of halves work on the numbers instead, so that the halves may
+ * not be needed:
+ *
+ *   - a sum of two pairs, by an ADC with no carry in and one of its carry whose
+ *     own is not used, where one pair is a product or made of one, and the
+ *     other too, or a limb and 0, or carried by a loop;
+ *   - min(hi, hi - c), of the high halves alone, for a constant c, as in the
+ *     sums that _slp_lower_nmod keeps below n 2^32;
+ *   - hi 2^(32 - s) + lo / 2^s, a factor of another product;
+ *   - a loop (without SEAMs) carrying the halves of such a pair: its registers
+ *     then have the numbers.
+ *
+ * _pairs finds them: paired[ix] is one of these for an instruction ix, and
+ * pair[v].lo the low half for a high half v. */
+/* (PAIR_SUM at the second ADC, and PAIR_SKIP at the first) */
+
+/* Whether v of p is the constant c in all lanes; or any, set in c. */
+static int
+_lanes_const(const x86_isel_struct * o, slp_val v, uint64_t * c)
+{
+    slp_val_info_srcptr info = o->p->vals + v;
+
+    return info->kind == SLP_VAL_INS && o->p->ins[info->aux].op == SLP_OP_BROADCAST
+        && _const(o, _slots(o->p, o->p->ins + info->aux)[0], c);
+}
+
+/* Whether the shift count v of p is a constant, set in c. */
+static int
+_count(const x86_isel_struct * o, slp_val v, uint64_t * c)
+{
+    return _const(o, v, c) || _lanes_const(o, v, c);
+}
+
+static int
+_lanes_zero(const x86_isel_struct * o, slp_val v)
+{
+    uint64_t c;
+
+    return _lanes_const(o, v, &c) && c == 0;
+}
+
+/* The instruction of p that makes v, if it is an op; else -1. */
+static slong
+_made_by(const x86_isel_struct * o, slp_val v, slp_op_t op)
+{
+    slp_val_info_srcptr info = o->p->vals + v;
+
+    return (info->kind == SLP_VAL_INS && o->p->ins[info->aux].op == op) ? (slong) info->aux : -1;
+}
+
+/* Whether lo and hi may be carried in a pair by a loop: 1 if they are values it
+ * carries, and in no other. */
+static int
+_may_carry(const x86_isel_struct * o, slp_val lo, slp_val hi)
+{
+    slong ix = _made_by(o, lo, SLP_OP_LOOP_BEGIN);
+    slp_val r;
+
+    if (ix < 0 || ix != _made_by(o, hi, SLP_OP_LOOP_BEGIN) || lo == hi)
+        return 0;
+    r = o->p->ins[ix].out0;
+    return lo != r && hi != r && !o->pair[lo].ban && !o->pair[hi].ban && _nr_copies(o->p, ix) == 1
+        && (o->pair[lo].next == SLP_NONE || o->pair[lo].next == hi)
+        && o->pair[hi].next == SLP_NONE && o->pair[lo].lo == SLP_NONE
+        && (o->pair[hi].lo == SLP_NONE || o->pair[hi].lo == lo);
+}
+
+/* What lo and hi are as a term of a sum: 2 for a pair, 1 for what can be made
+ * one, else 0. */
+static int
+_term(const x86_isel_struct * o, slp_val lo, slp_val hi)
+{
+    if (o->pair[hi].lo == lo && _made_by(o, hi, SLP_OP_LOOP_BEGIN) < 0)
+        return 2;
+    return _lanes_zero(o, hi) || _may_carry(o, lo, hi);
+}
+
+static void
+_carry_pair(x86_isel_struct * o, slp_val lo, slp_val hi)
+{
+    if (!_lanes_zero(o, hi) && _may_carry(o, lo, hi))
+    {
+        o->pair[lo].next = hi;
+        o->pair[hi].lo = lo;
+    }
+}
+
+/* The sum at the ADC ix, the second, if it is one. */
+static void
+_find_sum(x86_isel_struct * o, slong ix)
+{
+    slp_srcptr p = o->p;
+    slp_ins_srcptr x, y = p->ins + ix;
+    const uint32_t * s, * t = _slots(p, y);
+    slong j = _made_by(o, t[2], SLP_OP_ADC), i, k;
+    int b, u, v;
+
+    if (j < 0 || t[2] != p->ins[j].out0 + 1 || o->nr_use[t[2]] != 1 || o->nr_use[y->out0 + 1] != 0)
+        return;
+    x = p->ins + j;
+    s = _slots(p, x);
+    if (!_lanes_zero(o, s[2]))
+        return;
+
+    /* (the low sum is made with the high one: it is not used before) */
+    for (i = j + 1; i < ix; i++)
+        for (k = 0; k < p->ins[i].nr_in; k++)
+            if (p->ins[i].op <= SLP_OP_FI || _slots(p, p->ins + i)[k] == x->out0)
+                return;
+
+    for (b = 0; b < 2; b++)
+    {
+        u = _term(o, s[0], t[b]);
+        v = _term(o, s[1], t[1 - b]);
+        if (FLINT_MIN(u, v) >= 1 && FLINT_MAX(u, v) == 2)
+        {
+            _carry_pair(o, s[0], t[b]);
+            _carry_pair(o, s[1], t[1 - b]);
+            o->paired[j] = PAIR_SKIP;
+            o->paired[ix] = b ? PAIR_SUM_X : PAIR_SUM;
+            o->pair[y->out0].lo = x->out0;
+            return;
+        }
+    }
+}
+
+static void
+_pairs(x86_isel_struct * o)
+{
+    slp_srcptr p = o->p;
+    slong ix, k, j;
+    int again;
+    uint64_t c, e;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if ((p->ins[ix].op == SLP_OP_MULFULL || p->ins[ix].op == SLP_OP_MULHI)
+                && p->vals[p->ins[ix].out0].lanes > 1)
+            break;
+    if (ix == p->nr_ins)
+        return;
+
+    o->pair = _slp_arena_alloc(o->a, p->nr_vals * sizeof(x86_pair_struct));
+    o->paired = _slp_arena_alloc(o->a, p->nr_ins);
+    for (k = 0; k < p->nr_vals; k++)
+        o->pair[k].ban = 0;
+
+    do
+    {
+        again = 0;
+        for (k = 0; k < p->nr_vals; k++)
+        {
+            o->pair[k].lo = o->pair[k].next = SLP_NONE;
+            o->pair[k].even = o->pair[k].odd = SLP_NONE;
+            o->pair[k].low[0] = o->pair[k].low[1] = SLP_NONE;
+        }
+        memset(o->paired, PAIR_NONE, p->nr_ins);
+
+        for (ix = 0; ix < p->nr_ins; ix++)
+        {
+            slp_ins_srcptr ins = p->ins + ix;
+            const uint32_t * s = _slots(p, ins);
+            slp_val r = ins->out0;
+
+            if (ins->op == SLP_OP_LOOP_END)
+            {
+                /* a pair carried must be one again at the end */
+                slp_val in = s[ins->nr_in] + 1;
+
+                for (k = 0; k < ins->nr_in; k++)
+                {
+                    if (o->pair[in + k].next == SLP_NONE)
+                        continue;
+                    j = o->pair[in + k].next - in;
+                    if (o->pair[s[j]].lo == s[k])
+                        o->pair[r + j].lo = r + k;
+                    else
+                        again = o->pair[in + k].ban = o->pair[in + j].ban = 1;
+                }
+                continue;
+            }
+            if (ins->op <= SLP_OP_FI || r == SLP_NONE || p->vals[r].lanes == 1 || p->vals[r].type != SLP_MAIN)
+                continue;
+
+            if (ins->op == SLP_OP_MULFULL)
+                o->pair[r + 1].lo = r;
+            else if (ins->op == SLP_OP_ADC)
+                _find_sum(o, ix);
+            else if (ins->op == SLP_OP_MIN)
+            {
+                for (k = 0; k < 2; k++)
+                {
+                    j = _made_by(o, s[1 - k], SLP_OP_SUB);
+                    if (j >= 0 && _slots(p, p->ins + j)[0] == s[k] && o->pair[s[k]].lo != SLP_NONE
+                            && _lanes_const(o, _slots(p, p->ins + j)[1], &c))
+                    {
+                        o->paired[ix] = k ? PAIR_MIN_X : PAIR_MIN;
+                        o->pair[r].lo = o->pair[s[k]].lo;
+                        break;
+                    }
+                }
+            }
+            else if (ins->op == SLP_OP_OR)
+            {
+                for (k = 0; k < 2; k++)
+                {
+                    slong i = _made_by(o, s[k], SLP_OP_MUL_2EXP);
+
+                    j = _made_by(o, s[1 - k], SLP_OP_DIV_2EXP);
+                    if (i >= 0 && j >= 0 && o->pair[_slots(p, p->ins + i)[0]].lo == _slots(p, p->ins + j)[0]
+                            && _count(o, _slots(p, p->ins + i)[1], &c)
+                            && _count(o, _slots(p, p->ins + j)[1], &e) && c + e == 32 && c != 0 && e != 0)
+                        o->paired[ix] = PAIR_SHIFT;
+                }
+            }
+        }
+    }
+    while (again);
+}
+
+/* Sets r to lo and hi of p as numbers of 64 bits: of the even lanes, and of the
+ * odd ones. */
+static void
+_get_pair(x86_isel_struct * o, uint32_t * r, slp_val lo, slp_val hi)
+{
+    uint32_t a;
+
+    if (o->pair[hi].lo == lo)
+    {
+        r[0] = o->pair[hi].even;
+        r[1] = o->pair[hi].odd;
+        FLINT_ASSERT(r[0] != SLP_NONE && r[1] != SLP_NONE);
+        return;
     }
 
-    e = _vop(o, X86M_VPMULUDQ, _get(o, x), _get(o, y));
-    a = _odd_lanes(o, x);
-    b = (x == y) ? a : _odd_lanes(o, y);
-    f = _vop(o, X86M_VPMULUDQ, a, b);
-    if (lo != NULL)
+    a = _get(o, lo);
+    if (_lanes_zero(o, lo) && _lanes_zero(o, hi))
+        r[0] = r[1] = a;
+    else if (_lanes_zero(o, hi))
     {
-        d = _fpr(o);
-        _op(o, X86M_VMOVSLDUP, 1, 1, OPS(d, f));
-        *lo = _mix_lanes(o, e, d);
+        r[0] = _mix_lanes(o, a, _get(o, hi));
+        r[1] = _vunary(o, X86M_VPSRLQ, a, 32);
     }
-    d = _fpr(o);
-    _op(o, X86M_VMOVSHDUP, 1, 1, OPS(d, e));
-    return _mix_lanes(o, d, f);
+    else
+    {
+        r[0] = _mix_lanes(o, a, _vunary(o, X86M_VMOVSLDUP, _get(o, hi), 0));
+        r[1] = _mix_lanes(o, _vunary(o, X86M_VMOVSHDUP, a, 0), _get(o, hi));
+    }
+}
+
+/* The registers to copy the nr values s of p from into those of the values from
+ * in on, carried by a loop, for those in pairs (the numbers of the even lanes
+ * into that of the low half, and of the odd ones into the other), SLP_NONE for
+ * the others; or NULL if there are none. */
+static uint32_t *
+_pairs_in(x86_isel_struct * o, slp_val in, const slp_val * s, slong nr)
+{
+    uint32_t * t = NULL, r[2];
+    slong k, j;
+
+    for (k = 0; k < nr; k++)
+        if (o->pair[in + k].next != SLP_NONE)
+        {
+            if (t == NULL)
+            {
+                t = _slp_arena_alloc(o->a, nr * sizeof(uint32_t));
+                for (j = 0; j < nr; j++)
+                    t[j] = SLP_NONE;
+            }
+            j = o->pair[in + k].next - in;
+            o->vec = o->bytes;
+            _get_pair(o, r, s[k], s[j]);
+            o->vec = 0;
+            t[k] = r[0];
+            t[j] = r[1];
+        }
+    return t;
+}
+
+/* Sets the nr values from r on, in pairs as those from in on, from c. */
+static void
+_pairs_set(x86_isel_struct * o, slp_val r, slp_val in, const uint32_t * c, slong nr)
+{
+    slong k, j;
+
+    o->vec = o->bytes;
+    for (k = 0; k < nr; k++)
+        if (o->pair[in + k].next != SLP_NONE)
+        {
+            j = o->pair[in + k].next - in;
+            _set_pair(o, r + k, r + j, c[k], c[j]);
+        }
+    o->vec = 0;
+}
+
+/* The instruction ins of p, number ix, if it is one that _pairs found and is
+ * made on pairs alone: then returns 1. */
+static int
+_paired(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+{
+    slp_srcptr p = o->p;
+    int kind = o->paired[ins - p->ins];
+    slp_val r = ins->out0;
+    x86_pair_struct * x = o->pair + r;
+    uint32_t a[2], b[2], c;
+    uint64_t w = 0;
+
+    switch (kind)
+    {
+        case PAIR_SKIP:
+            return 1;
+
+        case PAIR_SUM:
+        case PAIR_SUM_X:
+        {
+            const uint32_t * t = _slots(p, p->ins + p->vals[s[2]].aux);
+            int k = (kind == PAIR_SUM_X);
+
+            _get_pair(o, a, t[0], s[k]);
+            _get_pair(o, b, t[1], s[1 - k]);
+            a[0] = _vop(o, X86M_VPADDQ, a[0], b[0]);
+            a[1] = _vop(o, X86M_VPADDQ, a[1], b[1]);
+            _set_pair(o, x->lo, r, a[0], a[1]);
+            return 1;
+        }
+
+        /* (these as limbs too, as if no pairs) */
+        case PAIR_MIN:
+        case PAIR_MIN_X:
+        {
+            slp_val h = s[kind == PAIR_MIN_X], d = s[kind == PAIR_MIN];
+
+            _get_pair(o, a, x->lo, h);
+            _lanes_const(o, _slots(p, p->ins + p->vals[d].aux)[1], &w);
+            c = _lanes_64(o, w << 32);
+            x->even = _vop(o, X86M_VPMINUD, a[0], _vop(o, X86M_VPSUBD, a[0], c));
+            x->odd = _vop(o, X86M_VPMINUD, a[1], _vop(o, X86M_VPSUBD, a[1], c));
+            return 0;
+        }
+
+        case PAIR_SHIFT:
+        {
+            slong i = _made_by(o, s[0], SLP_OP_MUL_2EXP), j = _made_by(o, s[1], SLP_OP_DIV_2EXP);
+
+            if (i < 0 || j < 0)
+            {
+                i = _made_by(o, s[1], SLP_OP_MUL_2EXP);
+                j = _made_by(o, s[0], SLP_OP_DIV_2EXP);
+            }
+            _get_pair(o, a, _slots(p, p->ins + j)[0], _slots(p, p->ins + i)[0]);
+            _count(o, _slots(p, p->ins + j)[1], &w);
+            x->low[0] = _vunary(o, X86M_VPSRLQ, a[0], (int) w);
+            x->low[1] = _vunary(o, X86M_VPSRLQ, a[1], (int) w);
+            return 0;
+        }
+
+        default:
+            return 0;
+    }
+}
+
+/* The product of x and y of p, vectors of limbs of 32 bits: its halves lo
+ * (unless SLP_NONE) and hi of p. */
+static void
+_mul_limbs(x86_isel_struct * o, slp_val lo, slp_val hi, slp_val x, slp_val y)
+{
+    uint32_t a[2], b[2], e, f;
+
+    _low_halves(o, a, x);
+    if (x == y)
+        b[0] = a[0], b[1] = a[1];
+    else
+        _low_halves(o, b, y);
+    e = _vop(o, X86M_VPMULUDQ, a[0], b[0]);
+    f = _vop(o, X86M_VPMULUDQ, a[1], b[1]);
+    _set_pair(o, lo, hi, e, f);
 }
 
 /* An arithmetic instruction ins of p (operands s) on vectors of limbs of 32
@@ -2618,8 +3079,12 @@ static int
 _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
     slp_op_t op = (slp_op_t) ins->op;
-    uint32_t a = _get(o, s[0]), d;
+    uint32_t a, d;
     unsigned mop;
+
+    if (o->pair != NULL && _paired(o, ins, s))
+        return SLP_SUCCESS;
+    a = _get(o, s[0]);
 
     switch (op)
     {
@@ -2654,8 +3119,8 @@ _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             break;
 
         case SLP_OP_MULHI:
-            d = _mul_limbs(o, s[0], s[1], NULL);
-            break;
+            _mul_limbs(o, SLP_NONE, ins->out0, s[0], s[1]);
+            return SLP_SUCCESS;
 
         case SLP_OP_ADC:
         case SLP_OP_SBB:
@@ -2663,8 +3128,8 @@ _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             return SLP_SUCCESS;
 
         case SLP_OP_MULFULL:
-            o->map[ins->out0 + 1] = _mul_limbs(o, s[0], s[1], &d);
-            break;
+            _mul_limbs(o, ins->out0, ins->out0 + 1, s[0], s[1]);
+            return SLP_SUCCESS;
 
         case SLP_OP_FMA:
             d = _vop(o, X86M_VPMULLD, a, _get(o, s[1]));
@@ -2853,6 +3318,8 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             int skip = (min < 1 && !(_const(o, s[0], &w) && w != 0));
 
             c = _carried(o, B, r, nr);
+            B->from2 = o->pair ? _pairs_in(o, r + 1, s + 1, nr) : NULL;
+            o->from2 = B->from2;
             B->n = s[0];
             B->init = s + 1;
             B->exit = skip ? _slp_mir_label(o->m) : SLP_NONE;
@@ -2906,6 +3373,9 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             o->map[r] = index;
             for (k = 0; k < nr; k++)
                 _set(o, r + 1 + k, c[k]);
+            o->from2 = NULL;
+            if (B->from2 != NULL)
+                _pairs_set(o, r + 1, r + 1, c, nr);
             return SLP_SUCCESS;
         }
 
@@ -2914,7 +3384,10 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             slong k, nr = ins->nr_in;
             slp_val ix = s[nr];
             x86_block_struct * B = o->block + --o->depth;
-            const uint32_t * c = o->map + ix + 1;
+            const uint32_t * c = B->carry;
+            uint32_t * from2 = (B->from2 != NULL) ? _pairs_in(o, ix + 1, s, nr) : NULL;
+
+            o->from2 = from2;
 
             /* (the registers that the end of the loop writes) */
             {
@@ -2944,7 +3417,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 for (k = 0; k < o->nr_pt; k++)
                     if (o->pt[k].dup < 0)
                         _op(o, X86M_LEA, 1, 1, OPS(o->pt[k].reg, o->pt[k].reg))->imm = o->pt[k].step;
-                _coalesce(o, B->seg, _read(o, B, B->u - 1, nr), c, s, nr);
+                _coalesce(o, B->seg, _read(o, B, B->u - 1, nr), c, s, nr, from2);
                 _copy_in(o, c, s, nr, SLP_NONE, SLP_NONE, 0);
                 _count_down(o, B);
 
@@ -2965,7 +3438,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             {
                 uint32_t i, i0 = o->map[ix], d1 = i0;
 
-                _coalesce(o, B->seg, _read(o, B, B->u - 1, nr), c, s, nr);
+                _coalesce(o, B->seg, _read(o, B, B->u - 1, nr), c, s, nr, from2);
 
                 /* the index stepped in its register, unless a next value is it */
                 for (k = 0; k < nr && (_const(o, s[k], &w) || o->map[s[k]] != i0); k++)
@@ -3002,6 +3475,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
                 _op(o, X86M_JMP, 0, 0, NULL)->aux = done;
                 _label(o, B->exit);
+                o->from2 = B->from2;
                 _copy_in(o, c, B->init, nr, SLP_NONE, SLP_NONE, B->over);
                 _label(o, done);
             }
@@ -3020,6 +3494,9 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 }
                 else
                     _set(o, r + k, c[k]);
+            o->from2 = NULL;
+            if (B->from2 != NULL)
+                _pairs_set(o, r, ix + 1, c, nr);
             return SLP_SUCCESS;
         }
 
@@ -3033,7 +3510,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
             if (B->ptrs)
                 _schedule(o, B, c, s, nr);
-            _coalesce(o, B->seg, _read(o, B, j - 1, nr), c, s, nr);
+            _coalesce(o, B->seg, _read(o, B, j - 1, nr), c, s, nr, NULL);
             _copy_in(o, c, s, nr, SLP_NONE, SLP_NONE, 0);
             _label(o, B->head + j);
             B->seg = o->m->nr_ins;
@@ -3654,6 +4131,10 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
     o.pt = NULL;
     o.nr_pt = 0;
     o.nr_ends = 0;
+    o.pair = NULL;
+    o.from2 = NULL;
+    if (o.vlimb)
+        _pairs(&o);
     _slp_isel_scan_init(&o.scan, p, a);
     o.map = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
     o.base = _slp_arena_alloc(a, FLINT_MAX(p->nr_arrs, 1) * sizeof(uint32_t));
@@ -3752,7 +4233,11 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
         /* (the constants of loops made before them) */
         if ((ins->op == SLP_OP_LOOP_END || ins->op == SLP_OP_DO_END) && --loops == 0
                 && status == SLP_SUCCESS)
+        {
             _slp_isel_hoist(m, ltop, lvtop, o.a);
+            /* (made at the end of the loop, it may be another there now) */
+            o.odd = SLP_NOREG;
+        }
     }
 
     /* a program returning nothing may end without RETURN */

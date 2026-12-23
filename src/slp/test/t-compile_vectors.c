@@ -866,6 +866,261 @@ _vec_count(const slp_compiler_t c, unsigned op)
     return n;
 }
 
+/* The sum of the pairs (a0[0], a0[1]) and (b0[0], b0[1]) of limbs in r, with cy
+ * lanes of no carry; now and then not quite one. */
+static void
+_vec_pair_sum(slp_t p, slp_val * r, const slp_val * a0, const slp_val * b0, slp_val cy, flint_rand_t state)
+{
+    /* (r may be a0) */
+    slp_val c, d, e, a1 = a0[1], b1 = b0[1];
+
+    if (n_randint(state, 20) == 0)
+        cy = slp_lt(p, a0[0], b1);
+    if (n_randint(state, 2)) slp_adc(p, &r[0], &c, a0[0], b0[0], cy);
+    else slp_adc(p, &r[0], &c, b0[0], a0[0], cy);
+    if (n_randint(state, 20) == 0)
+        c = cy;
+    /* (the low half used before the high one is made, or its carry twice) */
+    e = (n_randint(state, 20) == 0) ? slp_xor(p, r[0], a1) : SLP_NONE;
+    if (n_randint(state, 2)) slp_adc(p, &r[1], &d, a1, b1, c);
+    else slp_adc(p, &r[1], &d, b1, a1, c);
+    if (n_randint(state, 20) == 0)
+        r[1] = slp_sel(p, n_randint(state, 2) ? c : d, r[0], r[1]);
+    if (e != SLP_NONE)
+        r[0] = e;
+}
+
+/* Random programs of what x86-64 does on products not joined into limbs (see
+ * _pairs of isel_x86.c), and of what is nearly that: sums of pairs of limbs,
+ * carried by a loop in a loop, their high halves less a constant where that is
+ * smaller, and factors shifted out of them. */
+static void
+_vec_pairs(slp_compiler_t c, int w, flint_rand_t state)
+{
+    static const uint32_t edge[6] = { 0, 1, 0x7fffffff, 0x80000000, 0xffffffff, 0xffff0000 };
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a;
+    slp_val i, m, x[32], pr[16][2], v[8], u[8], cy, zero, t;
+    slp_loop l, l1;
+    uint32_t xs[24 * 16], cst;
+    int64_t ms = n_randint(state, 5);
+    void * args[2] = { xs, &ms };
+    size_t size[1] = { sizeof(xs) };
+    slong k, j, nx, np, n = 1 + n_randint(state, 3), nr_op;
+    int nest = n_randint(state, 3) == 0, part;
+
+    for (k = 0; k < 24 * 16; k++)
+        xs[k] = n_randint(state, 3) ? (uint32_t) n_randlimb(state) : edge[n_randint(state, 6)];
+
+    gr_ctx_init_uint(ctx, 32);
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    m = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, a, slp_const_z64(p, 24 * 16));
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 100, 100, 100);
+    cy = slp_broadcast(p, slp_const_carry(p, 0), w);
+    cst = 0;
+    zero = slp_broadcast(p, slp_const_main(p, &cst), w);
+    for (nx = 0; nx < 4; nx++)
+        x[nx] = slp_load_lanes(p, a, i, (int32_t) (w * nx), w);
+    x[nx++] = zero;
+    cst = (uint32_t) n_randlimb(state);
+    x[nx++] = slp_broadcast(p, slp_const_main(p, &cst), w);
+    slp_mulfull(p, &pr[0][0], &pr[0][1], x[0], x[1]);
+    np = 1;
+
+    /* n pairs carried from here: of 0, a limb, a product, or any limbs */
+    for (k = 0; k < n; k++)
+    {
+        j = n_randint(state, 4);
+        v[2 * k] = (j == 0) ? zero : (j == 1) ? pr[0][0] : x[n_randint(state, nx)];
+        v[2 * k + 1] = (j == 0 || j == 2) ? zero : (j == 1) ? pr[0][1] : x[n_randint(state, nx)];
+        if (n_randint(state, 4) == 0)
+            FLINT_SWAP(slp_val, v[2 * k], v[2 * k + 1]);
+    }
+    if (nest)
+    {
+        l1 = slp_loop_begin(p, slp_const_z64(p, 2), 1, 1, 2 * n, v);
+        for (k = 0; k < 2 * n; k++)
+            v[k] = slp_loop_carried(l1, k);
+    }
+    l = slp_loop_begin(p, n_randint(state, 4) ? m : slp_const_z64(p, 3), 0, 1, 2 * n, v);
+    for (k = 0; k < n; k++)
+    {
+        pr[np][0] = slp_loop_carried(l, 2 * k);
+        pr[np++][1] = slp_loop_carried(l, 2 * k + 1);
+    }
+
+    /* the body, and after the loop */
+    for (part = 0; part < 2; part++)
+    {
+        nr_op = 2 + n_randint(state, 9);
+        for (k = 0; k < nr_op; k++)
+        {
+            slp_val r[2], q[2];
+
+            slp_fit_length(p, 20, 20, 0);
+            j = n_randint(state, np);
+            r[0] = pr[j][0];
+            r[1] = pr[j][1];
+            switch (n_randint(state, 7))
+            {
+                case 0:
+                case 1:
+                    slp_mulfull(p, &r[0], &r[1], x[n_randint(state, nx)], x[n_randint(state, nx)]);
+                    break;
+                case 2:
+                case 3:
+                    j = n_randint(state, np);
+                    q[0] = pr[j][0];
+                    q[1] = pr[j][1];
+                    if (n_randint(state, 3) == 0)
+                    {
+                        q[0] = x[n_randint(state, nx)];
+                        q[1] = n_randint(state, 4) ? zero : x[n_randint(state, nx)];
+                    }
+                    _vec_pair_sum(p, r, r, q, cy, state);
+                    break;
+                case 4:
+                    cst = n_randint(state, 4) ? (uint32_t) n_randlimb(state) : edge[n_randint(state, 6)];
+                    t = slp_broadcast(p, slp_const_main(p, &cst), w);
+                    j = n_randint(state, 10);
+                    t = (j == 0) ? slp_sub(p, t, r[1]) : slp_sub(p, (j == 1) ? x[n_randint(state, nx)] : r[1], t);
+                    r[1] = n_randint(state, 2) ? slp_min(p, r[1], t) : slp_min(p, t, r[1]);
+                    break;
+                default:
+                    j = 1 + n_randint(state, 31);
+                    q[0] = slp_mul_2exp(p, r[1], slp_const_z64(p, 32 - j + (n_randint(state, 20) == 0)));
+                    q[1] = slp_div_2exp(p, r[0], slp_const_z64(p, j));
+                    t = n_randint(state, 2) ? slp_or(p, q[0], q[1]) : slp_or(p, q[1], q[0]);
+                    if (n_randint(state, 4) == 0)
+                        t = r[n_randint(state, 2)];
+                    if (n_randint(state, 2))
+                        t = slp_mulhi(p, t, x[n_randint(state, nx)]);
+                    if (nx == 32)
+                        nx--;
+                    x[nx++] = t;
+                    continue;
+            }
+            j = (np < 16) ? np++ : (slong) n_randint(state, 16);
+            pr[j][0] = r[0];
+            pr[j][1] = r[1];
+        }
+        if (part == 1)
+            break;
+
+        /* (mostly pairs, the last ones made) */
+        for (k = 0; k < 2; k++)
+        {
+            for (j = 0; j < n; j++)
+            {
+                slong h = n_randint(state, 3) ? np - 1 - (slong) n_randint(state, FLINT_MIN(np, 3)) : (slong) n_randint(state, np);
+
+                v[2 * j] = pr[h][0];
+                v[2 * j + 1] = pr[h][1];
+                if (n_randint(state, 12) == 0)
+                    v[2 * j + n_randint(state, 2)] = x[n_randint(state, nx)];
+            }
+            if (k == 1 && !nest)
+                break;
+            slp_loop_end(p, k ? l1 : l, v, u);
+            /* (nothing made in the loop is there after it) */
+            nx = 6;
+            np = 1;
+            for (j = 0; j < n; j++, np++)
+            {
+                pr[np][0] = u[2 * j];
+                pr[np][1] = u[2 * j + 1];
+            }
+        }
+    }
+
+    for (k = 0; k < 2 * n; k++)
+        slp_store(p, a, i, (int32_t) (w * k), u[k]);
+    for ( ; k < 2 * n + 4; k++)
+        slp_store(p, a, i, (int32_t) (w * k), x[nx - 1 - (k - 2 * n)]);
+    for ( ; k < 2 * n + 8; k++)
+        slp_store(p, a, i, (int32_t) (w * k), pr[FLINT_MAX(np - 1 - (k - 2 * n - 4) / 2, 0)][k % 2]);
+
+    _vec_check(c, p, args, size, 1, "pairs");
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
+/* The sum of m products a[i] b[i] of vectors in two limbs, the high one kept
+ * below cst if fold, or in all with c added to each; and the sum, or a factor
+ * of it. */
+static void
+_vec_dot(slp_compiler_t c, int fold, int factor, flint_rand_t state)
+{
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a;
+    slp_val i, m, x, y, s[2], q[2], cy, zero;
+    slp_loop l;
+    uint32_t xs[16 * 16], cst = 0;
+    int64_t ms = 3;
+    void * args[2] = { xs, &ms };
+    size_t size[1] = { sizeof(xs) };
+    int w = _vec_lanes(1), evex = (_vec_target.features & SLP_X86_EVEX) != 0;
+    slong k, join = !factor;
+
+    for (k = 0; k < 16 * 16; k++)
+        xs[k] = n_randint(state, 3) ? (uint32_t) n_randlimb(state) : UINT32_MAX;
+    gr_ctx_init_uint(ctx, 32);
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    m = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, a, slp_const_z64(p, 16 * 16));
+    slp_fit_length(p, 40, 60, 20);
+    i = slp_const_z64(p, 0);
+    cy = slp_broadcast(p, slp_const_carry(p, 0), w);
+    zero = s[0] = s[1] = slp_broadcast(p, slp_const_main(p, &cst), w);
+    cst = 998244353;
+    l = slp_loop_begin(p, m, 1, 1, 2, s);
+    y = slp_load_lanes(p, a, slp_mul_2exp(p, slp_loop_index(l), slp_const_z64(p, 4)), 0, w);
+    x = slp_load_lanes(p, a, slp_mul_2exp(p, slp_loop_index(l), slp_const_z64(p, 4)), 64, w);
+    slp_mulfull(p, &q[0], &q[1], x, y);
+    slp_adc(p, &q[0], &x, slp_loop_carried(l, 0), q[0], cy);
+    if (factor) slp_adc(p, &q[1], &x, q[1], slp_loop_carried(l, 1), x);
+    else slp_adc(p, &q[1], &x, slp_loop_carried(l, 1), q[1], x);
+    if (fold)
+        q[1] = slp_min(p, q[1], slp_sub(p, q[1], slp_broadcast(p, slp_const_main(p, &cst), w)));
+    slp_loop_end(p, l, q, s);
+    if (factor)
+    {
+        /* (one more limb added, and the bits from 28 on by a constant) */
+        slp_adc(p, &q[0], &x, slp_load_lanes(p, a, i, 0, w), s[0], cy);
+        slp_adc(p, &q[1], &x, s[1], zero, x);
+        x = slp_or(p, slp_mul_2exp(p, q[1], slp_const_z64(p, 4)), slp_div_2exp(p, q[0], slp_const_z64(p, 28)));
+        slp_store(p, a, i, 0, slp_mulhi(p, x, slp_broadcast(p, slp_const_main(p, &cst), w)));
+    }
+    else
+    {
+        slp_store(p, a, i, 0, s[0]);
+        slp_store(p, a, i, w, s[1]);
+    }
+
+    _vec_check(c, p, args, size, 1, "dot");
+    if (_vec_target.arch == SLP_ARCH_X86_64
+            && (_vec_count(c, X86M_VPMULUDQ) != 2 + 2 * factor || _vec_count(c, X86M_VPADDQ) != 2 + 2 * factor
+                || _vec_count(c, X86M_VPSUBD) != 2 * fold || _vec_count(c, X86M_VPMINUD) != 2 * fold
+                || _vec_count(c, X86M_VPADDD) != 0 || _vec_count(c, X86M_VPSRAD) != 0
+                || _vec_count(c, X86M_VPSRLQ) != 3 * factor || _vec_count(c, X86M_VPSRLD) != 0
+                || _vec_count(c, X86M_VMOVSLDUP) != join || _vec_count(c, X86M_VMOVSHDUP) != 3
+                || _vec_count(c, evex ? X86M_VPICK : X86M_VBLEND) != 2))
+    {
+        _slp_mir_print(&c->mir);
+        flint_throw(FLINT_ERROR, "vectors: dot: fold %d, factor %d\n", fold, factor);
+    }
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
 TEST_FUNCTION_START(slp_compile_vectors, state)
 {
     slp_compiler_t c;
@@ -945,6 +1200,10 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             }
             if (nr_spill == 0)
                 TEST_FUNCTION_FAIL("limbs: no vector spilled\n");
+            for (iter = 0; iter < 400 * mult; iter++)
+                _vec_pairs(c, (iter % 4) ? _vec_lanes(1) : 2 + (int) n_randint(state, 15), state);
+            for (iter = 0; iter < 4; iter++)
+                _vec_dot(c, iter % 2, iter / 2, state);
         }
 
         /* (a ^ b) rotated by 16, and by 12: rev32, and shl with sri, into the

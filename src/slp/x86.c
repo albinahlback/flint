@@ -268,6 +268,8 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vprorvd", X86_VPRORVD, F_VRRR, 1, 2, 0 },
     { "vpcmpud", X86_VPCMPEQD_Y, F_VPCMP, 1, 2, 0 },
     { "vpmuludq", X86_VPMULUDQ, F_VRRR, 1, 2, 0 },
+    { "vpaddq", X86_VPADDQ, F_VRRR, 1, 2, 0 },
+    { "vpsrlq", X86_VPSRLQ | X86_L256, F_VSHI, 1, 1, 0 },
     { "vmovshdup", X86_VMOVSHDUP, F_VRR, 1, 1, 0 },
     { "vmovsldup", X86_VMOVSLDUP, F_VRR, 1, 1, 0 },
     { "vpick",  X86_VPTERNLOGD | X86_SINGLE | X86_L256, F_VTERN, 1, 3, TI },

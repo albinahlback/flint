@@ -246,6 +246,7 @@ x86_cond_t;
 #define X86_VPSRLDX (_X86_VP(1, 0xd2) | X86_VEX)          /* (which from 32 on give 0) */
 #define X86_VPMULUDQ (X86_OP(1, 1, 0xf4, 0) | X86_VEX | X86_L256)       /* the products, of 64
                                                                bits, of the even lanes */
+#define X86_VPADDQ  (X86_OP(1, 1, 0xd4, 0) | X86_VEX | X86_L256)        /* sums of 64 bits */
 #define X86_VMOVSHDUP (X86_OP(2, 1, 0x16, 0) | X86_VEX | X86_SINGLE | X86_L256)      /* reg = rm, each
                                                                odd lane also in the even one
                                                                before it, */

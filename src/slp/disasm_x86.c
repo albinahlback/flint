@@ -771,9 +771,9 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
     }
 
     /* (of 64 bits: W is 1 with EVEX) */
-    if (map == 1 && pp == 1 && op == 0xf4 && w == (unsigned) evex && !mem && k[0] == 0)
+    if (map == 1 && pp == 1 && (op == 0xf4 || op == 0xd4) && w == (unsigned) evex && !mem && k[0] == 0)
     {
-        _out(s, n, "vpmuludq %s, %s, %s", r[reg], r[vvvv], r[rm]);
+        _out(s, n, "%s %s, %s, %s", (op == 0xf4) ? "vpmuludq" : "vpaddq", r[reg], r[vvvv], r[rm]);
         return 1;
     }
     if (map == 1 && pp == 2 && (op == 0x12 || op == 0x16) && !w && !mem && k[0] == 0 && vvvv == 0)

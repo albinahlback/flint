@@ -1013,6 +1013,8 @@ typedef enum
                                                without AVX-512, only EQ */
     X86M_VPMULUDQ,                          /* fd; fa, fb: the products, of 64 bits,
                                                of the even lanes */
+    X86M_VPADDQ,                            /* fd; fa, fb: sums of 64 bits */
+    X86M_VPSRLQ,                            /* fd; fa, imm: lanes of 64 bits by imm < 64 */
     X86M_VMOVSHDUP, X86M_VMOVSLDUP,         /* fd; fa: each odd lane also in the even
                                                one before it, or the converse */
     X86M_VPICK,                             /* fd; fd, fm, fb: the bits of fd where those
