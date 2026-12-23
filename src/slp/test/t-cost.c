@@ -263,12 +263,15 @@ _cost_guards(slp_compiler_t c, const slp_target_struct * t)
     const slp_backend_struct * B = _slp_backend(t->arch);
     uint8_t lanes[SLP_OP_COUNT], * guard;
     gr_ctx_t ctx;
-    int nr, mark, last = 0, k;
+    int nr, mark, last = 0, k, hint;
+    /* (what is said of the if, or 0) */
+    static const double prob[] = { 0, 0.01, 0.5, 0.99 };
 
     gr_ctx_init_ffloat(ctx);
     for (k = 0; k < SLP_OP_COUNT; k++)
         lanes[k] = (uint8_t) B->lanes(t, 32, 0, (slp_op_t) k);
 
+    for (hint = 0; hint < 4; hint++)
     for (mark = 1; mark >= 0; mark--)
         for (nr = 0; nr <= 64; nr += 4)
         {
@@ -277,7 +280,7 @@ _cost_guards(slp_compiler_t c, const slp_target_struct * t)
             slp_val n, w, i, x, y, z;
             slp_loop l, m;
             slp_cond f;
-            slong ix, any = 0;
+            slong ix, any = 0, kept = 0;
             int then = -1, els = -1, other = 0;
 
             slp_init(p, ctx);
@@ -296,6 +299,8 @@ _cost_guards(slp_compiler_t c, const slp_target_struct * t)
             x = slp_load(p, a, i, 0);
             y = slp_mul(p, x, x);
             f = slp_if(p, slp_lt(p, x, y), 1);
+            if (hint != 0)
+                slp_if_prob(p, f, prob[hint]);
             z = slp_mul(p, x, y);
             for (k = 0; k < nr; k++)
                 z = slp_div(p, z, x);
@@ -315,13 +320,14 @@ _cost_guards(slp_compiler_t c, const slp_target_struct * t)
                 if (p->ins[ix].op == SLP_OP_IF) then = guard[ix];
                 else if (p->ins[ix].op == SLP_OP_ELSE) els = guard[ix];
                 else other |= guard[ix];
-            if (els != 0 || other != 0 || (mark ? then < last : then != 0)
-                    || (mark && nr == 0 && then != 0) || (mark && nr == 64 && then != 1))
+            if (els != 0 || other != 0 || (mark ? nr > 0 && (then != 0) < (last != 0) : then != 0)
+                    || (mark && nr == 0 && then != 0) || (mark && nr == 64 && (then != 0) != (hint < 2))
+                    || (mark && nr == 64 && hint == 1 && (then < 256 * 0.1 || then > 256 * 0.2)))
                 flint_throw(FLINT_TEST_FAIL, "guards: %d divisions: %d, %d, %d\n", nr, then, els, other);
             last = then;
 
             /* (an arm that half of the lanes take is nearly always run) */
-            if (then)
+            if (then && hint != 1)
             {
                 double x[2];
 
@@ -349,8 +355,15 @@ _cost_guards(slp_compiler_t c, const slp_target_struct * t)
                 if (_slp_compiler_widen(c, t, 0) != SLP_SUCCESS)
                     flint_throw(FLINT_TEST_FAIL, "guards: not split\n");
                 for (ix = 0; ix < c->work.nr_ins; ix++)
+                {
                     any += (c->work.ins[ix].op == SLP_OP_ANY);
-                if (any != then)
+                    if (c->work.ins[ix].op == SLP_OP_IF)
+                        kept = c->work.ins[ix].flags;
+                }
+                /* (the if is one by the ANY, or if not widened as it was) */
+                if (kept != ((any != 0) ? then : (hint == 0 || kept == 0) ? 0 : (int) (256 * prob[hint] + 0.5)))
+                    flint_throw(FLINT_TEST_FAIL, "guards: %d divisions: said %wd, not %d\n", nr, kept, then);
+                if (hint == 0 && any != (then != 0))
                     flint_throw(FLINT_TEST_FAIL, "guards: %d divisions: %wd of %d\n", nr, any, then);
                 _slp_reset(&c->work, c->limb);
                 _slp_reset(&c->tmp, c->limb);

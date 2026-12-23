@@ -670,18 +670,18 @@ static const slp_op_cost_struct _gc_zmm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_NOT] = { { 0 }, { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP } },
 };
 
-/* (the window and what an if costs were not measured) */
+/* (the window and what an if costs that is predicted were not measured) */
 #define ZEN4_REST { { 1, 1, 1, Z4_INT }, { 1, 1, 3, Z4_FADD }, { 1, 1, 3, Z4_FADD } }
 #define GC_REST { { 1, 1, 1, GC_INT }, { 1, 1, 2, GC_FADD }, { 1, 1, 2, GC_FADD } }
 
 static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
-    static const slp_machine_struct zen4 = { 6, 14, 2, 40, 200, ZEN4_REST, _zen4_cost, _zen4_ymm_cost };
-    static const slp_machine_struct zen4_evex = { 6, 30, 2, 40, 200, ZEN4_REST, _zen4_cost, _zen4_evex_cost };
-    static const slp_machine_struct zen4_zmm = { 6, 30, 2, 40, 200, ZEN4_REST, _zen4_cost, _zen4_zmm_cost };
-    static const slp_machine_struct gc = { 6, 30, 2, 40, 300, GC_REST, _gc_cost, _gc_ymm_cost };
-    static const slp_machine_struct gc_zmm = { 6, 30, 2, 40, 300, GC_REST, _gc_cost, _gc_zmm_cost };
+    static const slp_machine_struct zen4 = { 6, 14, 2, { 33, 40 }, 200, ZEN4_REST, _zen4_cost, _zen4_ymm_cost };
+    static const slp_machine_struct zen4_evex = { 6, 30, 2, { 33, 40 }, 200, ZEN4_REST, _zen4_cost, _zen4_evex_cost };
+    static const slp_machine_struct zen4_zmm = { 6, 30, 2, { 33, 40 }, 200, ZEN4_REST, _zen4_cost, _zen4_zmm_cost };
+    static const slp_machine_struct gc = { 6, 30, 2, { 27, 40 }, 300, GC_REST, _gc_cost, _gc_ymm_cost };
+    static const slp_machine_struct gc_zmm = { 6, 30, 2, { 27, 40 }, 300, GC_REST, _gc_cost, _gc_zmm_cost };
     int zmm = (_slp_x86_vec(t) == 64);
 
     if (t == NULL || (t->features & SLP_X86_EVEX) != SLP_X86_EVEX)

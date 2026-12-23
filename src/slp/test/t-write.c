@@ -79,6 +79,7 @@ TEST_FUNCTION_START(slp_write, state)
         slp_arr x;
         slp_val m, v, w;
         slp_loop l;
+        slp_cond h;
 
         gr_ctx_init_fmpz(ctx);
         slp_init(p, ctx);
@@ -93,7 +94,9 @@ TEST_FUNCTION_START(slp_write, state)
         v = slp_insert(p, w, 2, slp_extract(p, w, 3));
         slp_store(p, x, m, 0, v);
         slp_store(p, x, m, 4, slp_load(p, x, m, 0));
-        slp_any(p, slp_eq(p, slp_broadcast(p, m, 16), slp_broadcast(p, m, 16)));
+        h = slp_if(p, slp_any(p, slp_eq(p, slp_broadcast(p, m, 16), slp_broadcast(p, m, 16))), 0);
+        slp_if_prob(p, h, 0.25);
+        slp_fi(p, h, NULL, NULL);
 
         if (_check_str(p,
             "fn (@0: inplace main[%0], %0: z64)\n"
@@ -111,7 +114,10 @@ TEST_FUNCTION_START(slp_write, state)
             "    %9<16> = broadcast %0\n"
             "    %a<16> = broadcast %0\n"
             "    %b<16> = eq %9, %a\n"
-            "    %c = any %b\n"))
+            "    %c = any %b\n"
+            "    if %c prob 0.250\n"
+            "    {\n"
+            "    }\n"))
             TEST_FUNCTION_FAIL("%s\n", "lanes");
         slp_clear(p);
         gr_ctx_clear(ctx);

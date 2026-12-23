@@ -2053,6 +2053,8 @@ _gen_if(slp_gen * g, slong end)
     c = _pick(g, SLP_CARRY);
     _room(g);
     h = slp_if(p, c, nr_res);
+    if (_chance(g, 300))
+        slp_if_prob(p, h, _n_randint(state, 257) / 256.0);
 
     for (t = 0; t < SLP_TYPE_COUNT; t++)
         mark[t] = g->nr_pool[t];

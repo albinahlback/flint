@@ -305,7 +305,10 @@ throughput:
     of what they did with vectors of 256 bits, but on the Xeon with 512
     bits still 1.3 times as long as scalars do; and an arm of 20 cycles
     that some lane takes half of the time, at random, takes up to about
-    twice as long as if always run.  Needs a hint, or a profile;
+    twice as long as if always run.  slp_if_prob says how
+    likely it is, and this is then weighed by it, the lanes taken to be
+    independent.  Still missing: a profile to get it from, and lanes that go
+    the same way more often than by chance;
   - a mispredicted branch: about 40 cycles where measured, on the M4, Zen 4
     and the Xeon, with the wait for what it depends on.  The cost of an if on
     scalars (branch) is not from such a measurement, and too low;

@@ -1717,6 +1717,7 @@ _rebuild(slp_simplify_struct * o, slp_arena_ptr ar)
                 c = _val(o, s[0]);
                 top = o->blk + o->nr_blk;
                 top->h.cond = slp_if(q, c, 0);
+                q->ins[top->h.cond.begin].flags = ins->flags;
                 _open(o, q->nr_vals, 0);
                 break;
 

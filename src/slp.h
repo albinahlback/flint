@@ -245,8 +245,9 @@ slp_op_t;
  * are stored contiguously in the program's ext array, starting at
  * ext[in[0]].  flags are 0 but for ops from MOVE on, which may have
  * SLP_INS_EXACT or relaxations (SLP_INS_RELAX), LOOP_BEGIN, which may
- * have SLP_INS_INDEPENDENT, and LOAD and STORE, which may have
- * SLP_INS_EXISTS. */
+ * have SLP_INS_INDEPENDENT, LOAD and STORE, which may have
+ * SLP_INS_EXISTS, and IF, whose flags are a number, how often it is taken
+ * (see slp_if_prob). */
 typedef struct
 {
     uint8_t op;
@@ -1079,7 +1080,8 @@ int _slp_same(slp_srcptr p, slp_val x, slp_val y);
  * the outermost that can be is.  An arm of an if that SELs take the place of
  * is only run if any lane takes it where guard, an array for the
  * instructions of p, or NULL for all 0, is not 0 at the IF (for the then
- * arm) or ELSE that it is after.  This is to be done after slp_simplify, and
+ * arm) or ELSE that it is after: it is then how often one does, as the
+ * flags of an IF have it.  This is to be done after slp_simplify, and
  * followed by it, which merges what is made more than once.  Scratch memory
  * comes from a.  q must be empty and not p. */
 slong _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, slp_arena_ptr a);
@@ -2031,6 +2033,19 @@ slp_if(slp_t p, slp_val c, slong nr_res)
 
     p->nr_ins++;
     return h;
+}
+
+/* Says that c is true in about the share x, from 0 to 1, of the times that
+ * the if is come to, after slp_if.  In a batch, this is of each instance by
+ * itself.  It is only used to choose between ways of doing the same, so that
+ * code is no less right if it is wrong.  It is kept in 1/256, from 1 to 255,
+ * as the flags of the IF, which are 0 if nothing is known. */
+SLP_INLINE void
+slp_if_prob(slp_t p, slp_cond h, double x)
+{
+    int k = (int) (256 * x + 0.5);
+
+    p->ins[h.begin].flags = (uint8_t) FLINT_MAX(1, FLINT_MIN(k, 255));
 }
 
 /* Uses 1 + nr_res operand slots. */

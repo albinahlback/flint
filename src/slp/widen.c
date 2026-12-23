@@ -886,6 +886,7 @@ _guard_begin(slp_widen_struct * o, slong lo)
     slp_fit_length(q, 2, 1, 0);
     c = slp_any(q, c);
     o->cond[lo] = slp_if(q, c, nr);
+    q->ins[o->cond[lo].begin].flags = o->want[lo];
 }
 
 /* Ends it. */

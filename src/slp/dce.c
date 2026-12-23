@@ -456,7 +456,8 @@ _rebuild(slp_dce_out_struct * o, const slp_dce_struct * d, slp_arena_ptr ar,
                 c = _map(o, p, s[0]);
 
                 slp_fit_length(q, 1, 0, 0);
-                blk[top++].cond = slp_if(q, c, nr);
+                blk[top].cond = slp_if(q, c, nr);
+                q->ins[blk[top++].cond.begin].flags = ins->flags;
                 break;
 
             /* kept if it has code or the if has results */

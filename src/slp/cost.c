@@ -26,9 +26,10 @@
  *
  * and an iteration is taken to need the most of these.  Loops of a count
  * not known are taken to run TRIPS times, and of the arms of an if, each
- * half the time; but the then arm of one by an ANY, whose lanes each go
- * there half the time, always.  Where more values of MAIN are live than there are
- * registers, each one made is taken to put one in memory and get it back.
+ * half the time, or as often as said (slp_if_prob); the branch is then taken
+ * to be mispredicted whenever the arm is run that is run less often.  Where
+ * more values of MAIN are live than there are registers, each one made is
+ * taken to put one in memory and get it back.
  *
  * Each op is done by any of a set of units, and the sets overlap: of six
  * units, say, all may add, three of them compare, and two multiply.  Any group
@@ -421,6 +422,13 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
         o->time[bot->out0 + k] = s->end;
 }
 
+/* How often the then arm of an IF is run. */
+static double
+_prob(slp_ins_srcptr ins)
+{
+    return (ins->flags != 0) ? ins->flags / 256.0 : 0.5;
+}
+
 /* Adds to s what the instructions from lo to hi - 1 take. */
 static void
 _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct * s)
@@ -447,28 +455,29 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
             {
                 slong mid = o->match[ix], end = mid;
                 slp_cost_sum_struct x;
-                slp_val_info_srcptr cond = p->vals + in[0];
-                int any = (cond->kind == SLP_VAL_INS && p->ins[cond->aux].op == SLP_OP_ANY);
+                slp_val_info_srcptr v = p->vals + in[0];
+                int any = (v->kind == SLP_VAL_INS && p->ins[v->aux].op == SLP_OP_ANY);
+                double then = _prob(ins);
+
+                s->nr += 1;
+                _use(o, s, o->step, 1);
+                s->lost += any ? 0 : o->mach->branch;
+                if (ins->flags != 0)
+                    s->lost += FLINT_MIN(then, 1 - then) * o->mach->miss[any];
 
                 memset(&x, 0, sizeof(x));
-                x.nr = 2;
-                _use(o, &x, o->step, 2);
                 x.end = s->end;
                 _range(o, ix + 1, mid, depth, &x);
+                _add(s, &x, then);
                 if (p->ins[mid].op == SLP_OP_ELSE)
                 {
-                    slp_cost_sum_struct y = x;
-
+                    t = x.end;
+                    memset(&x, 0, sizeof(x));
+                    x.end = t;
                     end = o->match[mid];
                     _range(o, mid + 1, end, depth, &x);
-                    if (any)
-                    {
-                        y.end = x.end;
-                        x = y;
-                    }
+                    _add(s, &x, 1 - then);
                 }
-                _add(s, &x, any ? 1 : 0.5);
-                s->lost += any ? 0 : o->mach->branch;
                 s->end = x.end;
                 for (k = 0; k < p->ins[end].nr_out; k++)
                 {
@@ -560,19 +569,33 @@ _add_wide(slp_cost_struct * o, slp_cost_sum_struct * s, slp_ins_srcptr ins, cons
     }
 }
 
+/* What is known of an arm: how often a lane takes it, or -1, and how often
+ * any lane takes the innermost arm around it that is only run then (1 if there
+ * is none). */
+typedef struct
+{
+    double lane, any;
+}
+_arm_struct;
+
 /* If any lane takes an arm with probability x, running it only then saves
  * 1 - x of what it takes, and costs the lesser of x and 1 - x mispredicted
- * branches at most, if there is no telling when.  As x is not known, an arm is
- * to take what makes these the same on average over all x, half as long as a
- * mispredicted branch.  At worst, x = 1/2, it then takes one and a half times
- * as long as if always run (measured: up to about twice), and where it is
- * taken rarely nearly none of it. */
+ * branches at most, if there is no telling when, and a cycle or so to find
+ * out.  The lanes are taken to go their ways independently of each other.
+ *
+ * If x is not known, an arm is to take what makes these the same on average
+ * over all x, half as long as a mispredicted branch.  At worst, x = 1/2, it
+ * then takes one and a half times as long as if always run (measured: up to
+ * about twice), and where it is taken rarely nearly none of it.  Such an arm is
+ * said to be run nearly always, as it is if half of the lanes take it. */
 void
 _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach,
         const uint8_t * lanes, slp_arena_ptr a)
 {
     slp_cost_struct o;
-    slong ix, jx, end = 0, nr_ins = FLINT_MAX(p->nr_ins, 1);
+    _arm_struct * arm, * top;
+    slong ix, jx, end = 0, depth = 0, nr_ins = FLINT_MAX(p->nr_ins, 1);
+    slong * begin;
     int w = 0;
 
     memset(guard, 0, nr_ins);
@@ -586,11 +609,16 @@ _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach,
     o.match = _slp_arena_alloc(a, nr_ins * sizeof(slong));
     _units(&o, 1);
     _match(&o, a);
+    /* (of the ifs in the loop around the instruction: at depth k > 0) */
+    arm = _slp_arena_alloc(a, (nr_ins + 1) * sizeof(_arm_struct));
+    begin = _slp_arena_alloc(a, (nr_ins + 1) * sizeof(slong));
+    arm[0].lane = arm[0].any = 1;
 
     for (ix = 0; ix < p->nr_ins; ix++)
     {
         slp_ins_srcptr ins = p->ins + ix;
         slp_cost_sum_struct s;
+        double c, x;
 
         if (ix >= end && ins->op == SLP_OP_LOOP_BEGIN && (ins->flags & SLP_INS_INDEPENDENT)
                 && ins->nr_in == 1 && p->vals[_slots(p, ins)[0]].kind == SLP_VAL_CONST)
@@ -601,16 +629,45 @@ _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach,
             {
                 w = (int) n;
                 end = o.match[ix];
+                depth = 0;
             }
         }
+        if (ix < end && ins->op == SLP_OP_FI)
+            depth--;
         if (ix >= end || (ins->op != SLP_OP_IF && ins->op != SLP_OP_ELSE))
             continue;
+
+        if (ins->op == SLP_OP_IF)
+            begin[++depth] = ix;
+        top = arm + depth;
+        *top = top[-1];
+        x = p->ins[begin[depth]].flags / 256.0;
+        if (x == 0 || top->lane < 0)
+            top->lane = -1;
+        else
+            top->lane *= (ins->op == SLP_OP_IF) ? x : 1 - x;
 
         memset(&s, 0, sizeof(s));
         for (jx = ix + 1; jx < o.match[ix]; jx++)
             if (p->ins[jx].op > SLP_OP_FI && p->ins[jx].op != SLP_OP_ASSUME
                     && p->ins[jx].op != SLP_OP_RETURN)
                 _add_wide(&o, &s, p->ins + jx, lanes, w);
-        guard[ix] = (2 * _cycles(&o, &s) >= mach->miss);
+        c = _cycles(&o, &s);
+
+        if (top->lane < 0)
+        {
+            guard[ix] = (2 * c >= mach->miss[1]) ? 255 : 0;
+            continue;
+        }
+
+        /* (given that the arm around it is run) */
+        for (x = 1, jx = 0; jx < w; jx++)
+            x *= 1 - top->lane;
+        x = FLINT_MIN((1 - x) / top->any, 1);
+        if ((1 - x) * c > FLINT_MIN(x, 1 - x) * mach->miss[1] + 1)
+        {
+            top->any *= x;
+            guard[ix] = (uint8_t) FLINT_MAX(1, FLINT_MIN((int) (256 * x + 0.5), 255));
+        }
     }
 }

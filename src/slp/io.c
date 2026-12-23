@@ -479,7 +479,7 @@ _write_do_end(gr_stream_t out, slp_srcptr p, int width,
 
 static int
 _write_if(gr_stream_t out, slp_srcptr p, int width,
-        const uint32_t * s, slong end, slong depth)
+        slp_ins_srcptr ins, const uint32_t * s, slong end, slong depth)
 {
     int status = _write_indent(out, depth);
 
@@ -488,6 +488,15 @@ _write_if(gr_stream_t out, slp_srcptr p, int width,
 
     status |= gr_stream_write(out, "if ");
     status |= _write_val(out, p, width, s[0]);
+
+    /* (how often it is taken) */
+    if (ins->flags != 0)
+    {
+        char buf[32];
+
+        snprintf(buf, sizeof(buf), " prob %.3f", ins->flags / 256.0);
+        status |= gr_stream_write(out, buf);
+    }
 
     if (end < 0)
         status |= gr_stream_write(out, "  # not closed");
@@ -663,7 +672,7 @@ slp_write(gr_stream_t out, const slp_t p)
         }
         else if (ins->op == SLP_OP_IF)
         {
-            status |= _write_if(out, p, width, s, match[ix], depth);
+            status |= _write_if(out, p, width, ins, s, match[ix], depth);
             depth++;
         }
         else if (ins->op == SLP_OP_ELSE)
