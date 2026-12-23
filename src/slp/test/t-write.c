@@ -94,7 +94,10 @@ TEST_FUNCTION_START(slp_write, state)
         v = slp_insert(p, w, 2, slp_extract(p, w, 3));
         slp_store(p, x, m, 0, v);
         slp_store(p, x, m, 4, slp_load(p, x, m, 0));
-        h = slp_if(p, slp_any(p, slp_eq(p, slp_broadcast(p, m, 16), slp_broadcast(p, m, 16))), 0);
+        /* (one after the other: C gives arguments no order) */
+        v = slp_broadcast(p, m, 16);
+        w = slp_broadcast(p, m, 16);
+        h = slp_if(p, slp_any(p, slp_eq(p, v, w)), 0);
         slp_if_prob(p, h, 0.25);
         slp_fi(p, h, NULL, NULL);
 
