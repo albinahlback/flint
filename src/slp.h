@@ -1075,11 +1075,14 @@ int _slp_same(slp_srcptr p, slp_val x, slp_val y);
  * by their bodies on values of as many lanes, where all lanes take the same
  * way through it, but for ifs that SELs can take the place of (see widen.c),
  * and returns how many were; if none, q is left empty.  Elements that a lane
- * does not store to may be written back as they were.  Of nested loops only the outermost that can be is.  This is
- * to be done after slp_simplify, and followed by it, which merges what is
- * made more than once.  Scratch memory comes from a.  q must be empty and
- * not p. */
-slong _slp_widen(slp_t q, const slp_t p, slp_arena_ptr a);
+ * does not store to may be written back as they were.  Of nested loops only
+ * the outermost that can be is.  An arm of an if that SELs take the place of
+ * is only run if any lane takes it where guard, an array for the
+ * instructions of p, or NULL for all 0, is not 0 at the IF (for the then
+ * arm) or ELSE that it is after.  This is to be done after slp_simplify, and
+ * followed by it, which merges what is made more than once.  Scratch memory
+ * comes from a.  q must be empty and not p. */
+slong _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, slp_arena_ptr a);
 
 /* Sets q to p with each value of several lanes split into values that a
  * register holds (see split.c): for op, lanes[op] is the number of lanes

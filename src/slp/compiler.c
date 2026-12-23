@@ -184,6 +184,16 @@ slp_compiler_optimize(slp_compiler_t c, const slp_t p)
     _slp_compiler_optimize(c, p, 0);
 }
 
+/* The lanes of a vector register that the target t does each op on. */
+static void
+_lanes(uint8_t * lanes, const slp_backend_struct * B, const slp_target_struct * t, gr_ctx_t ctx)
+{
+    int k;
+
+    for (k = 0; k < SLP_OP_COUNT; k++)
+        lanes[k] = (uint8_t) B->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), (slp_op_t) k);
+}
+
 /* Splits the values of several lanes of c->work, if there are any, into
  * those that registers of the target t hold (see _slp_split). */
 static int
@@ -192,14 +202,13 @@ _split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
     gr_ctx_struct * ctx = c->work.ctx;
     uint8_t lanes[SLP_OP_COUNT];
     slong v;
-    int k, status;
+    int status;
 
     for (v = 0; v < c->work.nr_vals && c->work.vals[v].lanes == 1; v++) ;
     if (v == c->work.nr_vals)
         return SLP_SUCCESS;
 
-    for (k = 0; k < SLP_OP_COUNT; k++)
-        lanes[k] = (uint8_t) B->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), (slp_op_t) k);
+    _lanes(lanes, B, t, ctx);
 
     _slp_arena_reset(&c->arena);
     _slp_reset(&c->tmp, ctx);
@@ -218,6 +227,7 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
 {
     const slp_backend_struct * B = _slp_backend(t->arch);
     gr_ctx_struct * ctx = c->work.ctx;
+    uint8_t lanes[SLP_OP_COUNT], * guard;
     double cost = 0, cost0 = 0;
     int status, status0;
 
@@ -226,7 +236,10 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
 
     _slp_arena_reset(&c->arena);
     _slp_reset(&c->tmp, ctx);
-    if (_slp_widen(&c->tmp, &c->work, &c->arena) == 0)
+    _lanes(lanes, B, t, ctx);
+    guard = _slp_arena_alloc(&c->arena, FLINT_MAX(c->work.nr_ins, 1));
+    _slp_guards(guard, &c->work, B->machine(t), lanes, &c->arena);
+    if (_slp_widen(&c->tmp, &c->work, guard, &c->arena) == 0)
         return _split(c, B, t);
     _check(&c->tmp, "_slp_widen");
 

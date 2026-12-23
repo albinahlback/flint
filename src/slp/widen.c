@@ -53,6 +53,14 @@
  *    the address must be linear.  Between the load and the store no lane
  *    does anything else, so what is written back is what is there.
  *
+ * An arm that takes long (see _slp_guards) is run only if any lane takes it:
+ * it is put in an if, by an ANY of the lanes that come to it, which passes on
+ * the results made in it, and the vectors of its stores that are merged into
+ * one after it.  Where the other arm's result is known, that is already the
+ * SEL, so that nothing is left to do if the arm is not run; else some value
+ * takes its place then, which the SEL after does not take.  An arm with a
+ * store that all lanes do is always run.
+ *
  * Lanes now access elements they did not, so the loops around are no longer
  * said to have independent iterations.  Otherwise all lanes must take the same
  * way through the body: a loop is left as it is if in it a trip count or
@@ -98,6 +106,15 @@ typedef struct
     uint8_t * kind;         /* of the values of p, */
     int64_t * step;         /* and the k of linear ones */
     int w;                  /* the W of the loop last widened */
+
+    /* the arms, by their IF or ELSE, that are to be run only if a lane takes
+       them, as asked for, and as done; and their ifs in q */
+    const uint8_t * want;
+    uint8_t * guard;
+    slp_cond * cond;
+    slp_val * res;          /* result of an if of p -> its vector of the then
+                               arm, passed on by such an if, or SLP_NONE */
+    slp_val * yield;        /* room for what these pass on */
 }
 slp_widen_struct;
 
@@ -524,6 +541,37 @@ _analyse(slp_widen_struct * o, slong begin, slp_arena_ptr a)
     return (int) w;
 }
 
+/* Sets o->guard for the ifs taken away in the body from begin to end. */
+static void
+_guards(slp_widen_struct * o, slong begin, slong end)
+{
+    slong b, ix, lo, hi;
+    uint32_t id, at;
+    int arm;
+
+    for (b = begin + 1; b < end; b++)
+    {
+        if (!o->away[b])
+            continue;
+        for (arm = 0; arm < 1 + (o->other[b] >= 0); arm++)
+        {
+            lo = arm ? o->other[b] : b;
+            hi = (!arm && o->other[b] >= 0) ? o->other[b] : o->match[lo];
+            id = 2 * b + arm;
+            o->guard[lo] = (o->want != NULL && o->want[lo] && hi > lo + 1);
+
+            /* (a store moved out of the arm is done by lanes not in it) */
+            for (ix = lo + 1; ix < hi && o->guard[lo]; ix++)
+                if (o->p->ins[ix].op == SLP_OP_STORE)
+                {
+                    for (at = o->at[ix]; at != SLP_NONE && at != id; at = o->at[at / 2]) ;
+                    if (at == SLP_NONE)
+                        o->guard[lo] = 0;
+                }
+        }
+    }
+}
+
 /* The new program ***********************************************************/
 
 /* The scalar of q for v of p: of a linear value, that in lane 0. */
@@ -723,6 +771,183 @@ _store(slp_widen_struct * o, slong ix)
     _access(o, 0, s[2], s[1], off, SLP_NONE, x);
 }
 
+/* A vector of zeros. */
+static slp_val
+_zeros(slp_widen_struct * o, int type)
+{
+    slp_ptr q = o->q;
+    slp_val c;
+
+    if (type == SLP_Z64)
+        c = slp_const_z64(q, 0);
+    else if (type == SLP_CARRY)
+        c = slp_const_carry(q, 0);
+    else
+    {
+        gr_ptr z = gr_heap_init(q->ctx);
+
+        GR_MUST_SUCCEED(gr_zero(z, q->ctx));
+        c = slp_const_main(q, z);
+        gr_heap_clear(z, q->ctx);
+    }
+    slp_fit_length(q, 1, 1, 0);
+    return slp_broadcast(q, c, o->w);
+}
+
+/* The arm after lo, an IF or ELSE of p, that ends the if at fi. */
+typedef struct
+{
+    slong lo, hi, begin, fi;
+    const uint32_t * own, * other;  /* the results of this arm and the other */
+    slp_val r;                      /* the first result of the if */
+    slong nr;
+}
+_arm_struct;
+
+static void
+_arm_init(_arm_struct * m, const slp_widen_struct * o, slong lo)
+{
+    slp_srcptr p = o->p;
+    slong els;
+
+    m->lo = lo;
+    m->begin = (p->ins[lo].op == SLP_OP_IF) ? lo : (slong) _slots(p, p->ins + lo)[p->ins[lo].nr_in];
+    els = o->other[m->begin];
+    m->fi = o->match[(els >= 0) ? els : m->begin];
+    m->hi = (lo == m->begin && els >= 0) ? els : m->fi;
+    m->r = p->ins[m->fi].out0;
+    m->nr = p->ins[m->fi].nr_in;
+    m->own = m->other = NULL;
+    if (m->nr != 0)
+    {
+        m->own = _slots(p, p->ins + m->hi);
+        m->other = _slots(p, p->ins + ((lo == m->begin) ? m->fi : els));
+    }
+}
+
+/* Whether v of p is made after instruction ix (and before what is asked
+ * about). */
+static int
+_made_after(slp_srcptr p, slp_val v, slong ix)
+{
+    return p->vals[v].kind == SLP_VAL_INS && (slong) p->vals[v].aux > ix;
+}
+
+/* Whether the arm m passes on result k: one that it makes. */
+static int
+_passes(const slp_widen_struct * o, const _arm_struct * m, slong k)
+{
+    return m->own[k] != m->other[k] && _made_after(o->p, m->own[k], m->lo);
+}
+
+/* The vector of the other arm for result k of m, or SLP_NONE if that arm is
+ * yet to come and makes it. */
+static slp_val
+_of_other(slp_widen_struct * o, const _arm_struct * m, slong k)
+{
+    if (m->lo != m->begin)
+        return (o->res[m->r + k] != SLP_NONE) ? o->res[m->r + k] : _vector(o, m->other[k]);
+    return _made_after(o->p, m->other[k], m->begin) ? SLP_NONE : _vector(o, m->other[k]);
+}
+
+/* Begins the if of q around the arm after lo. */
+static void
+_guard_begin(slp_widen_struct * o, slong lo)
+{
+    slp_ptr q = o->q;
+    _arm_struct m[1];
+    slong k, nr = 0;
+    slp_val c;
+    int exact = 0;
+
+    _arm_init(m, o, lo);
+    for (k = 0; k < m->nr; k++)
+        if (_passes(o, m, k))
+        {
+            nr++;
+            exact |= (o->p->vals[m->own[k]].type == SLP_Z64);
+        }
+    for (k = lo + 1; k < m->hi; k++)
+        nr += (o->by[k] == (uint32_t) m->begin);
+
+    /* (an if in an arm of another also has results in the lanes that do not
+       come to it: they are of no use, but if one may make an address, it is
+       to be what it would be) */
+    if (exact)
+    {
+        c = _vector(o, o->p->ins[m->begin].in[0]);
+        slp_fit_length(q, 1, 1, 0);
+        if (lo != m->begin)
+            c = slp_not(q, c);
+    }
+    else
+        c = _mask(o, (uint32_t) (2 * m->begin + (lo != m->begin)));
+
+    slp_fit_length(q, 2, 1, 0);
+    c = slp_any(q, c);
+    o->cond[lo] = slp_if(q, c, nr);
+}
+
+/* Ends it. */
+static void
+_guard_end(slp_widen_struct * o, slong lo)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    _arm_struct m[1];
+    slong k, n = 0;
+    slp_val x, y, c;
+
+    _arm_init(m, o, lo);
+    for (k = 0; k < m->nr; k++)
+    {
+        if (!_passes(o, m, k))
+            continue;
+        x = _vector(o, m->own[k]);
+        y = _of_other(o, m, k);
+        if (y != SLP_NONE)
+        {
+            c = _vector(o, p->ins[m->begin].in[0]);
+            slp_fit_length(q, 1, 1, 0);
+            x = (lo == m->begin) ? slp_sel(q, c, x, y) : slp_sel(q, c, y, x);
+        }
+        o->yield[n++] = x;
+    }
+    for (k = lo + 1; k < m->hi; k++)
+        if (o->by[k] == (uint32_t) m->begin)
+            o->yield[n++] = o->val[k];
+    slp_fit_length(q, 1, 0, n + 1);
+    slp_else(q, o->cond[lo], o->yield);
+
+    n = 0;
+    for (k = 0; k < m->nr; k++)
+    {
+        if (!_passes(o, m, k))
+            continue;
+        y = _of_other(o, m, k);
+        o->yield[n++] = (y != SLP_NONE) ? y : _zeros(o, p->vals[m->own[k]].type);
+    }
+    for (k = lo + 1; k < m->hi; k++)
+        if (o->by[k] == (uint32_t) m->begin)
+            o->yield[n++] = _zeros(o, p->vals[p->ins[k].in[0]].type);
+    slp_fit_length(q, 1, n, n + 1);
+    slp_fi(q, o->cond[lo], o->yield, o->yield);
+
+    n = 0;
+    for (k = 0; k < m->nr; k++)
+    {
+        if (!_passes(o, m, k))
+            continue;
+        if (lo != m->begin || !_made_after(p, m->other[k], m->begin))
+            o->map[m->r + k] = o->yield[n++];
+        else
+            o->res[m->r + k] = o->yield[n++];
+    }
+    for (k = lo + 1; k < m->hi; k++)
+        if (o->by[k] == (uint32_t) m->begin)
+            o->val[k] = o->yield[n++];
+}
+
 /* The results of the FI fi of an if taken away. */
 static void
 _select(slp_widen_struct * o, slong fi)
@@ -741,13 +966,16 @@ _select(slp_widen_struct * o, slong fi)
     for (k = 0; k < ins->nr_in; k++)
     {
         r = ins->out0 + k;
+        /* (the SEL is made in an arm) */
+        if (o->map[r] != SLP_NONE)
+            continue;
         if (t[k] == s[k])
         {
             o->map[r] = (o->kind[r] == UNIFORM) ? _map(o, s[k]) : _vector(o, s[k]);
             continue;
         }
         c = _vector(o, p->ins[begin].in[0]);
-        x = _vector(o, t[k]);
+        x = (o->res[r] != SLP_NONE) ? o->res[r] : _vector(o, t[k]);
         y = _vector(o, s[k]);
         slp_fit_length(q, 1, 1, 0);
         o->map[r] = slp_sel(q, c, x, y);
@@ -775,10 +1003,20 @@ _instruction(slp_widen_struct * o, slong ix)
     if (op == SLP_OP_IF && o->away[ix])
     {
         o->arms++;
+        if (o->guard[ix])
+            _guard_begin(o, ix);
         return;
     }
     if ((op == SLP_OP_ELSE || op == SLP_OP_FI) && o->away[s[nr_in]])
     {
+        slong lo = s[nr_in];
+
+        if (op == SLP_OP_FI && o->other[lo] >= 0)
+            lo = o->other[lo];
+        if (o->guard[lo])
+            _guard_end(o, lo);
+        if (op == SLP_OP_ELSE && o->guard[ix])
+            _guard_begin(o, ix);
         if (op == SLP_OP_FI)
         {
             _select(o, ix);
@@ -926,7 +1164,7 @@ _match(slp_widen_struct * o, slp_arena_ptr a)
 }
 
 slong
-_slp_widen(slp_t q, const slp_t p, slp_arena_ptr a)
+_slp_widen(slp_t q, const slp_t p, const uint8_t * guard, slp_arena_ptr a)
 {
     slp_widen_struct o;
     slong ix, begin = -1, end = -1, nr = 0, nr_vals = FLINT_MAX(p->nr_vals, 1), nr_ins = FLINT_MAX(p->nr_ins, 1), width = 4;
@@ -970,6 +1208,14 @@ _slp_widen(slp_t q, const slp_t p, slp_arena_ptr a)
         width = FLINT_MAX(width, slp_ins_nr_slots(p->ins + ix));
     o.tmp = _slp_arena_alloc(a, width * sizeof(uint32_t));
 
+    o.want = guard;
+    o.guard = _slp_arena_alloc(a, nr_ins);
+    memset(o.guard, 0, nr_ins);
+    o.cond = _slp_arena_alloc(a, nr_ins * sizeof(slp_cond));
+    o.res = _slp_arena_alloc(a, nr_vals * sizeof(slp_val));
+    memset(o.res, 0xff, nr_vals * sizeof(slp_val));
+    o.yield = _slp_arena_alloc(a, (width + nr_ins) * sizeof(slp_val));
+
     for (ix = 0; ix < p->nr_ins; ix++)
     {
         slp_ins_srcptr ins = p->ins + ix;
@@ -999,6 +1245,7 @@ _slp_widen(slp_t q, const slp_t p, slp_arena_ptr a)
                             q->ins[o.imap[j]].flags = 0;
                 begin = ix;
                 end = o.match[ix];
+                _guards(&o, begin, end);
                 o.w = w;
                 o.map[ins->out0] = slp_const_z64(q, 0);
                 continue;

@@ -298,11 +298,20 @@ throughput:
   average on the M4; on Zen 4 3% and 4% (vectors of 256 and 512 bits), and
   7% with AVX2 alone (with the table before the present one); on a Xeon Gold
   6538Y+ 9% and 11%.  Known to be off:
-  - the arms of an if count half each, so that a costly arm taken rarely
-    makes it widen where a scalar loop skips the work (4 divisions of
-    doubles in 5% of the iterations: 1.9 times slower on Zen 4): needs a
-    hint of how likely a condition is, a profile, or code that tests
-    whether any lane takes the arm;
+  - how likely a condition is: the arms of an if count half each, and one
+    is run only if a lane takes it (ANY, _slp_guards) where that pays off on
+    average over all probabilities, from 20 cycles on.  4 divisions of
+    doubles in 5% of the iterations then take 0.24 (Zen 4) and 0.19 (Xeon)
+    of what they did with vectors of 256 bits, but on the Xeon with 512
+    bits still 1.3 times as long as scalars do; and an arm of 20 cycles
+    that some lane takes half of the time, at random, takes up to about
+    twice as long as if always run.  Needs a hint, or a profile;
+  - a mispredicted branch: about 40 cycles where measured, on the M4, Zen 4
+    and the Xeon, with the wait for what it depends on.  The cost of an if on
+    scalars (branch) is not from such a measurement, and too low;
+  - 16 registers of doubles on the M4 take up to 1.31 times as long with such
+    an if as without, even where it is always taken (not looked into; such a
+    W is not chosen);
   - a sum of squares of 32 terms, then a square root, on Zen 4 with AVX2
     alone (up to 1.9 times slower; not looked into);
   - ops of several instructions count on one set of units, not on each;

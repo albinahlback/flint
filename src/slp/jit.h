@@ -208,6 +208,8 @@ typedef struct
     uint8_t issue;                      /* instructions a cycle */
     uint8_t nr_fregs;                   /* registers for MAIN */
     uint8_t branch;                     /* cycles without issue for an if */
+    uint8_t miss;                       /* cycles lost by a mispredicted branch
+                                           on an ANY, until it is known too */
     int window;                         /* instructions in flight */
     /* The cost of an op, not a control op, on Z64 (0), or on floats (1) or
        doubles (2): cost[op], or where its nr is 0 (not given), rest.  For a
@@ -617,6 +619,14 @@ int _slp_regalloc(slp_mir_ptr m, slp_arena_ptr a);
  * for comparing programs.  p must have no SEAMs, and values of no more lanes
  * than a register has.  Scratch memory comes from a. */
 double _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a);
+
+/* Sets guard[ix], for each IF and ELSE ix of p in a loop that _slp_widen may
+ * widen, to whether it is better on the machine mach to run the arm after it
+ * only if a lane takes it (see cost.c), and to 0 for all other instructions.
+ * lanes[op] is how many lanes of a vector register the target does op on.
+ * Scratch memory comes from a. */
+void _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach,
+        const uint8_t * lanes, slp_arena_ptr a);
 
 /* The machine that this runs on, as _slp_measure found it.  mach is as those
  * of the targets, its table being cost (so that the struct may not be moved

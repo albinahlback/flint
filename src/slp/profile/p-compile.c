@@ -61,6 +61,7 @@
  *     batch     slp_batch alone, for 8 lanes
  *     exists    _slp_exists alone, on the program of one instance (slp_batch
  *               and _slp_widen include it)
+ *     guards    _slp_guards alone, on the program from slp_batch, optimised
  *     widen     _slp_widen alone, on the program from slp_batch, optimised,
  *               reusing its output and arena
  *     split     _slp_split alone, on the program from _slp_widen, optimised,
@@ -156,8 +157,8 @@ _batches(flint_rand_t state, slp_compiler_t c)
     slp_init(q, ctx);
 
     flint_printf("\nbatches over the doubles, ns per instruction (of one instance)\n\n");
-    flint_printf("%-9s %6s %8s %6s %9s %9s %9s %9s %9s %9s\n", "preset", "size", "ins", "wide",
-            "batch", "exists", "widen", "split", "cost", "plan");
+    flint_printf("%-9s %6s %8s %6s %9s %9s %9s %9s %9s %9s %9s\n", "preset", "size", "ins", "wide",
+            "batch", "exists", "guards", "widen", "split", "cost", "plan");
 
     for (i = 0; i < 3; i++)
         for (j = 0; j < 2; j++)
@@ -167,7 +168,8 @@ _batches(flint_rand_t state, slp_compiler_t c)
             slp_randtest_opts_struct o;
             slp_randtest_spec_t spec;
             slong nr_ins = 0, nr_wide = 0;
-            double tcpu, tbatch, texists, twiden, tsplit, tcost, tplan;
+            uint8_t * guard;
+            double tcpu, tbatch, texists, tguards, twiden, tsplit, tcost, tplan;
             volatile double h = 0;
 
             slp_randtest_spec_init(spec);
@@ -202,7 +204,7 @@ _batches(flint_rand_t state, slp_compiler_t c)
                 _slp_arena_reset(&a);
                 _slp_dce(b[k], &c->work, &a);
                 _slp_arena_reset(&a);
-                if (_slp_widen(q, b[k], &a) != 0)
+                if (_slp_widen(q, b[k], NULL, &a) != 0)
                 {
                     slp_compiler_optimize(c, q);
                     nr_wide++;
@@ -228,7 +230,9 @@ _batches(flint_rand_t state, slp_compiler_t c)
 
             TIME(tbatch, h += slp_batch(q, p[k], fixed[k]));
             TIME(texists, h += _slp_exists(_slp_arena_alloc(&a, p[k]->nr_ins + 1), p[k], &a));
-            TIME(twiden, h += _slp_widen(q, b[k], &a));
+            TIME(tguards, guard = _slp_arena_alloc(&a, b[k]->nr_ins + 1);
+                    _slp_guards(guard, b[k], B->machine(&t), lanes, &a); h += guard[0]);
+            TIME(twiden, h += _slp_widen(q, b[k], NULL, &a));
             TIME(tsplit, h += _slp_split(q, w[k], lanes, &a));
             TIME(tcost, h += _slp_cost(v[k], B->machine(&t), &a));
             TIME(tplan, h += slp_plan(plan[k], c, p[k], &opts));
@@ -238,9 +242,9 @@ _batches(flint_rand_t state, slp_compiler_t c)
             (void) h;
 
 #define NS(t) (1e9 * (t) / nr_ins)
-            flint_printf("%-9s %6wd %8.0f %5.0f%% %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f\n",
+            flint_printf("%-9s %6wd %8.0f %5.0f%% %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f\n",
                     names[i], sizes[j], (double) nr_ins / NR_PROGS, 100.0 * nr_wide / NR_PROGS,
-                    NS(tbatch), NS(texists), NS(twiden), NS(tsplit), NS(tcost), NS(tplan));
+                    NS(tbatch), NS(texists), NS(tguards), NS(twiden), NS(tsplit), NS(tcost), NS(tplan));
 #undef NS
 
             for (k = 0; k < NR_PROGS; k++)

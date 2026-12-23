@@ -255,6 +255,112 @@ _cost_512(slp_compiler_t c)
     gr_ctx_clear(ctx);
 }
 
+/* The arms to be run only if a lane takes them: those that are long.  One of
+ * nr divisions, and an else arm of an add, in floats, for the target t. */
+static void
+_cost_guards(slp_compiler_t c, const slp_target_struct * t)
+{
+    const slp_backend_struct * B = _slp_backend(t->arch);
+    uint8_t lanes[SLP_OP_COUNT], * guard;
+    gr_ctx_t ctx;
+    int nr, mark, last = 0, k;
+
+    gr_ctx_init_ffloat(ctx);
+    for (k = 0; k < SLP_OP_COUNT; k++)
+        lanes[k] = (uint8_t) B->lanes(t, 32, 0, (slp_op_t) k);
+
+    for (mark = 1; mark >= 0; mark--)
+        for (nr = 0; nr <= 64; nr += 4)
+        {
+            slp_t p;
+            slp_arr r, a;
+            slp_val n, w, i, x, y, z;
+            slp_loop l, m;
+            slp_cond f;
+            slong ix, any = 0;
+            int then = -1, els = -1, other = 0;
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 90, 90, 10);
+            r = slp_output(p, SLP_MAIN);
+            a = slp_input(p, SLP_MAIN);
+            n = slp_scalar(p, SLP_Z64);
+            w = slp_const_z64(p, 16);
+            slp_arr_len(p, r, slp_const_z64(p, 1600));
+            slp_arr_len(p, a, slp_const_z64(p, 1600));
+            l = slp_loop_begin(p, n, 0, 1, 0, NULL);
+            m = slp_loop_begin(p, w, 0, 1, 0, NULL);
+            if (mark)
+                slp_loop_independent(p, m);
+            i = slp_add(p, slp_mul(p, slp_loop_index(l), w), slp_loop_index(m));
+            x = slp_load(p, a, i, 0);
+            y = slp_mul(p, x, x);
+            f = slp_if(p, slp_lt(p, x, y), 1);
+            z = slp_mul(p, x, y);
+            for (k = 0; k < nr; k++)
+                z = slp_div(p, z, x);
+            slp_else(p, f, &z);
+            z = slp_add(p, x, y);
+            slp_fi(p, f, &z, &z);
+            slp_store(p, r, i, 0, z);
+            slp_loop_end(p, m, NULL, NULL);
+            slp_loop_end(p, l, NULL, NULL);
+            if (slp_verify(NULL, p) != SLP_SUCCESS)
+                flint_throw(FLINT_TEST_FAIL, "guards: not valid\n");
+
+            _slp_arena_reset(&c->arena);
+            guard = _slp_arena_alloc(&c->arena, p->nr_ins);
+            _slp_guards(guard, p, B->machine(t), lanes, &c->arena);
+            for (ix = 0; ix < p->nr_ins; ix++)
+                if (p->ins[ix].op == SLP_OP_IF) then = guard[ix];
+                else if (p->ins[ix].op == SLP_OP_ELSE) els = guard[ix];
+                else other |= guard[ix];
+            if (els != 0 || other != 0 || (mark ? then < last : then != 0)
+                    || (mark && nr == 0 && then != 0) || (mark && nr == 64 && then != 1))
+                flint_throw(FLINT_TEST_FAIL, "guards: %d divisions: %d, %d, %d\n", nr, then, els, other);
+            last = then;
+
+            /* (an arm that half of the lanes take is nearly always run) */
+            if (then)
+            {
+                double x[2];
+
+                for (k = 0; k < 2; k++)
+                {
+                    slp_t q, s;
+
+                    slp_init(q, ctx);
+                    slp_init(s, ctx);
+                    if (_slp_widen(q, p, k ? guard : NULL, &c->arena) != 1
+                            || _slp_split(s, q, lanes, &c->arena) != SLP_SUCCESS)
+                        flint_throw(FLINT_TEST_FAIL, "guards: not widened\n");
+                    x[k] = _slp_cost(s, B->machine(t), &c->arena);
+                    slp_clear(q);
+                    slp_clear(s);
+                }
+                if (x[1] < 0.9 * x[0] || x[1] > 1.2 * x[0])
+                    flint_throw(FLINT_TEST_FAIL, "guards: %d divisions: %f, not %f\n", nr, x[1], x[0]);
+            }
+
+            /* and compiled so */
+            if (mark)
+            {
+                slp_compiler_optimize(c, p);
+                if (_slp_compiler_widen(c, t, 0) != SLP_SUCCESS)
+                    flint_throw(FLINT_TEST_FAIL, "guards: not split\n");
+                for (ix = 0; ix < c->work.nr_ins; ix++)
+                    any += (c->work.ins[ix].op == SLP_OP_ANY);
+                if (any != then)
+                    flint_throw(FLINT_TEST_FAIL, "guards: %d divisions: %wd of %d\n", nr, any, then);
+                _slp_reset(&c->work, c->limb);
+                _slp_reset(&c->tmp, c->limb);
+            }
+            slp_clear(p);
+        }
+
+    gr_ctx_clear(ctx);
+}
+
 TEST_FUNCTION_START(slp_cost, state)
 {
     slp_compiler_t c;
@@ -290,6 +396,8 @@ TEST_FUNCTION_START(slp_cost, state)
             t.vector_bits = zmm ? 512 : 0;
             t.model = (iter >= 10) ? SLP_MODEL_GOLDEN_COVE : (iter >= 8) ? SLP_MODEL_ZEN4 : SLP_MODEL_GENERIC;
             mach = _slp_backend(t.arch)->machine(&t);
+            if (kind == 0 && ring)
+                _cost_guards(c, &t);
 
             if (ring) gr_ctx_init_ffloat(ctx);
             else GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));

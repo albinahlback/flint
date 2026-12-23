@@ -476,10 +476,12 @@ _widen_block(widen_gen * g, int depth, flint_rand_t state)
 
     for (k = 0; k < nr; k++)
     {
-        slp_val x = g->pool[n_randint(state, g->nr)], y = g->pool[n_randint(state, g->nr)], i = g->i, v[1], last;
+        slp_val x = g->pool[n_randint(state, g->nr)], y = g->pool[n_randint(state, g->nr)], i = g->i, v[2], last;
         int32_t off = g->w * (int32_t) n_randint(state, NR_OWN);
         slp_cond f;
         slong nr0;
+        /* (an index too, that a load after the if is of) */
+        int two = (depth == 0 && n_randint(state, 3) == 0);
 
         slp_fit_length(p, 8, 8, 0);
         if (n_randint(state, 3) == 0)
@@ -498,28 +500,36 @@ _widen_block(widen_gen * g, int depth, flint_rand_t state)
             case 3:
             case 4: slp_store(p, g->r, i, off, x); break;
             default:
-                f = slp_if(p, n_randint(state, 5) ? slp_lt(p, x, y) : slp_lt(p, g->n, g->zero), 1);
+                f = slp_if(p, n_randint(state, 5) ? slp_lt(p, x, y) : slp_lt(p, g->n, g->zero), 1 + two);
                 nr0 = g->nr;
                 last = g->pool[NR_POOL - 1];   /* (what is made in an arm is not seen after it) */
                 _widen_block(g, depth + 1, state);
                 v[0] = g->pool[n_randint(state, g->nr)];
                 g->nr = nr0;
                 g->pool[NR_POOL - 1] = last;
-                slp_fit_length(p, 1, 1, 0);
+                slp_fit_length(p, 2, 2, 3);
+                if (two)
+                    v[1] = n_randint(state, 4) ? slp_add(p, g->i, g->step) : g->i;
                 slp_else(p, f, v);
                 if (n_randint(state, 4) != 0)
                     _widen_block(g, depth + 1, state);
                 v[0] = g->pool[n_randint(state, g->nr)];
                 g->nr = nr0;
                 g->pool[NR_POOL - 1] = last;
-                slp_fit_length(p, 1, 1, 0);
+                slp_fit_length(p, 4, 5, 3);
+                if (two)
+                    v[1] = n_randint(state, 2) ? slp_add(p, slp_add(p, g->i, g->step), g->step) : g->i;
                 slp_fi(p, f, v, v);
                 _widen_push(g, v[0]);
+                if (two)
+                    _widen_push(g, slp_load(p, g->r, v[1], 0));
         }
     }
 }
 
 typedef void (* _widen_boxed_fn)(uint64_t *, void * const *);
+
+static slong nr_any;
 
 /* Returns whether the loop was widened. */
 static int
@@ -531,6 +541,7 @@ _widen_random(slp_compiler_t c, gr_ctx_t ctx, slp_arena_ptr a, flint_rand_t stat
     slp_loop l;
     slp_code_t f;
     slong iter, where, j;
+    uint8_t * guard;
     int k, res, compiled, limb = _slp_ctx_limb(ctx);
 
     slp_init(p, ctx);
@@ -564,7 +575,12 @@ _widen_random(slp_compiler_t c, gr_ctx_t ctx, slp_arena_ptr a, flint_rand_t stat
         flint_throw(FLINT_TEST_FAIL, "random program not valid, at %wd\n", where);
 
     _slp_arena_reset(a);
-    res = (_slp_widen(q[0], p, a) != 0);
+    /* with some arms only run if a lane takes them */
+    guard = _slp_arena_alloc(a, p->nr_ins);
+    for (j = 0; j < p->nr_ins; j++)
+        guard[j] = n_randint(state, 3) != 0;
+    res = (_slp_widen(q[0], p, n_randint(state, 4) ? guard : NULL, a) != 0);
+    nr_any += _widen_count(q[0], SLP_OP_ANY);
     if (res)
     {
         slp_simplify(q[1], q[0]);
@@ -632,16 +648,18 @@ TEST_FUNCTION_START(slp_widen, state)
     gr_ctx_t ctx;
     slp_arena_struct a;
     slong iter;
-    int what, k, j;
+    int what, k, j, all;
 
     gr_ctx_init_limb(ctx);
     _slp_arena_init(&a);
 
     for (what = 0; what < N_NR; what++)
     for (k = 0; k < 4; k++)
+    for (all = 0; all < 2; all++)
     {
         slp_t p, q[2];
         slong nr, where;
+        uint8_t * guard;
 
         _widen_program(p, what, widths[k], ctx);
         if (slp_verify(&where, p) != SLP_SUCCESS)
@@ -649,7 +667,10 @@ TEST_FUNCTION_START(slp_widen, state)
         slp_init(q[0], ctx);
         slp_init(q[1], ctx);
         _slp_arena_reset(&a);
-        nr = _slp_widen(q[0], p, &a);
+        /* (and with every arm only run if a lane takes it) */
+        guard = _slp_arena_alloc(&a, p->nr_ins);
+        memset(guard, 1, p->nr_ins);
+        nr = _slp_widen(q[0], p, all ? guard : NULL, &a);
         if (nr != (what < W_NR) + (what == W_TWO) || (nr == 0 && q[0]->nr_ins != 0))
             TEST_FUNCTION_FAIL("program %d, %d lanes: %wd widened\n", what, widths[k], nr);
 
@@ -717,7 +738,7 @@ TEST_FUNCTION_START(slp_widen, state)
                 TEST_FUNCTION_FAIL("uniform loads\n");
             /* no if is left, but for the uniform one, and no assume; what is
                the same in both arms stays a scalar */
-            if ((what == W_SELECT || what == W_ARM)
+            if (!all && (what == W_SELECT || what == W_ARM)
                     && (_widen_count(q[0], SLP_OP_IF) != (what == W_ARM)
                         || _widen_count(q[0], SLP_OP_ASSUME) != 0
                         || _widen_count(q[0], SLP_OP_SEL) != ((what == W_SELECT) ? 4 : 1)))
@@ -726,12 +747,12 @@ TEST_FUNCTION_START(slp_widen, state)
                 TEST_FUNCTION_FAIL("program %d: sels or assumes\n", what);
             /* what both arms store is one store, that loads nothing (y by
                lanes) */
-            if ((what == W_BOTH && (_widen_count(q[1], SLP_OP_STORE) != 1 + widths[k]
+            if (!all && ((what == W_BOTH && (_widen_count(q[1], SLP_OP_STORE) != 1 + widths[k]
                             || _widen_count(q[1], SLP_OP_LOAD) != 1))
                     || ((what == W_CHAIN || what == W_CHAIN2) && (_widen_count(q[1], SLP_OP_STORE) != 1
                             || _widen_count(q[1], SLP_OP_LOAD) != 2))
                     || (what == W_INNER && (_widen_count(q[1], SLP_OP_STORE) != 1
-                            || _widen_count(q[1], SLP_OP_LOAD) != 3)))
+                            || _widen_count(q[1], SLP_OP_LOAD) != 3))))
             {
                 slp_print(q[1]);
                 TEST_FUNCTION_FAIL("program %d: loads or stores\n", what);
@@ -756,6 +777,8 @@ TEST_FUNCTION_START(slp_widen, state)
             nr += _widen_random(c, (iter % 2) ? ctx : dbl, &a, state);
         if (2 * nr < nr_iter)
             TEST_FUNCTION_FAIL("%wd of %wd random programs widened\n", nr, nr_iter);
+        if (nr_any < nr_iter)
+            TEST_FUNCTION_FAIL("%wd arms run only if taken\n", nr_any);
         /* (the ring may be gone when c is used next) */
         slp_compiler_clear(c);
         gr_ctx_clear(dbl);

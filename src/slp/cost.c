@@ -26,7 +26,8 @@
  *
  * and an iteration is taken to need the most of these.  Loops of a count
  * not known are taken to run TRIPS times, and of the arms of an if, each
- * half the time.  Where more values of MAIN are live than there are
+ * half the time; but the then arm of one by an ANY, whose lanes each go
+ * there half the time, always.  Where more values of MAIN are live than there are
  * registers, each one made is taken to put one in memory and get it back.
  *
  * Each op is done by any of a set of units, and the sets overlap: of six
@@ -155,9 +156,10 @@ _add_set(slp_cost_struct * o, uint32_t units)
         o->set[o->nr_set++] = units;
 }
 
-/* Sets the sets of units that the program needs, and their groups. */
+/* Sets the sets of units that the program needs, also if on vectors where vec
+ * is not 0, and their groups. */
 static void
-_units(slp_cost_struct * o)
+_units(slp_cost_struct * o, int vec)
 {
     slong ix;
     int i, j, k;
@@ -177,7 +179,13 @@ _units(slp_cost_struct * o)
     }
     for (ix = 0; ix < o->p->nr_ins; ix++)
         if (o->p->ins[ix].op > SLP_OP_FI && o->p->ins[ix].op != SLP_OP_ASSUME)
+        {
             _add_set(o, _ins_cost(o, o->p->ins + ix)->units);
+            if (vec)
+                _add_set(o, _op_cost(o->mach, (slp_op_t) o->p->ins[ix].op, o->fl, 1)->units);
+        }
+    if (vec)
+        _add_set(o, _op_cost(o->mach, SLP_OP_SEL, o->fl, 1)->units);
 
     for (i = 0; i < o->nr_set; i++)
         o->group[i].units = o->set[i];
@@ -439,6 +447,8 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
             {
                 slong mid = o->match[ix], end = mid;
                 slp_cost_sum_struct x;
+                slp_val_info_srcptr cond = p->vals + in[0];
+                int any = (cond->kind == SLP_VAL_INS && p->ins[cond->aux].op == SLP_OP_ANY);
 
                 memset(&x, 0, sizeof(x));
                 x.nr = 2;
@@ -447,11 +457,18 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
                 _range(o, ix + 1, mid, depth, &x);
                 if (p->ins[mid].op == SLP_OP_ELSE)
                 {
+                    slp_cost_sum_struct y = x;
+
                     end = o->match[mid];
                     _range(o, mid + 1, end, depth, &x);
+                    if (any)
+                    {
+                        y.end = x.end;
+                        x = y;
+                    }
                 }
-                _add(s, &x, 0.5);
-                s->lost += o->mach->branch;
+                _add(s, &x, any ? 1 : 0.5);
+                s->lost += any ? 0 : o->mach->branch;
                 s->end = x.end;
                 for (k = 0; k < p->ins[end].nr_out; k++)
                 {
@@ -503,11 +520,97 @@ _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
     o.full = _slp_arena_alloc(a, nr_ins);
     for (k = 0; k < p->nr_vals; k++)
         o.time[k] = 0;
-    _units(&o);
+    _units(&o, 0);
     _match(&o, a);
     _pressure(&o, a);
 
     memset(&s, 0, sizeof(s));
     _range(&o, 0, p->nr_ins, 0, &s);
     return FLINT_MAX(s.end, _cycles(&o, &s));
+}
+
+/* Adds to s what ins of the body of a loop takes on w lanes. */
+static void
+_add_wide(slp_cost_struct * o, slp_cost_sum_struct * s, slp_ins_srcptr ins, const uint8_t * lanes, int w)
+{
+    slp_op_t op = (slp_op_t) ins->op;
+    const slp_op_cost_struct * c;
+    int l = (op == SLP_OP_LOAD || op == SLP_OP_STORE) ? lanes[SLP_OP_BROADCAST] : lanes[op];
+    double n = (w + l - 1) / l;
+
+    /* (what is on Z64 makes addresses, which one of serves all lanes) */
+    if (o->p->vals[_ins_val(o, ins)].type == SLP_Z64)
+    {
+        c = _ins_cost(o, ins);
+        n = 1;
+    }
+    else
+        c = _op_cost(o->mach, op, o->fl, l > 1);
+    s->nr += n * c->nr;
+    _use(o, s, c, n);
+
+    /* (what was there is loaded, for the lanes that do not store) */
+    if (op == SLP_OP_STORE)
+    {
+        s->nr += n * o->load[l > 1]->nr;
+        _use(o, s, o->load[l > 1], n);
+        c = _op_cost(o->mach, SLP_OP_SEL, o->fl, l > 1);
+        s->nr += n * c->nr;
+        _use(o, s, c, n);
+    }
+}
+
+/* If any lane takes an arm with probability x, running it only then saves
+ * 1 - x of what it takes, and costs the lesser of x and 1 - x mispredicted
+ * branches at most, if there is no telling when.  As x is not known, an arm is
+ * to take what makes these the same on average over all x, half as long as a
+ * mispredicted branch.  At worst, x = 1/2, it then takes one and a half times
+ * as long as if always run (measured: up to about twice), and where it is
+ * taken rarely nearly none of it. */
+void
+_slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach,
+        const uint8_t * lanes, slp_arena_ptr a)
+{
+    slp_cost_struct o;
+    slong ix, jx, end = 0, nr_ins = FLINT_MAX(p->nr_ins, 1);
+    int w = 0;
+
+    memset(guard, 0, nr_ins);
+    for (ix = 0; ix < p->nr_ins && p->ins[ix].op != SLP_OP_IF; ix++) ;
+    if (ix == p->nr_ins || lanes[SLP_OP_BROADCAST] == 1)
+        return;
+
+    o.p = p;
+    o.mach = mach;
+    o.fl = _slp_ctx_float(p->ctx);
+    o.match = _slp_arena_alloc(a, nr_ins * sizeof(slong));
+    _units(&o, 1);
+    _match(&o, a);
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        slp_cost_sum_struct s;
+
+        if (ix >= end && ins->op == SLP_OP_LOOP_BEGIN && (ins->flags & SLP_INS_INDEPENDENT)
+                && ins->nr_in == 1 && p->vals[_slots(p, ins)[0]].kind == SLP_VAL_CONST)
+        {
+            uint64_t n = p->cst64[p->vals[_slots(p, ins)[0]].aux];
+
+            if (n >= 2 && n <= 64)
+            {
+                w = (int) n;
+                end = o.match[ix];
+            }
+        }
+        if (ix >= end || (ins->op != SLP_OP_IF && ins->op != SLP_OP_ELSE))
+            continue;
+
+        memset(&s, 0, sizeof(s));
+        for (jx = ix + 1; jx < o.match[ix]; jx++)
+            if (p->ins[jx].op > SLP_OP_FI && p->ins[jx].op != SLP_OP_ASSUME
+                    && p->ins[jx].op != SLP_OP_RETURN)
+                _add_wide(&o, &s, p->ins + jx, lanes, w);
+        guard[ix] = (2 * _cycles(&o, &s) >= mach->miss);
+    }
 }
