@@ -242,8 +242,9 @@ slp_op_t;
  * operand slots fit in in[], they are stored there; otherwise all of them
  * are stored contiguously in the program's ext array, starting at
  * ext[in[0]].  flags are 0 but for ops from MOVE on, which may have
- * SLP_INS_EXACT or relaxations (SLP_INS_RELAX), and LOOP_BEGIN, which may
- * have SLP_INS_INDEPENDENT. */
+ * SLP_INS_EXACT or relaxations (SLP_INS_RELAX), LOOP_BEGIN, which may
+ * have SLP_INS_INDEPENDENT, and LOAD and STORE, which may have
+ * SLP_INS_EXISTS. */
 typedef struct
 {
     uint8_t op;
@@ -286,6 +287,13 @@ typedef const slp_ins_struct * slp_ins_srcptr;
  * not hold.  Passes may read it instead of proving it, and may drop it. Not
  * for a loop with SEAMs. */
 #define SLP_INS_INDEPENDENT     64
+
+/* On a LOAD or STORE: whenever the body of the innermost loop around it runs
+ * (or p, if there is none), the array has the element, and its index can be
+ * computed without overflow, whichever arms of the ifs around it are taken.
+ * It is found by _slp_exists, and kept from slp_batch to _slp_widen, as the
+ * indices of a batch are harder to bound. */
+#define SLP_INS_EXISTS          128
 
 #define SLP_NONE ((uint32_t) UINT32_MAX)
 
@@ -1044,12 +1052,22 @@ slong _slp_unroll(slp_t q, const slp_t p, int carries, int wide, int budget, slp
  * and not p. */
 slong _slp_columns(slp_t q, const slp_t p, int carries, slp_arena_ptr a);
 
+/* Sets r[ix], for each instruction ix of p, to whether it is a LOAD or
+ * STORE in an arm of an if for which what SLP_INS_EXISTS says is seen to
+ * hold (see exists.c), and returns how many are.  Scratch memory comes from
+ * a. */
+slong _slp_exists(uint8_t * r, const slp_t p, slp_arena_ptr a);
+
+/* Whether x and y of p are seen to be the same Z64: the same value, or
+ * computed in the same way. */
+int _slp_same(slp_srcptr p, slp_val x, slp_val y);
+
 /* Sets q to p with its loops of a constant count from 2 to 64, whose
  * iterations are said to be independent and which carry nothing, replaced
  * by their bodies on values of as many lanes, where all lanes take the same
  * way through it, but for ifs that SELs can take the place of (see widen.c),
- * and returns how many were; if none, q is
- * left empty.  Of nested loops only the outermost that can be is.  This is
+ * and returns how many were; if none, q is left empty.  Elements that a lane
+ * does not store to may be written back as they were.  Of nested loops only the outermost that can be is.  This is
  * to be done after slp_simplify, and followed by it, which merges what is
  * made more than once.  Scratch memory comes from a.  q must be empty and
  * not p. */

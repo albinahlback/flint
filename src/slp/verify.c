@@ -536,11 +536,17 @@ _verify_format(const uint32_t ** s, slp_srcptr p, slp_ins_srcptr ins)
     if (ins->op >= SLP_OP_COUNT)
         return SLP_ERR_FORMAT;
 
-    /* SLP_INS_EXACT or relaxations only on ops from MOVE on, not both, and
-       SLP_INS_INDEPENDENT only on LOOP_BEGIN */
+    /* SLP_INS_EXACT or relaxations only on ops from MOVE on, not both,
+       SLP_INS_INDEPENDENT only on LOOP_BEGIN, and SLP_INS_EXISTS only on LOAD
+       and STORE */
     if (ins->op == SLP_OP_LOOP_BEGIN)
     {
         if ((ins->flags & ~SLP_INS_INDEPENDENT) != 0)
+            return SLP_ERR_FORMAT;
+    }
+    else if (ins->op == SLP_OP_LOAD || ins->op == SLP_OP_STORE)
+    {
+        if ((ins->flags & ~SLP_INS_EXISTS) != 0)
             return SLP_ERR_FORMAT;
     }
     else if ((ins->flags & ~(SLP_INS_EXACT | SLP_INS_RELAX)) != 0

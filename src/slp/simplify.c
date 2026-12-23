@@ -847,7 +847,7 @@ _emit(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong lanes, slong nr_i
 
     out = q->ins + q->nr_ins;
     out->op = op;
-    out->flags = (op >= SLP_OP_MOVE) ? fl : 0;
+    out->flags = (op >= SLP_OP_MOVE || op == SLP_OP_LOAD || op == SLP_OP_STORE) ? fl : 0;
     out->nr_in = nr_in;
     out->nr_out = ins->nr_out;
     out->out0 = (ins->nr_out != 0) ? q->nr_vals : SLP_NONE;
@@ -1616,7 +1616,12 @@ _moved(slp_simplify_struct * o, slong ix)
         return;
 
     for (m = o->licm.link[ix]; m != SLP_NONE; m = o->licm.link[m])
+    {
         _instruction(o, p->ins + m, _slots(p, p->ins + m));
+        /* (which spoke of the loop it leaves) */
+        if (p->ins[m].op == SLP_OP_LOAD)
+            o->q->ins[o->q->nr_ins - 1].flags = 0;
+    }
 }
 
 /* Maps the outputs of ins of p to r, the outputs of q. */

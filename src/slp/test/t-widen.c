@@ -48,6 +48,21 @@ enum
     W_SAME,             /* (r[i], y[i]) = (a[i], i) from both arms, with an
                            assume of n in an arm, and one after it */
     W_AFTER,            /* N_LOAD, and then W_PLAIN to r[i + 20] */
+    W_LOADS,            /* r[i] = (a[i] < n) ? a[i + 1] : a[w - 1 - i] */
+    W_NEAR,             /* r[i] = a[n] + a[n + 2] + ((a[i] < n) ? a[n + 1] : 0) */
+    W_BOTH,             /* (r[i], y[2 i + 1]) = (a[i] < n) ? (2 a[i], i) :
+                           (n, n), by stores in the arms */
+    W_ONLY,             /* if (a[i] < n) (r[i], y[2 i + 1]) = (n, i) */
+    W_CHAIN,            /* r[i] = one of three, by stores in nested arms, the
+                           inner if in the else arm, */
+    W_CHAIN2,           /* or the then arm, */
+    W_INNER,            /* and if the outer else arm has none */
+    W_TWICE,            /* if (a[i] < n) r[i] = a[i], r[i] = 2 r[i];
+                           else r[i] = n, r[i] = r[i] + n */
+    W_ARMS,             /* a uniform if with a store in such an arm */
+    W_OUTER,            /* for j < n, marked: W_PLAIN's loop, with
+                           if (z[i] < 64 (1 - j)) r[i] = a[i] */
+    W_WITHIN,           /* the same with the loops the other way around */
     W_NR,
 
     /* and these are not */
@@ -59,6 +74,9 @@ enum
     N_DIV,              /* of a quotient, */
     N_ARM,              /* of a loop, */
     N_REST,             /* of a load after an if in the arm */
+    N_SCATTER,          /* of a store to r[z[i]], loaded before, */
+    N_USE,              /* of a sum of Z64 that is stored, */
+    N_FAR,              /* or r[i + n] */
     N_LOOP,             /* a count, */
     N_DO,               /* the condition of a do loop */
     N_STORE,            /* r[n] = a[i] */
@@ -99,6 +117,11 @@ _widen_program(slp_t p, int what, int w, gr_ctx_t ctx)
     if (what == W_CALLER)
         one_n = slp_add(p, n, one);
 
+    if (what == W_OUTER)
+    {
+        m = slp_loop_begin(p, n, 0, 1, 0, NULL);
+        slp_loop_independent(p, m);
+    }
     l = slp_loop_begin(p, (what == N_COUNT) ? n : c, 0, 1, (what == N_CARRIED), init);
     if (what != N_UNMARKED)
         slp_loop_independent(p, l);
@@ -252,10 +275,10 @@ _widen_program(slp_t p, int what, int w, gr_ctx_t ctx)
 
                 slp_else(p, g, &t);
                 slp_fi(p, g, init, &x);
-                x = slp_add(p, x, slp_load(p, a, i, 1));
+                x = slp_add(p, x, slp_load(p, a, n, 0));
             }
             else if (what == N_LOAD || what == W_AFTER)
-                x = slp_load(p, a, i, 1);
+                x = slp_load(p, a, n, 0);
             else if (what == N_DIV)
                 x = slp_div(p, t, slp_set_z64(p, n));
             else
@@ -268,12 +291,111 @@ _widen_program(slp_t p, int what, int w, gr_ctx_t ctx)
             slp_fi(p, f, &t, &x);
             slp_store(p, r, i, 0, x);
             break;
+        case W_LOADS:
+        case W_NEAR:
+            u = slp_set_z64(p, n);
+            x = slp_load(p, a, i, 0);
+            if (what == W_NEAR)
+                t = slp_add(p, slp_load(p, a, n, 0), slp_load(p, a, n, 2));
+            f = slp_if(p, slp_lt(p, x, u), 1);
+            x = (what == W_NEAR) ? slp_load(p, a, n, 1) : slp_load(p, a, slp_add(p, i, one), 0);
+            slp_else(p, f, &x);
+            x = (what == W_NEAR) ? init[0] : slp_load(p, a, slp_sub(p, c, i), -1);
+            slp_fi(p, f, &x, &x);
+            slp_store(p, r, i, 0, (what == W_NEAR) ? slp_add(p, x, t) : x);
+            break;
+        case W_BOTH:
+        case W_ONLY:
+        case W_TWICE:
+        case N_SCATTER:
+        case N_USE:
+        case N_FAR:
+            u = slp_set_z64(p, n);
+            x = slp_load(p, a, i, 0);
+            t = (what == N_SCATTER) ? slp_load(p, z, i, 0) : (what == N_FAR) ? slp_add(p, i, n) : i;
+            if (what == N_SCATTER)
+                x = slp_add(p, x, slp_load(p, r, t, 0));
+            f = slp_if(p, slp_lt(p, x, u), 0);
+            if (what == W_BOTH)
+            {
+                slp_store(p, r, i, 0, slp_add(p, x, x));
+                slp_store(p, y, slp_mul(p, i, v[0]), 1, i);
+            }
+            else if (what == W_ONLY)
+            {
+                slp_store(p, r, i, 0, u);
+                slp_store(p, y, slp_mul(p, i, v[0]), 1, i);
+            }
+            else if (what == N_USE)
+                slp_store(p, y, i, 0, slp_add(p, i, n));
+            else
+                slp_store(p, r, t, 0, x);
+            if (what == W_TWICE)
+            {
+                x = slp_load(p, r, i, 0);
+                slp_store(p, r, i, 0, slp_add(p, x, x));
+            }
+            slp_else(p, f, NULL);
+            if (what == W_BOTH || what == W_TWICE)
+                slp_store(p, r, i, 0, u);
+            if (what == W_BOTH)
+                slp_store(p, y, slp_mul(p, i, v[0]), 1, n);
+            if (what == W_TWICE)
+            {
+                x = slp_load(p, r, i, 0);
+                slp_store(p, r, i, 0, slp_add(p, x, u));
+            }
+            slp_fi(p, f, NULL, NULL);
+            break;
+        case W_CHAIN:
+        case W_CHAIN2:
+        case W_INNER:
+        case W_ARMS:
+        {
+            slp_cond g;
+
+            u = slp_set_z64(p, n);
+            x = slp_load(p, a, i, 0);
+            t = slp_load(p, a, i, 1);
+            f = slp_if(p, slp_lt(p, x, u), 0);
+            if (what == W_CHAIN)
+            {
+                slp_store(p, r, i, 0, u);
+                slp_else(p, f, NULL);
+            }
+            g = slp_if(p, (what == W_ARMS) ? slp_lt(p, n, v[1]) : slp_lt(p, t, x), 0);
+            slp_store(p, r, i, 0, t);
+            slp_else(p, g, NULL);
+            slp_store(p, r, i, 0, slp_add(p, x, t));
+            slp_fi(p, g, NULL, NULL);
+            if (what != W_CHAIN)
+                slp_else(p, f, NULL);
+            if (what == W_CHAIN2)
+                slp_store(p, r, i, 0, u);
+            slp_fi(p, f, NULL, NULL);
+            break;
+        }
         case W_CALLER:
             slp_store(p, y, i, 0, slp_add(p, one_n, i));
             break;
         case W_ASSUME:
             slp_assume(p, slp_lt(p, i, len));
             slp_store(p, r, i, 0, slp_load(p, a, i, 0));
+            break;
+        case W_OUTER:
+        case W_WITHIN:
+            if (what == W_WITHIN)
+            {
+                m = slp_loop_begin(p, n, 0, 1, 0, NULL);
+                slp_loop_independent(p, m);
+            }
+            t = slp_mul(p, slp_loop_index(m), len);
+            f = slp_if(p, slp_lt(p, slp_load(p, z, i, 0), slp_sub(p, len, t)), 0);
+            slp_store(p, r, i, 0, slp_load(p, a, i, 0));
+            slp_else(p, f, NULL);
+            slp_fi(p, f, NULL, NULL);
+            if (what == W_WITHIN)
+                slp_loop_end(p, m, NULL, NULL);
             break;
         case W_NESTED:
             m = slp_loop_begin(p, v[1], 0, 1, 0, NULL);
@@ -291,6 +413,8 @@ _widen_program(slp_t p, int what, int w, gr_ctx_t ctx)
     }
 
     slp_loop_end(p, l, v, v);
+    if (what == W_OUTER)
+        slp_loop_end(p, m, NULL, NULL);
     if (what == N_CARRIED)
         slp_store(p, r, zero, 0, v[0]);
     if (what == W_CALLER)
@@ -316,6 +440,190 @@ _widen_count(const slp_t p, slp_op_t op)
     for (ix = 0; ix < p->nr_ins; ix++)
         nr += (p->ins[ix].op == op);
     return nr;
+}
+
+/* Random bodies of nested ifs, with loads and stores in their arms.  Each of
+ * the w iterations of the loop has the elements i + w k, k < NR_OWN, of r to
+ * itself, and element i + w k has all of its indices made anew. */
+#define NR_OWN 4
+#define NR_POOL 12
+
+typedef struct
+{
+    slp_ptr p;
+    slp_arr r, a;
+    slp_val i, n, zero, step;   /* (step is w) */
+    slp_val pool[NR_POOL];      /* the values that may be used, */
+    slong nr;                   /* and how many there are */
+    int w;
+}
+widen_gen;
+
+static void
+_widen_push(widen_gen * g, slp_val v)
+{
+    if (g->nr < NR_POOL)
+        g->pool[g->nr++] = v;
+    else
+        g->pool[NR_POOL - 1] = v;
+}
+
+static void
+_widen_block(widen_gen * g, int depth, flint_rand_t state)
+{
+    slp_ptr p = g->p;
+    slong nr = 1 + n_randint(state, 5), k;
+
+    for (k = 0; k < nr; k++)
+    {
+        slp_val x = g->pool[n_randint(state, g->nr)], y = g->pool[n_randint(state, g->nr)], i = g->i, v[1], last;
+        int32_t off = g->w * (int32_t) n_randint(state, NR_OWN);
+        slp_cond f;
+        slong nr0;
+
+        slp_fit_length(p, 8, 8, 0);
+        if (n_randint(state, 3) == 0)
+            i = slp_add(p, i, g->zero);
+        else if (off != 0 && n_randint(state, 3) == 0)
+        {
+            i = slp_add(p, i, g->step);
+            off -= g->w;
+        }
+
+        switch (n_randint(state, (depth < 3) ? 8 : 5))
+        {
+            case 0: _widen_push(g, slp_add(p, x, y)); break;
+            case 1: _widen_push(g, slp_load(p, n_randint(state, 3) ? g->r : g->a, i, off)); break;
+            case 2:
+            case 3:
+            case 4: slp_store(p, g->r, i, off, x); break;
+            default:
+                f = slp_if(p, n_randint(state, 5) ? slp_lt(p, x, y) : slp_lt(p, g->n, g->zero), 1);
+                nr0 = g->nr;
+                last = g->pool[NR_POOL - 1];   /* (what is made in an arm is not seen after it) */
+                _widen_block(g, depth + 1, state);
+                v[0] = g->pool[n_randint(state, g->nr)];
+                g->nr = nr0;
+                g->pool[NR_POOL - 1] = last;
+                slp_fit_length(p, 1, 1, 0);
+                slp_else(p, f, v);
+                if (n_randint(state, 4) != 0)
+                    _widen_block(g, depth + 1, state);
+                v[0] = g->pool[n_randint(state, g->nr)];
+                g->nr = nr0;
+                g->pool[NR_POOL - 1] = last;
+                slp_fit_length(p, 1, 1, 0);
+                slp_fi(p, f, v, v);
+                _widen_push(g, v[0]);
+        }
+    }
+}
+
+typedef void (* _widen_boxed_fn)(uint64_t *, void * const *);
+
+/* Returns whether the loop was widened. */
+static int
+_widen_random(slp_compiler_t c, gr_ctx_t ctx, slp_arena_ptr a, flint_rand_t state)
+{
+    widen_gen g;
+    slp_t p, q[2];
+    slp_val len, count;
+    slp_loop l;
+    slp_code_t f;
+    slong iter, where, j;
+    int k, res, compiled, limb = _slp_ctx_limb(ctx);
+
+    slp_init(p, ctx);
+    slp_init(q[0], ctx);
+    slp_init(q[1], ctx);
+    slp_code_init(f);
+
+    g.p = p;
+    g.w = 2 << n_randint(state, 3);
+    g.r = slp_inplace(p, SLP_MAIN);
+    g.a = slp_input(p, SLP_MAIN);
+    g.n = slp_scalar(p, SLP_Z64);
+    len = slp_const_z64(p, NR_OWN * g.w);
+    count = slp_const_z64(p, g.w);
+    g.zero = slp_const_z64(p, 0);
+    g.step = count;
+    slp_arr_len(p, g.r, len);
+    slp_arr_len(p, g.a, len);
+    slp_fit_length(p, 10, 10, 0);
+    l = slp_loop_begin(p, count, 0, 1, 0, NULL);
+    slp_loop_independent(p, l);
+    g.i = slp_loop_index(l);
+    g.pool[0] = slp_load(p, g.a, g.i, 0);
+    g.pool[1] = slp_load(p, g.a, g.i, g.w);
+    g.nr = 2;
+    g.pool[NR_POOL - 1] = g.pool[0];
+    _widen_block(&g, 0, state);
+    slp_fit_length(p, 1, 0, 0);
+    slp_loop_end(p, l, NULL, NULL);
+    if (slp_verify(&where, p) != SLP_SUCCESS)
+        flint_throw(FLINT_TEST_FAIL, "random program not valid, at %wd\n", where);
+
+    _slp_arena_reset(a);
+    res = (_slp_widen(q[0], p, a) != 0);
+    if (res)
+    {
+        slp_simplify(q[1], q[0]);
+        slp_dce(q[1], q[1]);
+    }
+    compiled = (res && slp_compile(f, c, q[1], NULL) == SLP_SUCCESS);
+
+    for (iter = 0; iter < 5 && res; iter++)
+    {
+        /* (small integers, in limbs or doubles) */
+        ulong r[4][NR_OWN * 8], b[NR_OWN * 8];
+        int64_t n = (int64_t) n_randint(state, 2) - 1;
+
+        for (j = 0; j < NR_OWN * 8; j++)
+        {
+            ulong x = n_randint(state, 20), y = n_randint(state, 20);
+            double d = x, e = y;
+
+            if (!limb)
+            {
+                memcpy(&x, &d, sizeof(double));
+                memcpy(&y, &e, sizeof(double));
+            }
+            b[j] = x;
+            for (k = 0; k < 4; k++)
+                r[k][j] = y;
+        }
+
+        for (k = 0; k < 3 + compiled; k++)
+        {
+            void * args[3];
+            slp_srcptr s = (k == 0) ? p : q[(k == 1) ? 0 : 1];
+
+            args[0] = r[k];
+            args[1] = b;
+            args[2] = &n;
+            if (slp_verify(&where, s) != SLP_SUCCESS)
+            {
+                slp_print(s);
+                flint_throw(FLINT_TEST_FAIL, "random program (%d) not valid, at %wd\n", k, where);
+            }
+            if (k == 3)
+                ((_widen_boxed_fn) f->boxed)(NULL, args);
+            else if (slp_run(NULL, s, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                flint_throw(FLINT_TEST_FAIL, "random program (%d): status\n", k);
+            if (memcmp(r[k], r[0], sizeof(r[0])) != 0)
+            {
+                slp_print(p);
+                slp_print(s);
+                flint_throw(FLINT_TEST_FAIL, "random program (%d), %d lanes\n", k, g.w);
+            }
+        }
+    }
+
+    slp_code_clear(f);
+    slp_clear(p);
+    slp_clear(q[0]);
+    slp_clear(q[1]);
+    return res;
 }
 
 TEST_FUNCTION_START(slp_widen, state)
@@ -416,6 +724,18 @@ TEST_FUNCTION_START(slp_widen, state)
                 TEST_FUNCTION_FAIL("program %d: ifs, assumes or sels\n", what);
             if (what == W_SAME && (_widen_count(q[0], SLP_OP_SEL) != 1 || _widen_count(q[0], SLP_OP_ASSUME) != 1))
                 TEST_FUNCTION_FAIL("program %d: sels or assumes\n", what);
+            /* what both arms store is one store, that loads nothing (y by
+               lanes) */
+            if ((what == W_BOTH && (_widen_count(q[1], SLP_OP_STORE) != 1 + widths[k]
+                            || _widen_count(q[1], SLP_OP_LOAD) != 1))
+                    || ((what == W_CHAIN || what == W_CHAIN2) && (_widen_count(q[1], SLP_OP_STORE) != 1
+                            || _widen_count(q[1], SLP_OP_LOAD) != 2))
+                    || (what == W_INNER && (_widen_count(q[1], SLP_OP_STORE) != 1
+                            || _widen_count(q[1], SLP_OP_LOAD) != 3)))
+            {
+                slp_print(q[1]);
+                TEST_FUNCTION_FAIL("program %d: loads or stores\n", what);
+            }
             if (what == W_NESTED && _widen_count(q[1], SLP_OP_LOOP_BEGIN) != 1)
                 TEST_FUNCTION_FAIL("nested loops\n");
         }
@@ -425,6 +745,22 @@ TEST_FUNCTION_START(slp_widen, state)
         slp_clear(q[1]);
     }
 
+    {
+        slp_compiler_t c;
+        gr_ctx_t dbl;
+        slong nr = 0, nr_iter = 1000 * flint_test_multiplier();
+
+        slp_compiler_init(c);
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
+        for (iter = 0; iter < nr_iter; iter++)
+            nr += _widen_random(c, (iter % 2) ? ctx : dbl, &a, state);
+        if (2 * nr < nr_iter)
+            TEST_FUNCTION_FAIL("%wd of %wd random programs widened\n", nr, nr_iter);
+        /* (the ring may be gone when c is used next) */
+        slp_compiler_clear(c);
+        gr_ctx_clear(dbl);
+    }
+
     _slp_arena_clear(&a);
     gr_ctx_clear(ctx);
 
@@ -432,3 +768,5 @@ TEST_FUNCTION_START(slp_widen, state)
 }
 
 #undef LEN
+#undef NR_OWN
+#undef NR_POOL

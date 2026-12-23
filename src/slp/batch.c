@@ -33,6 +33,7 @@ typedef struct
     uint32_t * tmp;             /* room for the operands of an instruction */
     slp_val b, l;               /* the block, and the lane (or SLP_NONE) */
     slp_arr ret[2];             /* the arrays of the values returned */
+    uint8_t * exists;           /* see _slp_exists */
 }
 slp_batch_struct;
 
@@ -164,9 +165,10 @@ _signature(slp_batch_struct * o, slp_ins_srcptr ret)
 
 /* Appends the load or store ix of p from an array that varies. */
 static void
-_access(slp_batch_struct * o, slp_ins_srcptr ins)
+_access(slp_batch_struct * o, slong ix)
 {
     slp_srcptr p = o->p;
+    slp_ins_srcptr ins = p->ins + ix;
     slp_ptr q = o->q;
     int load = (ins->op == SLP_OP_LOAD);
     slp_val i = ins->in[load ? 0 : 1], addr;
@@ -208,6 +210,7 @@ _access(slp_batch_struct * o, slp_ins_srcptr ins)
         slp_fit_length(q, 1, 0, 0);
         slp_store(q, qarr, addr, (int32_t) off, v);
     }
+    q->ins[q->nr_ins - 1].flags = o->exists[ix] ? SLP_INS_EXISTS : 0;
 }
 
 /* Copies instruction ix of p. */
@@ -241,7 +244,7 @@ _copy(slp_batch_struct * o, slong ix)
     slp_fit_length(q, 1, ins->nr_out, (nr > 4) ? nr : 0);
     out = q->ins + q->nr_ins;
     out->op = ins->op;
-    out->flags = ins->flags;
+    out->flags = (ins->op != SLP_OP_LOAD) ? ins->flags : o->exists[ix] ? SLP_INS_EXISTS : 0;
     out->nr_in = ins->nr_in;
     out->nr_out = ins->nr_out;
     out->out0 = (ins->nr_out == 0) ? SLP_NONE : (uint32_t) q->nr_vals;
@@ -272,6 +275,7 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
     slp_val m, n, c, base1 = SLP_NONE;
     slong k, ix, nr_slots = 4, nr_ins = p->nr_ins;
     slp_ins_srcptr ret = NULL;
+    slp_arena_struct a;
     int w = plan->lanes;
 
     if (!plan->batch || w < 1 || plan->nr_args != p->nr_args)
@@ -299,6 +303,10 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
     o.tmp = flint_malloc(nr_slots * sizeof(uint32_t));
     for (k = 0; k < p->nr_vals; k++)
         o.map[k] = o.base[k] = SLP_NONE;
+
+    _slp_arena_init(&a);
+    o.exists = _slp_arena_alloc(&a, FLINT_MAX(p->nr_ins, 1));
+    (void) _slp_exists(o.exists, p, &a);
 
     slp_fit_length(q, 2 * p->nr_ins + NR_ROOM, p->nr_vals + p->nr_ins + NR_ROOM, p->nr_ext);
     m = _signature(&o, ret);
@@ -357,7 +365,7 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
 
         if ((ins->op == SLP_OP_LOAD && _varies(&o, ins->in[1]))
                 || (ins->op == SLP_OP_STORE && _varies(&o, ins->in[2])))
-            _access(&o, ins);
+            _access(&o, ix);
         else
             _copy(&o, ix);
     }
@@ -384,6 +392,7 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
         slp_loop_end(q, ll, NULL, NULL);
     slp_loop_end(q, lb, NULL, NULL);
 
+    _slp_arena_clear(&a);
     flint_free(o.map);
     flint_free(o.base);
     flint_free(o.ins);

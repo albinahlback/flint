@@ -15,7 +15,7 @@
 #include "slp.h"
 #include "../jit.h"
 
-#define COST_KINDS 7
+#define COST_KINDS 8
 
 /* The program of a kind for one instance, over a ring of floats, or for
  * kind 0 of any; n is the count of its loop, if it has one. */
@@ -52,18 +52,30 @@ _cost_program(slp_t p, int kind, slong n)
         case 2:     /* conversions, which vectors do not have (yet) */
         case 3:     /* quotients */
         case 5:     /* one of two sums, by an if */
-        case 6:     /* ... with a load in an arm, which is not widened */
+        case 6:     /* ... with a load in an arm that may be of an element that
+                       is not there, which is not widened */
+        case 7:     /* a store and a load in an arm */
             l = slp_loop_begin(p, len, 0, 1, 0, NULL);
             i = slp_loop_index(l);
             s = slp_load(p, a, i, 0);
             t = slp_load(p, b, i, 0);
+            if (kind == 7)
+            {
+                slp_cond f = slp_if(p, slp_lt(p, s, t), 0);
+
+                slp_store(p, r, i, 0, slp_add(p, s, slp_load(p, r, i, 0)));
+                slp_else(p, f, NULL);
+                slp_fi(p, f, NULL, NULL);
+                slp_loop_end(p, l, NULL, NULL);
+                break;
+            }
             if (kind >= 5)
             {
                 slp_cond f = slp_if(p, slp_lt(p, s, t), 1);
 
                 v[0] = slp_add(p, s, t);
                 slp_else(p, f, v);
-                v[0] = slp_sub(p, s, (kind == 6) ? slp_load(p, r, i, 0) : t);
+                v[0] = slp_sub(p, s, (kind == 6) ? slp_load(p, r, i, 1) : t);
                 slp_fi(p, f, v, &s);
             }
             else
