@@ -34,7 +34,8 @@ _sl_ring(gr_ctx_t ctx, int k)
     else if (k == 2) gr_ctx_init_uint(ctx, 8);
     else if (k == 3) gr_ctx_init_nmod(ctx, 1000003);
     else if (k == 4) gr_ctx_init_ffloat(ctx);
-    else GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+    else if (k == 5) GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+    else gr_ctx_init_nmod32(ctx, 1000003);
 }
 
 /* The number num / 2, or for num = -1, -0 (in rings without them: |num|). */
@@ -523,14 +524,14 @@ TEST_FUNCTION_START(slp_simplify_lanes, state)
         _sl_test_case(k, &ar);
     _sl_test_order();
 
-    for (k = 0; k < 6; k++)
+    for (k = 0; k < 7; k++)
     {
         gr_ctx_t ctx;
 
         _sl_ring(ctx, k);
         for (iter = 0; iter < 3000 * flint_test_multiplier(); iter++)
         {
-            uint32_t fp = (k >= 4 && n_randint(state, 2)) ? n_randint(state, SLP_INS_RELAX >> 1) + 1 : 0;
+            uint32_t fp = (_slp_ctx_float(ctx) && n_randint(state, 2)) ? n_randint(state, SLP_INS_RELAX >> 1) + 1 : 0;
 
             /* (what is relaxed is exact only over doubles) */
             _sl_test_random((k == 4 && fp != 0) ? 0 : n_randint(state, 2), fp, &ar, state, ctx);

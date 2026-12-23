@@ -17,38 +17,53 @@
 
 /* Programs over Z/nZ are turned into programs over the limb ring, with the
  * same instructions but for the arithmetic of MAIN values, which are kept in
- * [0, n).  n is known here, and so chooses how products are reduced; x below
- * is a product a b, or a b + c, of values in [0, n), so x <= n^2 - n:
+ * [0, n).  The limbs are of W = 64 or 32 bits, of which n has b.  n is known
+ * here, and so chooses how products are reduced; x below is a product a b, or
+ * a b + c, of values in [0, n), so x <= n^2 - n:
  *
- *  - RED_MASK, for n = 2^k: x mod 2^64, masked.
+ *  - RED_MASK, for n = 2^k: x mod 2^W, masked.
  *
- *  - RED_LEMIRE: with c = ceil(2^64 / n) and e = c n - 2^64, where
- *    0 <= e < n, let x = q n + r.  Then c x = q 2^64 + (r 2^64 + e x) / n, so
- *    that if e x < 2^64, the last term is less than 2^64, and n times it is
- *    r 2^64 + e x, of high limb r: x mod n is mulhi(c x mod 2^64, n), exactly
+ *  - RED_LEMIRE: with c = ceil(2^W / n) and e = c n - 2^W, where
+ *    0 <= e < n, let x = q n + r.  Then c x = q 2^W + (r 2^W + e x) / n, so
+ *    that if e x < 2^W, the last term is less than 2^W, and n times it is
+ *    r 2^W + e x, of high limb r: x mod n is mulhi(c x mod 2^W, n), exactly
  *    (Lemire, Kaser and Kurz, Faster remainder by direct computation).  As
  *    e is known, the condition is checked for n itself; it always holds for
- *    n <= 2642245, the greatest n with n^3 < 2^64.
+ *    n^3 < 2^W, so for n <= 2642245, or 1625 for W = 32.
  *
- *  - RED_WORD, for other n < 2^32, where x is one limb: Barrett's
+ *  - RED_WORD, for other n < 2^(W / 2), where x is one limb: Barrett's
  *    reduction, as NMOD_RED.
  *
- *  - RED_BOUNDED, for other n < 2^62: Barrett's, as NMOD_RED2_BOUNDED.
+ *  - RED_BOUNDED, for other n < 2^(W - 2), and for W = 32 most n < 2^31:
+ *    Barrett's, of two limbs.  With B = floor(2^(W - 1 + b) / n), rho the
+ *    remainder of that, x = t 2^s + l with l < 2^s, and t < 2^W, the quotient
+ *    is floor(t B / 2^(W - 1 + b - s)), and what it leaves is less than
+ *    n + l + t rho / 2^(W - 1 + b - s).
+ *
+ *    For s = b - 2, where x < 2^(b + W - 2), the last two terms are less
+ *    than n / 2 each: one correction does (as NMOD_RED2_BOUNDED).  For
+ *    s = b - 1, x may be twice as great, and be a product of 31 bits by 31;
+ *    then the terms may come to more than n, but not to 2 n, so that two
+ *    corrections do, if the remainder is less than 2^W.  As n and the most x
+ *    may be are known, so is which it is (see _barrett2_ok).
  *
  *  - RED_FULL, for other n: the division of Moller and Granlund, by
- *    n 2^norm.
+ *    n 2^norm, written out for W = 32.
  *
  * Products by a constant w have cheaper ways, for n not a power of 2:
  *
- *  - with c = ceil(w 2^64 / n) and e = c n - w 2^64 < n, a w mod n is
- *    mulhi(c a mod 2^64, n) if e a < 2^64 for all a < n, by the argument
- *    above: always for n < 2^32;
+ *  - with c = ceil(w 2^W / n) and e = c n - w 2^W < n, a w mod n is
+ *    mulhi(c a mod 2^W, n) if e a < 2^W for all a < n, by the argument
+ *    above: always for n < 2^(W / 2);
  *
- *  - for other n < 2^63, Shoup's product.
+ *  - for other n < 2^(W - 1), Shoup's product.
+ *
+ * a mod n for a < 2 n is by a subtraction and its borrow, or for W = 32 the
+ * least of a and a - n mod 2^W, which vectors have.
  *
  * Sums are reduced late.  A sum with a product in it, whose one use is as a
- * term of another sum of its block, is kept as it is, in 1 to 3 limbs (a
- * wide value), with a bound, known here, of what it may be; the sum at the
+ * term of another sum of its block, is kept as it is, in 1 to 3 limbs, or 4
+ * for W = 32 (a wide value), with a bound, known here, of what it may be; the sum at the
  * end is reduced once, in the way that is cheapest for its bound.  x - y is
  * x + (m - y), for a multiple m of n not less than y may be.
  *
@@ -57,7 +72,7 @@
  * the most the terms of an iteration may be, it is at most n - 1 + t times
  * the trip count, or the most an ASSUME before the loop, in its block or one
  * around it, says that is by comparing it with a constant, or 2^63 - 1.  If
- * this is below 2^192, it is carried in as many limbs as it takes, and the
+ * this is below 2^192, or 2^128 for W = 32, it is carried in as many limbs as it takes, and the
  * result of the loop is reduced.
  *
  * For n = 2^k, the ring ops need nothing reduced: values are any limbs that
@@ -69,15 +84,17 @@
 #define RED_BOUNDED 3
 #define RED_FULL    4
 
-/* Bounds are integers of NR_BOUND limbs, below 2^192 where they are used. */
+/* Bounds are integers of NR_BOUND words of 64 bits, below 2^192 where they
+ * are used, or 2^128 for W = 32. */
 #define NR_BOUND 4
-#define MAX_WIDE 3
+#define MAX_WIDE 4
 
 /* More than any op here takes: the most is less than 10 instructions for
- * the terms, 3 for their sum, and 25 to reduce 3 limbs (by a reduction of a
- * limb and two of two), each of at most two values and three constants. */
-#define NR_ROOM_INS 40
-#define NR_ROOM_VALS 200
+ * the terms, 4 for their sum, and 70 to reduce 4 limbs (by a reduction of a
+ * limb and three of two, of 20 at most), each of at most two values and three
+ * constants. */
+#define NR_ROOM_INS 90
+#define NR_ROOM_VALS 450
 
 /* A value not reduced, of nr limbs, and at most bound. */
 typedef struct
@@ -111,8 +128,13 @@ typedef struct
     slp_srcptr p;
     slp_val * map;          /* values of p -> values of q */
     uint32_t * ins;         /* instructions of p that begin blocks -> of q */
-    nmod_t mod;
+    int w;                  /* the bits W of a limb */
+    ulong top;              /* 2^W - 1 */
+    ulong n;
+    int norm;               /* W less the bits of n */
+    ulong ninv;             /* floor((2^(2 W) - 1) / (n 2^norm)) - 2^W */
     int red;                /* RED_* */
+    int max_wide;           /* the most limbs of a wide value */
     slp_val nv;             /* n, or SLP_NONE before its first use */
     slp_arena_ptr ar;
 
@@ -141,14 +163,18 @@ slp_lower_struct;
 static slp_val
 _limb(slp_lower_struct * o, ulong x)
 {
-    return slp_const_main(o->q, &x);
+    uint64_t c;
+
+    FLINT_ASSERT(x <= o->top);
+    _slp_word_set(&c, x, o->w / 8);
+    return slp_const_main(o->q, &c);
 }
 
 static slp_val
 _n(slp_lower_struct * o)
 {
     if (o->nv == SLP_NONE)
-        o->nv = _limb(o, o->mod.n);
+        o->nv = _limb(o, o->n);
     return o->nv;
 }
 
@@ -167,7 +193,7 @@ _shr(slp_lower_struct * o, slp_val a, int k)
 static slp_val
 _mask(slp_lower_struct * o, slp_val a)
 {
-    return slp_and(o->q, a, _limb(o, o->mod.n - 1));
+    return slp_and(o->q, a, _limb(o, o->n - 1));
 }
 
 /* a mod n for a < 2n */
@@ -175,6 +201,9 @@ static slp_val
 _correct(slp_lower_struct * o, slp_val a)
 {
     slp_val d, borrow;
+
+    if (o->w < 64)
+        return slp_min(o->q, a, slp_sub(o->q, a, _n(o)));
 
     slp_sbb(o->q, &d, &borrow, a, _n(o), slp_const_carry(o->q, 0));
     return slp_sel(o->q, borrow, a, d);
@@ -186,10 +215,10 @@ _add(slp_lower_struct * o, slp_val a, slp_val b)
     slp_ptr q = o->q;
     slp_val d, borrow;
 
-    if (o->mod.norm != 0)
+    if (o->norm != 0)
         return _correct(o, slp_add(q, a, b));
 
-    /* a + b may be 2^64 or more: a - (n - b), if not negative */
+    /* a + b may be 2^W or more: a - (n - b), if not negative */
     slp_sbb(q, &d, &borrow, a, slp_sub(q, _n(o), b), slp_const_carry(q, 0));
     return slp_sel(q, borrow, slp_add(q, a, b), d);
 }
@@ -199,6 +228,13 @@ _sub(slp_lower_struct * o, slp_val a, slp_val b)
 {
     slp_ptr q = o->q;
     slp_val d, borrow;
+
+    /* (a - b < n, or it is 2^W less something below n, and so at least n) */
+    if (o->w < 64 && o->norm != 0)
+    {
+        d = slp_sub(q, a, b);
+        return slp_min(q, d, slp_add(q, d, _n(o)));
+    }
 
     slp_sbb(q, &d, &borrow, a, b, slp_const_carry(q, 0));
     return slp_sel(q, borrow, slp_add(q, d, _n(o)), d);
@@ -214,53 +250,108 @@ _neg(slp_lower_struct * o, slp_val a)
     return slp_sel(q, slp_eq(q, a, zero), zero, slp_sub(q, _n(o), a));
 }
 
-/* Barrett's inverse: floor(2^(127 - norm) / n), or one less */
+/* Barrett's inverse B (n is no power of 2) */
 static ulong
 _barrett(const slp_lower_struct * o)
 {
-    return (o->mod.ninv >> 1) | (UWORD(1) << (FLINT_BITS - 1));
+    return (o->ninv >> 1) | (UWORD(1) << (o->w - 1));
 }
 
 /* The reductions of the head of the file: of a limb, where c as there does
- * for what it may be; of any limb, for n < 2^63; */
+ * for what it may be; of any limb, for n < 2^(W - 1); */
 static slp_val
 _lemire(slp_lower_struct * o, slp_val x)
 {
-    return slp_mulhi(o->q, slp_mul(o->q, x, _limb(o, UWORD_MAX / o->mod.n + 1)), _n(o));
+    return slp_mulhi(o->q, slp_mul(o->q, x, _limb(o, o->top / o->n + 1)), _n(o));
 }
 
 static slp_val
 _barrett1(slp_lower_struct * o, slp_val x)
 {
     slp_ptr q = o->q;
-    slp_val t = _shr(o, slp_mulhi(q, x, _limb(o, _barrett(o))), FLINT_BITS - 1 - o->mod.norm);
+    slp_val t = _shr(o, slp_mulhi(q, x, _limb(o, _barrett(o))), o->w - 1 - o->norm);
 
     return _correct(o, slp_sub(q, x, slp_mul(q, t, _n(o))));
 }
 
-/* of two limbs below 2^(b + 62), where n is of b bits, 3 <= b <= 63; */
+/* n^2 - n, the most a b + c may be */
+static void
+_bound_square(ulong * r, ulong n)
+{
+    umul_ppmm(r[1], r[0], n, n - 1);
+    r[2] = r[3] = 0;
+}
+
+/* The corrections that _barrett2 takes for two limbs of at most b, setting s
+ * to its shift, or 0 if it does not do for them. */
+static int
+_barrett2_ok(int * s, const slp_lower_struct * o, const ulong * b)
+{
+    ulong rho, t, e;
+    int bits = o->w - o->norm, bits_b;
+
+    if (o->norm < 1 || bits < 3)
+        return 0;
+
+    bits_b = (b[1] != 0) ? 64 + (int) FLINT_BIT_COUNT(b[1]) : (int) FLINT_BIT_COUNT(b[0]);
+    *s = bits - 2;
+    if (bits_b <= bits + o->w - 2)
+        return 1;
+
+    if (o->w == 64 || (b[0] >> (bits - 1)) > o->top)
+        return 0;
+
+    /* e: 2^32 times the most of the last two terms, less than 2^63 */
+    *s = bits - 1;
+    t = b[0] >> *s;
+    rho = (UWORD(1) << (31 + bits)) - _barrett(o) * o->n;
+    e = (((UWORD(1) << *s) - 1) << 32) + t * rho;
+    if (e <= (o->n << 32))
+        return 1;
+    /* n more than that at most 2^32 */
+    return (e <= -(o->n << 32)) ? 2 : 0;
+}
+
+/* of two limbs, with s and the corrections nr of _barrett2_ok; */
 static slp_val
-_barrett2(slp_lower_struct * o, slp_val hi, slp_val lo)
+_barrett2(slp_lower_struct * o, slp_val hi, slp_val lo, int s, int nr)
 {
     slp_ptr q = o->q;
-    int s = FLINT_BITS - 2 - o->mod.norm;
     slp_val x, t;
 
-    /* the bits from s on, less than 2^64 */
-    x = slp_or(q, _shl(o, hi, FLINT_BITS - s), _shr(o, lo, s));
-    t = _shr(o, slp_mulhi(q, x, _limb(o, _barrett(o))), 1);
-    return _correct(o, slp_sub(q, lo, slp_mul(q, t, _n(o))));
+    /* the bits from s on, less than 2^W */
+    x = slp_or(q, _shl(o, hi, o->w - s), _shr(o, lo, s));
+    t = _shr(o, slp_mulhi(q, x, _limb(o, _barrett(o))), o->w - 1 - o->norm - s);
+    x = slp_sub(q, lo, slp_mul(q, t, _n(o)));
+    for ( ; nr > 0; nr--)
+        x = _correct(o, x);
+    return x;
 }
 
 /* and 2^-norm times the remainder by 2^norm n, for hi < 2^norm n. */
 static slp_val
 _divide(slp_lower_struct * o, slp_val hi, slp_val lo)
 {
-    int norm = o->mod.norm;
-    slp_val t, r;
+    slp_ptr q = o->q;
+    slp_val m = _limb(o, o->n << o->norm), v = _limb(o, o->ninv), t, r;
 
-    slp_udivrem_2by1(o->q, &t, &r, hi, lo, _limb(o, o->mod.n << norm), _limb(o, o->mod.ninv));
-    return _shr(o, r, norm);
+    if (o->w == 64)
+        slp_udivrem_2by1(q, &t, &r, hi, lo, m, v);
+    else
+    {
+        slp_val t0, carry;
+
+        /* (its quotient t + 1 is one too great if what it leaves is more
+           than t0, or else may be one too small) */
+        slp_mulfull(q, &t0, &t, hi, v);
+        slp_adc(q, &t0, &carry, t0, lo, slp_const_carry(q, 0));
+        slp_adc(q, &t, &carry, t, hi, carry);
+        t = slp_add(q, t, _limb(o, 1));
+        r = slp_sub(q, lo, slp_mul(q, t, m));
+        r = slp_sel(q, slp_lt(q, t0, r), slp_add(q, r, m), r);
+        r = slp_min(q, r, slp_sub(q, r, m));
+    }
+    return _shr(o, r, o->norm);
 }
 
 /* a b + c mod n; a b if c is SLP_NONE */
@@ -268,7 +359,8 @@ static slp_val
 _muladd(slp_lower_struct * o, slp_val a, slp_val b, slp_val c)
 {
     slp_ptr q = o->q;
-    int norm = o->mod.norm;
+    int norm = o->norm, s, nr;
+    ulong most[NR_BOUND];
     slp_val x, hi, lo;
 
     if (o->red <= RED_WORD)
@@ -278,7 +370,7 @@ _muladd(slp_lower_struct * o, slp_val a, slp_val b, slp_val c)
     }
 
     /* (for RED_FULL, the product times 2^norm: it is less than n 2^norm
-       times 2^64) */
+       times 2^W) */
     if (o->red == RED_FULL)
     {
         b = _shl(o, b, norm);
@@ -295,7 +387,18 @@ _muladd(slp_lower_struct * o, slp_val a, slp_val b, slp_val c)
         slp_adc(q, &hi, &carry, hi, _limb(o, 0), carry);
     }
 
-    return (o->red == RED_FULL) ? _divide(o, hi, lo) : _barrett2(o, hi, lo);
+    if (o->red == RED_FULL)
+        return _divide(o, hi, lo);
+    _bound_square(most, o->n);
+    nr = _barrett2_ok(&s, o, most);
+    return _barrett2(o, hi, lo, s, nr);
+}
+
+/* The high limb of x y, for limbs x and y. */
+static ulong
+_mulhi(const slp_lower_struct * o, ulong x, ulong y)
+{
+    return (o->w == 64) ? n_mulhi(x, y) : (x * y) >> 32;
 }
 
 /* a w mod n for w < n */
@@ -303,16 +406,16 @@ static slp_val
 _mul_const(slp_lower_struct * o, slp_val a, ulong w)
 {
     slp_ptr q = o->q;
-    ulong n = o->mod.n, c, e;
+    ulong n = o->n, c, e;
 
-    if (o->mod.norm != 0)
+    if (o->norm != 0)
     {
-        /* w 2^64 = c n + r, with r < n */
-        c = n_mulmod_precomp_shoup(w, n);
-        e = -(c * n);
+        /* w 2^W = c n + r, with r < n */
+        c = (o->w == 64) ? n_mulmod_precomp_shoup(w, n) : (w << 32) / n;
+        e = -(c * n) & o->top;
         e = (e == 0) ? 0 : n - e;
 
-        if (n_mulhi(e, n - 1) == 0)
+        if (_mulhi(o, e, n - 1) == 0)
             return slp_mulhi(q, slp_mul(q, a, _limb(o, c + (e != 0))), _n(o));
 
         return _correct(o, slp_sub(q, slp_mul(q, a, _limb(o, w)),
@@ -324,23 +427,25 @@ _mul_const(slp_lower_struct * o, slp_val a, ulong w)
 
 /* Whether _lemire does for limbs up to x. */
 static int
-_lemire_ok(ulong n, ulong x)
+_lemire_ok(const slp_lower_struct * o, ulong x)
 {
-    /* c n = 2^64 + e */
-    return n_mulhi((UWORD_MAX / n + 1) * n, x) == 0;
+    /* c n = 2^W + e */
+    return _mulhi(o, ((o->top / o->n + 1) * o->n) & o->top, x) == 0;
 }
 
 static void
 _choose(slp_lower_struct * o)
 {
-    ulong n = o->mod.n;
+    ulong n = o->n, most[NR_BOUND];
+    int s;
 
+    _bound_square(most, n);
     if ((n & (n - 1)) == 0)
         o->red = RED_MASK;
-    else if (n < (UWORD(1) << (FLINT_BITS / 2)))
-        o->red = _lemire_ok(n, n * n - n) ? RED_LEMIRE : RED_WORD;
+    else if (n < (UWORD(1) << (o->w / 2)))
+        o->red = _lemire_ok(o, n * n - n) ? RED_LEMIRE : RED_WORD;
     else
-        o->red = (o->mod.norm >= 2) ? RED_BOUNDED : RED_FULL;
+        o->red = (o->w == 64 ? o->norm >= 2 : _barrett2_ok(&s, o, most) != 0) ? RED_BOUNDED : RED_FULL;
 }
 
 /* Wide values ****************************************************************/
@@ -352,13 +457,20 @@ _bound_set_ui(ulong * r, ulong x)
     r[1] = r[2] = r[3] = 0;
 }
 
+/* Limb i of a bound. */
+static ulong
+_bound_limb(const slp_lower_struct * o, const ulong * x, int i)
+{
+    return (o->w == 64) ? x[i] : (x[i / 2] >> (32 * (i % 2))) & o->top;
+}
+
 /* The limbs of a bound (1 of 0). */
 static int
-_bound_size(const ulong * x)
+_bound_size(const slp_lower_struct * o, const ulong * x)
 {
-    int n = NR_BOUND;
+    int n = NR_BOUND * (64 / o->w);
 
-    while (n > 1 && x[n - 1] == 0)
+    while (n > 1 && _bound_limb(o, x, n - 1) == 0)
         n--;
     return n;
 }
@@ -374,51 +486,79 @@ _bound_above(ulong * r, const ulong * x, ulong n)
     mpn_mul_1(r, t, NR_BOUND, n);
 }
 
+/* Sets r to the limbs of x from i on. */
+static void
+_bound_shift(ulong * r, const slp_lower_struct * o, const ulong * x, int i)
+{
+    int k, nr = NR_BOUND * (64 / o->w);
+
+    _bound_set_ui(r, 0);
+    for (k = 0; k + i < nr; k++)
+    {
+        if (o->w == 64)
+            r[k] = x[k + i];
+        else
+            r[k / 2] |= _bound_limb(o, x, k + i) << (32 * (k % 2));
+    }
+}
+
 /* a mod n, for a <= b */
 static slp_val
 _reduce1(slp_lower_struct * o, slp_val a, ulong b)
 {
-    ulong n = o->mod.n;
+    ulong n = o->n;
 
     if (b < n)
         return a;
-    /* (always so for n >= 2^63) */
+    /* (always so for n >= 2^(W - 1)) */
     if (b - n < n)
         return _correct(o, a);
-    return _lemire_ok(n, b) ? _lemire(o, a) : _barrett1(o, a);
+    return _lemire_ok(o, b) ? _lemire(o, a) : _barrett1(o, a);
 }
 
 /* The value of nr limbs a, at most b, mod n. */
 static slp_val
 _reduce(slp_lower_struct * o, const slp_val * a, int nr, const ulong * b)
 {
-    int norm = o->mod.norm;
+    int norm = o->norm, s, nr_corr;
     slp_val hi, lo;
 
     if (nr == 1)
         return _reduce1(o, a[0], b[0]);
 
-    if (nr == 3)
+    /* the highest two first, and then what is left of them with the next */
+    if (nr > 2)
     {
         slp_val t[2];
-        ulong bt[2];
+        ulong bt[NR_BOUND];
 
-        t[0] = a[0];
-        t[1] = _reduce(o, a + 1, 2, b + 1);
-        bt[0] = UWORD_MAX;
-        bt[1] = o->mod.n - 1;
-        return _reduce(o, t, 2, bt);
+        _bound_shift(bt, o, b, nr - 2);
+        t[1] = _reduce(o, a + nr - 2, 2, bt);
+        for (nr -= 2; nr > 0; nr--)
+        {
+            t[0] = a[nr - 1];
+            _bound_set_ui(bt, 0);
+            /* n 2^W - 1 */
+            if (o->w == 64)
+            {
+                bt[0] = UWORD_MAX;
+                bt[1] = o->n - 1;
+            }
+            else
+                bt[0] = (o->n << 32) - 1;
+            t[1] = _reduce(o, t, 2, bt);
+        }
+        return t[1];
     }
 
-    if (norm >= 1 && norm <= FLINT_BITS - 3
-            && (b[1] == 0 || FLINT_BIT_COUNT(b[1]) <= FLINT_BITS - 2 - norm))
-        return _barrett2(o, a[1], a[0]);
+    if ((nr_corr = _barrett2_ok(&s, o, b)) != 0)
+        return _barrett2(o, a[1], a[0], s, nr_corr);
 
-    hi = _reduce1(o, a[1], b[1]);
+    hi = _reduce1(o, a[1], _bound_limb(o, b, 1));
     lo = a[0];
     if (norm != 0)
     {
-        hi = slp_or(o->q, _shl(o, hi, norm), _shr(o, lo, FLINT_BITS - norm));
+        hi = slp_or(o->q, _shl(o, hi, norm), _shr(o, lo, o->w - norm));
         lo = _shl(o, lo, norm);
     }
     return _divide(o, hi, lo);
@@ -455,8 +595,8 @@ _wide_negate(slp_lower_struct * o, _wide_struct * r, const _wide_struct * y)
     slp_val borrow = slp_const_carry(q, 0);
     int i;
 
-    _bound_above(r->bound, y->bound, o->mod.n);
-    r->nr = _bound_size(r->bound);
+    _bound_above(r->bound, y->bound, o->n);
+    r->nr = _bound_size(o, r->bound);
 
     if (r->nr == 1)
     {
@@ -468,7 +608,7 @@ _wide_negate(slp_lower_struct * o, _wide_struct * r, const _wide_struct * y)
     {
         slp_val b = (i < y->nr) ? y->limb[i] : _limb(o, 0);
 
-        slp_sbb(q, r->limb + i, &borrow, _limb(o, r->bound[i]), b, borrow);
+        slp_sbb(q, r->limb + i, &borrow, _limb(o, _bound_limb(o, r->bound, i)), b, borrow);
     }
 }
 
@@ -483,7 +623,9 @@ _slots(slp_srcptr p, slp_ins_srcptr ins)
 static ulong
 _const(const slp_lower_struct * o, slp_val v)
 {
-    return ((const ulong *) o->p->cst)[o->p->vals[v].aux];
+    slong sz = o->p->ctx->sizeof_elem;
+
+    return _slp_word_get(GR_ENTRY(o->p->cst, o->p->vals[v].aux, sz), sz);
 }
 
 static slp_val
@@ -597,6 +739,7 @@ _power_of_2(ulong * w, const slp_lower_struct * o, slp_val k, int inv)
     slp_srcptr p = o->p;
     gr_ctx_struct * ctx = p->ctx;
     int64_t e;
+    uint64_t x;
 
     if (p->vals[k].kind != SLP_VAL_CONST)
         return 0;
@@ -605,8 +748,11 @@ _power_of_2(ulong * w, const slp_lower_struct * o, slp_val k, int inv)
     if (e < 0 || e > WORD_MAX)
         return 0;
 
-    return gr_one(w, ctx) == GR_SUCCESS
-        && gr_mul_2exp_si(w, w, inv ? -(slong) e : (slong) e, ctx) == GR_SUCCESS;
+    if (gr_one(&x, ctx) != GR_SUCCESS
+            || gr_mul_2exp_si(&x, &x, inv ? -(slong) e : (slong) e, ctx) != GR_SUCCESS)
+        return 0;
+    *w = _slp_word_get(&x, ctx->sizeof_elem);
+    return 1;
 }
 
 /* Analysis *******************************************************************/
@@ -667,8 +813,8 @@ _wide_new(slp_lower_struct * o, const ulong * bound)
     _wide_struct * w = _slp_arena_alloc(o->ar, sizeof(_wide_struct));
 
     mpn_copyi(w->bound, bound, NR_BOUND);
-    w->nr = (o->red == RED_MASK) ? 1 : _bound_size(bound);
-    FLINT_ASSERT(w->nr <= MAX_WIDE);
+    w->nr = (o->red == RED_MASK) ? 1 : _bound_size(o, bound);
+    FLINT_ASSERT(w->nr <= o->max_wide);
     return w;
 }
 
@@ -905,8 +1051,8 @@ _end_chains(slp_lower_struct * o, slong ix)
         if (o->red != RED_MASK)
         {
             if (!acc->fits || mpn_mul_1(bound, acc->inc, NR_BOUND, trip) != 0
-                    || mpn_add_1(bound, bound, NR_BOUND, o->mod.n - 1) != 0
-                    || _bound_size(bound) > MAX_WIDE)
+                    || mpn_add_1(bound, bound, NR_BOUND, o->n - 1) != 0
+                    || _bound_size(o, bound) > o->max_wide)
                 continue;
         }
 
@@ -922,7 +1068,7 @@ _end_chains(slp_lower_struct * o, slong ix)
         /* (the result only with room for sums of 2^31 such: a program has
            no more terms) */
         if (_is_lazy(o, ins->out0 + k, o->block[ix])
-                && FLINT_BIT_COUNT(bound[MAX_WIDE - 1]) <= FLINT_BITS - 32)
+                && (o->w == 64 ? bound[2] >> 32 : bound[1] >> 32) == 0)
             o->wide[ins->out0 + k] = _wide_new(o, bound);
     }
 }
@@ -938,7 +1084,7 @@ static void
 _bound_product(ulong * b, const slp_lower_struct * o, slp_val x, slp_val y)
 {
     slp_srcptr p = o->p;
-    ulong n = o->mod.n, w = n - 1;
+    ulong n = o->n, w = n - 1;
 
     if (p->vals[y].kind == SLP_VAL_CONST)
         w = _const(o, y);
@@ -958,7 +1104,7 @@ _analyse(slp_lower_struct * o)
     slong ix;
     int k;
 
-    _bound_set_ui(reduced, o->mod.n - 1);
+    _bound_set_ui(reduced, o->n - 1);
     _uses(o);
 
     for (ix = 0; ix < p->nr_ins; ix++)
@@ -1022,7 +1168,7 @@ _analyse(slp_lower_struct * o)
                 if (ins->op == SLP_OP_ADD)
                     mpn_copyi(term[1], _bound_of(o, s[1], reduced), NR_BOUND);
                 else
-                    _bound_above(term[1], _bound_of(o, s[1], reduced), o->mod.n);
+                    _bound_above(term[1], _bound_of(o, s[1], reduced), o->n);
                 break;
 
             default:
@@ -1055,7 +1201,7 @@ _operand(slp_lower_struct * o, slp_val v, _wide_struct * w)
     if (o->wide[v] != NULL)
         return o->wide[v];
 
-    _bound_set_ui(w->bound, o->mod.n - 1);
+    _bound_set_ui(w->bound, o->n - 1);
     w->nr = 1;
     w->limb[0] = _map(o, v);
     return w;
@@ -1085,7 +1231,7 @@ _lower_sum(slp_lower_struct * o, slp_ins_srcptr ins)
         slp_val a = _map(o, s[0]), b = (ins->op == SLP_OP_SQR) ? a : _map(o, s[1]);
 
         _bound_product(t[0].bound, o, s[0], s[(ins->op == SLP_OP_SQR) ? 0 : 1]);
-        t[0].nr = _bound_size(t[0].bound);
+        t[0].nr = _bound_size(o, t[0].bound);
         if (t[0].nr == 1)
             t[0].limb[0] = slp_mul(q, a, b);
         else
@@ -1114,7 +1260,7 @@ _lower_sum(slp_lower_struct * o, slp_ins_srcptr ins)
         _wide_struct u;
 
         mpn_add_n(u.bound, x->bound, y->bound, NR_BOUND);
-        u.nr = _bound_size(u.bound);
+        u.nr = _bound_size(o, u.bound);
         _wide_add(o, &u, x, y);
         o->map[ins->out0] = _reduce(o, u.limb, u.nr, u.bound);
     }
@@ -1230,7 +1376,8 @@ _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr ar)
     slong ix, k, nr_slots = 4, nr_vals = p->nr_vals;
     uint32_t * t, * u;
 
-    FLINT_ASSERT(_slp_ctx_nmod(p->ctx) && _slp_ctx_limb(q->ctx) == 64);
+    /* (the arguments of q are those of p) */
+    FLINT_ASSERT(_slp_ctx_nmod(p->ctx) != 0 && _slp_ctx_limb(q->ctx) == _slp_ctx_nmod(p->ctx));
 
     /* (the constants of the reductions are made as scalars) */
     for (k = 0; k < nr_vals; k++)
@@ -1239,7 +1386,12 @@ _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr ar)
 
     o.q = q;
     o.p = p;
-    o.mod = NMOD_CTX(p->ctx);
+    o.w = _slp_ctx_limb(q->ctx);
+    o.top = UWORD_MAX >> (64 - o.w);
+    o.n = NMOD_CTX(p->ctx).n;
+    o.norm = o.w - FLINT_BIT_COUNT(o.n);
+    o.ninv = NMOD_CTX(p->ctx).ninv >> (64 - o.w);
+    o.max_wide = (o.w == 64) ? 3 : 4;
     o.nv = SLP_NONE;
     o.ar = ar;
     _choose(&o);

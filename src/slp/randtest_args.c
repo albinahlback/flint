@@ -193,7 +193,7 @@ _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, int e
         ulong n = NMOD_CTX(ctx).n;
         ulong c[6] = { 0, 1, n - 1, n - 2, n / 2, n / 2 + 1 };
 
-        *(ulong *) x = (use_edge ? c[n_randint(state, 6)] : n_randlimb(state)) % n;
+        _slp_word_set(x, (use_edge ? c[n_randint(state, 6)] : n_randlimb(state)) % n, ctx->sizeof_elem);
     }
     else
     {
@@ -236,6 +236,21 @@ _slp_randtest_modulus(flint_rand_t state)
     }
 
     return (n == 0) ? 1 : n;
+}
+
+void
+_slp_randtest_nmod(gr_ctx_t ctx, flint_rand_t state)
+{
+    ulong n = n_randint(state, 2) ? n_randtest_prime(state, 0) : n_randtest_not_zero(state);
+
+    if (n_randint(state, 2))
+    {
+        /* (2^32 has the low bits 0) */
+        n = (n > UINT32_MAX) ? (uint32_t) n | 1 : n;
+        GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, n));
+    }
+    else
+        GR_MUST_SUCCEED(gr_ctx_init_nmod(ctx, n));
 }
 
 /* Draws one value of the given type, as described by a. */

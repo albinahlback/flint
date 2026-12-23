@@ -29,7 +29,9 @@ slp_layout_native(slp_layout_t l, slp_type_t type, gr_ctx_struct * ctx, int lane
         }
         else if (_slp_ctx_limb(ctx))
             word = _slp_ctx_limb(ctx);
-        else if (!_slp_ctx_nmod(ctx))
+        else if (_slp_ctx_nmod(ctx))
+            word = _slp_ctx_nmod(ctx);
+        else
             return SLP_ERR_UNSUPPORTED;
     }
     else if (type != SLP_Z64)

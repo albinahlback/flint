@@ -18,7 +18,7 @@
 #include "slp.h"
 
 #define MAX_LANES 8
-#define NR_RINGS 7
+#define NR_RINGS 8
 
 /* (for use outside of the test function) */
 #define LANES_FAIL(...) flint_throw(FLINT_ERROR, __VA_ARGS__)
@@ -32,7 +32,8 @@ _lanes_ring(gr_ctx_t ctx, int k)
     else if (k == 3) gr_ctx_init_uint(ctx, 32);
     else if (k == 4) GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
     else if (k == 5) gr_ctx_init_ffloat(ctx);
-    else gr_ctx_init_nmod(ctx, 1000003);
+    else if (k == 6) gr_ctx_init_nmod(ctx, 1000003);
+    else gr_ctx_init_nmod32(ctx, 1000003);
 }
 
 /* Whether x = y, or both are NaN. */

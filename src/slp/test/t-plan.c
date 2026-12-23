@@ -56,7 +56,7 @@ TEST_FUNCTION_START(slp_plan, state)
             case 1: gr_ctx_init_uint(ctx, 8); break;
             case 2: GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0)); break;
             case 3: gr_ctx_init_ffloat(ctx); break;
-            default: gr_ctx_init_nmod(ctx, 1 + n_randtest_not_zero(state) / 2);
+            default: _slp_randtest_nmod(ctx, state);
         }
 
         /* (n, s, f, a[n], b[n], r[n]) -> r[0] = s a[0], and returns

@@ -362,12 +362,14 @@ typedef struct
 slp_ptr_scan_struct;
 
 /* The size in bytes of an element of array arr of p in memory: 4 for
- * floats, w / 8 for limbs of width w, else 8. */
+ * floats, w / 8 for limbs of width w or elements of Z/nZ of that width, else
+ * 8. */
 static inline int
 _slp_elem_size(const slp_t p, slong arr)
 {
     return (p->arrs[arr].type != SLP_MAIN) ? 8 : (_slp_ctx_float(p->ctx) == 32) ? 4
-         : (_slp_ctx_limb(p->ctx) != 0) ? _slp_ctx_limb(p->ctx) / 8 : 8;
+         : (_slp_ctx_limb(p->ctx) != 0) ? _slp_ctx_limb(p->ctx) / 8
+         : (_slp_ctx_nmod(p->ctx) != 0) ? _slp_ctx_nmod(p->ctx) / 8 : 8;
 }
 
 /* The s with 2^s that size. */

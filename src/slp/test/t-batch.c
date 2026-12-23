@@ -231,7 +231,7 @@ TEST_FUNCTION_START(slp_batch, state)
             case 1: gr_ctx_init_uint(ctx, 8 << n_randint(state, 3)); break;
             case 2: GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0)); break;
             case 3: gr_ctx_init_ffloat(ctx); break;
-            default: gr_ctx_init_nmod(ctx, n_randtest_not_zero(state));
+            default: _slp_randtest_nmod(ctx, state);
         }
 
         slp_init(p, ctx);
@@ -305,7 +305,7 @@ TEST_FUNCTION_START(slp_batch, state)
             {
                 slp_t z;
 
-                slp_init(z, c->limb);
+                slp_init(z, _slp_compiler_limb(c, ctx));
                 _slp_arena_reset(&c->arena);
                 if (_slp_lower_nmod(z, q, &c->arena) == SLP_SUCCESS && _batch_marked(q, w)
                         && !_batch_marked(z, w))
@@ -321,11 +321,11 @@ TEST_FUNCTION_START(slp_batch, state)
                 int from = n_randint(state, _slp_ctx_nmod(ctx) ? 3 : 2);
                 uint8_t * guard;
 
-                slp_init(z, (from == 2) ? c->limb : ctx);
+                slp_init(z, (from == 2) ? _slp_compiler_limb(c, ctx) : ctx);
                 _slp_arena_reset(&c->arena);
                 if (from == 2 && _slp_lower_nmod(z, &c->work, &c->arena) != SLP_SUCCESS)
                     from = 1;
-                slp_init(y, (from == 2) ? c->limb : ctx);
+                slp_init(y, (from == 2) ? _slp_compiler_limb(c, ctx) : ctx);
                 _slp_arena_reset(&c->arena);
                 nr_lanes++;
                 k = ((from == 0) ? q : (from == 1) ? &c->work : z)->nr_ins;

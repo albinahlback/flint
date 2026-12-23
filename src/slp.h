@@ -637,8 +637,9 @@ int _slp_ctx_float(gr_ctx_t ctx);
 /* The width w of ctx if it is the limb ring (Z/2^w Z), else 0. */
 int _slp_ctx_limb(const gr_ctx_t ctx);
 
-/* Whether ctx is Z/nZ with elements of one 64-bit limb, in [0, n)
- * (gr_ctx_init_nmod). */
+/* The width in bits of the elements of ctx if it is Z/nZ with elements of a
+ * word, in [0, n): 64 (gr_ctx_init_nmod) or 32 (gr_ctx_init_nmod32); else 0.
+ * (The programs are the same: only n and the arrays in memory matter.) */
 int _slp_ctx_nmod(const gr_ctx_t ctx);
 
 /* Whether the doubles with bits x and y are the same result: equal bits, or
@@ -991,7 +992,8 @@ typedef struct
     slp_target_struct host;     /* detected at init */
     struct slp_costs_struct * costs;    /* measured of it, or NULL */
     gr_ctx_t limb;              /* the limb ring, of work and tmp once a
-                                   program over Z/nZ has been lowered */
+                                   program over Z/nZ has been lowered ... */
+    gr_ctx_t limb32;            /* ... that of 32 bits, if its elements are */
 }
 slp_compiler_struct;
 
@@ -1042,13 +1044,16 @@ void _slp_dce(slp_t q, const slp_t p, slp_arena_ptr a);
  * q must be empty and not p. */
 void _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a);
 
-/* Sets q, which must be empty and over the limb ring of width 64, to p, over
- * Z/nZ (see _slp_ctx_nmod), its arithmetic written out on limbs (see
+/* Sets q, which must be empty and over the limb ring of width W, to p, over
+ * Z/nZ with elements of W bits (see _slp_ctx_nmod), its arithmetic written out on limbs (see
  * lower.c), with scratch memory from a.  The arguments, arrays and returned
  * values of q are those of p, as words.  Returns SLP_SUCCESS, or
  * SLP_ERR_UNSUPPORTED for an op that has no such form or a value of several
  * lanes, with q then only good for being cleared or reset. */
 int _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr a);
+
+/* The ring that programs over ctx, Z/nZ, are lowered to, held by c. */
+gr_ctx_struct * _slp_compiler_limb(slp_compiler_t c, const gr_ctx_t ctx);
 
 /* The instructions of a program to move out of loops (see licm.c).  Those
  * moved to just before the LOOP_BEGIN, DO_BEGIN or IF ix are, in order,
@@ -1406,6 +1411,10 @@ void _slp_randtest_main(gr_ptr x, flint_rand_t state, gr_ctx_t ctx, slong bits, 
 /* A modulus from 1 on, often close to a bound where the reductions of
  * _slp_lower_nmod change. */
 ulong _slp_randtest_modulus(flint_rand_t state);
+
+/* Initialises ctx to Z/nZ for a random n, a prime at times, with elements of
+ * 64 or 32 bits (where the programs over it can be compiled). */
+void _slp_randtest_nmod(gr_ctx_t ctx, flint_rand_t state);
 
 /* Instructions **************************************************************/
 

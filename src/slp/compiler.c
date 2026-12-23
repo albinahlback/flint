@@ -111,6 +111,7 @@ slp_compiler_init(slp_compiler_t c)
     slp_target_host(&c->host);
     c->costs = NULL;
     gr_ctx_init_limb(c->limb);
+    gr_ctx_init_uint(c->limb32, 32);
 }
 
 void
@@ -124,6 +125,7 @@ slp_compiler_clear(slp_compiler_t c)
     flint_free(c->code.data);
     flint_free(c->costs);
     gr_ctx_clear(c->limb);
+    gr_ctx_clear(c->limb32);
 }
 
 #if FLINT_WANT_ASSERT
@@ -274,6 +276,12 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     return status;
 }
 
+gr_ctx_struct *
+_slp_compiler_limb(slp_compiler_t c, const gr_ctx_t ctx)
+{
+    return (_slp_ctx_nmod(ctx) == 32) ? c->limb32 : c->limb;
+}
+
 int
 slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
 {
@@ -303,7 +311,7 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     if (_slp_ctx_nmod(p->ctx))
     {
         _slp_arena_reset(&c->arena);
-        _slp_reset(&c->tmp, c->limb);
+        _slp_reset(&c->tmp, _slp_compiler_limb(c, p->ctx));
         status = _slp_lower_nmod(&c->tmp, &c->work, &c->arena);
         if (status != SLP_SUCCESS)
             return status;

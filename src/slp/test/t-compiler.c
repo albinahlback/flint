@@ -26,8 +26,7 @@ _compiler_ctx(gr_ctx_t ctx, flint_rand_t state)
         case 1: gr_ctx_init_uint(ctx, 8 << n_randint(state, 4)); break;
         case 2: gr_ctx_init_fmpz(ctx); break;
         default:
-            gr_ctx_init_nmod(ctx, n_randint(state, 2)
-                ? n_randtest_prime(state, 0) : n_randtest_not_zero(state));
+            _slp_randtest_nmod(ctx, state);
             break;
     }
 }

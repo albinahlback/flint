@@ -369,7 +369,9 @@ model above:
   program is over nmod, nmod32, nmod16 or nmod8: only the modulus should have
   to be given.  Whether elements are padded, to leave room for sums reduced
   late, or packed, for more lanes, is then for the compiler to choose, by
-  the layouts of the arguments.  Till then the ring says it.
+  the layouts of the arguments.  Till then the ring says it.  lower.c takes n and
+  the width of a limb, and has the reductions for limbs of 64 and 32 bits
+  (nmod and nmod32), the latter all by ops that vectors have.
 - **layouts of another radix**: a layout can describe digits (radix 2^52 for
   IFMA), but slp_plan refuses it.  Needs the conversions in and out, the
   arithmetic on digits, and the choice between it and full limbs.

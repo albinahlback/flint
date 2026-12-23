@@ -106,7 +106,9 @@ _slp_ctx_limb(const gr_ctx_t ctx)
 int
 _slp_ctx_nmod(const gr_ctx_t ctx)
 {
-    return FLINT_BITS == 64 && ctx->which_ring == GR_CTX_NMOD;
+    if (FLINT_BITS != 64 || (ctx->which_ring != GR_CTX_NMOD && ctx->which_ring != GR_CTX_NMOD32))
+        return 0;
+    return 8 * (int) ctx->sizeof_elem;
 }
 
 int
