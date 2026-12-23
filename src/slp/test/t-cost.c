@@ -477,7 +477,8 @@ TEST_FUNCTION_START(slp_cost, state)
             else GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
 
             slp_init(p, ctx);
-            _cost_program(p, kind, 32);
+            /* (short sums are in flight several at a time, and need fewer lanes) */
+            _cost_program(p, kind, (kind == 0) ? 128 : 32);
             if (slp_verify(NULL, p) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("program %d not valid\n", kind);
 
@@ -542,7 +543,7 @@ TEST_FUNCTION_START(slp_cost, state)
 
             /* twice the iterations take about twice as long */
             slp_init(q, ctx);
-            _cost_program(q, kind, 64);
+            _cost_program(q, kind, (kind == 0) ? 256 : 64);
             _slp_arena_reset(&c->arena);
             x1 = _slp_cost(p, mach, &c->arena);
             _slp_arena_reset(&c->arena);
@@ -550,7 +551,7 @@ TEST_FUNCTION_START(slp_cost, state)
             if (!(x1 > 0) || (kind != 4 && !(x2 > 1.6 * x1 && x2 < 2.1 * x1)) || (kind == 4 && x1 != x2))
                 TEST_FUNCTION_FAIL("program %d: %f, then %f\n", kind, x1, x2);
             /* of a sum, at least the adds one after the other */
-            if (kind == 0 && x1 < 32 * 2)
+            if (kind == 0 && x1 < 128 * 2)
                 TEST_FUNCTION_FAIL("sum: %f\n", x1);
             /* and of ifs, their branches */
             if (kind == 5 && x1 < 32 * mach->branch)

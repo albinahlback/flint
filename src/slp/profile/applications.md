@@ -381,9 +381,8 @@ model above:
   either from.
 - **the code**: fmla by element and ld1r on arm64; SVE; gathers for loads at
   addresses that are not consecutive.
-- **what the batch kernels show** (see "Batch kernels in p-bench"): the
-  choice of W for b_chol and b_lorenz, and code for many lanes that does
-  not fit in registers.
+- **what the batch kernels show** (see "Batch kernels in p-bench"): code for
+  many lanes that does not fit in registers.
 
 ## Division by divisor
 
@@ -864,9 +863,9 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
 - **b_chol**: on M4 the W chosen takes 31% longer than the best, and clang's
   code for the same 8 lanes takes 25.5 against 43.7.  With 8 lanes each value
   is 4 registers there, so spills are the first thing to look at, both in the
-  code and in what cost.c takes them to cost.  On Zen 4 C takes 0.54 of the
+  code and in what cost.c takes them to cost (since done).  On Zen 4 C takes 0.54 of the
   JIT's time, but with 512 bits; on the Xeon, with 256, 0.90.
-- **b_lorenz**: 14 to 22% lost by the choice of W on all three: cost.c does
+- **b_lorenz**: 14 to 22% lost by the choice of W on all three: cost.c did
   not see what 16 lanes gain in a loop that waits for its own results.  On
   the Xeon b_biquad and b_raytri lose 27 and 37% too, where 32 lanes are best.
 - **b_mat4**: on M4 clang does better by vectorizing inside of one instance
@@ -879,6 +878,41 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
   compiler finds any.
 - 64 lanes of b_fft and b_bschol are refused, for the slots of the spiller
   (SLP_MAX_SLOTS).
+
+### The choice of W
+
+The tables above are from before cost.c was changed (2026-12-23) by what
+p-bench lanes shows, the estimate for each W beside the time:
+
+- iterations overlap in the window also if one does not fit in it as a whole
+  (see _overlap);
+- loads and stores for want of registers are counted by going through the
+  program with a file of registers, that puts in memory what is used last.
+  Before, each value made while more were live than there are registers was
+  charged a store and a load, often far more than the code has;
+- a NEG that only FMAs read is free.
+
+Time by the W chosen over that by the best W (and the W chosen), one run each
+before and after; they vary by some percent between runs:
+
+| Kernel | M4 | after | Zen 4, 256 bits | after | Xeon, 512 bits | after |
+|---|---|---|---|---|---|---|
+| b_mat4 | 1.00 (2) | 1.00 (2) | 1.00 (4) | 1.00 (4) | 1.00 (8) | 1.00 (8) |
+| b_fft | 1.00 (4) | 1.00 (4) | 1.00 (8) | 1.00 (8) | 1.00 (16) | 1.00 (16) |
+| b_chol | 1.30 (8) | 1.11 (16) | 1.02 (16) | 1.00 (16) | 1.03 (16) | 1.00 (8) |
+| b_lorenz | 1.16 (4) | 1.02 (8) | 1.02 (8) | 1.00 (16) | 1.00 (16) | 1.11 (32) |
+| b_biquad | 1.05 (8) | 1.00 (16) | 1.04 (16) | 1.00 (32) | 1.09 (32) | 1.00 or 1.8 to 2.5 (64) |
+| b_raytri | 1.01 (4) | 1.00 (4) | 1.03 (8) | 1.06 (8) | 1.63 (16) | 1.13 (16) |
+| b_bschol | 1.00 (8) | 1.00 (8) | 1.00 (8) | 1.01 (16) | 1.00 (16) | 1.12 (8) |
+
+What is left: b_biquad with 64 lanes on the Xeon takes 15.7 cycles in some
+processes and 31 to 42 in others (5 of 12), against a steady 17.0 with 32, so
+that on average the W chosen now is the worse one.  It is by where the memory
+lies: with addresses not randomised 8 of 8 were fast.  The cause is not known.
+On Zen 4 with 512 bits (not the default) b_lorenz gets 16 lanes where 8 are
+faster by 1.3; and where most values are in memory the estimates
+are too low, by 2 and more.  slp_plan takes up to twice as long as before for
+these kernels (0.1 to 0.8 ms on M4).
 
 ## Plan
 
