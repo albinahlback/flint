@@ -9,6 +9,7 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <string.h>
 #include "jit.h"
 
 extern const slp_backend_struct _slp_arm64_backend;
@@ -198,6 +199,8 @@ _print_vreg(const slp_mir_struct * m, uint32_t v)
 
     if (x->cls == SLP_RC_FLAGS)
         flint_printf("(flags)");
+    else if ((x->flags & SLP_VREG_WIDE) && m->arch == SLP_ARCH_ARM64)
+        flint_printf("(q%d)", (int) x->reg - SLP_FPR0);
     else if (B != NULL)
         flint_printf("(%s)", B->reg_name[x->reg]);
     else
@@ -217,6 +220,7 @@ _slp_mir_print(const slp_mir_struct * m)
         slp_mins_srcptr x = m->ins + ix;
         const slp_mop_info_struct * info = _slp_mop_info(m, x->op);
         const uint32_t * o = m->opnd + x->opnd;
+        size_t n;
 
         if (x->op == SLP_MIR_LABEL)
         {
@@ -231,7 +235,12 @@ _slp_mir_print(const slp_mir_struct * m)
             flint_printf((k + 1 < x->nr_def) ? ", " : " = ");
         }
 
-        flint_printf("%s", info->name);
+        /* (a vector op is named by its form on doubles) */
+        n = strlen(info->name);
+        if (x->single && n > 3 && strcmp(info->name + n - 3, ".2d") == 0)
+            flint_printf("%.*s.4s", (int) n - 3, info->name);
+        else
+            flint_printf("%s", info->name);
         for (k = 0; k < x->nr_use; k++)
         {
             flint_printf((k == 0) ? " " : ", ");

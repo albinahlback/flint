@@ -180,8 +180,10 @@ _lanes_draw(void ** out, void ** in, slp_op_t op, const uint8_t * t, flint_rand_
 }
 
 static void
-_lanes_test_op(slp_op_t op, slp_type_t type, int w, flint_rand_t state, gr_ctx_t ctx)
+_lanes_test_op(slp_op_t op, slp_type_t type, int w, slp_compiler_t c, flint_rand_t state, gr_ctx_t ctx)
 {
+    slp_code_t f;
+    int compiled;
     slong nr_in = slp_op_info[op].nr_in, nr = nr_in + slp_op_info[op].nr_out, sz = ctx->sizeof_elem;
     slong k, l, tries;
     uint8_t t[8];
@@ -239,17 +241,26 @@ _lanes_test_op(slp_op_t op, slp_type_t type, int w, flint_rand_t state, gr_ctx_t
     slp_init(q, ctx);
     slp_simplify(q, p);
     slp_dce(q, q);
+    slp_code_init(f);
+    compiled = (slp_compile(f, c, p, NULL) == SLP_SUCCESS);
 
-    for (tries = 0; tries < 2; tries++)
+    for (tries = 0; tries < 2 + compiled; tries++)
     {
-        if (slp_run(NULL, tries ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+        for (k = nr_in; k < nr; k++)
+        {
+            memset(z[k], 0, sizeof(z[k]));
+            GR_MUST_SUCCEED(_gr_vec_zero(m[k], MAX_LANES, ctx));
+        }
+        if (tries == 2)
+            ((_compile_boxed_fn) f->boxed)(NULL, args);
+        else if (slp_run(NULL, tries ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
             LANES_FAIL("%s: status\n", slp_op_info[op].name);
         for (k = nr_in; k < nr; k++)
             for (l = 0; l < w; l++)
                 if ((t[k] == SLP_MAIN) ? !_lanes_equal(GR_ENTRY(m[k], l, sz), GR_ENTRY(ref[k], l, sz), ctx)
                                        : z[k][l] != zref[k][l])
                     LANES_FAIL("%s: output %wd, lane %wd of %d, %s\n", slp_op_info[op].name,
-                                       k - nr_in, l, w, tries ? "simplified" : "as is");
+                                       k - nr_in, l, w, (tries == 2) ? "compiled" : tries ? "simplified" : "as is");
     }
 
     for (k = 0; k < nr; k++)
@@ -257,6 +268,7 @@ _lanes_test_op(slp_op_t op, slp_type_t type, int w, flint_rand_t state, gr_ctx_t
         gr_heap_clear_vec(m[k], MAX_LANES, ctx);
         gr_heap_clear_vec(ref[k], MAX_LANES, ctx);
     }
+    slp_code_clear(f);
     slp_clear(p);
     slp_clear(q);
 }
@@ -430,9 +442,11 @@ _lanes_block(_lanes_gen * g, slong nr, int depth)
     {
         int what = n_randint(g->state, 12), type = n_randint(g->state, 3), vec = n_randint(g->state, 4) != 0;
         int lane = n_randint(g->state, g->w), op = n_randint(g->state, 3);
+        /* (over floats, also ops that would make large integers) */
+        int fop = _slp_ctx_float(p->ctx) ? n_randint(g->state, 8) : 0;
         _lanes_item a, b, c, r;
 
-        slp_fit_length(p, 2 * MAX_LANES, 6 * MAX_LANES, 6 * MAX_LANES);
+        slp_fit_length(p, 4 * MAX_LANES, 6 * MAX_LANES, 6 * MAX_LANES);
 
         if (what < 2 && depth > 0)
             _lanes_nest(g, n_randint(g->state, 3), depth);
@@ -440,11 +454,16 @@ _lanes_block(_lanes_gen * g, slong nr, int depth)
         {
             a = *_lanes_pick(g, type, vec);
             b = *_lanes_pick(g, type, vec);
+            c = *_lanes_pick(g, type, vec);
             for (l = 0; l < PER(g, &a); l++)
             {
-                slp_val u = a.v[l], v = b.v[l];
+                slp_val u = a.v[l], v = b.v[l], x = c.v[l];
 
-                if (type == SLP_MAIN) r.v[l] = (op == 0) ? slp_add(p, u, v) : (op == 1) ? slp_sub(p, u, v) : slp_neg(p, u);
+                if (type == SLP_MAIN && fop >= 3)
+                    r.v[l] = (fop == 3) ? slp_mul(p, u, v) : (fop == 4) ? slp_fma(p, u, v, x)
+                           : (fop == 5) ? slp_fma(p, u, slp_neg(p, v), slp_neg(p, x))
+                           : (fop == 6) ? slp_min(p, u, v) : slp_div(p, u, v);
+                else if (type == SLP_MAIN) r.v[l] = (op == 0) ? slp_add(p, u, v) : (op == 1) ? slp_sub(p, u, v) : slp_neg(p, u);
                 else r.v[l] = (op == 0) ? slp_and(p, u, v) : (op == 1) ? slp_xor(p, u, v) : slp_or(p, u, v);
             }
             *_lanes_push(g, type, vec) = (r.type = type, r.vec = vec, r);
@@ -576,11 +595,12 @@ _lanes_program(slp_t p, int w, int split, ulong seed, gr_ctx_t ctx)
 static void
 _lanes_test_program(int w, ulong seed, slp_compiler_t c, flint_rand_t state, gr_ctx_t ctx)
 {
-    slp_t p[3];
-    int64_t z0[NR_ELEM], z[3][NR_ELEM], x = (int64_t) n_randint(state, 8);
-    gr_ptr m0 = gr_heap_init_vec(NR_ELEM + 1, ctx), m[3];
-    uint64_t ret[3][2];
-    int cy = n_randint(state, 2);
+    slp_t p[4];
+    int64_t z0[NR_ELEM], z[5][NR_ELEM], x = (int64_t) n_randint(state, 8);
+    gr_ptr m0 = gr_heap_init_vec(NR_ELEM + 1, ctx), m[5];
+    uint64_t ret[5][2];
+    int cy = n_randint(state, 2), status;
+    slp_code_t f;
     slong j, k, sz = ctx->sizeof_elem;
 
     _lanes_program(p[0], w, 1, seed, ctx);
@@ -589,14 +609,49 @@ _lanes_test_program(int w, ulong seed, slp_compiler_t c, flint_rand_t state, gr_
     slp_simplify(p[2], p[1]);
     slp_dce(p[2], p[2]);
 
+    /* split for registers of 1, 2, 4 or 8 lanes, that some ops are on */
+    {
+        slp_arena_struct a;
+        uint8_t lanes[SLP_OP_COUNT];
+        int v = 1 << n_randint(state, 4);
+
+        for (k = 0; k < SLP_OP_COUNT; k++)
+            lanes[k] = (k == SLP_OP_BROADCAST || n_randint(state, 4) != 0) ? v : 1;
+        _slp_arena_init(&a);
+        slp_init(p[3], ctx);
+        if (_slp_split(p[3], p[1 + n_randint(state, 2)], lanes, &a) != SLP_SUCCESS)
+            LANES_FAIL("not split\n");
+        _slp_arena_clear(&a);
+        if (slp_verify(NULL, p[3]) != SLP_SUCCESS)
+            LANES_FAIL("split: not valid\n");
+        for (k = 0; k < p[3]->nr_vals; k++)
+            if (p[3]->vals[k].lanes != 1 && (p[3]->vals[k].lanes != v || p[3]->vals[k].type != SLP_MAIN))
+                LANES_FAIL("split for %d lanes: a value of %d\n", v, (int) p[3]->vals[k].lanes);
+        for (k = 0; k < p[3]->nr_ins; k++)
+        {
+            slp_ins_srcptr ins = p[3]->ins + k;
+
+            if (ins->op > SLP_OP_STORE && ins->op != SLP_OP_INSERT && ins->op != SLP_OP_EXTRACT
+                    && ins->nr_out != 0 && p[3]->vals[ins->out0].lanes > lanes[ins->op])
+                LANES_FAIL("split: %s on a vector\n", slp_op_info[ins->op].name);
+        }
+    }
+
+    /* and compiled, if the program on scalars is */
+    slp_code_init(f);
+    status = slp_compile(f, c, p[0], NULL);
+    if (slp_compile(f, c, p[1], NULL) != status)
+        LANES_FAIL("compiled: %d on scalars only\n", status);
+
     for (k = 0; k < NR_ELEM; k++)
         z0[k] = n_randint(state, 8);
     for (k = 0; k <= NR_ELEM; k++)
         GR_MUST_SUCCEED(gr_set_ui(GR_ENTRY(m0, k, sz), n_randint(state, 100), ctx));
 
-    for (j = 0; j < 3; j++)
+    for (j = 0; j < 4 + (status == SLP_SUCCESS); j++)
     {
         void * args[5];
+        slp_srcptr q = p[(j < 4) ? j : 1];
 
         m[j] = gr_heap_init_vec(NR_ELEM, ctx);
         GR_MUST_SUCCEED(_gr_vec_set(m[j], m0, NR_ELEM, ctx));
@@ -607,17 +662,19 @@ _lanes_test_program(int w, ulong seed, slp_compiler_t c, flint_rand_t state, gr_
         args[3] = &cy;
         args[4] = GR_ENTRY(m0, NR_ELEM, sz);
 
-        if (slp_run(ret[j], p[j], args, n_randint(state, 2) ? SLP_RUN_DEBUG : 0) != GR_SUCCESS)
+        if (j == 4)
+            ((_compile_boxed_fn) f->boxed)(ret[j], args);
+        else if (slp_run(ret[j], p[j], args, n_randint(state, 2) ? SLP_RUN_DEBUG : 0) != GR_SUCCESS)
             LANES_FAIL("program %wd: status\n", j);
         if (ret[j][0] != ret[0][0] || ret[j][1] != ret[0][1] || memcmp(z[j], z[0], sizeof(z0)) != 0)
         {
-            slp_print(p[j]);
+            slp_print(q);
             LANES_FAIL("program %wd, %d lanes, Z64 or returned\n", j, w);
         }
         for (k = 0; k < NR_ELEM; k++)
-            if (gr_equal(GR_ENTRY(m[j], k, sz), GR_ENTRY(m[0], k, sz), ctx) != T_TRUE)
+            if (!_lanes_equal(GR_ENTRY(m[j], k, sz), GR_ENTRY(m[0], k, sz), ctx))
             {
-                slp_print(p[j]);
+                slp_print(q);
                 LANES_FAIL("program %wd, %d lanes, entry %wd\n", j, w, k);
             }
     }
@@ -637,21 +694,11 @@ _lanes_test_program(int w, ulong seed, slp_compiler_t c, flint_rand_t state, gr_
         _slp_arena_clear(&a);
     }
 
-    /* no code is made of them yet */
-    {
-        slp_code_t f;
-
-        slp_code_init(f);
-        if (slp_compile(f, c, p[1], NULL) != SLP_ERR_UNSUPPORTED)
-            LANES_FAIL("compiled\n");
-        slp_code_clear(f);
-    }
-
-    for (j = 0; j < 3; j++)
-    {
+    for (j = 0; j < 4 + (status == SLP_SUCCESS); j++)
         gr_heap_clear_vec(m[j], NR_ELEM, ctx);
+    for (j = 0; j < 4; j++)
         slp_clear(p[j]);
-    }
+    slp_code_clear(f);
     gr_heap_clear_vec(m0, NR_ELEM + 1, ctx);
 }
 
@@ -674,11 +721,10 @@ TEST_FUNCTION_START(slp_lanes, state)
             for (op = SLP_OP_MOVE; op < SLP_OP_BROADCAST; op++)
                 for (type = 0; type < SLP_TYPE_COUNT; type++)
                     if (slp_op_info[op].types & SLP_TYPE_MASK(type))
-                        _lanes_test_op(op, type, 2 + n_randint(state, MAX_LANES - 1), state, ctx);
+                        _lanes_test_op(op, type, 2 + n_randint(state, MAX_LANES - 1), c, state, ctx);
 
-        if (ring != 5)
-            for (iter = 0; iter < 200 * flint_test_multiplier(); iter++)
-                _lanes_test_program(2 + n_randint(state, MAX_LANES - 1), n_randlimb(state), c, state, ctx);
+        for (iter = 0; iter < 200 * flint_test_multiplier(); iter++)
+            _lanes_test_program(2 + n_randint(state, MAX_LANES - 1), n_randlimb(state), c, state, ctx);
 
         gr_ctx_clear(ctx);
     }

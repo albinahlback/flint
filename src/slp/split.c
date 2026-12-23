@@ -1,0 +1,418 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include "gr.h"
+#include "slp.h"
+
+/* Values of several lanes split into parts that a register holds.
+ *
+ * With registers of W lanes of MAIN, a MAIN value of L lanes becomes
+ * floor(L / W) values of W lanes (the lanes 0 to W - 1, and so on), and a
+ * scalar for each lane left.  Values of other types, for which no target
+ * has vectors yet, become L scalars, as MAIN values do if W = 1.
+ *
+ * An op that the target has on W lanes is done on each part.  Any other is
+ * done on each lane, and its result put together by a BROADCAST of the
+ * first lane and INSERTs of the others.  The lanes of such a value are kept
+ * as well, so that another op done by lanes takes them from there and not
+ * by an EXTRACT; the vector is then left to dce if nothing uses it.  Loops
+ * and ifs pass on the parts.
+ *
+ * So every program is split into one that the target can do, if maybe
+ * slowly. */
+
+typedef struct
+{
+    slp_srcptr p;
+    slp_ptr q;
+    const uint8_t * lanes;  /* op -> the lanes the target has it on */
+    int w;                  /* the lanes of a register */
+    slong * at;             /* value of p -> its place in part and lane */
+    slp_val * part;         /* its parts */
+    slp_val * lane;         /* its lanes where they are scalars of q, or SLP_NONE */
+    uint32_t * imap;        /* instruction of p -> of q, for begins */
+    slp_arena_ptr a;
+}
+slp_split_struct;
+
+/* The operand slots of ins of p. */
+static const uint32_t *
+_slots(slp_srcptr p, slp_ins_srcptr ins)
+{
+    return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
+}
+
+/* The parts of v of p that are vectors, and all its parts. */
+static int
+_nr_vec(const slp_split_struct * o, slp_val v)
+{
+    slp_val_info_srcptr info = o->p->vals + v;
+
+    return (info->type == SLP_MAIN && o->w > 1) ? info->lanes / o->w : 0;
+}
+
+static int
+_nr_part(const slp_split_struct * o, slp_val v)
+{
+    int n = _nr_vec(o, v);
+
+    return n + (o->p->vals[v].lanes - n * o->w);
+}
+
+/* The lanes of part k of v of p, the first of them being *l. */
+static int
+_part_lanes(const slp_split_struct * o, slp_val v, int k, int * l)
+{
+    int n = _nr_vec(o, v);
+
+    *l = (k < n) ? k * o->w : n * o->w + (k - n);
+    return (k < n) ? o->w : 1;
+}
+
+/* Part k of v of p. */
+static slp_val
+_part(slp_split_struct * o, slp_val v, int k)
+{
+    slp_srcptr p = o->p;
+    slp_val_info_srcptr info = p->vals + v;
+    slp_val * r = o->part + o->at[v] + k;
+
+    if (*r == SLP_NONE)
+    {
+        FLINT_ASSERT(info->kind == SLP_VAL_CONST);
+        if (info->type == SLP_Z64)
+            *r = slp_const_z64(o->q, (int64_t) p->cst64[info->aux]);
+        else if (info->type == SLP_CARRY)
+            *r = slp_const_carry(o->q, (int) p->cst64[info->aux]);
+        else
+            *r = slp_const_main(o->q, GR_ENTRY(p->cst, info->aux, p->ctx->sizeof_elem));
+    }
+
+    return *r;
+}
+
+/* Lane l of v of p, as a scalar.  (An EXTRACT made here is not kept, as it
+ * may be inside of a loop or if that v is used after.) */
+static slp_val
+_lane(slp_split_struct * o, slp_val v, int l)
+{
+    int n = _nr_vec(o, v);
+    slp_val r = o->lane[o->at[v] + l];
+
+    if (r != SLP_NONE)
+        return r;
+    if (l >= n * o->w)
+        return _part(o, v, n + (l - n * o->w));
+
+    r = _part(o, v, l / o->w);
+    slp_fit_length(o->q, 1, 1, 0);
+    return slp_extract(o->q, r, l % o->w);
+}
+
+/* Makes the parts of v of p from its lanes, which are set. */
+static void
+_from_lanes(slp_split_struct * o, slp_val v)
+{
+    const slp_val * s = o->lane + o->at[v];
+    int k, l, j, w;
+
+    for (k = 0; k < _nr_part(o, v); k++)
+    {
+        slp_val r;
+
+        w = _part_lanes(o, v, k, &l);
+        r = s[l];
+        if (w > 1)
+        {
+            slp_fit_length(o->q, w, w, 0);
+            r = slp_broadcast(o->q, r, w);
+            for (j = 1; j < w; j++)
+                if (s[l + j] != s[l])
+                    r = slp_insert(o->q, r, j, s[l + j]);
+        }
+        o->part[o->at[v] + k] = r;
+    }
+}
+
+/* Appends op with the operands and immediates t (nr_in and nr of them) and
+ * nr_out outputs, to be given their types and lanes, and returns it. */
+static slp_ins_ptr
+_append(slp_split_struct * o, slp_ins_srcptr ins, slong nr_in, slong nr, const uint32_t * t, slong nr_out)
+{
+    slp_ptr q = o->q;
+    slp_ins_ptr out;
+    uint32_t * u;
+    slong k;
+
+    slp_fit_length(q, 1, nr_out, (nr > 4) ? nr : 0);
+    out = q->ins + q->nr_ins;
+    out->op = ins->op;
+    out->flags = ins->flags;
+    out->nr_in = nr_in;
+    out->nr_out = nr_out;
+    out->out0 = (nr_out == 0) ? SLP_NONE : (uint32_t) q->nr_vals;
+    u = _slp_ins_alloc_slots(q, out, nr);
+    for (k = 0; k < nr; k++)
+        u[k] = t[k];
+    q->nr_vals += nr_out;
+    q->nr_ins++;
+    return out;
+}
+
+/* Sets value r of q, an output of the last instruction, to one of the type
+ * of v of p, of w lanes. */
+static void
+_out(slp_split_struct * o, slp_val r, slp_val v, int w)
+{
+    slp_val_info_ptr info = o->q->vals + r;
+
+    info->type = o->p->vals[v].type;
+    info->kind = SLP_VAL_INS;
+    info->lanes = w;
+    info->aux = (uint32_t) (o->q->nr_ins - 1);
+}
+
+/* An instruction that passes on parts: of control flow, or on scalars. */
+static int
+_parts(slp_split_struct * o, slong ix)
+{
+    slp_srcptr p = o->p;
+    slp_ins_srcptr ins = p->ins + ix;
+    const uint32_t * s = _slots(p, ins);
+    slong nr = slp_ins_nr_slots(ins), nr_in = 0, nr_out = 0, k, n;
+    slp_op_t op = (slp_op_t) ins->op;
+    slp_ins_ptr out;
+    uint32_t * t;
+    slp_val r;
+    int j, l, w;
+
+    for (k = 0; k < ins->nr_in; k++)
+        nr_in += (s[k] == SLP_NONE) ? 1 : _nr_part(o, s[k]);
+    for (k = 0; k < ins->nr_out; k++)
+        nr_out += _nr_part(o, ins->out0 + k);
+    if (nr_in > UINT8_MAX || nr_out > UINT8_MAX)
+        return SLP_ERR_UNSUPPORTED;
+
+    t = _slp_arena_alloc(o->a, (nr_in + nr - ins->nr_in + 1) * sizeof(uint32_t));
+    for (k = 0, n = 0; k < ins->nr_in; k++)
+        if (s[k] == SLP_NONE)
+            t[n++] = SLP_NONE;
+        else
+            for (j = 0; j < _nr_part(o, s[k]); j++)
+                t[n++] = _part(o, s[k], j);
+    for ( ; k < nr; k++)
+        t[n++] = s[k];
+
+    /* immediates naming values or instructions */
+    if (op == SLP_OP_LOOP_END || op == SLP_OP_SEAM)
+        t[nr_in] = _part(o, s[ins->nr_in], 0);
+    else if (op == SLP_OP_DO_END || op == SLP_OP_ELSE || op == SLP_OP_FI)
+        t[nr_in] = o->imap[s[ins->nr_in]];
+
+    out = _append(o, ins, nr_in, n, t, nr_out);
+    o->imap[ix] = (uint32_t) (o->q->nr_ins - 1);
+    r = out->out0;
+    for (k = 0; k < ins->nr_out; k++)
+        for (j = 0; j < _nr_part(o, ins->out0 + k); j++)
+        {
+            w = _part_lanes(o, ins->out0 + k, j, &l);
+            _out(o, r, ins->out0 + k, w);
+            o->part[o->at[ins->out0 + k] + j] = r++;
+        }
+
+    return SLP_SUCCESS;
+}
+
+static int
+_instruction(slp_split_struct * o, slong ix)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    slp_ins_srcptr ins = p->ins + ix;
+    const uint32_t * s = _slots(p, ins);
+    slp_op_t op = (slp_op_t) ins->op;
+    slp_val r = ins->out0, a;
+    uint32_t t[8];
+    slong k;
+    int l, j, w, vec, lanes;
+
+    /* (an EXTRACT and a STORE have no result that is a vector) */
+    lanes = (op == SLP_OP_EXTRACT || op == SLP_OP_STORE) ? p->vals[s[0]].lanes
+          : (r != SLP_NONE) ? p->vals[r].lanes : 1;
+    if (op <= SLP_OP_FI || lanes == 1)
+        return _parts(o, ix);
+
+    switch (op)
+    {
+        case SLP_OP_LOAD:
+        case SLP_OP_STORE:
+        {
+            int load = (op == SLP_OP_LOAD);
+            slp_val v = load ? r : s[0];
+            int32_t off = (int32_t) s[load ? 2 : 3];
+
+            if (off > INT32_MAX - lanes)
+                return SLP_ERR_UNSUPPORTED;
+            for (j = 0; j < _nr_part(o, v); j++)
+            {
+                w = _part_lanes(o, v, j, &l);
+                a = _part(o, s[load ? 0 : 1], 0);
+                slp_fit_length(q, 1, 1, 0);
+                if (load)
+                    o->part[o->at[v] + j] = slp_load_lanes(q, s[1], a, off + l, w);
+                else
+                    slp_store(q, s[2], a, off + l, _part(o, v, j));
+            }
+            return SLP_SUCCESS;
+        }
+
+        case SLP_OP_BROADCAST:
+            a = _part(o, s[0], 0);
+            for (l = 0; l < lanes; l++)
+                o->lane[o->at[r] + l] = a;
+            if (_nr_vec(o, r) != 0)
+            {
+                slp_fit_length(q, 1, 1, 0);
+                t[0] = slp_broadcast(q, a, o->w);
+            }
+            /* (one register for all) */
+            for (j = 0; j < _nr_part(o, r); j++)
+                o->part[o->at[r] + j] = (j < _nr_vec(o, r)) ? t[0] : a;
+            return SLP_SUCCESS;
+
+        case SLP_OP_INSERT:
+        case SLP_OP_MOVE:
+            for (j = 0; j < _nr_part(o, r); j++)
+                o->part[o->at[r] + j] = _part(o, s[0], j);
+            for (l = 0; l < lanes; l++)
+                o->lane[o->at[r] + l] = o->lane[o->at[s[0]] + l];
+            if (op == SLP_OP_MOVE)
+                return SLP_SUCCESS;
+
+            a = _part(o, s[1], 0);
+            l = (int) s[2];
+            o->lane[o->at[r] + l] = a;
+            j = _nr_vec(o, r);
+            if (l >= j * o->w)
+                o->part[o->at[r] + j + (l - j * o->w)] = a;
+            else
+            {
+                slp_fit_length(q, 1, 1, 0);
+                j = l / o->w;
+                o->part[o->at[r] + j] = slp_insert(q, o->part[o->at[r] + j], l % o->w, a);
+            }
+            return SLP_SUCCESS;
+
+        case SLP_OP_EXTRACT:
+            o->part[o->at[r]] = _lane(o, s[0], (int) s[1]);
+            return SLP_SUCCESS;
+
+        default:
+            break;
+    }
+
+    /* on vectors, if the target has the op on them, and all are of MAIN */
+    vec = (o->w > 1 && o->lanes[op] == o->w && ins->nr_out == 1 && p->vals[r].type == SLP_MAIN);
+    for (k = 0; k < ins->nr_in; k++)
+        vec &= (p->vals[s[k]].type == SLP_MAIN);
+
+    FLINT_ASSERT(ins->nr_in <= 4 && slp_ins_nr_slots(ins) == ins->nr_in);
+    if (vec)
+    {
+        for (j = 0; j < _nr_part(o, r); j++)
+        {
+            for (k = 0; k < ins->nr_in; k++)
+                t[k] = _part(o, s[k], j);
+            a = _append(o, ins, ins->nr_in, ins->nr_in, t, 1)->out0;
+            _out(o, a, r, _part_lanes(o, r, j, &l));
+            o->part[o->at[r] + j] = a;
+        }
+        return SLP_SUCCESS;
+    }
+
+    for (l = 0; l < lanes; l++)
+    {
+        for (k = 0; k < ins->nr_in; k++)
+            t[k] = _lane(o, s[k], l);
+        a = _append(o, ins, ins->nr_in, ins->nr_in, t, ins->nr_out)->out0;
+        for (k = 0; k < ins->nr_out; k++)
+        {
+            _out(o, a + k, r + k, 1);
+            o->lane[o->at[r + k] + l] = a + k;
+        }
+    }
+    for (k = 0; k < ins->nr_out; k++)
+        _from_lanes(o, r + k);
+    return SLP_SUCCESS;
+}
+
+/* The signature of p, unchanged. */
+static void
+_signature(slp_split_struct * o)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    slong k;
+
+    for (k = 0; k < p->nr_args; k++)
+    {
+        slp_arg_srcptr g = p->args + k;
+
+        if (g->is_array)
+        {
+            slp_arr_info_srcptr arr = p->arrs + g->idx;
+
+            if (arr->kind == SLP_ARR_INPUT) slp_input(q, (slp_type_t) arr->type);
+            else if (arr->kind == SLP_ARR_OUTPUT) slp_output(q, (slp_type_t) arr->type);
+            else slp_inplace(q, (slp_type_t) arr->type);
+        }
+        else
+            o->part[o->at[g->idx]] = slp_scalar(q, (slp_type_t) p->vals[g->idx].type);
+    }
+
+    /* arrays are declared in the order of p, so they keep their indices */
+    for (k = 0; k < p->nr_arrs; k++)
+    {
+        slp_arr_len(q, (slp_arr) k, _part(o, p->arrs[k].len, 0));
+        if (p->arrs[k].times != SLP_NONE)
+            slp_arr_times(q, (slp_arr) k, _part(o, p->arrs[k].times, 0));
+    }
+}
+
+int
+_slp_split(slp_t q, const slp_t p, const uint8_t * lanes, slp_arena_ptr a)
+{
+    slp_split_struct o;
+    slong ix, k, n = 0;
+    int status = SLP_SUCCESS;
+
+    o.p = p;
+    o.q = q;
+    o.a = a;
+    o.lanes = lanes;
+    o.w = lanes[SLP_OP_BROADCAST];
+    o.at = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slong));
+    for (k = 0; k < p->nr_vals; k++)
+    {
+        o.at[k] = n;
+        n += p->vals[k].lanes;
+    }
+    o.part = _slp_arena_alloc(a, FLINT_MAX(n, 1) * sizeof(slp_val));
+    o.lane = _slp_arena_alloc(a, FLINT_MAX(n, 1) * sizeof(slp_val));
+    for (k = 0; k < n; k++)
+        o.part[k] = o.lane[k] = SLP_NONE;
+    o.imap = _slp_arena_alloc(a, FLINT_MAX(p->nr_ins, 1) * sizeof(uint32_t));
+
+    _signature(&o);
+    for (ix = 0; ix < p->nr_ins && status == SLP_SUCCESS; ix++)
+        status = _instruction(&o, ix);
+    return status;
+}

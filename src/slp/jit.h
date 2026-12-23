@@ -116,6 +116,9 @@ _slp_set32(slp_buf_ptr b, size_t off, uint32_t x)
                                    of an input array, which nothing writes,
                                    so that _slp_spill may load it again
                                    where its base is */
+#define SLP_VREG_WIDE   16      /* of 16 bytes (a vector): where it is copied,
+                                   all of them are, and it is spilled to two
+                                   slots, the first even */
 
 /* Pseudo ops, for every target; the ops of a target follow. */
 typedef enum
@@ -126,8 +129,8 @@ typedef enum
     SLP_MIR_LABEL,              /* label aux */
     SLP_MIR_COPY,               /* def k = use k, for all k at once; an
                                    operand may be in a stack slot */
-    SLP_MIR_SPILL,              /* use: stored to slot imm */
-    SLP_MIR_RELOAD,             /* def: loaded from slot imm */
+    SLP_MIR_SPILL,              /* use: stored to slot imm (and the next) */
+    SLP_MIR_RELOAD,             /* def: loaded from slot imm (and the next) */
     SLP_MIR_TARGET              /* the first op of a target */
 }
 slp_mir_pseudo_t;
@@ -238,6 +241,11 @@ typedef struct
     /* The registers a loop entered between its copies (made of SEAMs) may
        need at most, for code for t, or 0 if the target enters none. */
     int (* enters)(const slp_target_struct * t);
+    /* The lanes that a register has of MAIN over a ring that is floats of
+       fl bits, or limbs of limb bits (the other 0), for code for t, if it
+       has vectors of them on which op is an instruction or a few (for
+       BROADCAST: if it has them at all); else 1. */
+    int (* lanes)(const slp_target_struct * t, int fl, int limb, slp_op_t op);
     /* Instruction selection (NULL if there is none yet), emission and the
        boxed entry, as _slp_arm64_isel, _slp_arm64_emit and
        _slp_arm64_boxed. */
@@ -352,15 +360,10 @@ int _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct 
 const slp_ptr_struct * _slp_isel_ptr_of(const slp_ptr_struct * pt, slong nr_pt,
         slong arr, slp_val addr);
 
-/* The array whose base (of the nr_arrs base) or pointer (of the nr_pt pt)
- * is the register v, or -1. */
-slong _slp_isel_array_of(const uint32_t * base, slong nr_arrs, const slp_ptr_struct * pt,
-        slong nr_pt, uint32_t v);
-
-/* Whether the word at byte o1 from base b1 (of array a1, or -1 if not
- * known) may be among the words the memory access z of m, of array a2,
- * touches.  Distinct arrays do not overlap. */
-int _slp_isel_may_alias(const slp_mir_struct * m, slong a1, uint32_t b1, int64_t o1,
+/* Whether one of the n bytes from byte o1 on from base b1 (of array a1, or
+ * -1 if not known) may be among those the memory access z of m, of array
+ * a2, touches.  Distinct arrays do not overlap. */
+int _slp_isel_may_alias(const slp_mir_struct * m, slong a1, uint32_t b1, int64_t o1, int n,
         const slp_mins_struct * z, slong a2);
 
 /* Makes the next values of the nr carried registers c of a loop, whose
@@ -650,7 +653,17 @@ typedef enum
     A64M_FCMP,                              /* f; dn, dm */
     A64M_FCSEL,                             /* dd; dn, dm, f, cc */
     A64M_FMOVI,                             /* dd; imm the imm8 of fmov */
-    A64M_FZERO,                             /* dd: +0 (movi) */
+    /* on each double of a vector register v (or each float, if single) */
+    A64M_VFADD, A64M_VFSUB, A64M_VFMUL, A64M_VFDIV, /* vd; vn, vm */
+    A64M_VFMAX, A64M_VFMIN,                 /* vd; vn, vm */
+    A64M_VFMLA, A64M_VFMLS,                 /* vd; vd, vn, vm: vd +- vn vm */
+    A64M_VFABS, A64M_VFNEG, A64M_VFSQRT,    /* vd; vn */
+    A64M_VFRINTN, A64M_VFRINTP, A64M_VFRINTM,   /* vd; vn */
+    A64M_VFMOVI,                            /* vd; imm the imm8 of fmov */
+    A64M_VDUP,                              /* vd; vn: its lane imm in all */
+    A64M_VGET,                              /* dd; vn: its lane imm */
+    A64M_VINS,                              /* vd; vd, dn: with dn in lane imm */
+    A64M_FZERO,                             /* dd: +0 (movi), all of vd */
     /* on the bytes of dn */
     A64M_CNTB,                              /* dd; dn: the ones of each */
     A64M_ADDVB,                             /* dd; dn: their sum mod 2^8 */

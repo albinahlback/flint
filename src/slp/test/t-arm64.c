@@ -166,6 +166,46 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0x1e2540c5, "frintm s5, s6" },
     { 0x0e205907, "cnt v7.8b, v8.8b" },
     { 0x0e31b949, "addv b9, v10.8b" },
+    { 0x4e62d420, "fadd v0.2d, v1.2d, v2.2d" },
+    { 0x4e22d420, "fadd v0.4s, v1.4s, v2.4s" },
+    { 0x4ee5d483, "fsub v3.2d, v4.2d, v5.2d" },
+    { 0x6e68dce6, "fmul v6.2d, v7.2d, v8.2d" },
+    { 0x6e6bfd49, "fdiv v9.2d, v10.2d, v11.2d" },
+    { 0x4e6ef5ac, "fmax v12.2d, v13.2d, v14.2d" },
+    { 0x4ef1f60f, "fmin v15.2d, v16.2d, v17.2d" },
+    { 0x4e74ce72, "fmla v18.2d, v19.2d, v20.2d" },
+    { 0x4ef7ced5, "fmls v21.2d, v22.2d, v23.2d" },
+    { 0x4eb7ced5, "fmls v21.4s, v22.4s, v23.4s" },
+    { 0x4ee0fb38, "fabs v24.2d, v25.2d" },
+    { 0x6ee0fb7a, "fneg v26.2d, v27.2d" },
+    { 0x6ee1fbbc, "fsqrt v28.2d, v29.2d" },
+    { 0x6ea1fbbc, "fsqrt v28.4s, v29.4s" },
+    { 0x4e618bfe, "frintn v30.2d, v31.2d" },
+    { 0x4ee18841, "frintp v1.2d, v2.2d" },
+    { 0x4e619883, "frintm v3.2d, v4.2d" },
+    { 0x4ea18841, "frintp v1.4s, v2.4s" },
+    { 0x6f03f605, "fmov v5.2d, #1.0" },
+    { 0x6f06f406, "fmov v6.2d, #-0.125" },
+    { 0x4f06f406, "fmov v6.4s, #-0.125" },
+    { 0x4e080507, "dup v7.2d, v8.d[0]" },
+    { 0x4e040549, "dup v9.4s, v10.s[0]" },
+    { 0x5e18058b, "mov d11, v12.d[1]" },
+    { 0x5e1c05cd, "mov s13, v14.s[3]" },
+    { 0x6e18060f, "mov v15.d[1], v16.d[0]" },
+    { 0x6e140651, "mov v17.s[2], v18.s[0]" },
+    { 0x4eb41e93, "mov v19.16b, v20.16b" },
+    { 0x3dc0056a, "ldr q10, [x11, #16]" },
+    { 0x3dbffe51, "str q17, [x18, #65520]" },
+    { 0x3cdf81ac, "ldur q12, [x13, #-8]" },
+    { 0x3c8ff3f3, "stur q19, [sp, #255]" },
+    { 0x3cf079ee, "ldr q14, [x15, x16, lsl #4]" },
+    { 0x3cb069ee, "str q14, [x15, x16]" },
+    { 0x3cc107dd, "ldr q29, [x30], #16" },
+    { 0x3c9f041e, "str q30, [x0], #-16" },
+    { 0xad416758, "ldp q24, q25, [x26, #32]" },
+    { 0xad2073fb, "stp q27, q28, [sp, #-1024]" },
+    { 0xacc10861, "ldp q1, q2, [x3], #32" },
+    { 0xacbf14c4, "stp q4, q5, [x6], #-32" },
 };
 
 static void
@@ -322,6 +362,46 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_rr(A64_FRINTM, 5, 6) & ~A64_SINGLE;
     w[n++] = a64_rr(A64_CNT_8B, 7, 8);
     w[n++] = a64_rr(A64_ADDV_8B, 9, 10);
+    w[n++] = a64_rrr(A64_VFADD, 0, 1, 2);
+    w[n++] = a64_rrr(A64_VFADD, 0, 1, 2) & ~A64_SINGLE;
+    w[n++] = a64_rrr(A64_VFSUB, 3, 4, 5);
+    w[n++] = a64_rrr(A64_VFMUL, 6, 7, 8);
+    w[n++] = a64_rrr(A64_VFDIV, 9, 10, 11);
+    w[n++] = a64_rrr(A64_VFMAX, 12, 13, 14);
+    w[n++] = a64_rrr(A64_VFMIN, 15, 16, 17);
+    w[n++] = a64_rrr(A64_VFMLA, 18, 19, 20);
+    w[n++] = a64_rrr(A64_VFMLS, 21, 22, 23);
+    w[n++] = a64_rrr(A64_VFMLS, 21, 22, 23) & ~A64_SINGLE;
+    w[n++] = a64_rr(A64_VFABS, 24, 25);
+    w[n++] = a64_rr(A64_VFNEG, 26, 27);
+    w[n++] = a64_rr(A64_VFSQRT, 28, 29);
+    w[n++] = a64_rr(A64_VFSQRT, 28, 29) & ~A64_SINGLE;
+    w[n++] = a64_rr(A64_VFRINTN, 30, 31);
+    w[n++] = a64_rr(A64_VFRINTP, 1, 2);
+    w[n++] = a64_rr(A64_VFRINTM, 3, 4);
+    w[n++] = a64_rr(A64_VFRINTP, 1, 2) & ~A64_SINGLE;
+    w[n++] = a64_vfmov_imm(5, a64_fp_imm8(UINT64_C(0x3ff0000000000000)), 0);
+    w[n++] = a64_vfmov_imm(6, a64_fp_imm8(UINT64_C(0xbfc0000000000000)), 0);
+    w[n++] = a64_vfmov_imm(6, a64_fp_imm8(UINT64_C(0xbfc0000000000000)), 1);
+    w[n++] = a64_vdup(7, 8, 0, 8);
+    w[n++] = a64_vdup(9, 10, 0, 4);
+    w[n++] = a64_vget(11, 12, 1, 8);
+    w[n++] = a64_vget(13, 14, 3, 4);
+    w[n++] = a64_vins(15, 1, 16, 0, 8);
+    w[n++] = a64_vins(17, 2, 18, 0, 4);
+    w[n++] = a64_vmov(19, 20);
+    w[n++] = a64_ldst_q(A64_LDRQ, 10, 11, 16);
+    w[n++] = a64_ldst_q(A64_STRQ, 17, 18, 65520);
+    w[n++] = a64_ldst_unscaled(A64_LDURQ, 12, 13, -8);
+    w[n++] = a64_ldst_unscaled(A64_STURQ, 19, A64_SP, 255);
+    w[n++] = a64_ldst_reg(A64_LDRQR, 14, 15, 16, 1);
+    w[n++] = a64_ldst_reg(A64_STRQR, 14, 15, 16, 0);
+    w[n++] = a64_ldst_post(A64_LDRQ_POST, 29, 30, 16);
+    w[n++] = a64_ldst_post(A64_STRQ_POST, 30, 0, -16);
+    w[n++] = a64_ldst_pair_q(A64_LDPQ, 24, 25, 26, 32);
+    w[n++] = a64_ldst_pair_q(A64_STPQ, 27, 28, A64_SP, -1024);
+    w[n++] = a64_ldst_pair_q(A64_LDPQ_POST, 1, 2, 3, 32);
+    w[n++] = a64_ldst_pair_q(A64_STPQ_POST, 4, 5, 6, -32);
 }
 
 /* The value of the bitmask immediate with fields f = N:immr:imms, as the

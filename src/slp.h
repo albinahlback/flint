@@ -998,8 +998,8 @@ void _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a);
  * Z/nZ (see _slp_ctx_nmod), its arithmetic written out on limbs (see
  * lower.c), with scratch memory from a.  The arguments, arrays and returned
  * values of q are those of p, as words.  Returns SLP_SUCCESS, or
- * SLP_ERR_UNSUPPORTED for an op that has no such form, with q then only
- * good for being cleared or reset. */
+ * SLP_ERR_UNSUPPORTED for an op that has no such form or a value of several
+ * lanes, with q then only good for being cleared or reset. */
 int _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr a);
 
 /* The instructions of a program to move out of loops (see licm.c).  Those
@@ -1046,6 +1046,15 @@ slong _slp_columns(slp_t q, const slp_t p, int carries, slp_arena_ptr a);
  * made more than once.  Scratch memory comes from a.  q must be empty and
  * not p. */
 slong _slp_widen(slp_t q, const slp_t p, slp_arena_ptr a);
+
+/* Sets q to p with each value of several lanes split into values that a
+ * register holds (see split.c): for op, lanes[op] is the number of lanes
+ * of MAIN for which the target has it, or 1, and lanes[SLP_OP_BROADCAST]
+ * that of its registers.  An op the target does not have is done on the
+ * lanes one by one.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if a loop
+ * or if would pass on too many values, or an offset is too large.  Scratch
+ * memory comes from a.  q must be empty and not p. */
+int _slp_split(slp_t q, const slp_t p, const uint8_t * lanes, slp_arena_ptr a);
 
 /* Compiled code *************************************************************/
 

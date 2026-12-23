@@ -195,6 +195,38 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_CNT_8B  UINT32_C(0x0e205800)   /* cnt vd.8b, vn.8b */
 #define A64_ADDV_8B UINT32_C(0x0e31b800)   /* addv bd, vn.8b */
 
+/* arithmetic on each of the two doubles of vd.2d, or, with A64_SINGLE
+   clear, the four floats of vd.4s (with a64_rrr or a64_rr) */
+#define A64_VFADD   UINT32_C(0x4e60d400)
+#define A64_VFSUB   UINT32_C(0x4ee0d400)
+#define A64_VFMUL   UINT32_C(0x6e60dc00)
+#define A64_VFDIV   UINT32_C(0x6e60fc00)
+#define A64_VFMAX   UINT32_C(0x4e60f400)
+#define A64_VFMIN   UINT32_C(0x4ee0f400)
+#define A64_VFMLA   UINT32_C(0x4e60cc00)   /* vd + vn vm, rounded once */
+#define A64_VFMLS   UINT32_C(0x4ee0cc00)   /* vd - vn vm, rounded once */
+#define A64_VFABS   UINT32_C(0x4ee0f800)
+#define A64_VFNEG   UINT32_C(0x6ee0f800)
+#define A64_VFSQRT  UINT32_C(0x6ee1f800)
+#define A64_VFRINTN UINT32_C(0x4e618800)
+#define A64_VFRINTP UINT32_C(0x4ee18800)
+#define A64_VFRINTM UINT32_C(0x4e619800)
+
+/* loads and stores of the 128-bit SIMD&FP register qt (with a64_ldst_q,
+   a64_ldst_unscaled, a64_ldst_post, a64_ldst_reg and a64_ldst_pair_q) */
+#define A64_LDRQ    UINT32_C(0x3dc00000)   /* [rn + 16 imm12] */
+#define A64_STRQ    UINT32_C(0x3d800000)
+#define A64_LDURQ   UINT32_C(0x3cc00000)   /* [rn + imm9] */
+#define A64_STURQ   UINT32_C(0x3c800000)
+#define A64_LDRQR   UINT32_C(0x3ce06800)   /* [rn + rm], or [rn + 16 rm] */
+#define A64_STRQR   UINT32_C(0x3ca06800)
+#define A64_LDRQ_POST UINT32_C(0x3cc00400) /* [rn], then rn += imm9 */
+#define A64_STRQ_POST UINT32_C(0x3c800400)
+#define A64_LDPQ    UINT32_C(0xad400000)   /* [rn + 16 imm7] */
+#define A64_STPQ    UINT32_C(0xad000000)
+#define A64_LDPQ_POST UINT32_C(0xacc00000) /* [rn], then rn += 16 imm7 */
+#define A64_STPQ_POST UINT32_C(0xac800000)
+
 /* branches */
 #define A64_B       UINT32_C(0x14000000)
 #define A64_BL      UINT32_C(0x94000000)
@@ -450,6 +482,60 @@ a64_ldst_pair(uint32_t op, unsigned rt, unsigned rt2, unsigned rn, int off)
     return a64_rr(op, rt, rn) | a64_reg(rt2) << 10 | ((uint32_t) ((uint64_t) (int64_t) off >> 3) & 0x7f) << 15;
 }
 
+/* ldr or str qt, [rn + off], off a multiple of 16 below 65536 */
+static inline uint32_t
+a64_ldst_q(uint32_t op, unsigned rt, unsigned rn, unsigned off)
+{
+    FLINT_ASSERT(off % 16 == 0 && off < 65536);
+    return a64_rr(op, rt, rn) | (off / 16) << 10;
+}
+
+/* ldp or stp qt, qt2 with [rn + off], -1024 <= off < 1024 a multiple of 16 */
+static inline uint32_t
+a64_ldst_pair_q(uint32_t op, unsigned rt, unsigned rt2, unsigned rn, int off)
+{
+    FLINT_ASSERT(off % 16 == 0 && off >= -1024 && off < 1024);
+    return a64_ldst_pair(op, rt, rt2, rn, off / 2);
+}
+
+/* The lanes of a vector register, of sz = 8 or 4 bytes: the field of ops on
+ * one, for lane i. */
+static inline uint32_t
+a64_lane(unsigned i, int sz)
+{
+    FLINT_ASSERT((sz == 8 && i < 2) || (sz == 4 && i < 4));
+    return (uint32_t) (2 * i + 1) * (uint32_t) sz << 16;
+}
+
+/* dup vd, vn.[i]: lane i of vn in every lane of vd */
+static inline uint32_t
+a64_vdup(unsigned rd, unsigned rn, unsigned i, int sz)
+{
+    return a64_rr(UINT32_C(0x4e000400), rd, rn) | a64_lane(i, sz);
+}
+
+/* mov dd, vn.d[i], or mov sd, vn.s[i]: lane i of vn, the rest of vd 0 */
+static inline uint32_t
+a64_vget(unsigned rd, unsigned rn, unsigned i, int sz)
+{
+    return a64_rr(UINT32_C(0x5e000400), rd, rn) | a64_lane(i, sz);
+}
+
+/* mov vd.[i], vn.[j]: lane j of vn in lane i of vd, its others kept */
+static inline uint32_t
+a64_vins(unsigned rd, unsigned i, unsigned rn, unsigned j, int sz)
+{
+    FLINT_ASSERT(j * sz < 16);
+    return a64_rr(UINT32_C(0x6e000400), rd, rn) | a64_lane(i, sz) | (uint32_t) (j * sz) << 11;
+}
+
+/* mov vd.16b, vn.16b */
+static inline uint32_t
+a64_vmov(unsigned rd, unsigned rn)
+{
+    return a64_rrr(UINT32_C(0x4ea01c00), rd, rn, rn);
+}
+
 /* The imm8 of fmov dd, #imm8 that makes the double with bits x, or -1 if
  * there is none: x = +-(16 + m) / 16 2^e with 0 <= m < 16, -3 <= e <= 4.
  * (fmov sd, #imm8 makes the same value as a float.) */
@@ -468,6 +554,15 @@ a64_fmov_imm(unsigned rd, int imm8)
 {
     FLINT_ASSERT(imm8 >= 0 && imm8 < 256);
     return A64_FMOVI | (uint32_t) imm8 << 13 | a64_reg(rd);
+}
+
+/* fmov vd.2d, #imm8, or vd.4s: the value in every lane */
+static inline uint32_t
+a64_vfmov_imm(unsigned rd, int imm8, int single)
+{
+    FLINT_ASSERT(imm8 >= 0 && imm8 < 256);
+    return (single ? UINT32_C(0x4f00f400) : UINT32_C(0x6f00f400))
+           | (uint32_t) (imm8 >> 5) << 16 | (uint32_t) (imm8 & 31) << 5 | a64_reg(rd);
 }
 
 /* Branches, with the offset from the branch in bytes. */

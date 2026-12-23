@@ -50,7 +50,11 @@ enum
     F_STPPOST,                  /* rn; rn, rt, rt2, imm */
     F_FCMP,                     /* f; dn, dm */
     F_FMOVI,                    /* dd; imm the imm8 */
-    F_FZERO                     /* dd */
+    F_FZERO,                    /* dd */
+    F_VTIED,                    /* vd; vd, vn, vm */
+    F_VMOVI,                    /* vd; imm the imm8 */
+    F_VDUP, F_VGET,             /* vd, or dd; vn, imm the lane */
+    F_VINS                      /* vd; vd, dn, imm the lane */
 };
 
 #define LD SLP_MOP_LOAD
@@ -159,6 +163,24 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "fcmp",  A64_FCMP,  F_FCMP, 1, 2, FL },
     { "fcsel", A64_FCSEL, F_CSEL, 1, 3, FL | CC },
     { "fmovi", A64_FMOVI, F_FMOVI, 1, 0, 0 },
+    { "fadd.2d", A64_VFADD, F_RRR, 1, 2, 0 },
+    { "fsub.2d", A64_VFSUB, F_RRR, 1, 2, 0 },
+    { "fmul.2d", A64_VFMUL, F_RRR, 1, 2, 0 },
+    { "fdiv.2d", A64_VFDIV, F_RRR, 1, 2, 0 },
+    { "fmax.2d", A64_VFMAX, F_RRR, 1, 2, 0 },
+    { "fmin.2d", A64_VFMIN, F_RRR, 1, 2, 0 },
+    { "fmla.2d", A64_VFMLA, F_VTIED, 1, 3, SLP_MOP_TIED },
+    { "fmls.2d", A64_VFMLS, F_VTIED, 1, 3, SLP_MOP_TIED },
+    { "fabs.2d", A64_VFABS, F_RR, 1, 1, 0 },
+    { "fneg.2d", A64_VFNEG, F_RR, 1, 1, 0 },
+    { "fsqrt.2d", A64_VFSQRT, F_RR, 1, 1, 0 },
+    { "frintn.2d", A64_VFRINTN, F_RR, 1, 1, 0 },
+    { "frintp.2d", A64_VFRINTP, F_RR, 1, 1, 0 },
+    { "frintm.2d", A64_VFRINTM, F_RR, 1, 1, 0 },
+    { "fmovi.2d", 0,       F_VMOVI, 1, 0, 0 },
+    { "dup.2d", 0,         F_VDUP, 1, 1, 0 },
+    { "get.2d", 0,         F_VGET, 1, 1, 0 },
+    { "ins.2d", 0,         F_VINS, 1, 2, SLP_MOP_TIED },
     { "fzero", A64_MOVI0, F_FZERO, 1, 0, 0 },
     { "cntb",  A64_CNT_8B, F_RR,  1, 1, 0 },
     { "addvb", A64_ADDV_8B, F_RR, 1, 1, 0 },
@@ -269,11 +291,33 @@ _enters(const slp_target_struct * t)
     return 0;
 }
 
+/* two doubles or four floats */
+static int
+_lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
+{
+    (void) t;
+    (void) limb;
+
+    if (fl == 0)
+        return 1;
+    switch (op)
+    {
+        case SLP_OP_BROADCAST:
+        case SLP_OP_ADD: case SLP_OP_SUB: case SLP_OP_MUL: case SLP_OP_SQR:
+        case SLP_OP_FMA: case SLP_OP_DIV: case SLP_OP_INV:
+        case SLP_OP_MIN: case SLP_OP_MAX: case SLP_OP_NEG: case SLP_OP_ABS:
+        case SLP_OP_SQRT: case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
+            return 128 / fl;
+        default:
+            return 1;
+    }
+}
+
 static int
 _constant(unsigned op)
 {
     return op == A64M_MOVZ || op == A64M_MOVN || op == A64M_MOVI
-        || op == A64M_FMOVI || op == A64M_FZERO;
+        || op == A64M_FMOVI || op == A64M_VFMOVI || op == A64M_FZERO;
 }
 
 /* (not the multiplies and divides, which take longer than a reload) */
@@ -298,7 +342,7 @@ _remake(unsigned op)
 const slp_backend_struct _slp_arm64_backend = {
     _slp_arm64_mop_info, A64M_END, _gpr, sizeof(_gpr), _fpr, sizeof(_fpr), sizeof(_fpr), 0, _reg_name, _cond_name,
     A64M_CSET, A64_NE, A64_HS, -1, _slp_arm64_no_flags, NULL, _test, _negate,
-    _carries, _wide, _enters, _slp_arm64_isel, NULL, NULL, NULL, _constant, _remake,
+    _carries, _wide, _enters, _lanes, _slp_arm64_isel, NULL, NULL, NULL, _constant, _remake,
     _slp_arm64_emit, _slp_arm64_boxed
 };
 
@@ -315,6 +359,8 @@ typedef struct
     const slp_mir_struct * m;
     uint8_t save[19];           /* the callee-saved registers used */
     int nr_save;
+    int slot0;                  /* the slots start at this word of the frame,
+                                   an even one if some are of 16 bytes */
     unsigned frame;             /* bytes below the incoming sp: the saved
                                    registers, then the slots */
 }
@@ -325,7 +371,7 @@ static unsigned
 _slot(const a64_emit_struct * e, slong k)
 {
     FLINT_ASSERT(k >= 0 && k < e->m->nr_slot);
-    return 8 * (e->nr_save + (unsigned) k);
+    return 8 * (unsigned) (e->slot0 + k);
 }
 
 /* ldr rt, [sp, #off], for off a multiple of 8 below 2^24: past what one
@@ -394,6 +440,15 @@ _ldst_form(uint32_t w, unsigned r, int single)
 
 #define _ldst_d(w, r) _ldst_form(w, r, 0)
 
+/* The same w for q registers. */
+static uint32_t
+_ldst_q(uint32_t w)
+{
+    if ((w & 0x3a000000) == 0x28000000)
+        return w | UINT32_C(1) << 26;
+    return (w & ~UINT32_C(0xc0000000)) | UINT32_C(1) << 26 | UINT32_C(1) << 23;
+}
+
 /* Stores (or loads) the callee-saved registers. */
 static void
 _save(a64_emit_struct * e, int load)
@@ -427,10 +482,12 @@ _epilogue(a64_emit_struct * e)
     _slp_put32(e->b, a64_ret());
 }
 
-/* rd = rn, for both GPRs or both FPRs */
+/* rd = rn, for both GPRs or both FPRs (then 16 bytes, if wide) */
 static uint32_t
-_mov(unsigned d, unsigned n)
+_mov(unsigned d, unsigned n, int wide)
 {
+    if (wide && _IS_F(d))
+        return a64_vmov(d & 31, n & 31);
     return _IS_F(d) ? a64_rr(A64_FMOV, d & 31, n & 31) : a64_mov(d, n);
 }
 
@@ -446,27 +503,27 @@ _ret_moves(slp_buf_ptr b, int r0, int r1)
     if (r1 < 0)
     {
         if (r0 >= 0 && (unsigned) r0 != z)
-            _slp_put32(b, _mov(z, r0));
+            _slp_put32(b, _mov(z, r0, 0));
     }
     else if ((unsigned) r0 == z + 1 && (unsigned) r1 == z)
     {
-        _slp_put32(b, _mov(t, z));
-        _slp_put32(b, _mov(z, z + 1));
-        _slp_put32(b, _mov(z + 1, t));
+        _slp_put32(b, _mov(t, z, 0));
+        _slp_put32(b, _mov(z, z + 1, 0));
+        _slp_put32(b, _mov(z + 1, t, 0));
     }
     else if ((unsigned) r1 == z)
     {
         /* r0 is read for r1 before it is written */
-        _slp_put32(b, _mov(z + 1, z));
+        _slp_put32(b, _mov(z + 1, z, 0));
         if ((unsigned) r0 != z)
-            _slp_put32(b, _mov(z, r0));
+            _slp_put32(b, _mov(z, r0, 0));
     }
     else
     {
         if ((unsigned) r0 != z)
-            _slp_put32(b, _mov(z, r0));
+            _slp_put32(b, _mov(z, r0, 0));
         if ((unsigned) r1 != z + 1)
-            _slp_put32(b, _mov(z + 1, r1));
+            _slp_put32(b, _mov(z + 1, r1, 0));
     }
 }
 
@@ -496,9 +553,10 @@ _parallel_copy(slp_buf_ptr b, uint32_t * dst, uint32_t * src, slong n)
 
 /* A location of a copy: a register (a GPR below 31, an FPR from
  * SLP_FPR0, d30 among them as _LOC_C for breaking cycles), or slot k as
- * 64 + k. */
+ * 64 + k, with _LOC_W if it is of 16 bytes (the two of k and k + 1). */
 #define _LOC_C (SLP_FPR0 + 30)
 #define _LOC_S 64
+#define _LOC_W (UINT32_C(1) << 24)
 
 static uint32_t
 _loc(const a64_emit_struct * e, slp_mins_srcptr x, slong k)
@@ -506,18 +564,39 @@ _loc(const a64_emit_struct * e, slp_mins_srcptr x, slong k)
     const slp_vreg_struct * v = e->m->vreg + e->m->opnd[x->opnd + k];
 
     if (v->spill != SLP_NONE)
-        return _LOC_S + v->spill;
+        return (_LOC_S + v->spill) | ((v->flags & SLP_VREG_WIDE) ? _LOC_W : 0);
     return _reg(e, x, k);
 }
 
-/* d = s, for locations; from slot to slot through d31 */
+/* Loads (or stores) the FPR f, 16 bytes of it, from (to) slots k and
+ * k + 1. */
+static uint32_t
+_slot_q(const a64_emit_struct * e, int load, unsigned f, slong k)
+{
+    return a64_ldst_q(load ? A64_LDRQ : A64_STRQ, f & 31, A64_SP, _slot(e, k));
+}
+
+/* d = s, for locations; from slot to slot through d31.  Between a slot and
+ * a register or another slot, what is moved is of the size of the slot;
+ * from an FPR to another, 16 bytes if wide. */
 static void
-_move(const a64_emit_struct * e, uint32_t d, uint32_t s)
+_move(const a64_emit_struct * e, uint32_t d, uint32_t s, int wide)
 {
     slp_buf_ptr b = e->b;
 
     FLINT_ASSERT(d != s);
-    if (s >= _LOC_S && d >= _LOC_S)
+    if ((d | s) & _LOC_W)
+    {
+        unsigned f = (s < _LOC_S) ? s : (d < _LOC_S) ? d : SLP_FPR0 + 31;
+
+        FLINT_ASSERT(_IS_F(f));
+        FLINT_ASSERT(s < _LOC_S || d < _LOC_S || (d & s & _LOC_W));
+        if (s >= _LOC_S)
+            _slp_put32(b, _slot_q(e, 1, f, (slong) (s & ~_LOC_W) - _LOC_S));
+        if (d >= _LOC_S)
+            _slp_put32(b, _slot_q(e, 0, f, (slong) (d & ~_LOC_W) - _LOC_S));
+    }
+    else if (s >= _LOC_S && d >= _LOC_S)
     {
         _slp_put32(b, a64_ldst(A64_LDRD, 31, A64_SP, _slot(e, s - _LOC_S)));
         _slp_put32(b, a64_ldst(A64_STRD, 31, A64_SP, _slot(e, d - _LOC_S)));
@@ -527,7 +606,7 @@ _move(const a64_emit_struct * e, uint32_t d, uint32_t s)
     else if (d >= _LOC_S)
         _slp_put32(b, _ldst_d(a64_ldst(A64_STR, s & 31, A64_SP, _slot(e, d - _LOC_S)), s));
     else if (_IS_F(d) == _IS_F(s))
-        _slp_put32(b, _mov(d, s));
+        _slp_put32(b, _mov(d, s, wide));
     else if (_IS_F(d))
         _slp_put32(b, a64_rr(A64_FMOV_DX, d & 31, s));
     else
@@ -544,6 +623,13 @@ _is_flags(const a64_emit_struct * e, slp_mins_srcptr x, slong k)
 
     FLINT_ASSERT(f == (m->vreg[m->opnd[x->opnd + x->nr_def + k]].cls == SLP_RC_FLAGS));
     return f;
+}
+
+/* Whether operand k of x is of 16 bytes. */
+static int
+_is_wide(const a64_emit_struct * e, slp_mins_srcptr x, slong k)
+{
+    return (e->m->vreg[e->m->opnd[x->opnd + k]].flags & SLP_VREG_WIDE) != 0;
 }
 
 /* Whether an operand of the copy x is in a slot or an FPR. */
@@ -573,6 +659,7 @@ _copy_mem(const a64_emit_struct * e, slp_mins_srcptr x)
     uint32_t dst[256], src[256];
     slp_move_struct mv[512];
     slong n = x->nr_use, i, k;
+    int wide = 0;
 
     FLINT_ASSERT(x->nr_def == n);
     _slp_buf_fit(e->b, 4 * (3 * (size_t) n + 12));
@@ -584,11 +671,14 @@ _copy_mem(const a64_emit_struct * e, slp_mins_srcptr x)
         dst[k] = _loc(e, x, i);
         src[k] = _loc(e, x, x->nr_def + i);
         k++;
+        /* (a register may hold one of 8 bytes, and get one of 16) */
+        FLINT_ASSERT(_is_wide(e, x, i) == _is_wide(e, x, x->nr_def + i));
+        wide |= _is_wide(e, x, i);
     }
 
     n = _slp_pcopy_order(mv, dst, src, k, _LOC_C);
     for (k = 0; k < n; k++)
-        _move(e, mv[k].dst, mv[k].src);
+        _move(e, mv[k].dst, mv[k].src, wide);
 }
 
 /* rd = rn +- imm, with imm below 2^24 as the op says */
@@ -676,7 +766,15 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
     for (k = 0; k < (slong) sizeof(_saved); k++)
         if ((used >> _saved[k]) & 1)
             e.save[e.nr_save++] = _saved[k];
-    e.frame = 16 * ((e.nr_save + m->nr_slot + 1) / 2);
+    e.slot0 = e.nr_save;
+    if (e.nr_save % 2 != 0)
+        for (k = 0; k < m->nr_vreg; k++)
+            if (m->vreg[k].spill != SLP_NONE && (m->vreg[k].flags & SLP_VREG_WIDE))
+            {
+                e.slot0++;
+                break;
+            }
+    e.frame = 16 * ((e.slot0 + m->nr_slot + 1) / 2);
 
     label = _slp_arena_alloc(a, FLINT_MAX(m->nr_label, 1) * sizeof(size_t));
     fix_at = _slp_arena_alloc(a, FLINT_MAX(m->nr_ins, 1) * sizeof(slong));
@@ -721,11 +819,13 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 continue;
             case SLP_MIR_SPILL:
                 k = _reg(&e, x, 0);
-                _slp_put32(b, _ldst_d(a64_ldst(A64_STR, k & 31, A64_SP, _slot(&e, x->imm)), k));
+                _slp_put32(b, _is_wide(&e, x, 0) ? _slot_q(&e, 0, k, x->imm)
+                           : _ldst_d(a64_ldst(A64_STR, k & 31, A64_SP, _slot(&e, x->imm)), k));
                 continue;
             case SLP_MIR_RELOAD:
                 k = _reg(&e, x, 0);
-                _slp_put32(b, _ldst_d(a64_ldst(A64_LDR, k & 31, A64_SP, _slot(&e, x->imm)), k));
+                _slp_put32(b, _is_wide(&e, x, 0) ? _slot_q(&e, 1, k, x->imm)
+                           : _ldst_d(a64_ldst(A64_LDR, k & 31, A64_SP, _slot(&e, x->imm)), k));
                 continue;
             case SLP_MIR_COPY:
                 if (_has_slot(&e, x))
@@ -797,6 +897,17 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_FCMP: w = a64_rrr(info->base, 0, U(0), U(1)); break;
             case F_FMOVI: w = a64_fmov_imm(D, (int) x->imm); break;
             case F_FZERO: w = info->base | D; break;
+            case F_VTIED:
+                FLINT_ASSERT(D == U(0));
+                w = a64_rrr(info->base, D, U(1), U(2));
+                break;
+            case F_VMOVI: w = a64_vfmov_imm(D, (int) x->imm, x->single); break;
+            case F_VDUP: w = a64_vdup(D, U(0), (unsigned) x->imm, x->single ? 4 : 8); break;
+            case F_VGET: w = a64_vget(D, U(0), (unsigned) x->imm, x->single ? 4 : 8); break;
+            case F_VINS:
+                FLINT_ASSERT(D == U(0));
+                w = a64_vins(D, (unsigned) x->imm, U(1), 0, x->single ? 4 : 8);
+                break;
             case F_CSET: w = a64_csel(info->base, D, A64_ZR, A64_ZR, A64_INVERT((a64_cond_t) x->cc)); break;
             case F_LD:   w = _ldst(A64_LDR, A64_LDUR, D, U(0), x->imm, sz); break;
             case F_LDX:  w = a64_ldst_reg(info->base, D, U(0), U(1), 1); break;
@@ -848,6 +959,11 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             {
                 FLINT_ASSERT(!(info->flags & SLP_MOP_PAIR) && !_IS_F(_reg(&e, x, k0)));
                 w = a64_ldst_size(w, x->width / 8);
+            }
+            else if (x->width == 128)
+            {
+                FLINT_ASSERT(_IS_F(_reg(&e, x, k0)) && !(info->flags & SLP_MOP_INDEXED));
+                w = _ldst_q(w);
             }
             else
                 w = _ldst_form(w, _reg(&e, x, k0), x->single || x->width == 32);

@@ -1229,6 +1229,11 @@ _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr ar)
 
     FLINT_ASSERT(_slp_ctx_nmod(p->ctx) && _slp_ctx_limb(q->ctx) == 64);
 
+    /* (the constants of the reductions are made as scalars) */
+    for (k = 0; k < nr_vals; k++)
+        if (p->vals[k].lanes > 1)
+            return SLP_ERR_UNSUPPORTED;
+
     o.q = q;
     o.p = p;
     o.mod = NMOD_CTX(p->ctx);

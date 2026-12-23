@@ -182,6 +182,30 @@ slp_compiler_optimize(slp_compiler_t c, const slp_t p)
     _slp_compiler_optimize(c, p, 0);
 }
 
+/* Splits the values of several lanes of c->work into those that registers
+ * of the target t hold (see _slp_split). */
+static int
+_split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t)
+{
+    gr_ctx_struct * ctx = c->work.ctx;
+    uint8_t lanes[SLP_OP_COUNT];
+    int k, status;
+
+    for (k = 0; k < SLP_OP_COUNT; k++)
+        lanes[k] = (uint8_t) B->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), (slp_op_t) k);
+
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->tmp, ctx);
+    status = _slp_split(&c->tmp, &c->work, lanes, &c->arena);
+    if (status != SLP_SUCCESS)
+        return status;
+    _check(&c->tmp, "_slp_split");
+    /* (vectors made of lanes that are only used as those) */
+    slp_dce(&c->tmp, &c->tmp);
+    FLINT_SWAP(slp_struct, c->work, c->tmp);
+    return SLP_SUCCESS;
+}
+
 int
 slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
 {
@@ -198,12 +222,18 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     for (ix = 0; ix < p->nr_ins; ix++)
         if (p->ins[ix].op == SLP_OP_SEAM)
             return SLP_ERR_UNSUPPORTED;
-    /* (no back end has vectors yet) */
-    for (ix = 0; ix < p->nr_vals; ix++)
-        if (p->vals[ix].lanes > 1)
-            return SLP_ERR_UNSUPPORTED;
-
     _slp_compiler_optimize(c, p, (opts != NULL) ? opts->fp : 0);
+
+    /* values of several lanes, split into those of registers (over
+       Z/nZ, into scalars, which is all that is lowered below) */
+    for (ix = 0; ix < c->work.nr_vals; ix++)
+        if (c->work.vals[ix].lanes > 1)
+        {
+            status = _split(c, B, t);
+            if (status != SLP_SUCCESS)
+                return status;
+            break;
+        }
 
     /* over Z/nZ, simplify has folded and merged what it can there, and now
        does so with the limb arithmetic */

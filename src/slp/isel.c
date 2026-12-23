@@ -180,23 +180,8 @@ _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
 
 /* Machine code **************************************************************/
 
-slong
-_slp_isel_array_of(const uint32_t * base, slong nr_arrs, const slp_ptr_struct * pt,
-        slong nr_pt, uint32_t v)
-{
-    slong k;
-
-    for (k = 0; k < nr_arrs; k++)
-        if (base[k] == v)
-            return k;
-    for (k = 0; k < nr_pt; k++)
-        if (pt[k].reg == v)
-            return pt[k].arr;
-    return -1;
-}
-
 int
-_slp_isel_may_alias(const slp_mir_struct * m, slong a1, uint32_t b1, int64_t o1,
+_slp_isel_may_alias(const slp_mir_struct * m, slong a1, uint32_t b1, int64_t o1, int n,
         const slp_mins_struct * z, slong a2)
 {
     unsigned fl = _slp_mop_info(m, z->op)->flags;
@@ -206,7 +191,7 @@ _slp_isel_may_alias(const slp_mir_struct * m, slong a1, uint32_t b1, int64_t o1,
     if (a1 >= 0 && a2 >= 0 && a1 != a2)
         return 0;
     if (b1 == b2 && !(fl & SLP_MOP_INDEXED))
-        return o1 == z->imm || (pair && o1 == z->imm + _SLP_MINS_SIZE(z));
+        return o1 < z->imm + (1 + pair) * _SLP_MINS_SIZE(z) && z->imm < o1 + n;
     return 1;
 }
 
@@ -308,6 +293,95 @@ _coalesce_tied(slp_mir_ptr m, slong cp, uint32_t c, const uint32_t * v, slong nr
     }
 }
 
+/* The number of times the instructions from lo to hi - 1 of m read v, or -1
+ * if one writes it. */
+static slong
+_reads_in(const slp_mir_struct * m, slong lo, slong hi, uint32_t v)
+{
+    slong ix, n = 0;
+    int w;
+
+    for (ix = lo; ix < hi; ix++)
+    {
+        n += _reads(m, ix, v, &w);
+        if (w)
+            return -1;
+    }
+    return n;
+}
+
+/* The instruction of m from top to hi - 1 that writes v last, or -1. */
+static slong
+_def_before(const slp_mir_struct * m, slong top, slong hi, uint32_t v)
+{
+    int w;
+
+    for (hi--; hi >= top; hi--)
+    {
+        (void) _reads(m, hi, v, &w);
+        if (w)
+            return hi;
+    }
+    return -1;
+}
+
+/* The next value of the carried vector c, made at MIR instruction y of a
+ * body from instruction top, may be made by an op tied to a copy of c, or to
+ * one of the result of another such op, and so on back to c (as c + x y is
+ * by ops that add to a register).  If so, and if nothing else reads what is
+ * between, nor c after its copy, these ops are done in c, the copies being
+ * left unused, and 1 is returned (the def of y is left to the caller); else
+ * 0.  The nr values v are the next values of the loop.  (For vectors only:
+ * the code of others is tuned as it is.) */
+static int
+_coalesce_chain(slp_mir_ptr m, slong top, slong y, uint32_t c, const uint32_t * v, slong nr)
+{
+    slong end = m->nr_ins, z = y, cp, k;
+    uint32_t t, u;
+
+    if (!(m->vreg[c].flags & SLP_VREG_WIDE))
+        return 0;
+
+    /* from op z back to the copy t = u, and the op making u */
+    while (1)
+    {
+        const slp_mins_struct * x = m->ins + z;
+
+        if (x->op < SLP_MIR_TARGET || !(_slp_mop_info(m, x->op)->flags & SLP_MOP_TIED)
+                || x->nr_def != 1)
+            return 0;
+        t = m->opnd[x->opnd + 1];
+        cp = _def_before(m, top, z, t);
+        if (cp < 0 || m->ins[cp].op != SLP_MIR_COPY || m->ins[cp].nr_def != 1
+                || _reads_in(m, cp + 1, end, t) != 1)
+            return 0;
+        u = m->opnd[m->ins[cp].opnd + 1];
+        if (u == c)
+            break;
+        z = _def_before(m, top, cp, u);
+        if (z < 0 || _reads_in(m, z + 1, end, u) != 1)
+            return 0;
+        for (k = 0; k < nr; k++)
+            if (v[k] == u)
+                return 0;
+    }
+    if (_reads_in(m, cp + 1, end, c) != 0)
+        return 0;
+
+    for (z = y; ; )
+    {
+        t = m->opnd[m->ins[z].opnd + 1];
+        cp = _def_before(m, top, z, t);
+        u = m->opnd[m->ins[cp].opnd + 1];
+        m->opnd[m->ins[z].opnd + 1] = c;
+        m->opnd[m->ins[cp].opnd + 1] = c;
+        if (u == c)
+            return 1;
+        z = _def_before(m, top, cp, u);
+        m->opnd[m->ins[z].opnd] = c;
+    }
+}
+
 /* Makes the next values of the carried registers c of a loop (nr of
  * them, the next values in the registers v, or SLP_NONE for constants) in
  * c where it can (and sets v[k] to c[k] then), so that the copy at the
@@ -316,6 +390,8 @@ _coalesce_tied(slp_mir_ptr m, slong cp, uint32_t c, const uint32_t * v, slong nr
  * made in it, by an instruction after which c[k] is not read; v[k] must
  * not be the next value of another, nor c[k] the next value of any.  (The
  * instruction making v[k] may read c[k], as it reads before it writes.)
+ * An op tied to a copy of c[k] may make it if v[k] is a vector (see
+ * _coalesce_chain).
  * Then ops tied to copies of c[k] are made in c[k], where those copies are
  * not needed (see _coalesce_tied); or of in[k], if in is not NULL, the
  * register the body reads the carried value from, if not c[k] (in a loop
@@ -361,7 +437,7 @@ _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * in, const uint32_t
             if (j < x->nr_def)
             {
                 if (x->op < SLP_MIR_TARGET || (_slp_mop_info(m, x->op)->flags & SLP_MOP_TIED))
-                    read = 1;
+                    read = (in != NULL || !_coalesce_chain(m, top, def, c[k], v, nr));
                 break;
             }
             for (j = x->nr_def; j < x->nr_def + x->nr_use && op[j] != c[k]; j++)

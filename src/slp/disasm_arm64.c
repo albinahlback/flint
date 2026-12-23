@@ -83,6 +83,27 @@ _f(_names * nm, unsigned r, int single)
     return s;
 }
 
+static const char *
+_q(_names * nm, unsigned r)
+{
+    char * s = nm->s[nm->k++ & 3];
+
+    snprintf(s, 8, "q%u", r);
+    return s;
+}
+
+/* The value of the immediate k of an fmov (VFPExpandImm). */
+static double
+_fp_imm8(unsigned k)
+{
+    unsigned b = (k >> 6) & 1;
+    double x = (16 + (k & 15)) / 16.0;
+    int e = (int) (((b ^ 1) << 2) | ((k >> 4) & 3)) - 3;
+
+    x = (e >= 0) ? x * (double) (1 << e) : x / (double) (1 << -e);
+    return (k >> 7) ? -x : x;
+}
+
 #define RD (w & 31)
 
 /* rt of a load or store of one register: a SIMD&FP register if bit 26
@@ -468,19 +489,81 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
     }
     if ((w & 0xffa01fe0) == 0x1e201000)
     {
-        /* VFPExpandImm */
-        unsigned k = (w >> 13) & 0xff, b = (k >> 6) & 1;
-        double x = (16 + (k & 15)) / 16.0;
-        int e = (int) (((b ^ 1) << 2) | ((k >> 4) & 3)) - 3;
-
-        x = (e >= 0) ? x * (double) (1 << e) : x / (double) (1 << -e);
-        snprintf(s, n, "fmov %c%u, #%.8f", fc, RD, (k >> 7) ? -x : x);
+        snprintf(s, n, "fmov %c%u, #%.8f", fc, RD, _fp_imm8((w >> 13) & 0xff));
         return 1;
     }
     if ((w & 0xffffffe0) == 0x2f00e400)
     {
         snprintf(s, n, "movi d%u, #0000000000000000", RD);
         return 1;
+    }
+
+    /* vectors of two doubles, or (with bit 22 clear) four floats */
+    if ((w & 0x9f200400) == 0x0e200400)
+    {
+        static const struct { uint32_t w; const char * s; } name[] = {
+            { 0x4e20d400, "fadd" }, { 0x4ea0d400, "fsub" }, { 0x6e20dc00, "fmul" }, { 0x6e20fc00, "fdiv" },
+            { 0x4e20f400, "fmax" }, { 0x4ea0f400, "fmin" }, { 0x4e20cc00, "fmla" }, { 0x4ea0cc00, "fmls" } };
+        const char * t = ((w >> 22) & 1) ? "2d" : "4s";
+        size_t k;
+
+        for (k = 0; k < sizeof(name) / sizeof(name[0]); k++)
+            if ((w & 0xffa0fc00) == name[k].w)
+            {
+                snprintf(s, n, "%s v%u.%s, v%u.%s, v%u.%s", name[k].s, RD, t, RN, t, RM, t);
+                return 1;
+            }
+    }
+    if ((w & 0x9f200c00) == 0x0e200800)
+    {
+        static const struct { uint32_t w; const char * s; } name[] = {
+            { 0x4ea0f800, "fabs" }, { 0x6ea0f800, "fneg" }, { 0x6ea1f800, "fsqrt" },
+            { 0x4e218800, "frintn" }, { 0x4ea18800, "frintp" }, { 0x4e219800, "frintm" } };
+        const char * t = ((w >> 22) & 1) ? "2d" : "4s";
+        size_t k;
+
+        for (k = 0; k < sizeof(name) / sizeof(name[0]); k++)
+            if ((w & 0xffbffc00) == name[k].w)
+            {
+                snprintf(s, n, "%s v%u.%s, v%u.%s", name[k].s, RD, t, RN, t);
+                return 1;
+            }
+    }
+    if ((w & 0xffe0fc00) == 0x4ea01c00 && RN == RM)
+    {
+        snprintf(s, n, "mov v%u.16b, v%u.16b", RD, RN);
+        return 1;
+    }
+    if ((w & 0xdff8fc00) == 0x4f00f400)
+    {
+        snprintf(s, n, "fmov v%u.%s, #%.8f", RD, ((w >> 29) & 1) ? "2d" : "4s",
+                 _fp_imm8(((w >> 11) & 0xe0) | ((w >> 5) & 31)));
+        return 1;
+    }
+
+    /* moves of lanes: imm5 (bits 16 to 20) is the lane of d (i1000) or s
+       (ii100) */
+    if (((w >> 16) & 15) == 8 || ((w >> 16) & 7) == 4)
+    {
+        int d = ((w >> 16) & 7) != 4;
+        char c = d ? 'd' : 's';
+        unsigned i = (w >> (d ? 20 : 19)) & (d ? 1 : 3), j = (w >> 11) & 15, sz = d ? 8 : 4;
+
+        if ((w & 0xffe0fc00) == 0x4e000400)
+        {
+            snprintf(s, n, "dup v%u.%s, v%u.%c[%u]", RD, d ? "2d" : "4s", RN, c, i);
+            return 1;
+        }
+        if ((w & 0xffe0fc00) == 0x5e000400)
+        {
+            snprintf(s, n, "mov %c%u, v%u.%c[%u]", c, RD, RN, c, i);
+            return 1;
+        }
+        if ((w & 0xffe08400) == 0x6e000400 && j % sz == 0)
+        {
+            snprintf(s, n, "mov v%u.%c[%u], v%u.%c[%u]", RD, c, i, RN, c, j / sz);
+            return 1;
+        }
     }
 
     /* moves between SIMD&FP and general registers */
@@ -517,6 +600,38 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
             snprintf(s, n, "%s %s, [%s]", ld ? "ldr" : "str", rt, _x(&nm, RN, 1));
         else
             snprintf(s, n, "%s %s, [%s, #%u]", ld ? "ldr" : "str", rt, _x(&nm, RN, 1), off);
+        return 1;
+    }
+
+    /* of q registers */
+    if ((w & 0xff800000) == 0x3d800000)
+    {
+        unsigned off = 16 * ((w >> 10) & 0xfff);
+        const char * op = ((w >> 22) & 1) ? "ldr" : "str";
+
+        if (off == 0)
+            snprintf(s, n, "%s q%u, [%s]", op, RD, _x(&nm, RN, 1));
+        else
+            snprintf(s, n, "%s q%u, [%s, #%u]", op, RD, _x(&nm, RN, 1), off);
+        return 1;
+    }
+    if ((w & 0xffa00000) == 0x3c800000 && ((w >> 10) & 3) < 2)
+    {
+        int ld = (w >> 22) & 1;
+        long long off = (long long) _sext(w >> 12, 9);
+
+        if ((w >> 10) & 1)
+            snprintf(s, n, "%s q%u, [%s], #%lld", ld ? "ldr" : "str", RD, _x(&nm, RN, 1), off);
+        else if (off == 0)
+            snprintf(s, n, "%s q%u, [%s]", ld ? "ldur" : "stur", RD, _x(&nm, RN, 1));
+        else
+            snprintf(s, n, "%s q%u, [%s, #%lld]", ld ? "ldur" : "stur", RD, _x(&nm, RN, 1), off);
+        return 1;
+    }
+    if ((w & 0xffa0ec00) == 0x3ca06800)
+    {
+        snprintf(s, n, "%s q%u, [%s, %s%s]", ((w >> 22) & 1) ? "ldr" : "str", RD, _x(&nm, RN, 1),
+                _x(&nm, RM, 0), ((w >> 12) & 1) ? ", lsl #4" : "");
         return 1;
     }
 
@@ -595,17 +710,18 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
         return 1;
     }
 
-    /* pairs: x (opc 10, V 0), w (00, 0), d (01, 1) and s (00, 1) */
-    if (((w & 0xfe000000) == 0xa8000000 || (w & 0xfe000000) == 0x28000000
+    /* pairs: x (opc 10, V 0), w (00, 0), q (10, 1), d (01, 1) and s (00, 1) */
+    if (((w & 0xfe000000) == 0xa8000000 || (w & 0xfe000000) == 0x28000000 || (w & 0xfe000000) == 0xac000000
             || (w & 0xfe000000) == 0x6c000000 || (w & 0xfe000000) == 0x2c000000)
             && ((w >> 23) & 3) != 0)
     {
         int ld = (w >> 22) & 1, v = (w >> 26) & 1, wide = (w >> 30) != 0;
         unsigned mode = (w >> 23) & 3;     /* 1 post, 2 offset, 3 pre */
-        int64_t off = (wide ? 8 : 4) * _sext(w >> 15, 7);
+        int q = v && (w >> 30) == 2;
+        int64_t off = (q ? 16 : wide ? 8 : 4) * _sext(w >> 15, 7);
         const char * op = ld ? "ldp" : "stp";
-        const char * a = v ? _f(&nm, RD, !wide) : wide ? _x(&nm, RD, 0) : _w(&nm, RD);
-        const char * b = v ? _f(&nm, RA, !wide) : wide ? _x(&nm, RA, 0) : _w(&nm, RA);
+        const char * a = q ? _q(&nm, RD) : v ? _f(&nm, RD, !wide) : wide ? _x(&nm, RD, 0) : _w(&nm, RD);
+        const char * b = q ? _q(&nm, RA) : v ? _f(&nm, RA, !wide) : wide ? _x(&nm, RA, 0) : _w(&nm, RA);
         const char * base = _x(&nm, RN, 1);
 
         if (mode == 1)

@@ -207,10 +207,11 @@ _batch_marked(const slp_t q, int w)
 TEST_FUNCTION_START(slp_batch, state)
 {
     static const int lanes[] = { 1, 1, 2, 3, 4, 8, 16 };
-    slp_compiler_t c;
-    slong iter, nr_ok = 0, nr_run = 0, nr_lanes = 0, nr_wide = 0;
+    slp_compiler_t c, c2;
+    slong iter, nr_ok = 0, nr_run = 0, nr_lanes = 0, nr_wide = 0, nr_wide_run = 0;
 
     slp_compiler_init(c);
+    slp_compiler_init(c2);
 
     for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
     {
@@ -292,7 +293,8 @@ TEST_FUNCTION_START(slp_batch, state)
             /* optimised, the arrays are as long as before, and the loops
                still marked */
             slp_compiler_optimize(c, q);
-            if (!_batch_marked(&c->work, w))
+            /* (if all is shared, the second loop is one of p) */
+            if (_batch_marked(q, w) && !_batch_marked(&c->work, w))
                 TEST_FUNCTION_FAIL("mark lost by simplify or dce\n");
             if (_slp_ctx_nmod(ctx))
             {
@@ -300,7 +302,8 @@ TEST_FUNCTION_START(slp_batch, state)
 
                 slp_init(z, c->limb);
                 _slp_arena_reset(&c->arena);
-                if (_slp_lower_nmod(z, q, &c->arena) == SLP_SUCCESS && !_batch_marked(z, w))
+                if (_slp_lower_nmod(z, q, &c->arena) == SLP_SUCCESS && _batch_marked(q, w)
+                        && !_batch_marked(z, w))
                     TEST_FUNCTION_FAIL("mark lost by lowering\n");
                 slp_clear(z);
             }
@@ -329,7 +332,10 @@ TEST_FUNCTION_START(slp_batch, state)
                             slp_print(y);
                             TEST_FUNCTION_FAIL("widened (%d, %wd): not valid, at %wd\n", from, k, where);
                         }
-                        _batch_check(p, y, NULL, spec, plan, 1 + n_randint(state, 2 * w), state);
+                        /* (as code too, if all of its ops are compiled) */
+                        compiled = (slp_compile(f, c2, y, NULL) == SLP_SUCCESS);
+                        nr_wide_run += compiled;
+                        _batch_check(p, y, compiled ? f : NULL, spec, plan, 1 + n_randint(state, 2 * w), state);
                         slp_simplify(y, y);
                         slp_dce(y, y);
                     }
@@ -345,6 +351,8 @@ TEST_FUNCTION_START(slp_batch, state)
         slp_code_clear(f);
         _slp_reset(&c->work, c->limb);
         _slp_reset(&c->tmp, c->limb);
+        _slp_reset(&c2->work, c2->limb);
+        _slp_reset(&c2->tmp, c2->limb);
         slp_clear(p);
         slp_clear(q);
         gr_ctx_clear(ctx);
@@ -352,6 +360,8 @@ TEST_FUNCTION_START(slp_batch, state)
 
     if (nr_wide < nr_lanes / 4)
         TEST_FUNCTION_FAIL("%wd of %wd batches widened\n", nr_wide, nr_lanes);
+    if (c->host.arch != SLP_ARCH_UNKNOWN && nr_wide_run < nr_wide / 2)
+        TEST_FUNCTION_FAIL("%wd of %wd times widened compiled\n", nr_wide_run, 2 * nr_wide);
     if (nr_ok < iter / 2 || (c->host.arch != SLP_ARCH_UNKNOWN && nr_run < nr_ok / 4))
         TEST_FUNCTION_FAIL("%wd programs, %wd batches, %wd compiled\n", iter, nr_ok, nr_run);
 
@@ -387,5 +397,6 @@ TEST_FUNCTION_START(slp_batch, state)
     }
 
     slp_compiler_clear(c);
+    slp_compiler_clear(c2);
     TEST_FUNCTION_END(state);
 }

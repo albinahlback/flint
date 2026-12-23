@@ -221,13 +221,25 @@ _victim(const _spill_struct * S, slong ix, const double * cost)
     return best;
 }
 
+/* Gives v the next slot, or the next two, from an even one on, if it is
+ * wide. */
+static void
+_give_slot(slp_mir_ptr m, slong v)
+{
+    int wide = (m->vreg[v].flags & SLP_VREG_WIDE) != 0;
+
+    m->nr_slot += wide & m->nr_slot;
+    m->vreg[v].spill = (uint32_t) m->nr_slot;
+    m->nr_slot += 1 + wide;
+}
+
 /* A new temporary, for v, from instruction s to e. */
 static uint32_t
 _temp(slp_mir_ptr m, slong * start, slong * end, uint32_t v, slong s, slong e)
 {
     uint32_t t = _slp_mir_vreg(m, m->vreg[v].cls);
 
-    m->vreg[t].flags = SLP_VREG_TEMP;
+    m->vreg[t].flags = SLP_VREG_TEMP | (m->vreg[v].flags & SLP_VREG_WIDE);
     m->vreg[t].pref = m->vreg[v].pref;
     start[t] = s;
     end[t] = e;
@@ -829,13 +841,14 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     {
         if (!S.spill[v])
             remat[v] = -1;
-        nr_slot += (S.spill[v] && remat[v] < 0);
+        if (S.spill[v] && remat[v] < 0)
+            nr_slot += (m->vreg[v].flags & SLP_VREG_WIDE) ? 3 : 1;
     }
     if (m->nr_slot + nr_slot > SLP_MAX_SLOTS)
         return SLP_ERR_UNSUPPORTED;
     for (v = 0; v < nr_vreg; v++)
         if (S.spill[v] && remat[v] < 0)
-            m->vreg[v].spill = (uint32_t) m->nr_slot++;
+            _give_slot(m, v);
 
     _rewrite(m, L, remat, a);
 
@@ -851,7 +864,8 @@ _slp_spill_evicted(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     slong v, nr = 0;
 
     for (v = 0; v < m->nr_vreg; v++)
-        nr += (m->vreg[v].flags & SLP_VREG_EVICT) != 0;
+        if (m->vreg[v].flags & SLP_VREG_EVICT)
+            nr += (m->vreg[v].flags & SLP_VREG_WIDE) ? 3 : 1;
 
     if (m->nr_slot + nr > SLP_MAX_SLOTS)
         return SLP_ERR_UNSUPPORTED;
@@ -860,7 +874,7 @@ _slp_spill_evicted(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
         if (m->vreg[v].flags & SLP_VREG_EVICT)
         {
             m->vreg[v].flags &= ~SLP_VREG_EVICT;
-            m->vreg[v].spill = (uint32_t) m->nr_slot++;
+            _give_slot(m, v);
         }
 
     _rewrite(m, L, NULL, a);

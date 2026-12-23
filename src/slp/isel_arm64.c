@@ -86,6 +86,16 @@ typedef struct
 }
 a64_block_struct;
 
+/* The register reg with the address of element i (a value of p) of array
+ * arr. */
+typedef struct
+{
+    slong arr;
+    slp_val i;
+    uint32_t reg;
+}
+a64_addr_struct;
+
 typedef struct
 {
     slp_mir_ptr m;
@@ -106,6 +116,8 @@ typedef struct
     slong nr_ends;
     slp_ptr_scan_struct scan;   /* for finding the pointers of loops */
     slong run;                  /* where the straight run being made began */
+    a64_addr_struct addr[8];    /* addresses made in it, for vectors */
+    slong nr_addr;              /* (as many as have been: the last 8 are kept) */
     int fl;                     /* MAIN is floats, in FPRs */
     int single;                 /* ... of single precision (else doubles) */
     int limb;                   /* MAIN is limbs of this width, or 0 */
@@ -128,7 +140,18 @@ _fpr(a64_isel_struct * o)
     return _slp_mir_vreg(o->m, SLP_RC_FPR);
 }
 
-/* Whether v of p is a float (a double, or one of single precision). */
+/* (of 16 bytes) */
+static uint32_t
+_vec(a64_isel_struct * o)
+{
+    uint32_t r = _fpr(o);
+
+    o->m->vreg[r].flags = SLP_VREG_WIDE;
+    return r;
+}
+
+/* Whether v of p is a float (a double, or one of single precision), or a
+   vector of them. */
 static int
 _isf(const a64_isel_struct * o, slp_val v)
 {
@@ -151,6 +174,8 @@ _unneg(const a64_isel_struct * o, slp_val v, int * neg)
 static uint32_t
 _new(a64_isel_struct * o, slp_val v)
 {
+    if (o->p->vals[v].lanes > 1)
+        return _vec(o);
     return _isf(o, v) ? _fpr(o) : _gpr(o);
 }
 
@@ -244,13 +269,10 @@ _make(a64_isel_struct * o, uint64_t w)
     return r;
 }
 
-/* An FPR made equal to the float with bits w: +0 by movi, those of the
- * 8-bit form by fmov, others through a GPR. */
-static uint32_t
-_makef(a64_isel_struct * o, uint64_t w)
+/* The imm8 of the fmov that makes the float with bits w, or -1. */
+static int
+_imm8(const a64_isel_struct * o, uint64_t w)
 {
-    uint32_t r = _fpr(o);
-    int k;
 
     if (o->single)
     {
@@ -261,11 +283,17 @@ _makef(a64_isel_struct * o, uint64_t w)
         memcpy(&f, &u, sizeof(f));
         d = f;
         memcpy(&w, &d, sizeof(d));
-        k = a64_fp_imm8(w);
-        w = u;
     }
-    else
-        k = a64_fp_imm8(w);
+    return a64_fp_imm8(w);
+}
+
+/* An FPR made equal to the float with bits w: +0 by movi, those of the
+ * 8-bit form by fmov, others through a GPR. */
+static uint32_t
+_makef(a64_isel_struct * o, uint64_t w)
+{
+    uint32_t r = _fpr(o);
+    int k = _imm8(o, w);
 
     if (w == 0)
         _op(o, A64M_FZERO, 1, 0, OPS(r));
@@ -1079,6 +1107,116 @@ _scale(a64_isel_struct * o, uint32_t y, slp_val n, int div)
     }
 }
 
+/* A vector register with the scalar v of p in every lane. */
+static uint32_t
+_broadcast(a64_isel_struct * o, slp_val v)
+{
+    uint32_t d = _vec(o);
+    uint64_t w;
+
+    if (_const(o, v, &w) && w == 0)
+        _op(o, A64M_FZERO, 1, 0, OPS(d));
+    else if (_const(o, v, &w) && _imm8(o, w) >= 0)
+        _op(o, A64M_VFMOVI, 1, 0, OPS(d))->imm = _imm8(o, w);
+    else
+        _op(o, A64M_VDUP, 1, 1, OPS(d, _get(o, v)));
+    return d;
+}
+
+/* An instruction ins of p (operands s) that makes a vector of floats, or
+ * is an EXTRACT from one, on vectors of the lanes of a register. */
+static int
+_vector(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+{
+    slp_op_t op = (slp_op_t) ins->op;
+    slp_val r = ins->out0;
+    uint32_t d, t, a;
+    unsigned mop;
+
+    if (op == SLP_OP_EXTRACT)
+    {
+        d = _fpr(o);
+        /* (lane 0 is what is read of the register as a scalar) */
+        if (s[1] == 0)
+            _op(o, A64M_FMOV, 1, 1, OPS(d, _get(o, s[0])));
+        else
+            _op(o, A64M_VGET, 1, 1, OPS(d, _get(o, s[0])))->imm = s[1];
+        o->map[r] = d;
+        return SLP_SUCCESS;
+    }
+    if (op == SLP_OP_BROADCAST)
+    {
+        o->map[r] = _broadcast(o, s[0]);
+        return SLP_SUCCESS;
+    }
+    if (op == SLP_OP_MOVE)
+    {
+        o->map[r] = _get(o, s[0]);
+        return SLP_SUCCESS;
+    }
+
+    d = _vec(o);
+    switch (op)
+    {
+        case SLP_OP_ADD: mop = A64M_VFADD; goto rrr;
+        case SLP_OP_SUB: mop = A64M_VFSUB; goto rrr;
+        case SLP_OP_MUL: mop = A64M_VFMUL; goto rrr;
+        case SLP_OP_DIV: mop = A64M_VFDIV; goto rrr;
+        case SLP_OP_MIN: mop = A64M_VFMIN; goto rrr;
+        case SLP_OP_MAX: mop = A64M_VFMAX; goto rrr;
+        rrr:
+            _op(o, mop, 1, 2, OPS(d, _get(o, s[0]), _get(o, s[1])));
+            break;
+
+        case SLP_OP_SQR:
+            a = _get(o, s[0]);
+            _op(o, A64M_VFMUL, 1, 2, OPS(d, a, a));
+            break;
+
+        case SLP_OP_INV:
+            t = _vec(o);
+            _op(o, A64M_VFMOVI, 1, 0, OPS(t))->imm = _imm8(o, _pow2(o, 0));
+            _op(o, A64M_VFDIV, 1, 2, OPS(d, t, _get(o, s[0])));
+            break;
+
+        case SLP_OP_NEG: mop = A64M_VFNEG; goto rr;
+        case SLP_OP_ABS: mop = A64M_VFABS; goto rr;
+        case SLP_OP_SQRT: mop = A64M_VFSQRT; goto rr;
+        case SLP_OP_ROUND: mop = A64M_VFRINTN; goto rr;
+        case SLP_OP_FLOOR: mop = A64M_VFRINTM; goto rr;
+        case SLP_OP_CEIL: mop = A64M_VFRINTP; goto rr;
+        rr:
+            _op(o, mop, 1, 1, OPS(d, _get(o, s[0])));
+            break;
+
+        case SLP_OP_FMA:
+        {
+            /* (fmla d, n, m is d + n m, into a copy of the addend; NEGs of
+               the factors make it fmls, one of the addend is made) */
+            int np = 0;
+            slp_val x = _unneg(o, s[0], &np), y = _unneg(o, s[1], &np);
+
+            t = _vec(o);
+            _op(o, SLP_MIR_COPY, 1, 1, OPS(t, _get(o, s[2])));
+            _op(o, np ? A64M_VFMLS : A64M_VFMLA, 1, 3, OPS(d, t, _get(o, x), _get(o, y)));
+            break;
+        }
+
+        case SLP_OP_INSERT:
+            a = _get(o, s[1]);
+            t = _vec(o);
+            _op(o, SLP_MIR_COPY, 1, 1, OPS(t, _get(o, s[0])));
+            _op(o, A64M_VINS, 1, 2, OPS(d, t, a))->imm = s[2];
+            break;
+
+        default:
+            return SLP_ERR_UNSUPPORTED;
+    }
+
+    o->map[r] = d;
+    return SLP_SUCCESS;
+}
+
 /* An arithmetic instruction ins of p (operands s) on floats. */
 static int
 _float(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
@@ -1164,6 +1302,51 @@ _float(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     return SLP_SUCCESS;
 }
 
+static int _reaches(unsigned op, int sz, int64_t c);
+
+/* The register with the address of element i + *off, of sz bytes, of array
+ * arr, less *byte, which is set, for a load or store of 16 bytes (whose
+ * indexed forms do not count in elements).  It is the pointer of a loop,
+ * or the base of the array, or made for all accesses at i in a straight
+ * run. */
+static uint32_t
+_address(a64_isel_struct * o, slong arr, slp_val i, int32_t off, int sz, int64_t * byte)
+{
+    const slp_ptr_struct * e = _slp_isel_ptr_of(o->pt, o->nr_pt, arr, i);
+    uint32_t b = o->base[arr], t;
+    slong k;
+    uint64_t c;
+
+    *byte = sz * (int64_t) off;
+    if (e != NULL)
+        b = e->reg;
+    else if (_const(o, i, &c))
+        *byte = (int64_t) ((c + (uint64_t) (int64_t) off) * (uint64_t) sz);
+    else
+    {
+        for (k = 0; k < FLINT_MIN(o->nr_addr, 8); k++)
+            if (o->addr[k].arr == arr && o->addr[k].i == i)
+                break;
+        if (k == FLINT_MIN(o->nr_addr, 8))
+        {
+            t = _gpr(o);
+            _op(o, A64M_ADD, 1, 2, OPS(t, b, _get(o, i)))->imm = _slp_elem_shift(o->p, arr);
+            k = o->nr_addr++ % 8;
+            o->addr[k].arr = arr;
+            o->addr[k].i = i;
+            o->addr[k].reg = t;
+        }
+        b = o->addr[k].reg;
+    }
+
+    if (!_reaches(A64M_LDR, 16, *byte))
+    {
+        b = _add_const(o, b, *byte);
+        *byte = 0;
+    }
+    return b;
+}
+
 /* Instructions **************************************************************/
 
 static int
@@ -1189,6 +1372,10 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     /* (the pointers left by a loop are for the loop right after it) */
     if (op <= SLP_OP_FI && op != SLP_OP_LOOP_BEGIN && op != SLP_OP_LOOP_END)
         o->nr_ends = 0;
+
+    if (op > SLP_OP_FI && op != SLP_OP_LOAD && op != SLP_OP_STORE
+            && ((r != SLP_NONE && p->vals[r].lanes > 1) || op == SLP_OP_EXTRACT))
+        return _vector(o, ins, s);
 
     if (type == SLP_MAIN && o->limb != 0 && o->limb < 64)
         switch (op)
@@ -1482,6 +1669,25 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             int64_t byte = 0;
             const slp_ptr_struct * e = _slp_isel_ptr_of(o->pt, o->nr_pt, s[load ? 1 : 2], i);
             slp_mins_ptr x;
+
+            if (p->vals[load ? r : s[0]].lanes > 1)
+            {
+                base = _address(o, s[load ? 1 : 2], i, (int32_t) s[load ? 2 : 3], sz, &byte);
+                if (load)
+                {
+                    d = _vec(o);
+                    x = _op(o, A64M_LDR, 1, 1, OPS(d, base));
+                    if (p->arrs[s[1]].kind == SLP_ARR_INPUT)
+                        o->m->vreg[d].flags |= SLP_VREG_REMAT;
+                    o->map[r] = d;
+                }
+                else
+                    x = _op(o, A64M_STR, 0, 2, OPS(_get(o, s[0]), base));
+                x->imm = byte;
+                x->aux = 1 + s[load ? 1 : 2];
+                x->width = 128;
+                return SLP_SUCCESS;
+            }
 
             if (e != NULL)
             {
@@ -1918,7 +2124,7 @@ _pair(a64_isel_struct * o, slong top)
         gone[i] = 0;
         arr[i] = -1;
         if (op == A64M_LDR || op == A64M_LDRX || op == A64M_STR || op == A64M_STRX)
-            arr[i] = _slp_isel_array_of(o->base, o->p->nr_arrs, o->pt, o->nr_pt, m->opnd[x->opnd + 1]);
+            arr[i] = _slp_mins_arr(x);
     }
 
     for (i = 0; i < n; i++)
@@ -1957,7 +2163,7 @@ _pair(a64_isel_struct * o, slong top)
                 if (gone[k])
                     continue;
                 if ((load ? zs : (zs || zl))
-                        && _slp_isel_may_alias(m, arr[i], b, (load ? y : x)->imm, z, arr[k]))
+                        && _slp_isel_may_alias(m, arr[i], b, (load ? y : x)->imm, sz, z, arr[k]))
                     ok = 0;
                 /* (nor may the base change) */
                 for (l = 0; l < z->nr_def; l++)
@@ -2080,7 +2286,8 @@ _step(a64_isel_struct * o, slong top)
         if (first[k] < 0)
         {
             first[k] = ix;
-            ok[k] = (x->imm == 0);
+            /* (a pair is stepped by a multiple of its size) */
+            ok[k] = (x->imm == 0 && (b != 2 || _reaches(x->op, _SLP_MINS_SIZE(x), o->pt[k].step)));
         }
         else
             ok[k] = _reaches(x->op, _SLP_MINS_SIZE(x), x->imm - o->pt[k].step);
@@ -2168,6 +2375,7 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_a
     o.pt = NULL;
     o.nr_pt = 0;
     o.nr_ends = 0;
+    o.nr_addr = 0;
     _slp_isel_scan_init(&o.scan, p, a);
     for (k = 0; k < p->nr_vals; k++)
     {
@@ -2269,6 +2477,8 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_a
             ltop = m->nr_ins;
             lvtop = m->nr_vreg;
         }
+        if (cf)
+            o.nr_addr = 0;
         status = _instruction(&o, ins, _slots(p, ins));
         /* (the constants of loops made before them) */
         if ((ins->op == SLP_OP_LOOP_END || ins->op == SLP_OP_DO_END) && --loops == 0
