@@ -579,6 +579,11 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 5, { 0xc4, 0x41, 0x7e, 0x12, 0xd4 }, "vmovsldup ymm10, ymm12" },
     { 6, { 0x62, 0xf1, 0x7e, 0x48, 0x12, 0xca }, "vmovsldup zmm1, zmm2" },
     { 7, { 0x62, 0xf3, 0x6d, 0x48, 0x25, 0xcb, 0xe2 }, "vpternlogd zmm1, zmm2, zmm3, 226" },
+    { 5, { 0xc5, 0xf5, 0x72, 0xe2, 0x1f }, "vpsrad ymm1, ymm2, 31" },
+    { 7, { 0x62, 0xf1, 0x55, 0x20, 0x72, 0xe2, 0x07 }, "vpsrad ymm21, ymm2, 7" },
+    { 7, { 0x62, 0xd1, 0x25, 0x48, 0x72, 0xe4, 0x1f }, "vpsrad zmm11, zmm12, 31" },
+    { 7, { 0x62, 0xf3, 0x6d, 0x48, 0x25, 0xcb, 0xd4 }, "vpternlogd zmm1, zmm2, zmm3, 212" },
+    { 7, { 0x62, 0xe3, 0x6d, 0x28, 0x25, 0xcb, 0x8e }, "vpternlogd ymm17, ymm2, ymm3, 142" },
 };
 
 static void
@@ -1685,6 +1690,16 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_vx(s, x86_zmm(X86_VMOVSLDUP), 1, 0, 2);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx_i8(s, x86_zmm(X86_VPTERNLOGD | X86_SINGLE | X86_L256), 1, 2, 3, 0xe2);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_shift(s, X86_VPSRAD, 1, 2, 31);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_shift(s, X86_VPSRAD, 21, 2, 7);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_shift(s, x86_zmm(X86_VPSRAD), 11, 12, 31);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_zmm(X86_VPTERNLOGD | X86_SINGLE | X86_L256), 1, 2, 3, 0xd4);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VPTERNLOGD | X86_SINGLE | X86_L256, 17, 2, 3, 0x8e);
 }
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))

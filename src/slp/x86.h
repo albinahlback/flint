@@ -254,6 +254,7 @@ x86_cond_t;
 /* by an imm8 below 32 (x86_vx_shift): vvvv = rm shifted */
 #define X86_VPSLLD  (_X86_VP(1, 0x72) | X86_VEX | X86_EXT(6))
 #define X86_VPSRLD  (_X86_VP(1, 0x72) | X86_VEX | X86_EXT(2))
+#define X86_VPSRAD  (_X86_VP(1, 0x72) | X86_VEX | X86_EXT(4))         /* (signed) */
 /* ... and with AVX-512: a rotation; those by the lanes of rm, mod 32; and
    with an imm8 (X86_CMPU_...), the lanes for which vvvv and rm compare as
    it says, into k reg */
@@ -267,7 +268,9 @@ x86_cond_t;
 #define X86_VSCALEFSD (X86_OP(1, 2, 0x2d, 1) | X86_EVEX)  /* reg = vvvv 2^floor(rm) */
 #define X86_VPTERNLOGD (X86_OP(1, 3, 0x25, 0) | X86_EVEX) /* with an imm8: the truth
                                                              table (255: all ones; 0xca:
-                                                             bitwise reg ? vvvv : rm; 0xe2:
+                                                             bitwise reg ? vvvv : rm; 0xe2, 0xd4 and
+                                                             0x8e, see _slp_x86_isel;
+                                                             0xe2:
                                                              vvvv ? reg : rm) */
 #define X86_VMOVSD_RR (X86_OP(3, 1, 0x10, 1) | X86_EVEX)  /* reg = rm (low), vvvv
                                                              (high): under a mask */

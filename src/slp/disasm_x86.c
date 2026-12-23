@@ -812,12 +812,12 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
              r[reg], r[vvvv], b);
     else if (map == 1 && pp == 1 && !evex && op == 0x76)
         _out(s, n, "vpcmpeqd %s, %s, %s", r[reg], r[vvvv], b);
-    else if (map == 1 && pp == 1 && (op == 0x72 || op == 0x73) && (reg == 6 || reg == 2))
+    else if (map == 1 && pp == 1 && (op == 0x72 || op == 0x73) && (reg == 6 || reg == 2 || (reg == 4 && f)))
     {
         imm = _byte(d);
         if (imm >= (f ? 32u : 64u))
             d->ok = 0;
-        _out(s, n, "%s%s %s, %s, %u", (reg == 6) ? "vpsll" : "vpsrl", f ? "d" : "q", r[vvvv], b, imm);
+        _out(s, n, "%s%s %s, %s, %u", (reg == 6) ? "vpsll" : (reg == 4) ? "vpsra" : "vpsrl", f ? "d" : "q", r[vvvv], b, imm);
     }
     else if (map == 1 && pp <= 1 && op == 0xc2 && (!evex || reg < 8))
     {
@@ -839,7 +839,7 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
     else if (map == 3 && pp == 1 && evex && op == 0x25)
     {
         imm = _byte(d);
-        if (imm != 255 && imm != 0xca && imm != 0xe2)
+        if (imm != 255 && imm != 0xca && imm != 0xe2 && imm != 0xd4 && imm != 0x8e)
             d->ok = 0;
         _out(s, n, "vpternlogd %s, %s, %s, %u", r[reg], r[vvvv], b, imm);
     }

@@ -995,6 +995,7 @@ typedef enum
     X86M_VPSLLDX, X86M_VPSRLDX,             /* fd; fa, fb: by the low 64 bits of fb,
                                                which from 32 on give 0 */
     X86M_VPSLLD, X86M_VPSRLD,               /* fd; fa, imm: by imm < 32 */
+    X86M_VPSRAD,                            /* ... signed */
     X86M_VPROLD,                            /* fd; fa, imm: rotated (AVX-512) */
     X86M_VPROLVD, X86M_VPRORVD,             /* fd; fa, fb: by the lanes of fb, mod 32
                                                (AVX-512) */
@@ -1007,6 +1008,8 @@ typedef enum
                                                one before it, or the converse */
     X86M_VPICK,                             /* fd; fd, fm, fb: the bits of fd where those
                                                of fm are set, else of fb (AVX-512) */
+    X86M_VTERNLOG,                          /* fd; fd, fa, fb, imm: each bit is bit
+                                               4 d + 2 a + b of imm (AVX-512) */
     X86M_END
 }
 x86_mop_t;

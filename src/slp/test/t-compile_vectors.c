@@ -739,13 +739,13 @@ _vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
     for (k = 0; k < nr_op; k++)
     {
         slong at = (k < n) ? k : (slong) n_randint(state, n);
-        int op = n_randint(state, 23);
+        int op = n_randint(state, 26);
 
         cst = n_randint(state, 2) ? edge[n_randint(state, 6)] : (uint32_t) n_randlimb(state);
         s = slp_const_main(p, &cst);
         /* (all counts of a shift, and rotations by any) */
         y = slp_const_z64(p, n_randint(state, 40));
-        slp_fit_length(p, 8, 8, 0);
+        slp_fit_length(p, 20, 24, 0);
         if (n_randint(state, 3) == 0)
             y = n_randint(state, 2) ? cnt : slp_load(p, z, slp_loop_index(l), (int32_t) n_randint(state, 4));
         x = u[at];
@@ -770,6 +770,35 @@ _vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
             case 15: x = slp_insert(p, x, n_randint(state, w), slp_extract(p, f, n_randint(state, w))); break;
             case 16: x = slp_sqr(p, x); break;
             /* (also by one value in all lanes, and of the same) */
+            case 23:
+            case 24:
+            case 25:
+            {
+                /* of two limbs, with a carry in or not; the high ones may be
+                   those of a product, or of a small sum, or any */
+                slp_val lo, hi, cy;
+                int sub = n_randint(state, 2), j;
+
+                cy = (op == 23) ? slp_broadcast(p, slp_const_carry(p, n_randint(state, 4) == 0), w)
+                   : slp_lt(p, u[n_randint(state, n)], f);
+                if (n_randint(state, 4) == 0)
+                    cy = slp_not(p, cy);
+                slp_mulfull(p, &lo, &hi, f, u[n_randint(state, n)]);
+                y = u[n_randint(state, n)];
+                j = n_randint(state, 4);
+                if (j == 1) hi = slp_broadcast(p, s, w);
+                if (j == 2) hi = slp_not(p, y);
+                if (j == 3) hi = f;
+                if (sub) slp_sbb(p, &lo, &cy, x, lo, cy);
+                else if (n_randint(state, 2)) slp_adc(p, &lo, &cy, x, lo, cy);
+                else slp_adc(p, &lo, &cy, lo, x, cy);
+                if (sub) slp_sbb(p, &hi, &cy, y, hi, cy);
+                else if (n_randint(state, 2)) slp_adc(p, &hi, &cy, y, hi, cy);
+                else slp_adc(p, &hi, &cy, hi, y, cy);
+                x = slp_xor(p, slp_rotl(p, lo, slp_const_z64(p, 7)), hi);
+                x = slp_sel(p, cy, x, slp_add(p, x, slp_broadcast(p, slp_const_main(p, &cst), w)));
+                break;
+            }
             case 20:
             case 21:
             case 22:

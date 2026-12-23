@@ -361,10 +361,15 @@ _slp_split), ifs that lanes take differently as SELs, arms skipped if no lane
 takes them, W chosen by cost.c.  Loose threads, besides those of the cost
 model above:
 
-- **vectors of integers**: limbs of 32 bits are in vectors, but for ADC, SBB,
-  CLZ, CTZ, POPCNT and divisions; Z64 and limbs of 8, 16 and 64 bits are done
+- **vectors of integers**: limbs of 32 bits are in vectors, but for CLZ,
+  CTZ, POPCNT and divisions; Z64 and limbs of 8, 16 and 64 bits are done
   lane by lane, so batches of them gain nothing from SIMD.  Then Z/nZ:
   _slp_lower_nmod refuses values of several lanes.
+- **the width of the elements of Z/nZ**: it should not matter whether a
+  program is over nmod, nmod32, nmod16 or nmod8: only the modulus should have
+  to be given.  Whether elements are padded, to leave room for sums reduced
+  late, or packed, for more lanes, is then for the compiler to choose, by
+  the layouts of the arguments.  Till then the ring says it.
 - **layouts of another radix**: a layout can describe digits (radix 2^52 for
   IFMA), but slp_plan refuses it.  Needs the conversions in and out, the
   arithmetic on digits, and the choice between it and full limbs.
@@ -895,6 +900,12 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
   together.  Cycles a vector, as measured (MULHI / MULFULL): M4 0.75 / 1.0
   (4 lanes); Zen 4 1.5 / 2.0 (8 lanes) and 3.0 / 3.6 (16); the Xeon 1.9 / 2.6
   and 3.1 / 4.2.  No kernel uses them yet.
+- **sums and differences with carries of 32-bit limbs** (ADC, SBB) in vectors,
+  for the same: the carries are masks, found by compares, or with AVX-512 by a
+  vpternlogd and a shift.  Cycles a vector, as measured: M4 1.25; Zen 4 1.0 (8
+  lanes) and 2.0 (16); the Xeon 1.33 and 1.9.  Less if there is no carry in, or
+  if an operand is the high half of a product, but not with AVX-512, where only
+  the first saves an instruction.  AVX2 alone is not measured, only counted.
 - **b_sha256** (a block, added later; 512 bits on x86-64, C as above):
 
   | | W | JIT | JIT, W = 1 | JIT, best (W) | C AoS | C AoSoA |

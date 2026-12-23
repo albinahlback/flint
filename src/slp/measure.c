@@ -78,7 +78,8 @@ static const _op_struct _ops[] = {
     { SLP_OP_NEG, 2, 1 }, { SLP_OP_NOT, 2, 1 }, { SLP_OP_FMA, 2, 1 },
     { SLP_OP_BROADCAST, 2, 2 }, { SLP_OP_EXTRACT, 2, 2 }, { SLP_OP_INSERT, 2, 2 },
     { SLP_OP_LOAD, 2, 1 }, { SLP_OP_STORE, 2, 1 },
-    { SLP_OP_MULHI, 2, 1 }, { SLP_OP_MULFULL, 2, 1 }
+    { SLP_OP_MULHI, 2, 1 }, { SLP_OP_MULFULL, 2, 1 },
+    { SLP_OP_ADC, 2, 1 }
 };
 
 /* the most units taken to do the same op, more than any machine has, as the
@@ -97,7 +98,7 @@ static const struct { uint8_t op, as; } _same[] = {
 
 /* ... and on vectors of limbs */
 static const struct { uint8_t op, as; } _same_limb[] = {
-    { SLP_OP_SUB, SLP_OP_ADD }, { SLP_OP_SQR, SLP_OP_MUL }, { SLP_OP_MULLO, SLP_OP_MUL },
+    { SLP_OP_SUB, SLP_OP_ADD }, { SLP_OP_SQR, SLP_OP_MUL }, { SLP_OP_MULLO, SLP_OP_MUL }, { SLP_OP_SBB, SLP_OP_ADC },
     { SLP_OP_DIV_2EXP, SLP_OP_MUL_2EXP }, { SLP_OP_ROTR, SLP_OP_ROTL }, { SLP_OP_MAX, SLP_OP_MIN },
     { SLP_OP_NE, SLP_OP_EQ }, { SLP_OP_LE, SLP_OP_LT }, { SLP_OP_AND, SLP_OP_XOR }, { SLP_OP_OR, SLP_OP_XOR }
 };
@@ -246,6 +247,7 @@ _put(loop_struct * o, slp_t p, const _op_struct * d)
         case SLP_OP_ROTL: slp_rotl(p, x[0], o->three); break;
         case SLP_OP_MULHI: slp_mulhi(p, x[0], x[1]); break;
         case SLP_OP_MULFULL: slp_mulfull(p, &lo, &hi, x[0], x[1]); break;
+        case SLP_OP_ADC: slp_adc(p, &lo, &hi, x[0], x[1], f); break;
         case SLP_OP_XOR: slp_xor(p, x[0], x[1]); break;
         case SLP_OP_NOT: slp_not(p, x[0]); break;
         case SLP_OP_EQ: slp_eq(p, x[0], x[1]); break;
@@ -291,6 +293,7 @@ _link(loop_struct * o, slp_t p, const _op_struct * d, slp_val v)
         case SLP_OP_ROTL: return slp_rotl(p, v, o->three);
         case SLP_OP_MULHI: return slp_mulhi(p, v, x[1]);
         case SLP_OP_MULFULL: slp_mulfull(p, &lo, &hi, v, x[1]); return hi;
+        case SLP_OP_ADC: slp_adc(p, &lo, &hi, v, x[1], f); return lo;
         case SLP_OP_XOR: return slp_xor(p, v, x[1]);
         case SLP_OP_NOT: return slp_not(p, v);
         case SLP_OP_EQ: return slp_sel(p, slp_eq(p, v, x[1]), x[0], x[2]);
@@ -378,7 +381,9 @@ _make(loop_struct * o, slp_code_t f, const _op_struct * const * d, const int * n
         o->x[k] = (o->w > 1) ? slp_load_lanes(p, o->a, o->i, (int32_t) (256 + 16 * k), o->w) : o->s[k];
     }
     if (o->w > 1)
-        o->f[2] = slp_lt(p, o->x[0], o->x[1]);
+        /* (not by <, which is a mask that is negated on x86-64: an ADC then
+           has to turn it back) */
+        o->f[2] = slp_le(p, o->x[0], o->x[1]);
 
     if (chain)
     {

@@ -262,6 +262,7 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vpsrldx", X86_VPSRLDX, F_VRRR, 1, 2, 0 },
     { "vpslld", X86_VPSLLD, F_VSHI, 1, 1, 0 },
     { "vpsrld", X86_VPSRLD, F_VSHI, 1, 1, 0 },
+    { "vpsrad", X86_VPSRAD, F_VSHI, 1, 1, 0 },
     { "vprold", X86_VPROLD, F_VSHI, 1, 1, 0 },
     { "vprolvd", X86_VPROLVD, F_VRRR, 1, 2, 0 },
     { "vprorvd", X86_VPRORVD, F_VRRR, 1, 2, 0 },
@@ -270,6 +271,7 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vmovshdup", X86_VMOVSHDUP, F_VRR, 1, 1, 0 },
     { "vmovsldup", X86_VMOVSLDUP, F_VRR, 1, 1, 0 },
     { "vpick",  X86_VPTERNLOGD | X86_SINGLE | X86_L256, F_VTERN, 1, 3, TI },
+    { "vternlog", X86_VPTERNLOGD | X86_SINGLE | X86_L256, F_VTERN, 1, 3, TI },
 };
 
 #undef LD
@@ -467,7 +469,7 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
             case SLP_OP_BROADCAST:
             case SLP_OP_ADD: case SLP_OP_SUB: case SLP_OP_NEG: case SLP_OP_MUL:
             case SLP_OP_MULLO: case SLP_OP_SQR: case SLP_OP_FMA:
-            case SLP_OP_MULHI: case SLP_OP_MULFULL:
+            case SLP_OP_MULHI: case SLP_OP_MULFULL: case SLP_OP_ADC: case SLP_OP_SBB:
             case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP: case SLP_OP_ROTL: case SLP_OP_ROTR:
             case SLP_OP_MIN: case SLP_OP_MAX:
             case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
@@ -574,6 +576,8 @@ static const slp_op_cost_struct _zen4_ymm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_NOT] = { { 2, 2, 1, Z4_FP } },
     [SLP_OP_MUL] = { { 1, 1, 3, Z4_FMUL } },
     [SLP_OP_MULLO] = { { 1, 1, 3, Z4_FMUL } },
+    [SLP_OP_ADC] = { { 7, 7, 4, Z4_FP } },
+    [SLP_OP_SBB] = { { 7, 7, 4, Z4_FP } },
     [SLP_OP_MULHI] = { { 6, 6, 5, Z4_FP } },
     [SLP_OP_MULFULL] = { { 8, 8, 6, Z4_FP } },
     [SLP_OP_SQR] = { { 1, 1, 3, Z4_FMUL } },
@@ -613,6 +617,8 @@ static const slp_op_cost_struct _zen4_evex_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_NOT] = { { 2, 2, 1, Z4_FP } },
     [SLP_OP_MUL] = { { 1, 1, 3, Z4_FMUL } },
     [SLP_OP_MULLO] = { { 1, 1, 3, Z4_FMUL } },
+    [SLP_OP_ADC] = { { 4, 4, 3, Z4_FP } },
+    [SLP_OP_SBB] = { { 4, 4, 3, Z4_FP } },
     [SLP_OP_MULHI] = { { 6, 6, 5, Z4_FP } },
     [SLP_OP_MULFULL] = { { 8, 8, 6, Z4_FP } },
     [SLP_OP_SQR] = { { 1, 1, 3, Z4_FMUL } },
@@ -665,6 +671,8 @@ static const slp_op_cost_struct _zen4_zmm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_NOT] = { { 2, 8, 2, Z4_FP }, { 1, 2, 1, Z4_FP }, { 1, 2, 1, Z4_FP } },
     /* (only of limbs) */
     [SLP_OP_MULLO] = { { 1, 2, 3, Z4_FMUL } },
+    [SLP_OP_ADC] = { { 4, 8, 3, Z4_FP } },
+    [SLP_OP_SBB] = { { 4, 8, 3, Z4_FP } },
     [SLP_OP_MULHI] = { { 6, 12, 6, Z4_FP } },
     [SLP_OP_MULFULL] = { { 8, 15, 8, Z4_FP } },
     [SLP_OP_ROTL] = { { 1, 2, 2, Z4_SHUF } },
@@ -754,6 +762,8 @@ static const slp_op_cost_struct _gc_ymm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_NOT] = { { 2, 2, 1, GC_FP } },
     [SLP_OP_MUL] = { { 1, 1, 10, GC_P0 } },
     [SLP_OP_MULLO] = { { 1, 1, 10, GC_P0 } },
+    [SLP_OP_ADC] = { { 4, 4, 3, GC_FP } },
+    [SLP_OP_SBB] = { { 4, 4, 3, GC_FP } },
     [SLP_OP_MULHI] = { { 6, 6, 8, GC_FP } },
     [SLP_OP_MULFULL] = { { 8, 8, 8, GC_FP } },
     [SLP_OP_SQR] = { { 1, 1, 10, GC_P0 } },
@@ -800,6 +810,8 @@ static const slp_op_cost_struct _gc_zmm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_NOT] = { { 2, 2, 1, GC_P5 }, { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP } },
     /* (only of limbs) */
     [SLP_OP_MULLO] = { { 1, 1, 11, GC_P0 } },
+    [SLP_OP_ADC] = { { 4, 4, 3, GC_ZFP } },
+    [SLP_OP_SBB] = { { 4, 4, 3, GC_ZFP } },
     [SLP_OP_MULHI] = { { 6, 6, 10, GC_ZFP } },
     [SLP_OP_MULFULL] = { { 8, 8, 10, GC_ZFP } },
     [SLP_OP_ROTL] = { { 1, 1, 1, GC_P0 } },
@@ -1740,7 +1752,8 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 break;
             case F_VTERN:
                 FLINT_ASSERT(x->vec != 0);
-                b->len += x86_vx_i8(s, op, D(0), U(1), U(2), (x->op == X86M_VPICK) ? 0xe2 : 0xca);
+                b->len += x86_vx_i8(s, op, D(0), U(1), U(2), (x->op == X86M_VTERNLOG) ? (unsigned) x->imm
+                                    : (x->op == X86M_VPICK) ? 0xe2 : 0xca);
                 break;
             case F_VPTEST:
                 FLINT_ASSERT(x->vec == 32 && (U(0) | U(1)) < 16);
