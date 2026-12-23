@@ -219,7 +219,7 @@ with the kernels each one opens up:
   above: dot, gemv, GEMM, NTT, sd_fft, CMSIS, 32-bit fields, ML.  Without
   it, compare at the scalar bound and say so.  (Done for doubles and
   floats: NEON, and 256 bits on x86-64, or 512 if the target asks for
-  them (vector_bits); missing: SVE, integers.)
+  them (vector_bits); see "SIMD and batching: what is left" below.)
 - **narrow integer types and arrays (8, 16, 32 bits)**: 31-bit fields,
   Q15/Q31, ChaCha/SHA-256/BLAKE3, byte codecs, GF(2^8).  (Done: limbs of
   8, 16 and 32 bits, one width a program, and their arrays.)
@@ -297,7 +297,9 @@ throughput:
   doubles and floats, half of them with ifs (2026-12-23): 3% slower on
   average on the M4; on Zen 4 3% and 4% (vectors of 256 and 512 bits), and
   7% with AVX2 alone (with the table before the present one); on a Xeon Gold
-  6538Y+ 9% and 11%.  Known to be off:
+  6538Y+ 9% and 11%.  (Measured before slp_if_prob and before ifs on
+  scalars were charged for mispredicted branches, which changed little on
+  these.)  Known to be off:
   - how likely a condition is: the arms of an if count half each, and one
     is run only if a lane takes it (ANY, _slp_guards) where that pays off on
     average over all probabilities, from 20 cycles on.  4 divisions of
@@ -305,16 +307,24 @@ throughput:
     of what they did with vectors of 256 bits, but on the Xeon with 512
     bits still 1.3 times as long as scalars do; and an arm of 20 cycles
     that some lane takes half of the time, at random, takes up to about
-    twice as long as if always run.  slp_if_prob says how
-    likely it is, and this is then weighed by it, the lanes taken to be
-    independent.  Still missing: a profile to get it from, and lanes that go
-    the same way more often than by chance;
+    twice as long as if always run.  slp_if_prob says how likely it is, and
+    this is then weighed by it, the lanes taken to be independent.
+    Still missing: a profile to get it from, and lanes that go the same way
+    more often than by chance;
   - mispredicted branches: 40 cycles for an if by an ANY, and 24 (M4), 33
     (Zen 4) and 27 (Xeon) for one on scalars, with the wait for what it
     depends on.  An if of which nothing is said is taken to be mispredicted a
     quarter of the time, unless its condition stays the same in the loop: too
     often for data that the machine can predict, and too rarely for random
     data where it is taken half of the time;
+  - divisions on the M4: for 4 divisions of doubles in an if, W = 2 is
+    chosen, with 2.7 to 2.8 cycles an element, where W = 16 takes 2.0 to 2.2
+    (with the arm always run).  The estimates are within 10% of each other,
+    and the least W of such is taken (not looked into);
+  - on the Xeon with 512 bits, 4 divisions and a store in an arm taken 5% of
+    the time take 4.9 cycles an element with W = 8, chosen, and 4.0 as
+    scalars; on Zen 4 with 512 bits, a hint of 20% makes 4 divisions take
+    1.18 times as long as without one;
   - 16 registers of doubles on the M4 take up to 1.31 times as long with such
     an if as without, even where it is always taken (not looked into; such a
     W is not chosen);
@@ -334,6 +344,44 @@ throughput:
   may lower their clock for them, were not measured.
 - **slots of 64 bytes**: the stack is not aligned to them, so that a zmm
   register spilled crosses a cache line.
+
+### SIMD and batching: what is left
+
+Done (2026-12-23): batches of doubles and floats in AoSoA layout (slp_plan,
+slp_batch), the lanes in vectors of NEON, AVX2 or AVX-512 (_slp_widen,
+_slp_split), ifs that lanes take differently as SELs, arms skipped if no lane
+takes them, W chosen by cost.c.  Loose threads, besides those of the cost
+model above:
+
+- **vectors of integers**: Z64, limbs and words of 8 to 32 bits are done lane
+  by lane, so batches of them gain nothing from SIMD.  With them, Z/nZ:
+  _slp_lower_nmod refuses values of several lanes.
+- **layouts of another radix**: a layout can describe digits (radix 2^52 for
+  IFMA), but slp_plan refuses it.  Needs the conversions in and out, the
+  arithmetic on digits, and the choice between it and full limbs.
+- **vectorizing a program of one instance**: only a loop marked independent
+  that runs a constant number of times W is widened, which slp_batch makes.
+  A loop of length n so marked could be cut into pieces of W and a rest.
+  Isomorphic straight-line ops are not packed either (left out on purpose for
+  now): FFT codelets, dmat.
+- **reductions across lanes**: a widened loop may carry nothing, so sums, dot
+  products and maxima of one instance are not vectorised (nor split into
+  several accumulators, see above).
+- **the mark of independence proved**, instead of only trusted
+  (slp_loop_independent; slp_run checks it when debugging), at least in
+  simple cases.
+- **what keeps a loop on scalars**: loops inside of arms, do loops and trip
+  counts that differ between lanes, and stores in one arm only to an array
+  that cannot be loaded from (OUTPUT) or whose element is not seen to be
+  there.  slp_batch refuses SEAMs, early RETURNs and values that have several
+  lanes already.
+- **how often an if is taken**: slp_if_prob says it by hand.  It does not say
+  how well it can be predicted (sorted data), and there is no profile to get
+  either from.
+- **the code**: fmla by element and ld1r on arm64; SVE; gathers for loads at
+  addresses that are not consecutive.
+- **batch kernels in p-bench**: it has none.  The timings so far are from
+  programs of their own, on random data, not kept in the tree.
 
 ## Division by divisor
 
@@ -410,8 +458,9 @@ What they showed first (2026-12-21; M4, cycles per element at n = 256):
   element is a chain of 75 to 90 cycles, and the copies of an unrolled
   body are scheduled one after the other, not interleaved, so the
   out-of-order window overlaps only a few elements.
-- **No SIMD**: clang and gcc vectorize the elementwise loops (Horner,
-  Estrin, ddmul, orient2d) 2 doubles wide on M4 and 4 to 8 on Zen 4.
+- **No SIMD** for a loop of one instance (batches have it since): clang and
+  gcc vectorize the elementwise loops (Horner, Estrin, ddmul, orient2d) 2
+  doubles wide on M4 and 4 to 8 on Zen 4.
 - **Relaxed reductions keep one accumulator**: ddot_r takes 1.7
   (lat 3.3) against 0.37 (lat 0.6), since the JIT does not split a
   loop-carried sum into several under SLP_FP_REASSOC.
