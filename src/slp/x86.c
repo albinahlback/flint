@@ -432,86 +432,51 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
  * Of the four floating-point units two add and two multiply, each counted
  * here as one that does both.  (Used for all of x86-64, until there are
  * tables of others, or measurements at run time.) */
-static void
-_cost(slp_op_cost_struct * c, slp_op_t op, int fl)
-{
-    c->nr = 1;
-    c->unit = (fl != 0) ? SLP_UNIT_FP : SLP_UNIT_INT;
-    c->use = 1;
-    c->latency = (fl != 0) ? 3 : 1;
-
-    switch (op)
-    {
-        case SLP_OP_LOAD:
-            c->unit = SLP_UNIT_LOAD;
-            c->latency = (fl != 0) ? 7 : 4;
-            break;
-        case SLP_OP_STORE:
-            c->unit = SLP_UNIT_STORE;
-            c->latency = 1;
-            break;
-        case SLP_OP_MUL: case SLP_OP_SQR:
-            c->latency = 3;
-            break;
-        case SLP_OP_FMA:
-            c->latency = 4;
-            break;
-        case SLP_OP_DIV: case SLP_OP_REM: case SLP_OP_DIVREM: case SLP_OP_INV:
-            /* (one unit divides, a double in 5 cycles, a float in 3) */
-            c->use = (fl == 64) ? 10 : (fl != 0) ? 6 : 28;
-            c->latency = (fl == 64) ? 13 : (fl != 0) ? 10 : 12;
-            break;
-        case SLP_OP_SQRT:
-            c->use = (fl == 64) ? 18 : 10;
-            c->latency = (fl == 64) ? 21 : 15;
-            break;
-        case SLP_OP_MIN: case SLP_OP_MAX:
-            /* (made as IEEE 754-2019 has them) */
-            if (fl != 0)
-            {
-                c->nr = (op == SLP_OP_MIN) ? 3 : 5;
-                c->use = (op == SLP_OP_MIN) ? 2 : 3;
-                c->latency = 4;
-            }
-            break;
-        case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP:
-            if (fl != 0)
-            {
-                c->nr = 8;
-                c->use = 4;
-                c->latency = 12;
-            }
-            break;
-        case SLP_OP_SEL:
-            /* (through the general registers) */
-            if (fl != 0)
-            {
-                c->nr = 4;
-                c->use = 2;
-                c->latency = 6;
-            }
-            break;
-        case SLP_OP_NEG: case SLP_OP_ABS: case SLP_OP_BROADCAST:
-            c->latency = 1;
-            break;
-        case SLP_OP_INSERT: case SLP_OP_EXTRACT:
-            c->nr = 2;
-            c->latency = 3;
-            break;
-        case SLP_OP_SET_Z64: case SLP_OP_GET_Z64: case SLP_OP_GET_BITS: case SLP_OP_SET_BITS:
-            c->unit = SLP_UNIT_FP;
-            c->latency = 4;
-            break;
-        default:
-            break;
-    }
-}
+static const slp_op_cost_struct _zen4_cost[SLP_OP_COUNT][3] = {
+    [SLP_OP_LOAD] = { { 1, SLP_UNIT_LOAD, 1, 4 }, { 1, SLP_UNIT_LOAD, 1, 7 }, { 1, SLP_UNIT_LOAD, 1, 7 } },
+    [SLP_OP_STORE] = { { 1, SLP_UNIT_STORE, 1, 1 }, { 1, SLP_UNIT_STORE, 1, 1 }, { 1, SLP_UNIT_STORE, 1, 1 } },
+    [SLP_OP_MUL] = { { 1, SLP_UNIT_INT, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
+    [SLP_OP_SQR] = { { 1, SLP_UNIT_INT, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
+    [SLP_OP_FMA] = { { 1, SLP_UNIT_INT, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
+    /* one unit divides, a double in 5 cycles, a float in 3 */
+    [SLP_OP_DIV] = { { 1, SLP_UNIT_INT, 28, 12 }, { 1, SLP_UNIT_FP, 6, 10 }, { 1, SLP_UNIT_FP, 10, 13 } },
+    [SLP_OP_REM] = { { 1, SLP_UNIT_INT, 28, 12 }, { 1, SLP_UNIT_FP, 6, 10 }, { 1, SLP_UNIT_FP, 10, 13 } },
+    [SLP_OP_DIVREM] = { { 1, SLP_UNIT_INT, 28, 12 }, { 1, SLP_UNIT_FP, 6, 10 }, { 1, SLP_UNIT_FP, 10, 13 } },
+    [SLP_OP_INV] = { { 1, SLP_UNIT_INT, 28, 12 }, { 1, SLP_UNIT_FP, 6, 10 }, { 1, SLP_UNIT_FP, 10, 13 } },
+    [SLP_OP_SQRT] = { { 0 }, { 1, SLP_UNIT_FP, 10, 15 }, { 1, SLP_UNIT_FP, 18, 21 } },
+    /* made as IEEE 754-2019 has them */
+    [SLP_OP_MIN] = { { 0 }, { 3, SLP_UNIT_FP, 2, 4 }, { 3, SLP_UNIT_FP, 2, 4 } },
+    [SLP_OP_MAX] = { { 0 }, { 5, SLP_UNIT_FP, 3, 4 }, { 5, SLP_UNIT_FP, 3, 4 } },
+    /* by several instructions, on both sides */
+    [SLP_OP_MUL_2EXP] = { { 0 }, { 8, SLP_UNIT_FP, 4, 12 }, { 8, SLP_UNIT_FP, 4, 12 } },
+    [SLP_OP_DIV_2EXP] = { { 0 }, { 8, SLP_UNIT_FP, 4, 12 }, { 8, SLP_UNIT_FP, 4, 12 } },
+    /* through the general registers */
+    [SLP_OP_SEL] = { { 0 }, { 4, SLP_UNIT_FP, 2, 6 }, { 4, SLP_UNIT_FP, 2, 6 } },
+    [SLP_OP_NEG] = { { 0 }, { 1, SLP_UNIT_FP, 1, 1 }, { 1, SLP_UNIT_FP, 1, 1 } },
+    [SLP_OP_ABS] = { { 0 }, { 1, SLP_UNIT_FP, 1, 1 }, { 1, SLP_UNIT_FP, 1, 1 } },
+    [SLP_OP_BROADCAST] = { { 0 }, { 1, SLP_UNIT_FP, 1, 1 }, { 1, SLP_UNIT_FP, 1, 1 } },
+    [SLP_OP_INSERT] = { { 2, SLP_UNIT_INT, 1, 3 }, { 2, SLP_UNIT_FP, 1, 3 }, { 2, SLP_UNIT_FP, 1, 3 } },
+    [SLP_OP_EXTRACT] = { { 2, SLP_UNIT_INT, 1, 3 }, { 2, SLP_UNIT_FP, 1, 3 }, { 2, SLP_UNIT_FP, 1, 3 } },
+    /* to or from the general registers */
+    [SLP_OP_SET_Z64] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
+    [SLP_OP_GET_Z64] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
+    [SLP_OP_GET_BITS] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
+    [SLP_OP_SET_BITS] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
+};
 
 static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
-    static const slp_machine_struct zen4 = { 6, { 4, 2, 2, 1 }, 14, 2, 200, _cost };
-    static const slp_machine_struct zen4_evex = { 6, { 4, 2, 2, 1 }, 30, 2, 200, _cost };
+    static const slp_machine_struct zen4 = {
+        6, { 4, 2, 2, 1 }, 14, 2, 200,
+        { { 1, SLP_UNIT_INT, 1, 1 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
+        _zen4_cost
+    };
+    static const slp_machine_struct zen4_evex = {
+        6, { 4, 2, 2, 1 }, 30, 2, 200,
+        { { 1, SLP_UNIT_INT, 1, 1 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
+        _zen4_cost
+    };
 
     return (t != NULL && (t->features & SLP_X86_EVEX) == SLP_X86_EVEX) ? &zen4_evex : &zen4;
 }

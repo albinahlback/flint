@@ -202,7 +202,9 @@ typedef enum
 slp_unit_t;
 
 /* What an instruction of the IR takes: nr machine instructions, for use
- * cycles of one unit, their result being there after latency cycles. */
+ * cycles of one unit, their result being there after latency cycles.
+ * (Any unit of its kind is taken to do it; of an op that only some do, use
+ * is more, such that so many cycles of all come to the same.) */
 typedef struct
 {
     uint8_t nr;
@@ -220,9 +222,11 @@ typedef struct
     uint8_t nr_fregs;                   /* registers for MAIN */
     uint8_t branch;                     /* cycles without issue for an if */
     int window;                         /* instructions in flight */
-    /* Sets c to the cost of op, not a control op, on Z64 (fl = 0), or on
-       floats of fl bits, a scalar or a vector that a register holds. */
-    void (* cost)(slp_op_cost_struct * c, slp_op_t op, int fl);
+    /* The cost of an op, not a control op, on Z64 (0), or on floats (1) or
+       doubles (2), a scalar or a vector that a register holds: cost[op], or
+       where its nr is 0 (not given), rest. */
+    slp_op_cost_struct rest[3];
+    const slp_op_cost_struct (* cost)[3];
 }
 slp_machine_struct;
 

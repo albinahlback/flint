@@ -334,62 +334,39 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
  * if costs what one on random data was measured to, at least.  (Used
  * for all of arm64, until there are tables of others, or measurements at run
  * time.) */
-static void
-_cost(slp_op_cost_struct * c, slp_op_t op, int fl)
-{
-    c->nr = 1;
-    c->unit = (fl != 0) ? SLP_UNIT_FP : SLP_UNIT_INT;
-    c->use = 1;
-    c->latency = (fl != 0) ? 2 : 1;
-
-    switch (op)
-    {
-        case SLP_OP_LOAD:
-            c->unit = SLP_UNIT_LOAD;
-            c->latency = 4;
-            break;
-        case SLP_OP_STORE:
-            c->unit = SLP_UNIT_STORE;
-            c->latency = 1;
-            break;
-        case SLP_OP_MUL: case SLP_OP_SQR: case SLP_OP_FMA:
-        case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
-            c->latency = 3;
-            break;
-        case SLP_OP_DIV: case SLP_OP_REM: case SLP_OP_DIVREM: case SLP_OP_INV:
-            /* (one of the four units divides) */
-            c->use = (fl != 0) ? 4 : 6;
-            c->latency = (fl == 64) ? 10 : 8;
-            break;
-        case SLP_OP_SQRT:
-            c->use = 8;
-            c->latency = (fl == 64) ? 13 : 10;
-            break;
-        /* (by several instructions, on both sides) */
-        case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP:
-            if (fl != 0)
-            {
-                c->nr = 8;
-                c->use = 4;
-                c->latency = 10;
-            }
-            break;
-        case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
-            break;
-        /* (to or from the general registers) */
-        case SLP_OP_SET_Z64: case SLP_OP_GET_Z64: case SLP_OP_GET_BITS: case SLP_OP_SET_BITS:
-            c->unit = SLP_UNIT_FP;
-            c->latency = 4;
-            break;
-        default:
-            break;
-    }
-}
+static const slp_op_cost_struct _m4_cost[SLP_OP_COUNT][3] = {
+    [SLP_OP_LOAD] = { { 1, SLP_UNIT_LOAD, 1, 4 }, { 1, SLP_UNIT_LOAD, 1, 4 }, { 1, SLP_UNIT_LOAD, 1, 4 } },
+    [SLP_OP_STORE] = { { 1, SLP_UNIT_STORE, 1, 1 }, { 1, SLP_UNIT_STORE, 1, 1 }, { 1, SLP_UNIT_STORE, 1, 1 } },
+    [SLP_OP_MUL] = { { 1, SLP_UNIT_INT, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
+    [SLP_OP_SQR] = { { 1, SLP_UNIT_INT, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
+    [SLP_OP_FMA] = { { 1, SLP_UNIT_INT, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
+    [SLP_OP_ROUND] = { { 0 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
+    [SLP_OP_FLOOR] = { { 0 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
+    [SLP_OP_CEIL] = { { 0 }, { 1, SLP_UNIT_FP, 1, 3 }, { 1, SLP_UNIT_FP, 1, 3 } },
+    /* one of the four floating-point units divides */
+    [SLP_OP_DIV] = { { 1, SLP_UNIT_INT, 6, 8 }, { 1, SLP_UNIT_FP, 4, 8 }, { 1, SLP_UNIT_FP, 4, 10 } },
+    [SLP_OP_REM] = { { 1, SLP_UNIT_INT, 6, 8 }, { 1, SLP_UNIT_FP, 4, 8 }, { 1, SLP_UNIT_FP, 4, 10 } },
+    [SLP_OP_DIVREM] = { { 1, SLP_UNIT_INT, 6, 8 }, { 1, SLP_UNIT_FP, 4, 8 }, { 1, SLP_UNIT_FP, 4, 10 } },
+    [SLP_OP_INV] = { { 1, SLP_UNIT_INT, 6, 8 }, { 1, SLP_UNIT_FP, 4, 8 }, { 1, SLP_UNIT_FP, 4, 10 } },
+    [SLP_OP_SQRT] = { { 0 }, { 1, SLP_UNIT_FP, 8, 10 }, { 1, SLP_UNIT_FP, 8, 13 } },
+    /* by several instructions, on both sides */
+    [SLP_OP_MUL_2EXP] = { { 0 }, { 8, SLP_UNIT_FP, 4, 10 }, { 8, SLP_UNIT_FP, 4, 10 } },
+    [SLP_OP_DIV_2EXP] = { { 0 }, { 8, SLP_UNIT_FP, 4, 10 }, { 8, SLP_UNIT_FP, 4, 10 } },
+    /* to or from the general registers */
+    [SLP_OP_SET_Z64] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
+    [SLP_OP_GET_Z64] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
+    [SLP_OP_GET_BITS] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
+    [SLP_OP_SET_BITS] = { { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 }, { 1, SLP_UNIT_FP, 1, 4 } },
+};
 
 static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
-    static const slp_machine_struct m4 = { 10, { 6, 4, 3, 2 }, 31, 2, 300, _cost };
+    static const slp_machine_struct m4 = {
+        10, { 6, 4, 3, 2 }, 31, 2, 300,
+        { { 1, SLP_UNIT_INT, 1, 1 }, { 1, SLP_UNIT_FP, 1, 2 }, { 1, SLP_UNIT_FP, 1, 2 } },
+        _m4_cost
+    };
 
     (void) t;
     return &m4;

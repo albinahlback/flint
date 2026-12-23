@@ -63,6 +63,15 @@ typedef struct
 }
 slp_cost_struct;
 
+/* The cost of op, on floats of fl bits, or on Z64 if fl is 0. */
+static const slp_op_cost_struct *
+_op_cost(const slp_machine_struct * mach, slp_op_t op, int fl)
+{
+    int k = (fl == 0) ? 0 : (fl == 32) ? 1 : 2;
+
+    return (mach->cost[op][k].nr != 0) ? mach->cost[op] + k : mach->rest + k;
+}
+
 static const uint32_t *
 _slots(slp_srcptr p, slp_ins_srcptr ins)
 {
@@ -287,7 +296,7 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
     {
         slp_ins_srcptr ins = p->ins + ix;
         const uint32_t * in = _slots(p, ins);
-        slp_op_cost_struct c;
+        const slp_op_cost_struct * c;
         slp_val v;
         double t;
 
@@ -340,10 +349,10 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
            MAIN) */
         v = (ins->nr_out != 0 && ins->op != SLP_OP_EXTRACT && ins->op != SLP_OP_EQ && ins->op != SLP_OP_NE
                 && ins->op != SLP_OP_LT && ins->op != SLP_OP_LE) ? ins->out0 : in[0];
-        o->mach->cost(&c, (slp_op_t) ins->op, _in_freg(p, v) ? o->fl : 0);
-        s->nr += c.nr;
-        s->use[c.unit] += c.use;
-        t = _latest(o, in, ins->nr_in) + c.latency;
+        c = _op_cost(o->mach, (slp_op_t) ins->op, _in_freg(p, v) ? o->fl : 0);
+        s->nr += c->nr;
+        s->use[c->unit] += c->use;
+        t = _latest(o, in, ins->nr_in) + c->latency;
         for (k = 0; k < ins->nr_out; k++)
             o->time[ins->out0 + k] = t;
         s->end = FLINT_MAX(s->end, t);
