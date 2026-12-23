@@ -72,6 +72,9 @@ _costs_files(flint_rand_t state)
         t = c->host;
         if (_slp_compiler_machine(c, &t)->cost != (const slp_op_cost_struct (*)[3]) c->costs->cost[_slp_backend(t.arch)->lanes(&t, 64, 0, SLP_OP_BROADCAST) == 8])
             flint_throw(FLINT_ERROR, "costs: not used for the host\n");
+        for (k = 0; k < 3; k++)
+            if (_slp_compiler_machine(c, &t)->vcost[SLP_OP_ADD][k].nr == 0)
+                flint_throw(FLINT_ERROR, "costs: none for vectors, column %wu\n", (ulong) k);
         t.features ^= 1;
         if (_slp_compiler_machine(c, &t) != _slp_backend(t.arch)->machine(&t))
             flint_throw(FLINT_ERROR, "costs: used for other features\n");
@@ -95,12 +98,12 @@ _costs_files(flint_rand_t state)
             if (_costs_read(d, s, n_randint(state, len)) == SLP_SUCCESS)
                 flint_throw(FLINT_ERROR, "costs: read a part of a file\n");
         strcpy(u, s);
-        k = strlen("slp-costs 1 ");
+        k = strlen("slp-costs 2 ");
         u[k] = (u[k] == 'X') ? 'Y' : 'X';
         if (_costs_read(d, u, len) != SLP_ERR_UNSUPPORTED)
             flint_throw(FLINT_ERROR, "costs: read those of another processor\n");
         strcpy(u, s);
-        u[k - 2] = '2';
+        u[k - 2] = '1';
         if (_costs_read(d, u, len) != SLP_ERR_UNSUPPORTED)
             flint_throw(FLINT_ERROR, "costs: read another version\n");
         for (iter = 0; iter < 5; iter++)
@@ -221,7 +224,8 @@ TEST_FUNCTION_START(slp_measure, state)
     for (vectors = 0; vectors < 2; vectors++)
     {
         status = _slp_measure(&m, c, t, vectors, 0);
-        if (status == SLP_ERR_UNSUPPORTED)
+        if (status == SLP_ERR_UNSUPPORTED && (_slp_backend(t->arch) == NULL || _slp_backend(t->arch)->isel == NULL
+                    || _slp_backend(t->arch)->lanes(t, 64, 0, SLP_OP_BROADCAST) == 1))
             break;
         if (status != SLP_SUCCESS)
             TEST_FUNCTION_FAIL("vectors = %d: status %d\n", vectors, status);
@@ -244,6 +248,20 @@ TEST_FUNCTION_START(slp_measure, state)
                             vectors, slp_op_info[op].name, k, e->nr, e->use, e->latency,
                             (ulong) e->units, m.time[op][k], m.latency[op][k]);
             }
+
+        /* vectors of limbs: of each op that the target has on them */
+        for (op = 0; op < SLP_OP_COUNT; op++)
+        {
+            const slp_op_cost_struct * e = m.limb + op;
+            int has = vectors && op != SLP_OP_ANY
+                && _slp_backend(t->arch)->lanes(t, 0, 32, (slp_op_t) op) > 1;
+
+            if ((has && e->nr == 0) || (!vectors && e->nr != 0)
+                    || (e->nr != 0 && (e->use == 0 || e->latency == 0 || e->units == 0
+                            || !(m.time[op][3] > 0) || !(m.latency[op][3] >= 0))))
+                TEST_FUNCTION_FAIL("vectors = %d: %s of limbs: { %d, %d, %d, %wx }\n", vectors,
+                        slp_op_info[op].name, e->nr, e->use, e->latency, (ulong) e->units);
+        }
     }
 
     slp_compiler_clear(c);

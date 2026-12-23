@@ -15,7 +15,8 @@
  *
  *     p-cost [bits]
  *
- * for vectors of so many bits (0, the default, for those the target has, and
+ * (words, floats, doubles, and in the comment vectors of 32-bit limbs) for
+ * vectors of so many bits (0, the default, for those the target has, and
  * 1 for scalars); or
  *
  *     p-cost save FILE
@@ -93,7 +94,11 @@ main(int argc, char ** argv)
     for (op = 0; op < SLP_OP_COUNT; op++)
     {
         if (m.cost[op][0].nr == 0 && m.cost[op][1].nr == 0 && m.cost[op][2].nr == 0)
-            continue;
+        {
+            /* (only of vectors of limbs) */
+            if (m.limb[op].nr == 0)
+                continue;
+        }
         flint_printf("    [SLP_OP_");
         for (s = slp_op_info[op].name; *s != 0; s++)
             flint_printf("%c", toupper((unsigned char) *s));
@@ -106,6 +111,12 @@ main(int argc, char ** argv)
         for (k = 0; k < 3; k++)
             if (m.cost[op][k].nr == 0) flint_printf(" -");
             else flint_printf(" %.2f:%.1f", m.time[op][k], m.latency[op][k]);
+        if (m.limb[op].nr != 0)
+        {
+            flint_printf("; limbs ");
+            _print_cost(m.limb + op);
+            flint_printf(" %.2f:%.1f", m.time[op][3], m.latency[op][3]);
+        }
         flint_printf(" */\n");
     }
 

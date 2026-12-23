@@ -96,6 +96,7 @@ _slp_compiler_measure(slp_compiler_t c, int rests)
         for (op = 0; op < SLP_OP_COUNT; op++)
         {
             s->cost[k][op][0] = m[1].cost[op][0];
+            s->vcost[k][op][0] = m[1].limb[op];
             for (i = 1; i < 3; i++)
             {
                 s->cost[k][op][i] = m[0].cost[op][i];
@@ -165,12 +166,13 @@ _slp_compiler_two_widths(const slp_compiler_t c, const slp_target_struct * t)
 /* A line for the processor, one for each size of vectors, each followed by
  * those for its costs that are given, and a last one:
  *
- *     slp-costs 1 PROCESSOR FEATURES
+ *     slp-costs 2 PROCESSOR FEATURES
  *     vectors BITS ISSUE
  *     OP VECTOR COLUMN NR USE LATENCY UNITS
  *     end
  *
- * Ops are by name, as their numbers may change. */
+ * Ops are by name, as their numbers may change.  (Version 1 had no vectors of
+ * limbs.) */
 
 int
 slp_compiler_fprint_costs(FILE * fp, const slp_compiler_t c)
@@ -182,7 +184,7 @@ slp_compiler_fprint_costs(FILE * fp, const slp_compiler_t c)
     if (s == NULL || !_slp_cpu_id(cpu))
         return SLP_ERR_UNSUPPORTED;
 
-    flint_fprintf(fp, "slp-costs 1 %s %wx\n", cpu, (ulong) c->host.features);
+    flint_fprintf(fp, "slp-costs 2 %s %wx\n", cpu, (ulong) c->host.features);
     for (k = 0; k < s->nr; k++)
     {
         flint_fprintf(fp, "vectors %d %d\n", s->bits[k], s->issue[k]);
@@ -233,7 +235,7 @@ slp_compiler_fread_costs(slp_compiler_t c, FILE * fp)
     /* (features fit in 32 bits, the least a long has) */
     if (!_line(line, sizeof(line), fp) || sscanf(line, "slp-costs %d %63s %lx", &version, name, &f) != 3)
         return SLP_ERR_FORMAT;
-    if (version != 1 || strcmp(name, cpu) != 0 || f != (unsigned long) c->host.features)
+    if (version != 2 || strcmp(name, cpu) != 0 || f != (unsigned long) c->host.features)
         return SLP_ERR_UNSUPPORTED;
 
     s = flint_calloc(1, sizeof(slp_costs_struct));

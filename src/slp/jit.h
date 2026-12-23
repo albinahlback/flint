@@ -639,13 +639,15 @@ void _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach
  * of the targets, its table being cost (so that the struct may not be moved
  * or copied without setting mach.cost again); time and latency are what
  * cost was rounded from: the cycles between two results of an op, and those
- * until a result is there. */
+ * until a result is there.  Vectors of limbs of 32 bits are apart from words,
+ * in limb, and the last column of time and latency. */
 typedef struct
 {
     slp_machine_struct mach;
     slp_op_cost_struct cost[SLP_OP_COUNT][3];
-    double time[SLP_OP_COUNT][3];
-    double latency[SLP_OP_COUNT][3];
+    slp_op_cost_struct limb[SLP_OP_COUNT];
+    double time[SLP_OP_COUNT][4];
+    double latency[SLP_OP_COUNT][4];
     double ghz;                 /* the clock, roughly */
     int lanes;                  /* of the doubles measured */
     int steady;                 /* whether all was timed at full speed; if not,
@@ -655,12 +657,12 @@ slp_measure_struct;
 
 /* Measures the costs of ops in code for the target t (see measure.c), whose
  * features the host must have: of floats and doubles, scalars, or if vectors
- * is not 0, vectors, and of words with them.  It runs for a few seconds, in
+ * is not 0, vectors, also of limbs of 32 bits, and of words with them.  It runs for a few seconds, in
  * which nothing else should, and on a machine with cores of several kinds,
  * measures the one that it runs on.  Where the machine slows down on the way,
  * it rests for a second and goes on, at most rests times (0 for a quick look;
  * 30 are plenty).  Not measured are the registers, the window and the
- * branches, which are left as t has them, and ops that only limbs have.
+ * branches, which are left as t has them, and ops that only scalar limbs have.
  * Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if t has no vectors of floats,
  * is not the host, or no code can be run. */
 int _slp_measure(slp_measure_struct * m, slp_compiler_t c, const slp_target_struct * t, int vectors, int rests);
