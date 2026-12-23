@@ -2139,7 +2139,7 @@ _pair(a64_isel_struct * o, slong top)
 
         for (j = i + 1; j < n; j++)
         {
-            slp_mins_struct * y = m->ins + top + j;
+            slp_mins_struct * y = m->ins + top + j, x0;
             int64_t lo;
             int ok = 1;
 
@@ -2173,6 +2173,8 @@ _pair(a64_isel_struct * o, slong top)
             if (!ok)
                 continue;
 
+            /* (_op may move the instructions of m) */
+            x0 = *x;
             if (load)
             {
                 uint32_t d0 = m->opnd[x->opnd], d1 = m->opnd[y->opnd], aux = x->aux;
@@ -2180,12 +2182,11 @@ _pair(a64_isel_struct * o, slong top)
 
                 if (y->imm < x->imm)
                     FLINT_SWAP(uint32_t, d0, d1);
-                /* (x may move as _op grows m) */
                 t = *_op(o, A64M_LDP, 2, 1, OPS(d0, d1, b));
                 t.imm = lo;
                 t.aux = aux;
-                t.single = x->single;
-                t.width = x->width;
+                t.single = x0.single;
+                t.width = x0.width;
                 m->nr_ins--;
                 m->ins[top + i] = t;
             }
@@ -2199,8 +2200,8 @@ _pair(a64_isel_struct * o, slong top)
                 t = *_op(o, A64M_STP, 0, 3, OPS(v0, v1, b));
                 t.imm = lo;
                 t.aux = aux;
-                t.single = x->single;
-                t.width = x->width;
+                t.single = x0.single;
+                t.width = x0.width;
                 m->nr_ins--;
                 m->ins[top + j] = t;
             }
