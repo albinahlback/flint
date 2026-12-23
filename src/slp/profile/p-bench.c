@@ -5529,7 +5529,10 @@ _bench_batch(const char * dir, const batch_kernel * K, const compiler * cc, int 
                 flint_printf(" %8.2f%c", V[jat[k]].t * unit, (k == best) ? '*' : ' ');
             else
                 flint_printf(" %8s ", "-");
-        flint_printf("  %5.2f\n", V[jat[chosen]].t / V[jat[best]].t);
+        flint_printf("  %5.2f", V[jat[chosen]].t / V[jat[best]].t);
+        if (plan->target.vector_bits != 0)
+            flint_printf("  (%d bits)", plan->target.vector_bits);
+        flint_printf("\n");
         goto done;
     }
 

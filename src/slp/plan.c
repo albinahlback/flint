@@ -106,55 +106,108 @@ _check_fixed(const slp_layout_struct * l, const slp_t p, slong k)
 #define MAX_REGS 8
 #define MAX_LANES 64
 
-/* The instances that code for the plan computes at once, given that the
- * caller fixed none and nr_ret is set: the W of the least estimated time an
- * instance, or the first that is near it, as fewer lanes take less memory at
- * a time. */
-static int
-_choose_lanes(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
+/* Vectors of 512 bits are taken unless the time estimated with them is above
+ * this times that with 256: where the estimates are the same, they are mostly
+ * faster, as half as many instructions do the work. */
+#define WIDER 1.1
+
+/* The time estimated for an instance by the plan, whose lanes are set, or -1
+ * if it is not compiled so. */
+static double
+_estimate(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
 {
     const slp_target_struct * t = &plan->target;
-    const slp_backend_struct * B = _slp_backend(t->arch);
-    int v = B->lanes(t, _slp_ctx_float(p->ctx), _slp_ctx_limb(p->ctx), SLP_OP_BROADCAST);
-    slp_plan_struct y = *plan;
+    double cost = -1;
+    slp_t q;
+
+    slp_init(q, p->ctx);
+    if (slp_batch(q, p, plan) == SLP_SUCCESS)
+    {
+        _slp_compiler_optimize(c, q, plan->fp);
+        if (_slp_compiler_widen(c, t, plan->fp) == SLP_SUCCESS)
+        {
+            _slp_arena_reset(&c->arena);
+            cost = _slp_cost(&c->work, _slp_backend(t->arch)->machine(t), &c->arena) / plan->lanes;
+        }
+    }
+    slp_clear(q);
+    /* (the ring may be gone when c is used next) */
+    _slp_reset(&c->work, c->limb);
+    _slp_reset(&c->tmp, c->limb);
+    return cost;
+}
+
+/* Sets plan->lanes, the instances that code for the plan computes at once, to
+ * the W of the least estimated time an instance, or the first that is near it,
+ * as fewer lanes take less memory at a time; or to fixed if that is not 0.
+ * Returns the estimate. */
+static double
+_choose_lanes(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, int fixed)
+{
+    const slp_target_struct * t = &plan->target;
+    int v = _slp_backend(t->arch)->lanes(t, _slp_ctx_float(p->ctx), _slp_ctx_limb(p->ctx), SLP_OP_BROADCAST);
     double cost[8], best = 0;
     int lanes[8], nr = 0, k, w;
 
-    if (!plan->batch || v == 1 || plan->objective != SLP_OBJECTIVE_THROUGHPUT)
-        return 1;
+    if (fixed != 0)
+    {
+        plan->lanes = fixed;
+        return _estimate(plan, c, p);
+    }
 
     for (w = 1; w <= FLINT_MIN(v * MAX_REGS, MAX_LANES); w = (w == 1) ? v : 2 * w)
     {
-        slp_t q;
-        int status;
-
-        y.lanes = w;
-        slp_init(q, p->ctx);
-        status = slp_batch(q, p, &y);
-        if (status == SLP_SUCCESS)
-        {
-            _slp_compiler_optimize(c, q, plan->fp);
-            status = _slp_compiler_widen(c, t, plan->fp);
-        }
-        slp_clear(q);
-        if (status != SLP_SUCCESS)
+        plan->lanes = w;
+        cost[nr] = _estimate(plan, c, p);
+        if (cost[nr] < 0)
             break;
-
-        _slp_arena_reset(&c->arena);
         lanes[nr] = w;
-        cost[nr] = _slp_cost(&c->work, B->machine(t), &c->arena) / w;
         best = (nr == 0) ? cost[0] : FLINT_MIN(best, cost[nr]);
         nr++;
     }
 
-    /* (the ring may be gone when c is used next) */
-    _slp_reset(&c->work, c->limb);
-    _slp_reset(&c->tmp, c->limb);
-
     for (k = 0; k < nr; k++)
         if (cost[k] <= 1.1 * best)
-            return lanes[k];
-    return 1;
+        {
+            plan->lanes = lanes[k];
+            return cost[k];
+        }
+    plan->lanes = 1;
+    return -1;
+}
+
+/* Sets plan->lanes, to fixed if that is not 0, and the size of the vectors if
+ * the target leaves it open; the rest of what the caller asked for, and
+ * nr_ret, are set. */
+static void
+_choose(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, int fixed)
+{
+    const slp_backend_struct * B = _slp_backend(plan->target.arch);
+    double cost, cost2;
+    int lanes;
+
+    plan->lanes = (fixed != 0) ? fixed : 1;
+    if (!plan->batch || fixed == 1 || plan->objective != SLP_OBJECTIVE_THROUGHPUT
+            || B->lanes(&plan->target, _slp_ctx_float(p->ctx), _slp_ctx_limb(p->ctx), SLP_OP_BROADCAST) == 1)
+        return;
+
+    if (B->two_widths == NULL || !B->two_widths(&plan->target))
+    {
+        if (fixed == 0)
+            _choose_lanes(plan, c, p, 0);
+        return;
+    }
+
+    plan->target.vector_bits = 256;
+    cost = _choose_lanes(plan, c, p, fixed);
+    lanes = plan->lanes;
+    plan->target.vector_bits = 512;
+    cost2 = _choose_lanes(plan, c, p, fixed);
+    if (cost2 < 0 || (cost >= 0 && cost2 > WIDER * cost))
+    {
+        plan->target.vector_bits = 256;
+        plan->lanes = lanes;
+    }
 }
 
 int
@@ -221,7 +274,7 @@ slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
         while (plan->nr_ret < 2 && p->ins[ix].in[plan->nr_ret] != SLP_NONE)
             plan->nr_ret++;
 
-    plan->lanes = (lanes != 0) ? lanes : _choose_lanes(plan, c, p);
+    _choose(plan, c, p, lanes);
 
     for (k = 0; k < p->nr_args; k++)
         if (plan->fixed[k] != PLAN_FIXED)

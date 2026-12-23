@@ -698,6 +698,15 @@ _machine(const slp_target_struct * t)
     return (zmm && t->model == SLP_MODEL_ZEN4) ? &zen4_zmm : &zen4_evex;
 }
 
+/* (on Golden Cove 512 bits are nearly always best; of other models, the costs
+   with them are not known) */
+static int
+_two_widths(const slp_target_struct * t)
+{
+    return (t->features & SLP_X86_EVEX) == SLP_X86_EVEX && t->vector_bits == 0
+        && t->model == SLP_MODEL_ZEN4;
+}
+
 static int
 _constant(unsigned op)
 {
@@ -717,7 +726,7 @@ _remake(unsigned op)
 const slp_backend_struct _slp_x86_backend = {
     _slp_x86_mop_info, X86M_END, _gpr, sizeof(_gpr), _fpr, sizeof(_fpr), 14, SLP_X86_EVEX, _reg_name, _cond_name,
     X86M_SETCC, X86_NE, X86_B, X86_O, _slp_x86_no_flags, _slp_x86_narrow, _test, _negate,
-    _carries, _wide, _enters, _lanes, _machine, _slp_x86_isel, _slp_x86_fold, _slp_x86_peep, _slp_x86_folded,
+    _carries, _wide, _enters, _lanes, _machine, _two_widths, _slp_x86_isel, _slp_x86_fold, _slp_x86_peep, _slp_x86_folded,
     _constant, _remake, _slp_x86_emit, _slp_x86_boxed
 };
 

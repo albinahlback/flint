@@ -283,6 +283,10 @@ typedef struct
     /* The machine that code for t is tuned for (NULL if there is none, for
        a target without vectors). */
     const slp_machine_struct * (* machine)(const slp_target_struct * t);
+    /* Whether t leaves it open if vectors are of 256 or 512 bits, has both,
+       and its machine has the costs of each and is not always best with one,
+       so that slp_plan should compare them (NULL if never). */
+    int (* two_widths)(const slp_target_struct * t);
     /* Instruction selection (NULL if there is none yet), emission and the
        boxed entry, as _slp_arm64_isel, _slp_arm64_emit and
        _slp_arm64_boxed. */

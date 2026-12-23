@@ -916,6 +916,25 @@ same run, as its clock varies, the median of three):
 | b_biquad | 0.93 (32) | | 0.86, or 0.4 against the slow runs (64) |
 | b_bschol | 0.95 (16) | | 1.00 (8) |
 
+### 256 or 512 bits
+
+With vector_bits = 0, slp_plan estimates both on Zen 4, and takes 512 bits
+unless that is above 1.1 of the time with 256 (WIDER in plan.c).  On Golden
+Cove it takes 512 without comparing.  The time of what a rule chooses over that
+of the better width, measured on the float kernels above and sums of 8, 32 and
+128 products, on average (and at worst):
+
+| | 512 unless above 1.1 | 512 if below 0.99 | always 256 | always 512 |
+|---|---|---|---|---|
+| Zen 4 | 1.004 (1.04) | 1.05 (1.24, b_biquad) | 1.09 (1.35) | 1.02 (1.16, b_fft) |
+| Xeon | 1.002 (1.03) | 1.00 (1.00) | 1.38 (1.77) | 1.002 (1.03) |
+
+(1.1 was picked on these kernels.)  On Zen 4 the estimates are the same for
+most, as each half of a vector takes a unit for a cycle, but the times are not:
+with 512 bits half as many instructions do the work, and more values are in
+registers.  Comparing makes slp_plan take twice as long.  Other models with
+AVX-512 have no costs for 512 bits, and get 256.
+
 What is left: where most values are in memory the estimates
 are too low, by 2 and more.  slp_plan takes up to twice as long as before for
 these kernels (0.1 to 0.8 ms on M4).

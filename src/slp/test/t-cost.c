@@ -432,6 +432,102 @@ _cost_guards(slp_compiler_t c, const slp_target_struct * t)
     gr_ctx_clear(ctx);
 }
 
+/* The size of vectors that slp_plan takes: the one it is told, or if that is
+ * left open, on Zen 4, 512 bits unless their estimate is higher by a tenth;
+ * with the lanes that go with it. */
+static void
+_cost_widths(slp_compiler_t c)
+{
+    static const slp_model_t models[] = { SLP_MODEL_ZEN4, SLP_MODEL_GOLDEN_COVE, SLP_MODEL_GENERIC };
+    gr_ctx_t ctx;
+    slp_target_struct t;
+    slp_opts_struct opts = { NULL, 0, SLP_OBJECTIVE_DEFAULT };
+    slong nr[2] = { 0, 0 };
+    int i, kind, fix, b;
+
+    memset(&t, 0, sizeof(t));
+    opts.target = &t;
+    t.arch = SLP_ARCH_X86_64;
+    for (i = 0; i < 6; i++)
+        for (kind = 0; kind < COST_KINDS; kind++)
+            for (fix = 0; fix < 3; fix++)
+            {
+                slp_t p;
+                slp_layout_t l;
+                slp_plan_t plan;
+                int lanes[3], bits[3], known = (i == 0), w = (fix == 2) ? 16 : 1;
+
+                t.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | ((i % 2 == 0) ? SLP_X86_EVEX : 0);
+                t.model = models[i / 2];
+                GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+                slp_init(p, ctx);
+                _cost_program(p, kind, 32);
+                slp_plan_init(plan, p, 1);
+                if (fix != 0)
+                {
+                    GR_MUST_SUCCEED(slp_layout_native(l, SLP_MAIN, ctx, w));
+                    slp_plan_fix(plan, 0, l);
+                }
+                /* (0 last, and planned again, to see that nothing is left of
+                   the plans before) */
+                for (b = 2; b >= 0; b--)
+                {
+                    t.vector_bits = 256 * b;
+                    if (slp_plan(plan, c, p, &opts) != SLP_SUCCESS)
+                        flint_throw(FLINT_ERROR, "widths: no plan\n");
+                    lanes[b] = plan->lanes;
+                    bits[b] = plan->target.vector_bits;
+                    if (t.vector_bits != 256 * b || (b != 0 && bits[b] != 256 * b) || (fix != 0 && lanes[b] != w))
+                        flint_throw(FLINT_ERROR, "widths: %d lanes of %d bits, not %d\n", lanes[b], bits[b], 256 * b);
+                }
+
+                if (!known || fix == 1)
+                {
+                    if (bits[0] != 0)
+                        flint_throw(FLINT_ERROR, "widths: %d bits chosen (%d)\n", bits[0], i);
+                }
+                else
+                {
+                    double x[2];
+
+                    if ((bits[0] != 256 && bits[0] != 512) || lanes[0] != lanes[bits[0] / 256])
+                        flint_throw(FLINT_ERROR, "widths: %d lanes of %d bits\n", lanes[0], bits[0]);
+                    nr[bits[0] / 512]++;
+                    for (b = 1; b <= 2; b++)
+                    {
+                        slp_t q;
+                        slong k;
+
+                        plan->lanes = lanes[b];
+                        plan->target.vector_bits = 256 * b;
+                        if (fix == 0)
+                            for (k = 0; k < plan->nr_args; k++)
+                                if (!plan->args[k].shared)
+                                    GR_MUST_SUCCEED(slp_layout_native(plan->args + k, SLP_MAIN, ctx, lanes[b]));
+                        slp_init(q, ctx);
+                        if (slp_batch(q, p, plan) != SLP_SUCCESS)
+                            flint_throw(FLINT_ERROR, "widths: no batch\n");
+                        _slp_compiler_optimize(c, q, 0);
+                        if (_slp_compiler_widen(c, &plan->target, 0) != SLP_SUCCESS)
+                            flint_throw(FLINT_ERROR, "widths: not widened\n");
+                        _slp_arena_reset(&c->arena);
+                        x[b - 1] = _slp_cost(&c->work, _slp_backend(t.arch)->machine(&plan->target), &c->arena) / lanes[b];
+                        _slp_reset(&c->work, c->limb);
+                        _slp_reset(&c->tmp, c->limb);
+                        slp_clear(q);
+                    }
+                    if ((bits[0] == 512) ? (x[1] > 1.11 * x[0]) : (x[1] < 1.09 * x[0]))
+                        flint_throw(FLINT_ERROR, "widths: %d bits, for %f and %f\n", bits[0], x[0], x[1]);
+                }
+                slp_plan_clear(plan);
+                slp_clear(p);
+                gr_ctx_clear(ctx);
+            }
+
+    if (nr[0] == 0 || nr[1] == 0)
+        flint_throw(FLINT_ERROR, "widths: %wd of 256 bits, %wd of 512\n", nr[0], nr[1]);
+}
+
 TEST_FUNCTION_START(slp_cost, state)
 {
     slp_compiler_t c;
@@ -443,6 +539,7 @@ TEST_FUNCTION_START(slp_cost, state)
 
     slp_compiler_init(c);
     _cost_512(c);
+    _cost_widths(c);
     memset(&t, 0, sizeof(t));
     opts.target = &t;
 

@@ -488,7 +488,8 @@ typedef struct
     int vector_bits;            /* of SVE vectors, 0 without SVE; for x86-64,
                                    of the vectors to use: 256, or 512 with
                                    AVX-512, or 0 for what is best on the
-                                   model (512 on Golden Cove, else 256) */
+                                   model (512 on Golden Cove, else 256), or
+                                   for the program where slp_plan can tell */
 }
 slp_target_struct;
 
@@ -1200,7 +1201,11 @@ void slp_plan_fix_native(slp_plan_t plan, slong k);
  * cost.c), from 1 and the first few powers of 2 times the lanes of a
  * register: more than those of one let several instances be done at once
  * where each waits for its own results.  They are 1 if the target has no
- * vectors for the ring, or the objective is latency.  Returns SLP_SUCCESS, or
+ * vectors for the ring, or the objective is latency.  If the vector_bits of
+ * the target are 0, and which vectors are best on its model depends on the
+ * program (Zen 4), those of 512 bits are chosen unless they are estimated to be
+ * slower by more than a little, and the choice is set in plan->target.
+ * Returns SLP_SUCCESS, or
  *
  *   - SLP_ERR_ARG if plan is not of p, or a layout is not valid for its
  *     argument (0 lanes, of other words, shared with more than one lane, or
