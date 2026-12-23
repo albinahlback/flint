@@ -321,7 +321,7 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
         case SLP_OP_MIN: case SLP_OP_MAX: case SLP_OP_NEG: case SLP_OP_ABS:
         case SLP_OP_SQRT: case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
         case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
-        case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR:
+        case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
             return 128 / fl;
         default:
             return 1;

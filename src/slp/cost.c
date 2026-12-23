@@ -129,14 +129,14 @@ _use(const slp_cost_struct * o, slp_cost_sum_struct * s, const slp_op_cost_struc
     s->use[_set_of(o, c->units)] += n * c->use;
 }
 
-/* The value that says of what ins is: an operand of a compare or an EXTRACT
- * (CARRYs of several lanes are in the registers of MAIN), else what it
+/* The value that says of what ins is: an operand of a compare, an EXTRACT or
+ * an ANY (CARRYs of several lanes are in the registers of MAIN), else what it
  * makes. */
 static slp_val
 _ins_val(const slp_cost_struct * o, slp_ins_srcptr ins)
 {
-    return (ins->nr_out != 0 && ins->op != SLP_OP_EXTRACT && ins->op != SLP_OP_EQ && ins->op != SLP_OP_NE
-            && ins->op != SLP_OP_LT && ins->op != SLP_OP_LE) ? ins->out0 : _slots(o->p, ins)[0];
+    return (ins->nr_out != 0 && ins->op != SLP_OP_EXTRACT && ins->op != SLP_OP_ANY && ins->op != SLP_OP_EQ
+            && ins->op != SLP_OP_NE && ins->op != SLP_OP_LT && ins->op != SLP_OP_LE) ? ins->out0 : _slots(o->p, ins)[0];
 }
 
 /* The cost of instruction ins, not a control op, of the program. */

@@ -720,6 +720,20 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
         _out(s, n, "vpmovm2%s %s, k%u", w ? "q" : "d", r[reg], rm);
         return 1;
     }
+    if (map == 2 && (pp == 1 || pp == 2) && evex && op == 0x27)
+    {
+        if (mem || k[0] != 0 || reg >= 8)
+            return 0;
+        _out(s, n, "vptest%sm%s k%u, %s, %s", (pp == 2) ? "n" : "", w ? "q" : "d", reg, r[vvvv], r[rm]);
+        return 1;
+    }
+    if (map == 2 && pp == 1 && !evex && op == 0x17)
+    {
+        if (mem || w || vvvv != 0)
+            return 0;
+        _out(s, n, "vptest %s, %s", r[reg], r[rm]);
+        return 1;
+    }
 
     /* W is that of the size of the lanes for the FMAs, and with EVEX for all
        (vpternlogd as one on floats); else it is 0 */
@@ -943,6 +957,8 @@ _vex(_dis * d, char * s, size_t n, int two)
         else
             return 0;
     }
+    else if (map == 1 && pp == 0 && !w && op == 0x98 && !mem && d->reg < 8 && d->rm < 8)
+        _out(s, n, "kortestw k%u, k%u", d->reg, d->rm);
     else if (map == 3 && pp == 1 && !w && (op == 0x04 || op == 0x05))
     {
         imm = _byte(d);

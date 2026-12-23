@@ -220,6 +220,8 @@ x86_cond_t;
 #define X86_VBLENDPD (X86_OP(1, 3, 0x0d, 0) | X86_VEX | X86_L256)       /* reg = rm in the lanes
                                                                set in imm8, else vvvv (VEX only) */
 
+#define X86_VPTEST (X86_OP(1, 2, 0x17, 0) | X86_VEX | X86_L256) /* flags: ZF = 1 if reg & rm is 0,
+                                                             CF = 1 if ~reg & rm is (VEX only) */
 #define X86_VBLENDVPD (X86_OP(1, 3, 0x4b, 0) | X86_VEX | X86_L256)      /* reg = rm in the lanes
                                                                whose sign bit is set in the
                                                                register imm8 / 16, else vvvv
@@ -238,10 +240,15 @@ x86_cond_t;
 #define X86_VPMOVM2Q (X86_OP(2, 2, 0x38, 1) | X86_EVEX | X86_L256)      /* ymm reg = all ones in the
                                                                lanes set in the mask register
                                                                rm, else 0 (DQ) */
+#define X86_VPTESTMQ (X86_OP(1, 2, 0x27, 1) | X86_EVEX | X86_L256)      /* k reg = the lanes where
+                                                               vvvv & rm is not 0 */
+#define X86_VPTESTNMQ (X86_OP(2, 2, 0x27, 1) | X86_EVEX | X86_L256)     /* and those where it is */
 /* mask registers, in x86_vex (VEX, L = 0): reg the k register or GPR (32
    bits) written, rm the other */
 #define X86_KMOVW_KR (X86_OP(0, 1, 0x92, 0) | X86_VEX)
 #define X86_KMOVW_RK (X86_OP(0, 1, 0x93, 0) | X86_VEX)
+#define X86_KORTESTW (X86_OP(0, 1, 0x98, 0) | X86_VEX)      /* ZF = 1 if reg | rm is 0, of k
+                                                               registers */
 
 /* predicates of vcmpsd */
 #define X86_CMP_EQ_OQ   0

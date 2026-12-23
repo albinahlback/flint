@@ -920,6 +920,11 @@ typedef enum
                                                the mask fm is set, else of fb (AVX2) */
     X86M_VBSL,                              /* fd; fd, fa, fb: the bits of fa where those
                                                of fd are set, else of fb (AVX-512) */
+    X86M_VPTEST,                            /* f; fa, fb: ZF if fa & fb = 0, CF if
+                                               ~fa & fb = 0 (AVX2) */
+    X86M_VTESTK,                            /* f; fa, imm: ZF if no lane of fa is
+                                               not 0, or with imm = 1 if none is 0,
+                                               by k1 (AVX-512) */
     X86M_END
 }
 x86_mop_t;

@@ -479,7 +479,7 @@ _vec_masks(slp_compiler_t c, int single, flint_rand_t state)
 
         t = u[n_randint(state, nu)];
         f = u[n_randint(state, nu)];
-        op = (int) n_randint(state, 14);
+        op = (int) n_randint(state, 15);
         t = (op == 0) ? slp_eq(p, b, d) : (op == 1) ? slp_ne(p, b, d)
                 : (op == 2) ? slp_lt(p, b, d) : (op == 3) ? slp_le(p, b, d)
                 : (op == 4) ? slp_and(p, t, f) : (op == 5) ? slp_or(p, t, f)
@@ -488,6 +488,7 @@ _vec_masks(slp_compiler_t c, int single, flint_rand_t state)
                 : (op == 10) ? slp_sel(p, t, f, u[n_randint(state, nu)])
                 : (op == 11) ? slp_insert(p, t, n_randint(state, w), slp_extract(p, f, n_randint(state, w)))
                 : (op == 12) ? slp_insert(p, t, n_randint(state, w), slp_lt(p, slp_loop_index(l), m))
+                : (op == 13) ? slp_broadcast(p, slp_any(p, t), w)
                 : slp_broadcast(p, slp_extract(p, t, n_randint(state, w)), w);
         u[nu++] = t;
         if (n_randint(state, 3) == 0)

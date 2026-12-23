@@ -240,6 +240,16 @@ _parts(slp_split_struct * o, slong ix)
     return SLP_SUCCESS;
 }
 
+/* a or b, or b if a is SLP_NONE. */
+static slp_val
+_or(slp_split_struct * o, slp_val a, slp_val b)
+{
+    if (a == SLP_NONE)
+        return b;
+    slp_fit_length(o->q, 1, 1, 0);
+    return slp_or(o->q, a, b);
+}
+
 static int
 _instruction(slp_split_struct * o, slong ix)
 {
@@ -253,8 +263,8 @@ _instruction(slp_split_struct * o, slong ix)
     slong k;
     int l, j, w, vec, lanes;
 
-    /* (an EXTRACT and a STORE have no result that is a vector) */
-    lanes = (op == SLP_OP_EXTRACT || op == SLP_OP_STORE) ? p->vals[s[0]].lanes
+    /* (an EXTRACT, an ANY and a STORE have no result that is a vector) */
+    lanes = (op == SLP_OP_EXTRACT || op == SLP_OP_ANY || op == SLP_OP_STORE) ? p->vals[s[0]].lanes
           : (r != SLP_NONE) ? p->vals[r].lanes : 1;
     if (op <= SLP_OP_FI || lanes == 1)
         return _parts(o, ix);
@@ -322,6 +332,24 @@ _instruction(slp_split_struct * o, slong ix)
 
         case SLP_OP_EXTRACT:
             o->part[o->at[r]] = _lane(o, s[0], (int) s[1]);
+            return SLP_SUCCESS;
+
+        case SLP_OP_ANY:
+            /* of the OR of the vectors, and then with the scalars */
+            a = SLP_NONE;
+            if (_nr_vec(o, s[0]) != 0 && o->lanes[op] == o->w && o->lanes[SLP_OP_OR] == o->w)
+            {
+                for (j = 0; j < _nr_vec(o, s[0]); j++)
+                    a = _or(o, a, _part(o, s[0], j));
+                slp_fit_length(q, 1, 1, 0);
+                a = slp_any(q, a);
+                l = _nr_vec(o, s[0]) * o->w;
+            }
+            else
+                l = 0;
+            for ( ; l < lanes; l++)
+                a = _or(o, a, _lane(o, s[0], l));
+            o->part[o->at[r]] = a;
             return SLP_SUCCESS;
 
         default:

@@ -703,6 +703,10 @@ _verify_lanes(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s)
             ok = w >= 2 && LANES(r) == 1 && s[1] < (uint32_t) w;
             break;
 
+        case SLP_OP_ANY:
+            ok = LANES(s[0]) >= 2 && LANES(r) == 1;
+            break;
+
         default:
             w = LANES(s[0]);
             for (k = 1; k < nr_in; k++)

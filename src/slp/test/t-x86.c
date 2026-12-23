@@ -526,6 +526,15 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 7, { 0x62, 0xa3, 0x7d, 0x40, 0x25, 0xc0, 0xff }, "vpternlogd zmm16, zmm16, zmm16, 255" },
     { 6, { 0x62, 0xf2, 0xfe, 0x48, 0x38, 0xd9 }, "vpmovm2q zmm3, k1" },
     { 6, { 0x62, 0xe2, 0x7e, 0x48, 0x38, 0xd9 }, "vpmovm2d zmm19, k1" },
+    { 5, { 0xc4, 0xe2, 0x7d, 0x17, 0xca }, "vptest ymm1, ymm2" },
+    { 5, { 0xc4, 0x42, 0x7d, 0x17, 0xce }, "vptest ymm9, ymm14" },
+    { 6, { 0x62, 0xf2, 0xed, 0x28, 0x27, 0xca }, "vptestmq k1, ymm2, ymm2" },
+    { 6, { 0x62, 0xb2, 0x65, 0x20, 0x27, 0xcb }, "vptestmd k1, ymm19, ymm19" },
+    { 6, { 0x62, 0x92, 0x8e, 0x20, 0x27, 0xce }, "vptestnmq k1, ymm30, ymm30" },
+    { 6, { 0x62, 0xf2, 0x66, 0x28, 0x27, 0xcb }, "vptestnmd k1, ymm3, ymm3" },
+    { 6, { 0x62, 0xb2, 0xf5, 0x40, 0x27, 0xc9 }, "vptestmq k1, zmm17, zmm17" },
+    { 6, { 0x62, 0xf2, 0x6e, 0x48, 0x27, 0xca }, "vptestnmd k1, zmm2, zmm2" },
+    { 4, { 0xc5, 0xf8, 0x98, 0xc9 }, "kortestw k1, k1" },
 };
 
 static void
@@ -1526,6 +1535,24 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_evex(s, x86_zmm(X86_VPMOVM2Q), 3, 0, 1, 0);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_evex(s, x86_zmm(x86_sized(X86_VPMOVM2Q, 32)), 19, 0, 1, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VPTEST, 1, 0, 2);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_VPTEST, 9, 0, 14);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex(s, X86_VPTESTMQ, 1, 2, 2, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex(s, x86_sized(X86_VPTESTMQ, 32), 1, 19, 19, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex(s, X86_VPTESTNMQ, 1, 30, 30, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex(s, x86_sized(X86_VPTESTNMQ, 32), 1, 3, 3, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex(s, x86_zmm(X86_VPTESTMQ), 1, 17, 17, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex(s, x86_zmm(x86_sized(X86_VPTESTNMQ, 32)), 1, 2, 2, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vex(s, X86_KORTESTW, 1, 0, 1);
 }
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))
@@ -1620,6 +1647,9 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 6, { 0xc4, 0xe3, 0xed, 0x4b, 0xcb, 0x40 } },  /* (W 1) */
     { 7, { 0x62, 0xf3, 0x6d, 0x28, 0x25, 0xcb, 0x96 } },    /* vpternlogd ymm, 0x96 */
     { 6, { 0x62, 0xe2, 0xfe, 0x08, 0x38, 0xd9 } },  /* vpmovm2q xmm */
+    { 5, { 0xc4, 0xe2, 0x79, 0x17, 0xca } },  /* vptest xmm1, xmm2 */
+    { 6, { 0x62, 0xf2, 0xed, 0x08, 0x27, 0xca } },  /* vptestmq k1, xmm2, xmm2 */
+    { 5, { 0xc4, 0xe1, 0xf8, 0x98, 0xc9 } },  /* kortestq k1, k1 */
     { 6, { 0x62, 0xf1, 0xed, 0x68, 0x58, 0xcb } },  /* vaddpd, L'L 3 */
     { 7, { 0x62, 0xf3, 0xfd, 0x48, 0x19, 0xdc, 0x04 } },    /* vextractf64x2 from zmm, 4 */
     { 6, { 0x62, 0xc2, 0xfe, 0x28, 0x38, 0xd9 } },  /* (k1 with a high bit) */

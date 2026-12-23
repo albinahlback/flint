@@ -117,14 +117,15 @@ slp_type_t;
  * A value has one lane (a scalar) or more, each holding an element of its
  * type.  Arguments and constants are scalars, and so are the conditions of
  * IF, DO_END and ASSUME, trip counts, the indices of loops, of LOAD and of
- * STORE, and what is returned.  Ops from MOVE on, but for the last three,
+ * STORE, and what is returned.  Ops from MOVE on, but for the last four,
  * act on each lane by itself: all their operands have the same number of
  * lanes, which their results get (SEL then selects by lane, and a shift
  * has a count for each).  Values carried by loops and the results of ifs
  * may have any number.  A LOAD or STORE of W lanes accesses W consecutive
  * elements, lane 0 that of the index.  BROADCAST puts a scalar in all
- * lanes, INSERT replaces one lane, and EXTRACT reads one; their operand or
- * result that is not a scalar has at least 2 lanes.
+ * lanes, INSERT replaces one lane, EXTRACT reads one, and ANY says whether
+ * any is 1; their operand or result that is not a scalar has at least 2
+ * lanes.
  *
  * Limbs are MAIN values over the limb ring: Z/2^w Z of width w = 64
  * (gr_ctx_init_limb) or 8, 16 or 32 (gr_ctx_init_uint), all called the
@@ -231,6 +232,7 @@ typedef enum
                              * -> v with a in this lane */
     SLP_OP_EXTRACT,         /* (v)              imm: lane
                              * -> this lane of v */
+    SLP_OP_ANY,             /* (CARRY v) -> 1 if any lane of v is 1, else 0 */
 
     SLP_OP_COUNT
 }
@@ -1640,6 +1642,29 @@ SLP_INLINE slp_val slp_extract(slp_t p, slp_val v, int lane)
     ins->in[1] = lane;
 
     p->vals[r].type = p->vals[v].type;
+    p->vals[r].kind = SLP_VAL_INS;
+    p->vals[r].lanes = 1;
+    p->vals[r].aux = p->nr_ins;
+
+    p->nr_ins++;
+    p->nr_vals++;
+    return r;
+}
+
+/* Whether any lane of the CARRY v is 1, as a scalar. */
+SLP_INLINE slp_val slp_any(slp_t p, slp_val v)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slp_val r = p->nr_vals;
+
+    ins->op = SLP_OP_ANY;
+    ins->flags = 0;
+    ins->nr_in = 1;
+    ins->nr_out = 1;
+    ins->out0 = r;
+    ins->in[0] = v;
+
+    p->vals[r].type = SLP_CARRY;
     p->vals[r].kind = SLP_VAL_INS;
     p->vals[r].lanes = 1;
     p->vals[r].aux = p->nr_ins;

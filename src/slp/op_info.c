@@ -93,6 +93,7 @@ const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
     [SLP_OP_BROADCAST]     = {"broadcast",     0, 1, 1, Z | C | M, F},
     [SLP_OP_INSERT]        = {"insert",        1, 2, 1, Z | C | M, F},
     [SLP_OP_EXTRACT]       = {"extract",       1, 1, 1, Z | C | M, F},
+    [SLP_OP_ANY]           = {"any",           0, 1, 1, C,         0},
 };
 
 int

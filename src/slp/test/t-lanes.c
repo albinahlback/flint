@@ -440,7 +440,7 @@ _lanes_block(_lanes_gen * g, slong nr, int depth)
 
     for ( ; nr > 0; nr--)
     {
-        int what = n_randint(g->state, 12), type = n_randint(g->state, 3), vec = n_randint(g->state, 4) != 0;
+        int what = n_randint(g->state, 13), type = n_randint(g->state, 3), vec = n_randint(g->state, 4) != 0;
         int lane = n_randint(g->state, g->w), op = n_randint(g->state, 3);
         /* (over floats, also ops that would make large integers) */
         int fop = _slp_ctx_float(p->ctx) ? n_randint(g->state, 8) : 0;
@@ -513,6 +513,14 @@ _lanes_block(_lanes_gen * g, slong nr, int depth)
             a = *_lanes_pick(g, type, 1);
             r.v[0] = g->split ? a.v[lane] : slp_extract(p, a.v[0], lane);
             *_lanes_push(g, type, 0) = (r.type = type, r.vec = 0, r);
+        }
+        else if (what == 11)
+        {
+            a = *_lanes_pick(g, SLP_CARRY, 1);
+            r.v[0] = g->split ? a.v[0] : slp_any(p, a.v[0]);
+            for (l = 1; l < PER(g, &a); l++)
+                r.v[0] = slp_or(p, r.v[0], a.v[l]);
+            *_lanes_push(g, SLP_CARRY, 0) = (r.type = SLP_CARRY, r.vec = 0, r);
         }
         else
         {

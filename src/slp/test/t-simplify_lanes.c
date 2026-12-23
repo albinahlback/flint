@@ -343,6 +343,8 @@ enum
     S_READ,         /* extract(broadcast(s), 3) = s */
     S_OTHER,        /* insert(x, 1, extract(x, 2)): as it is */
     S_FROM,         /* insert(x, 1, extract(y, 1)): as it is */
+    S_ANY,          /* sel(any(broadcast(c)), s, t): no ANY */
+    S_ANY_TWICE,    /* any(x < y) twice: one ANY */
     S_KNOWN,        /* assume n == 0; extract(insert(x, 1, n), 1) and
                        y + broadcast(n), on Z64: 0 and y */
     S_NR
@@ -357,7 +359,7 @@ _sl_test_case(int what, slp_arena_ptr ar)
         { SLP_OP_ADD, 1, 4, 3 }, { SLP_OP_ADD, 2, 4, 3 },
         { SLP_OP_INSERT, 1, 4, 1 }, { SLP_OP_INSERT, 0, 4, 0 }, { SLP_OP_BROADCAST, 1, 4, 1 },
         { SLP_OP_EXTRACT, 1, 1, 1 }, { SLP_OP_EXTRACT, 0, 1, 0 }, { SLP_OP_INSERT, 1, 4, 2 },
-        { SLP_OP_INSERT, 1, 4, 2 },
+        { SLP_OP_INSERT, 1, 4, 2 }, { SLP_OP_ANY, 0, 1, 4 }, { SLP_OP_ANY, 1, 1, 5 },
         { SLP_OP_ADD, 0, 4, 2 } };
     gr_ctx_t ctx;
     slp_t p, q;
@@ -421,6 +423,16 @@ _sl_test_case(int what, slp_arena_ptr ar)
             break;
         case S_OTHER: x = slp_insert(p, x, 1, slp_extract(p, x, 2)); break;
         case S_FROM: x = slp_insert(p, x, 1, slp_extract(p, y, 1)); break;
+        case S_ANY:
+        case S_ANY_TWICE:
+            for (k = 0; k < 2; k++)
+            {
+                y = (what == S_ANY) ? slp_broadcast(p, slp_lt(p, s, t), 4) : slp_lt(p, x, slp_load_lanes(p, a, i, 4, 4));
+                y = slp_broadcast(p, slp_sel(p, slp_any(p, y), k ? t : s, s), 4);
+                slp_store(p, r, i, (int32_t) (4 * k), y);
+            }
+            x = y;
+            break;
         case S_KNOWN:
             u = slp_load_lanes(p, b, i, 0, 4);
             v = slp_broadcast(p, n, 4);

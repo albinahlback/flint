@@ -2292,8 +2292,8 @@ _lane(x86_isel_struct * o, slp_val v)
     return t;
 }
 
-/* An instruction ins of p (operands s) that makes a mask by lanes, or is a
- * SEL by one. */
+/* An instruction ins of p (operands s) that makes a mask by lanes, or is an
+ * ANY of one or a SEL by one. */
 static int
 _mask(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
@@ -2335,6 +2335,23 @@ _mask(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_OR:
             a = _get(o, s[0]);
             d = _vop(o, (op == SLP_OP_AND) ? X86M_VANDPD : X86M_VORPD, a, _get(o, s[1]));
+            break;
+
+        case SLP_OP_ANY:
+            /* ZF if no lane is set, or for a mask that is negated CF if all
+               are (with AVX-512, ZF if none is found to be 0) */
+            a = o->map[s[0]];
+            if (o->evex)
+            {
+                d = _flags(o, X86_NE);
+                _op(o, X86M_VTESTK, 1, 1, OPS(d, a))->imm = o->inv[s[0]];
+            }
+            else
+            {
+                b = o->inv[s[0]] ? _makef(o, _fones(o)) : a;
+                d = _flags(o, o->inv[s[0]] ? X86_AE : X86_NE);
+                _op(o, X86M_VPTEST, 1, 2, OPS(d, a, b));
+            }
             break;
 
         case SLP_OP_SEL:
@@ -2514,7 +2531,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         o->rdx_val = SLP_NONE;
 
     if (op > SLP_OP_FI && op != SLP_OP_LOAD && op != SLP_OP_STORE
-            && ((r != SLP_NONE && p->vals[r].lanes > 1) || op == SLP_OP_EXTRACT))
+            && ((r != SLP_NONE && p->vals[r].lanes > 1) || op == SLP_OP_EXTRACT || op == SLP_OP_ANY))
         return _vector(o, ins, s);
     if (o->fl && type == SLP_MAIN && _float_op(op))
         return _float(o, ins, s);

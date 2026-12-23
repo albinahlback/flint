@@ -91,7 +91,10 @@ enum
     F_VBCASTK,                  /* fd; fd, fa, rc: kmovw k1, rc; op fd {k1}, fa */
     F_VONES,                    /* fd: vpcmpeqd fd, fd, fd */
     F_VBLENDV,                  /* fd; fm, fa, fb: op fd, fb, fa, fm */
-    F_VTERN                     /* fd; fd, fa, fb: op fd, fa, fb, 0xca */
+    F_VTERN,                    /* fd; fd, fa, fb: op fd, fa, fb, 0xca */
+    F_VPTEST,                   /* f; fa, fb: op fa, fb */
+    F_VTESTK                    /* f; fa, imm: vptestmq k1, fa, fa, or with imm = 1
+                                   vptestnmq; kortestw k1, k1 */
 };
 
 #define LD SLP_MOP_LOAD
@@ -244,6 +247,8 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vones",  X86_VPCMPEQD, F_VONES, 1, 0, 0 },
     { "vblendv", X86_VBLENDVPD, F_VBLENDV, 1, 3, 0 },
     { "vbsl",   X86_VPTERNLOGD, F_VTERN, 1, 3, TI },
+    { "vptest", X86_VPTEST, F_VPTEST, 1, 2, FL },
+    { "vtestk", X86_VPTESTMQ, F_VTESTK, 1, 1, FL },
 };
 
 #undef LD
@@ -437,7 +442,7 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
         case SLP_OP_MIN: case SLP_OP_MAX: case SLP_OP_NEG: case SLP_OP_ABS:
         case SLP_OP_SQRT: case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
         case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
-        case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR:
+        case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
             return 8 * _slp_x86_vec(t) / fl;
         default:
             return 1;
@@ -1328,7 +1333,8 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         /* (an op on floats, and the scale of their index, from those of
            doubles; of a width, at its operand size, or a load of it
            zero-extended, and the scale of its index) */
-        if (x->op == X86M_VZERO || x->op == X86M_VLOW || x->op == X86M_VONES)
+        if (x->op == X86M_VZERO || x->op == X86M_VLOW || x->op == X86M_VONES
+                || x->op == X86M_VPTEST || x->op == X86M_VTESTK)
             op = info->base;
         else if (x->vec != 0)
             op = _packed(info->base, x->single, x->vec == 64);
@@ -1524,6 +1530,19 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_VTERN:
                 FLINT_ASSERT(x->vec != 0);
                 b->len += x86_vx_i8(s, op, D(0), U(1), U(2), 0xca);
+                break;
+            case F_VPTEST:
+                FLINT_ASSERT(x->vec == 32 && (U(0) | U(1)) < 16);
+                b->len += x86_vex(s, op, U(0), 0, U(1));
+                break;
+            case F_VTESTK:
+                FLINT_ASSERT(x->vec != 0);
+                if (x->imm)
+                    op = X86_VPTESTNMQ;
+                if (x->single)
+                    op = x86_sized(op, 32);
+                b->len += x86_evex(s, (x->vec == 64) ? x86_zmm(op) : op, 1, U(0), U(0), 0);
+                b->len += x86_vex(AT(b), X86_KORTESTW, 1, 0, 1);
                 break;
             case F_JMP:
             case F_JCC:

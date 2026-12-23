@@ -1161,7 +1161,7 @@ _broadcast(a64_isel_struct * o, slp_val v)
 }
 
 /* An instruction ins of p (operands s) that makes a mask, or is an EXTRACT
- * from one, or a SEL by one. */
+ * from one or an ANY of one, or a SEL by one. */
 static int
 _mask(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
@@ -1185,6 +1185,34 @@ _mask(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             }
             _op(o, A64M_ANDI, 1, 1, OPS(d, t))->imm = 1;
             break;
+
+        case SLP_OP_ANY:
+        {
+            /* the halves of the mask, or that both of one that is negated
+               are not all ones */
+            int neg = o->inv[s[0]];
+            slp_mins_ptr x;
+
+            a = _gpr(o);
+            b = _gpr(o);
+            x = _op(o, A64M_VGETX, 1, 1, OPS(a, o->map[s[0]]));
+            x->imm = 0;
+            x->single = 0;
+            x = _op(o, A64M_VGETX, 1, 1, OPS(b, o->map[s[0]]));
+            x->imm = 1;
+            x->single = 0;
+            t = _gpr(o);
+            _op(o, neg ? A64M_AND : A64M_ORR, 1, 2, OPS(t, a, b));
+            if (neg)
+            {
+                a = _gpr(o);
+                _op(o, A64M_MVN, 1, 1, OPS(a, t));
+                t = a;
+            }
+            d = _flags(o, A64_NE);
+            _op(o, A64M_CMPI, 1, 1, OPS(d, t))->imm = 0;
+            break;
+        }
 
         case SLP_OP_MOVE:
         case SLP_OP_NOT:
@@ -1510,7 +1538,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         o->nr_ends = 0;
 
     if (op > SLP_OP_FI && op != SLP_OP_LOAD && op != SLP_OP_STORE
-            && ((r != SLP_NONE && p->vals[r].lanes > 1) || op == SLP_OP_EXTRACT))
+            && ((r != SLP_NONE && p->vals[r].lanes > 1) || op == SLP_OP_EXTRACT || op == SLP_OP_ANY))
         return _vector(o, ins, s);
 
     if (type == SLP_MAIN && o->limb != 0 && o->limb < 64)

@@ -1221,6 +1221,19 @@ _instruction_lane(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * 
     _merge(o, (slp_op_t) ins->op, fl, o->p->vals[ins->out0].lanes, ins->nr_in, ins, s, t, ins->nr_in + 1);
 }
 
+/* As _instruction below, for ins an ANY; t has room for one more. */
+static void
+_instruction_any(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s,
+                 unsigned fl, uint32_t * t)
+{
+    slp_val v = _scalar(o, t[0]);
+
+    if (v != SLP_NONE)
+        o->map[ins->out0] = v;
+    else
+        _merge(o, SLP_OP_ANY, fl, 1, 1, ins, s, t, 1);
+}
+
 /* As _instruction below, for ins with outputs, other than those that move
  * values between lanes, a LOAD or a RETURN, on operands t of q in canonical
  * form, of which those in the mask c are constants.  Its outputs are made
@@ -1312,6 +1325,12 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     if (op == SLP_OP_INSERT || op == SLP_OP_EXTRACT)
     {
         _instruction_lane(o, ins, s, fl, t);
+        return;
+    }
+
+    if (op == SLP_OP_ANY)
+    {
+        _instruction_any(o, ins, s, fl, t);
         return;
     }
 

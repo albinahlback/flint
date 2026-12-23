@@ -724,6 +724,29 @@ TEST_FUNCTION_START(slp_verify, state)
         }
     }
 
+    /* ANY: of CARRYs of several lanes, to a scalar */
+    {
+        int k;
+
+        for (k = 0; k < 4; k++)
+        {
+            slp_t p;
+            slp_val n, v, r;
+
+            slp_init(p, zz);
+            slp_fit_length(p, 5, 5, 0);
+            n = slp_scalar(p, (k == 1) ? SLP_Z64 : SLP_CARRY);
+            v = slp_broadcast(p, n, 4);
+            r = slp_any(p, (k == 2) ? n : v);
+            slp_return(p, r);
+            if (k == 3) p->vals[r].lanes = 4;
+            if (_check_verify(p, (k == 0) ? SLP_SUCCESS : (k == 1) ? SLP_ERR_TYPE : SLP_ERR_LANES,
+                              (k == 0) ? -1 : 1, "any"))
+                TEST_FUNCTION_FAIL("case %d\n", k);
+            slp_clear(p);
+        }
+    }
+
     /* independent iterations: a flag of LOOP_BEGIN alone, and not of a loop
        with SEAMs */
     {

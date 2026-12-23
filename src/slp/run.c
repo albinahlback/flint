@@ -1224,6 +1224,16 @@ _run_lanes(slp_runner * R, slong ix, int debug)
             SET(r, LANE(s[0], (slong) s[1]));
             break;
 
+        case SLP_OP_ANY:
+        {
+            ulong any = 0;
+
+            for (l = 0; l < p->vals[s[0]].lanes; l++)
+                any |= W(LANE(s[0], l));
+            W(r) = any;
+            break;
+        }
+
         /* with lane l in the place of lane 0 */
         default:
         {
