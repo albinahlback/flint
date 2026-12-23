@@ -30,10 +30,10 @@
  * nothing is said, this is taken to be a quarter of the time, the average over
  * all probabilities.  An if whose condition stays the same throughout the
  * innermost loop around it is taken to be predicted.  Where
- * more values of MAIN are live than there are registers, the loads and stores
- * of those kept in memory are counted, by going through the program with a
- * file of registers (see _pressure); a value that comes back from there is
- * there later by the time of a store and a load.
+ * more values are live than there are registers, vector or general ones, the
+ * loads and stores of those kept in memory are counted, by going through the
+ * program with a file of each (see _pressure); a value that comes back from
+ * there is there later by the time of a store and a load.
  *
  * Each op is done by any of a set of units, and the sets overlap: of six
  * units, say, all may add, three of them compare, and two multiply.  Any group
@@ -60,6 +60,9 @@
 #define MAX_SETS 16
 #define MAX_GROUPS 48
 
+/* The kinds of values, by the registers that they are in. */
+enum { KIND_FLOAT, KIND_VEC, KIND_WORD, NR_KINDS };
+
 /* What a range of instructions takes. */
 typedef struct
 {
@@ -80,9 +83,9 @@ typedef struct
                                ELSE or FI, ELSE -> its FI */
     double * time;          /* value -> when it is there */
     /* what is put in memory for want of registers, NULL if nothing is: the
-       loads and stores before an instruction, of scalars and of vectors (4
-       an instruction: loads, then stores), and operand -> whether it was
-       loaded, those of instruction ix from at[ix] on */
+       loads and stores before an instruction, of each kind of value (see
+       _kind; NR_KINDS loads, then as many stores), and operand -> whether it
+       was loaded, those of instruction ix from at[ix] on */
     int * moved;
     uint8_t * back;
     slong * at;
@@ -91,8 +94,8 @@ typedef struct
     slong loop;             /* the beginning of the innermost loop around what
                                is looked at, or -1 */
     /* a Z64 add, which the control of loops and ifs is made of, and the load
-       and store of a register for MAIN, a scalar and a vector */
-    const slp_op_cost_struct * step, * load[2], * store[2];
+       and store of a register, for each kind of value */
+    const slp_op_cost_struct * step, * load[NR_KINDS], * store[NR_KINDS];
     /* the sets of units that the program needs, and the groups: nr units, and
        the sets (a bit each) that lie in them */
     int nr_set, nr_group;
@@ -181,14 +184,14 @@ _units(slp_cost_struct * o, int vec)
     int i, j, k;
 
     o->step = _op_cost(o->mach, SLP_OP_ADD, 0, 0);
-    for (k = 0; k < 2; k++)
+    for (k = 0; k < NR_KINDS; k++)
     {
-        o->load[k] = _op_cost(o->mach, SLP_OP_LOAD, o->fl, k);
-        o->store[k] = _op_cost(o->mach, SLP_OP_STORE, o->fl, k);
+        o->load[k] = _op_cost(o->mach, SLP_OP_LOAD, (k == KIND_WORD) ? 0 : o->fl, k == KIND_VEC);
+        o->store[k] = _op_cost(o->mach, SLP_OP_STORE, (k == KIND_WORD) ? 0 : o->fl, k == KIND_VEC);
     }
     o->nr_set = 0;
     _add_set(o, o->step->units);
-    for (k = 0; k < 2; k++)
+    for (k = 0; k < NR_KINDS; k++)
     {
         _add_set(o, o->load[k]->units);
         _add_set(o, o->store[k]->units);
@@ -291,9 +294,19 @@ _reg_of(const slp_cost_struct * o, slp_val v)
     return o->fold[v] ? _slots(o->p, o->p->ins + o->p->vals[v].aux)[0] : v;
 }
 
-#define MAX_FREGS 64
+/* The kind of v of p, which is not a CARRY of one lane. */
+static int
+_kind(const slp_cost_struct * o, slp_val v)
+{
+    slp_val_info_srcptr info = o->p->vals + v;
 
-/* The registers for MAIN, as the program goes on. */
+    return (info->lanes > 1) ? KIND_VEC : (o->fl != 0 && info->type == SLP_MAIN) ? KIND_FLOAT : KIND_WORD;
+}
+
+#define MAX_REGS 64
+
+/* The registers, vector ones (file 0) and general ones (1), as the program
+ * goes on. */
 typedef struct
 {
     slong * start, * last;  /* from where to where a value is live */
@@ -304,11 +317,17 @@ typedef struct
     slong * end;
     slong * pin;            /* the last instruction that v was put in a register
                                for */
+    uint8_t * file;         /* 1 + the file that v is in, or 0 if in none that
+                               is looked at */
     uint8_t * in_reg;       /* k + 1 if v is in register k, or 0 */
     uint8_t * in_mem;
-    slp_val reg[MAX_FREGS];
-    slong when[MAX_FREGS];  /* when it is used next (see _next_use) */
-    int nr;
+    struct
+    {
+        slp_val reg[MAX_REGS];
+        slong when[MAX_REGS];   /* when it is used next (see _next_use) */
+        int nr, most;           /* registers that hold a value, and in all */
+    }
+    of[2];
 }
 slp_file_struct;
 
@@ -328,26 +347,27 @@ _next_use(slp_file_struct * f, slp_val v, slong ix)
 static void
 _put(slp_cost_struct * o, slp_file_struct * f, slp_val v, slong ix)
 {
-    int k, best = -1, most = FLINT_MIN(o->mach->nr_fregs, MAX_FREGS);
-    slong when = -1;
+    int i = f->file[v] - 1, k, best = -1;
+    slp_val * reg = f->of[i].reg;
+    slong * at = f->of[i].when, when = -1;
 
     f->pin[v] = ix;
     if (f->in_reg[v])
     {
-        f->when[f->in_reg[v] - 1] = _next_use(f, v, ix);
+        at[f->in_reg[v] - 1] = _next_use(f, v, ix);
         return;
     }
-    if (f->nr < most)
-        best = f->nr++;
+    if (f->of[i].nr < f->of[i].most)
+        best = f->of[i].nr++;
     else
     {
-        for (k = 0; k < f->nr; k++)
+        for (k = 0; k < f->of[i].nr; k++)
         {
-            slong t = f->when[k];
+            slong t = at[k];
 
             if (t >= 0 && t <= when)
                 continue;
-            if (f->pin[f->reg[k]] == ix)
+            if (f->pin[reg[k]] == ix)
                 continue;
             if (t < 0 || t > when)
             {
@@ -360,43 +380,88 @@ _put(slp_cost_struct * o, slp_file_struct * f, slp_val v, slong ix)
         /* (more operands than registers) */
         if (best < 0)
             return;
-        f->in_reg[f->reg[best]] = 0;
-        if (when >= 0 && !f->in_mem[f->reg[best]])
+        f->in_reg[reg[best]] = 0;
+        if (when >= 0 && !f->in_mem[reg[best]])
         {
-            o->moved[4 * ix + 2 + (o->p->vals[f->reg[best]].lanes > 1)]++;
-            f->in_mem[f->reg[best]] = 1;
+            o->moved[2 * NR_KINDS * ix + NR_KINDS + _kind(o, reg[best])]++;
+            f->in_mem[reg[best]] = 1;
         }
     }
-    f->reg[best] = v;
-    f->when[best] = _next_use(f, v, ix);
+    reg[best] = v;
+    at[best] = _next_use(f, v, ix);
     f->in_reg[v] = (uint8_t) (best + 1);
+}
+
+/* Sets file[v] for each value v (see slp_file_struct).  Words are in general
+ * registers, but for constants, which are mostly parts of instructions, CARRYs,
+ * which are mostly flags, and what only makes addresses, which loops do by
+ * pointers. */
+static void
+_files(const slp_cost_struct * o, uint8_t * file)
+{
+    slp_srcptr p = o->p;
+    slong ix, k;
+
+    for (k = 0; k < p->nr_vals; k++)
+    {
+        slp_val_info_srcptr v = p->vals + k;
+
+        file[k] = (v->lanes > 1 || (o->fl != 0 && v->type == SLP_MAIN)) ? 1
+            : (v->type == SLP_MAIN && v->kind != SLP_VAL_CONST) ? 2 : 0;
+    }
+    for (ix = p->nr_ins - 1; ix >= 0; ix--)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = _slots(p, ins);
+        int addr = (ins->op == SLP_OP_LOAD) ? 0 : (ins->op == SLP_OP_STORE) ? 1 : -1;
+
+        /* (the trip count of a loop too is counted down with the pointers) */
+        if (ins->op == SLP_OP_LOOP_BEGIN)
+            addr = 0;
+        /* (what makes a part of an address, that is seen by now) */
+        else if (ins->op > SLP_OP_FI && ins->nr_out == 1 && p->vals[ins->out0].type == SLP_Z64
+                && p->vals[ins->out0].lanes <= 1 && file[ins->out0] == 0 && addr < 0)
+            continue;
+        for (k = 0; k < ins->nr_in; k++)
+            if (k != addr && s[k] != SLP_NONE && file[s[k]] == 0 && p->vals[s[k]].type == SLP_Z64
+                    && p->vals[s[k]].kind != SLP_VAL_CONST)
+                file[s[k]] = 2;
+    }
 }
 
 /* Sets o->moved, o->back and o->at.  A value is live from where it is made to
  * its last use, or to the end of the outermost loop with a use of it in which
  * it is not made; a constant, only in loops (elsewhere it is made where it is
  * used), and it is not stored.  A value that was in a register where a loop
- * begins, and is not at its end, is loaded there. */
+ * begins, and is not at its end, is loaded there.
+ *
+ * Only the files are gone through that are too small. */
 static void
 _pressure(slp_cost_struct * o, slp_arena_ptr a)
 {
     slp_srcptr p = o->p;
-    slong n = p->nr_ins, nv = p->nr_vals, ix, k, j, depth = 0, live = 0, most = 0, nr_use = 0;
-    slong * loop, * diff;
+    slong n = p->nr_ins, nv = p->nr_vals, ix, k, j, depth = 0, nr_use = 0;
+    slong * loop, * diff[2];
     slp_val ** held;
-    int * nr_held;
+    int * nr_held, i, over[2];
     slp_file_struct f;
 
     o->moved = NULL;
-    f.start = _slp_arena_alloc(a, (6 * nv + 3 * n + 3) * sizeof(slong));
+    f.start = _slp_arena_alloc(a, (6 * nv + 4 * n + 4) * sizeof(slong));
     f.last = f.start + nv;
     f.wrap = f.last + nv;
     f.next = f.wrap + nv;
     f.end = f.next + nv;
     f.pin = f.end + nv;
     loop = f.pin + nv;
-    diff = loop + n + 1;
-    o->at = diff + n + 1;
+    diff[0] = loop + n + 1;
+    diff[1] = diff[0] + n + 1;
+    o->at = diff[1] + n + 1;
+    f.file = _slp_arena_alloc(a, nv + 1);
+    _files(o, f.file);
+    f.of[0].nr = f.of[1].nr = 0;
+    f.of[0].most = FLINT_MIN(o->mach->nr_fregs, MAX_REGS);
+    f.of[1].most = FLINT_MIN(o->mach->nr_regs, MAX_REGS);
 
     for (k = 0; k < nv; k++)
     {
@@ -405,7 +470,7 @@ _pressure(slp_cost_struct * o, slp_arena_ptr a)
         f.wrap[k] = f.end[k] = 0;
     }
     for (ix = 0; ix <= n; ix++)
-        diff[ix] = 0;
+        diff[0][ix] = diff[1][ix] = 0;
 
     for (ix = 0; ix < n; ix++)
     {
@@ -421,7 +486,7 @@ _pressure(slp_cost_struct * o, slp_arena_ptr a)
             slp_val v = s[k];
             slong to = ix, wrap = 0;
 
-            if (v == SLP_NONE || !_in_freg(p, v) || (ins->nr_out != 0 && o->fold[ins->out0]))
+            if (v == SLP_NONE || f.file[v] == 0 || (ins->nr_out != 0 && o->fold[ins->out0]))
                 continue;
             v = _reg_of(o, v);
             if (p->vals[v].kind == SLP_VAL_CONST)
@@ -452,22 +517,31 @@ _pressure(slp_cost_struct * o, slp_arena_ptr a)
     }
 
     for (k = 0; k < nv; k++)
-        if (_in_freg(p, k) && f.last[k] >= 0 && f.last[k] >= f.start[k])
+        if (f.file[k] != 0 && f.last[k] >= 0 && f.last[k] >= f.start[k])
         {
-            diff[f.start[k]]++;
-            diff[f.last[k] + 1]--;
+            diff[f.file[k] - 1][f.start[k]]++;
+            diff[f.file[k] - 1][f.last[k] + 1]--;
         }
     /* (live at ix: what it reads, or passes on) */
-    for (ix = 0; ix < n; ix++)
+    for (i = 0; i < 2; i++)
     {
-        live += diff[ix];
-        most = FLINT_MAX(most, live);
-    }
-    if (most <= o->mach->nr_fregs)
-        return;
+        slong live = 0, most = 0;
 
-    o->moved = _slp_arena_alloc(a, 4 * n * sizeof(int));
-    memset(o->moved, 0, 4 * n * sizeof(int));
+        for (ix = 0; ix < n; ix++)
+        {
+            live += diff[i][ix];
+            most = FLINT_MAX(most, live);
+        }
+        over[i] = (most > f.of[i].most);
+    }
+    if (!over[0] && !over[1])
+        return;
+    for (k = 0; k < nv; k++)
+        if (f.file[k] != 0 && !over[f.file[k] - 1])
+            f.file[k] = 0;
+
+    o->moved = _slp_arena_alloc(a, 2 * NR_KINDS * n * sizeof(int));
+    memset(o->moved, 0, 2 * NR_KINDS * n * sizeof(int));
     o->back = _slp_arena_alloc(a, nr_use + 2 * nv + 1);
     memset(o->back, 0, nr_use + 2 * nv + 1);
     f.in_reg = o->back + nr_use;
@@ -475,7 +549,6 @@ _pressure(slp_cost_struct * o, slp_arena_ptr a)
     f.use = _slp_arena_alloc(a, (nr_use + 1) * sizeof(slong));
     held = _slp_arena_alloc(a, (n + 1) * sizeof(slp_val *));
     nr_held = _slp_arena_alloc(a, (n + 1) * sizeof(int));
-    f.nr = 0;
 
     for (k = 0, j = 0; k < nv; k++)
     {
@@ -483,13 +556,13 @@ _pressure(slp_cost_struct * o, slp_arena_ptr a)
         j += f.end[k];
         f.end[k] = f.next[k];
     }
-    for (depth = 0, ix = 0; ix < n; ix++)
+    for (ix = 0; ix < n; ix++)
     {
         slp_ins_srcptr ins = p->ins + ix;
         const uint32_t * s = _slots(p, ins);
 
         for (k = 0; k < ins->nr_in; k++)
-            if (s[k] != SLP_NONE && _in_freg(p, s[k]) && !(ins->nr_out != 0 && o->fold[ins->out0]))
+            if (s[k] != SLP_NONE && f.file[s[k]] != 0 && !(ins->nr_out != 0 && o->fold[ins->out0]))
             {
                 slp_val v = _reg_of(o, s[k]);
 
@@ -500,24 +573,25 @@ _pressure(slp_cost_struct * o, slp_arena_ptr a)
 
     /* the arguments, as far as there is room */
     for (k = 0; k < nv; k++)
-        if (p->vals[k].kind == SLP_VAL_ARG && _in_freg(p, k) && f.last[k] >= 0)
+        if (p->vals[k].kind == SLP_VAL_ARG && f.file[k] != 0 && f.last[k] >= 0)
         {
-            if (f.nr < o->mach->nr_fregs)
+            if (f.of[f.file[k] - 1].nr < f.of[f.file[k] - 1].most)
                 _put(o, &f, k, -1);
             else
                 f.in_mem[k] = 1;
         }
 
-    for (ix = 0; ix < n; ix++)
+    for (depth = 0, ix = 0; ix < n; ix++)
     {
         slp_ins_srcptr ins = p->ins + ix;
         const uint32_t * s = _slots(p, ins);
+        int * moved = o->moved + 2 * NR_KINDS * ix;
         int begin = (ins->op == SLP_OP_LOOP_BEGIN || ins->op == SLP_OP_DO_BEGIN);
 
         if (ins->nr_out != 0 && o->fold[ins->out0])
             continue;
         for (k = 0; k < ins->nr_in; k++)
-            if (s[k] != SLP_NONE && _in_freg(p, s[k]))
+            if (s[k] != SLP_NONE && f.file[s[k]] != 0)
             {
                 slp_val v = _reg_of(o, s[k]);
                 int cst = (p->vals[v].kind == SLP_VAL_CONST);
@@ -526,7 +600,7 @@ _pressure(slp_cost_struct * o, slp_arena_ptr a)
                     continue;
                 if (!f.in_reg[v])
                 {
-                    o->moved[4 * ix + (p->vals[v].lanes > 1)]++;
+                    moved[_kind(o, v)]++;
                     o->back[o->at[ix] + k] = !cst;
                 }
                 _put(o, &f, v, ix);
@@ -539,23 +613,29 @@ _pressure(slp_cost_struct * o, slp_arena_ptr a)
                 slp_val v = held[depth][k];
 
                 if (f.last[v] >= ix && !f.in_reg[v])
-                    o->moved[4 * ix + (p->vals[v].lanes > 1)]++;
+                    moved[_kind(o, v)]++;
             }
         }
         if (begin)
         {
+            /* (constants are in none but the first file) */
             if (depth == 0)
-                for (k = 0; k < nv && f.nr < o->mach->nr_fregs; k++)
-                    if (p->vals[k].kind == SLP_VAL_CONST && f.start[k] == ix && f.last[k] >= 0)
+                for (k = 0; k < nv && f.of[0].nr < f.of[0].most; k++)
+                    if (p->vals[k].kind == SLP_VAL_CONST && f.file[k] != 0 && f.start[k] == ix && f.last[k] >= 0)
                         _put(o, &f, k, ix);
-            held[depth] = _slp_arena_alloc(a, FLINT_MAX(f.nr, 1) * sizeof(slp_val));
-            memcpy(held[depth], f.reg, f.nr * sizeof(slp_val));
-            nr_held[depth++] = f.nr;
+            held[depth] = _slp_arena_alloc(a, (f.of[0].nr + f.of[1].nr + 1) * sizeof(slp_val));
+            memcpy(held[depth], f.of[0].reg, f.of[0].nr * sizeof(slp_val));
+            memcpy(held[depth] + f.of[0].nr, f.of[1].reg, f.of[1].nr * sizeof(slp_val));
+            nr_held[depth++] = f.of[0].nr + f.of[1].nr;
         }
         /* (its results may take the registers of what it reads last) */
         for (k = 0; k < ins->nr_out; k++)
-            if (_in_freg(p, ins->out0 + k) && f.last[ins->out0 + k] >= f.start[ins->out0 + k])
-                _put(o, &f, ins->out0 + k, ix);
+        {
+            slp_val v = ins->out0 + k;
+
+            if (f.file[v] != 0 && f.last[v] >= f.start[v])
+                _put(o, &f, v, ix);
+        }
     }
 }
 
@@ -621,9 +701,9 @@ _latest(const slp_cost_struct * o, slong ix, const uint32_t * s, slong nr)
 
             if (o->moved != NULL && o->back[o->at[ix] + k])
             {
-                int vec = (o->p->vals[s[k]].lanes > 1);
+                int i = _kind(o, s[k]);
 
-                u += o->store[vec]->latency + o->load[vec]->latency;
+                u += o->store[i]->latency + o->load[i]->latency;
             }
             t = FLINT_MAX(t, u);
         }
@@ -636,12 +716,12 @@ _moves(const slp_cost_struct * o, slp_cost_sum_struct * s, slong ix)
 {
     int k;
 
-    for (k = 0; k < 4 && o->moved != NULL; k++)
+    for (k = 0; k < 2 * NR_KINDS && o->moved != NULL; k++)
     {
-        int nr = o->moved[4 * ix + k];
+        int nr = o->moved[2 * NR_KINDS * ix + k];
 
         s->nr += nr;
-        _use(o, s, (k < 2) ? o->load[k] : o->store[k - 2], nr);
+        _use(o, s, (k < NR_KINDS) ? o->load[k] : o->store[k - NR_KINDS], nr);
     }
 }
 

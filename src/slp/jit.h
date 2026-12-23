@@ -206,7 +206,8 @@ slp_op_cost_struct;
 typedef struct
 {
     uint8_t issue;                      /* instructions a cycle */
-    uint8_t nr_fregs;                   /* registers for MAIN */
+    uint8_t nr_fregs;                   /* registers for floats and vectors */
+    uint8_t nr_regs;                    /* general registers, for words */
     uint8_t branch;                     /* cycles without issue for an if */
     uint8_t miss[2];                    /* cycles lost by a mispredicted if, until
                                            it is known too, on scalars and by

@@ -145,6 +145,7 @@ _cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const i
     memset(&m, 0, sizeof(m));
     m.issue = 255;
     m.nr_fregs = 32;
+    m.nr_regs = 32;
     m.window = 1000;
     for (k = 0; k < 3; k++)
     {
@@ -196,6 +197,138 @@ _cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const i
             flint_printf("%wd ops of %d cycles by units %wx\n", nr[k], use[k], (ulong) units[k]);
         flint_throw(FLINT_ERROR, "shared units: %f, expected %f\n", t, expect);
     }
+    slp_clear(p);
+    gr_ctx_clear(ctx);
+}
+
+/* The cost of p on a machine with so many registers of both kinds, where each
+ * load takes 100 cycles of a unit, and all else next to none. */
+static double
+_cost_loads(slp_compiler_t c, const slp_t p, int nr_regs, int nr_fregs)
+{
+    slp_op_cost_struct cost[SLP_OP_COUNT][3];
+    slp_machine_struct m;
+    slong k;
+
+    memset(cost, 0, sizeof(cost));
+    memset(&m, 0, sizeof(m));
+    m.issue = 255;
+    m.nr_regs = (uint8_t) nr_regs;
+    m.nr_fregs = (uint8_t) nr_fregs;
+    m.window = 1000000;
+    for (k = 0; k < 3; k++)
+    {
+        m.rest[k].nr = m.rest[k].use = 1;
+        m.rest[k].units = 0xfffffffe;
+        cost[SLP_OP_LOAD][k].nr = 1;
+        cost[SLP_OP_LOAD][k].use = 100;
+        cost[SLP_OP_LOAD][k].units = 1;
+    }
+    m.cost = (const slp_op_cost_struct (*)[3]) cost;
+    _slp_arena_reset(&c->arena);
+    return _slp_cost(p, &m, &c->arena);
+}
+
+/* Values of MAIN and words that are all there at once, n[0] and n[1], more
+ * than registers for them or not: those of either file that are too many are
+ * loaded again, and no others. */
+static void
+_cost_registers(slp_compiler_t c, gr_ctx_t ctx, const slong * n)
+{
+    int fl = (_slp_ctx_float(ctx) != 0), j;
+    slp_t p;
+    slp_arr a, z;
+    slp_val i, len, x[2][40], s[2];
+    slong k, regs[2] = { 12, 20 }, live[2], extra = 0, least = 0;
+    double t;
+
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    z = slp_inplace(p, SLP_Z64);
+    len = slp_const_z64(p, 100);
+    slp_arr_len(p, a, len);
+    slp_arr_len(p, z, len);
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 400, 400, 0);
+    for (k = 0; k < n[0]; k++)
+        x[0][k] = slp_load(p, a, i, (int32_t) k);
+    for (k = 0; k < n[1]; k++)
+        x[1][k] = slp_load(p, z, i, (int32_t) k);
+    for (j = 0; j < 2; j++)
+    {
+        s[j] = slp_add(p, x[j][0], x[j][1]);
+        for (k = 2; k < n[j]; k++)
+            s[j] = slp_add(p, s[j], x[j][k]);
+        for (k = 0; k < 3 * n[j]; k++)
+            s[j] = slp_add(p, s[j], x[j][k % n[j]]);
+        slp_store(p, j ? z : a, i, 50, s[j]);
+    }
+
+    /* (limbs and words are in the same registers) */
+    live[0] = fl ? n[1] : n[0] + n[1];
+    live[1] = fl ? n[0] : 0;
+    t = _cost_loads(c, p, 64, 64) - 100 * (n[0] + n[1]);
+    if (!(t >= 0 && t < 50))
+        flint_throw(FLINT_ERROR, "%wd and %wd values, registers for all: %f\n", n[0], n[1], t);
+    t = (_cost_loads(c, p, (int) regs[0], (int) regs[1]) - 100 * (n[0] + n[1])) / 100;
+    /* (one register is for the sum, which goes over its values three times
+       more: those of them that find no room even alone are loaded as often,
+       but stored once; the others at least once.  Going round n values with m
+       registers, n / (n - 1) times n - m are loaded each time) */
+    for (j = 0; j < 2; j++)
+    {
+        extra += FLINT_MAX(0, live[j] + 1 - regs[j]);
+        least += FLINT_MAX(0, n[j] + 1 - regs[fl && j == 0]);
+    }
+    least = FLINT_MAX(extra - 1, 3 * least - 3);
+    if ((extra == 0 && t > 0.5) || (extra != 0 && (t < least || t > 5 * extra + 6)))
+        flint_throw(FLINT_ERROR, "%wd and %wd values, ring %d: %f loads for %wd too many\n", n[0], n[1], fl, t, extra);
+    slp_clear(p);
+}
+
+/* What only makes addresses, or is constant, takes no registers. */
+static void
+_cost_addresses(slp_compiler_t c)
+{
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a, z;
+    slp_val i, j, at[30], x, len;
+    slp_loop l;
+    slong k;
+    double t, u;
+
+    gr_ctx_init_uint(ctx, 32);
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    len = slp_const_z64(p, 1000);
+    slp_arr_len(p, a, len);
+    z = slp_input(p, SLP_Z64);
+    slp_arr_len(p, z, len);
+    slp_fit_length(p, 200, 200, 10);
+    i = slp_const_z64(p, 0);
+    for (k = 0; k < 30; k++)
+        at[k] = slp_load(p, z, i, (int32_t) k);
+    x = slp_load(p, a, i, 0);
+    l = slp_loop_begin(p, slp_const_z64(p, 10), 10, 10, 1, &x);
+    j = slp_loop_index(l);
+    x = slp_loop_carried(l, 0);
+    for (k = 0; k < 30; k++)
+        at[k] = slp_add(p, j, at[k]);
+    for (k = 0; k < 30; k++)
+        x = slp_add(p, x, slp_load(p, a, at[k], 0));
+    for (k = 0; k < 30; k++)
+    {
+        uint32_t w = (uint32_t) (12345 * k + 3);
+
+        x = slp_xor(p, x, slp_const_main(p, &w));
+    }
+    slp_loop_end(p, l, &x, &x);
+    slp_store(p, a, i, 0, x);
+    t = _cost_loads(c, p, 64, 64);
+    u = _cost_loads(c, p, 6, 6);
+    if (t != u)
+        flint_throw(FLINT_ERROR, "addresses: %f, with few registers %f\n", t, u);
     slp_clear(p);
     gr_ctx_clear(ctx);
 }
@@ -686,6 +819,22 @@ TEST_FUNCTION_START(slp_cost, state)
             use[k] = 1 + n_randint(state, 4);
         }
         _cost_shared(c, nr, units, use, n, n_randint(state, 2) ? 0 : 1 + n_randint(state, 100));
+    }
+
+    /* two files of registers */
+    _cost_addresses(c);
+    for (iter = 0; iter < 200 * flint_test_multiplier(); iter++)
+    {
+        gr_ctx_t ctx;
+        slong n[2];
+
+        n[0] = 2 + n_randint(state, 29);
+        n[1] = 2 + n_randint(state, 29);
+        if (iter % 2) gr_ctx_init_uint(ctx, 32);
+        else gr_ctx_init_ffloat(ctx);
+        _cost_registers(c, ctx, n);
+        _slp_reset(&c->work, c->limb);
+        gr_ctx_clear(ctx);
     }
 
     /* any program */
