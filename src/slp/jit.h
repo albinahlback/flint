@@ -982,6 +982,18 @@ typedef enum
     X86M_VTESTK,                            /* f; fa, imm: ZF if no lane of fa is
                                                not 0, or with imm = 1 if none is 0,
                                                by k1 (AVX-512) */
+    /* of vectors of limbs of 32 bits, all with vec */
+    X86M_VPADDD, X86M_VPSUBD, X86M_VPMULLD, /* fd; fa, fb */
+    X86M_VPMINUD, X86M_VPMAXUD,             /* (unsigned) */
+    X86M_VPSLLDX, X86M_VPSRLDX,             /* fd; fa, fb: by the low 64 bits of fb,
+                                               which from 32 on give 0 */
+    X86M_VPSLLD, X86M_VPSRLD,               /* fd; fa, imm: by imm < 32 */
+    X86M_VPROLD,                            /* fd; fa, imm: rotated (AVX-512) */
+    X86M_VPROLVD, X86M_VPRORVD,             /* fd; fa, fb: by the lanes of fb, mod 32
+                                               (AVX-512) */
+    X86M_VPCMPUD,                           /* fd; fa, fb: all ones where predicate
+                                               imm holds (X86_CMPU_...), else 0;
+                                               without AVX-512, only EQ */
     X86M_END
 }
 x86_mop_t;

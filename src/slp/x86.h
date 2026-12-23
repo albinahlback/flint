@@ -227,6 +227,34 @@ x86_cond_t;
                                                                register imm8 / 16, else vvvv
                                                                (VEX only) */
 
+/* the predicates of vpcmpud */
+#define X86_CMPU_EQ 0
+#define X86_CMPU_LT 1
+#define X86_CMPU_LE 2
+#define X86_CMPU_NE 4
+
+/* Vectors of limbs of 32 bits (AVX2), in x86_vx: reg = vvvv op rm in every
+   lane, of ymm registers, or of zmm registers by x86_zmm */
+#define _X86_VP(map, opc) (X86_OP(1, map, opc, 0) | X86_SINGLE | X86_L256)
+#define X86_VPADDD  (_X86_VP(1, 0xfe) | X86_VEX)
+#define X86_VPSUBD  (_X86_VP(1, 0xfa) | X86_VEX)
+#define X86_VPMULLD (_X86_VP(2, 0x40) | X86_VEX)          /* (the low half) */
+#define X86_VPMINUD (_X86_VP(2, 0x3b) | X86_VEX)
+#define X86_VPMAXUD (_X86_VP(2, 0x3f) | X86_VEX)
+#define X86_VPCMPEQD_Y (_X86_VP(1, 0x76) | X86_VEX)       /* all ones or 0 (VEX only) */
+#define X86_VPSLLDX (_X86_VP(1, 0xf2) | X86_VEX)          /* all by the low 64 bits of xmm rm */
+#define X86_VPSRLDX (_X86_VP(1, 0xd2) | X86_VEX)          /* (which from 32 on give 0) */
+/* by an imm8 below 32 (x86_vx_shift): vvvv = rm shifted */
+#define X86_VPSLLD  (_X86_VP(1, 0x72) | X86_VEX | X86_EXT(6))
+#define X86_VPSRLD  (_X86_VP(1, 0x72) | X86_VEX | X86_EXT(2))
+/* ... and with AVX-512: a rotation; those by the lanes of rm, mod 32; and
+   with an imm8 (X86_CMPU_...), the lanes for which vvvv and rm compare as
+   it says, into k reg */
+#define X86_VPROLD  (_X86_VP(1, 0x72) | X86_EVEX | X86_EXT(1))
+#define X86_VPROLVD (_X86_VP(2, 0x15) | X86_EVEX)
+#define X86_VPRORVD (_X86_VP(2, 0x14) | X86_EVEX)
+#define X86_VPCMPUD (_X86_VP(3, 0x1e) | X86_EVEX)
+
 /* AVX-512 (F), in x86_evex and x86_evex_m: as the
    above, with xmm0 to xmm31 and the mask register aaa (0 for none) */
 #define X86_VSCALEFSD (X86_OP(1, 2, 0x2d, 1) | X86_EVEX)  /* reg = vvvv 2^floor(rm) */

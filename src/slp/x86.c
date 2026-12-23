@@ -93,6 +93,10 @@ enum
     F_VBLENDV,                  /* fd; fm, fa, fb: op fd, fb, fa, fm */
     F_VTERN,                    /* fd; fd, fa, fb: op fd, fa, fb, 0xca */
     F_VPTEST,                   /* f; fa, fb: op fa, fb */
+    F_VSHI,                     /* fd; fa, imm: op fd, fa, imm */
+    F_VPCMP,                    /* fd; fa, fb, imm: vpcmpeqd fd, fa, fb; or for zmm
+                                   registers, or any from 16 on, vpcmpud k1, fa, fb,
+                                   imm; vpmovm2d fd, k1 */
     F_VTESTK                    /* f; fa, imm: vptestmq k1, fa, fa, or with imm = 1
                                    vptestnmq; kortestw k1, k1 */
 };
@@ -249,6 +253,19 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vbsl",   X86_VPTERNLOGD, F_VTERN, 1, 3, TI },
     { "vptest", X86_VPTEST, F_VPTEST, 1, 2, FL },
     { "vtestk", X86_VPTESTMQ, F_VTESTK, 1, 1, FL },
+    { "vpaddd", X86_VPADDD, F_VRRR, 1, 2, 0 },
+    { "vpsubd", X86_VPSUBD, F_VRRR, 1, 2, 0 },
+    { "vpmulld", X86_VPMULLD, F_VRRR, 1, 2, 0 },
+    { "vpminud", X86_VPMINUD, F_VRRR, 1, 2, 0 },
+    { "vpmaxud", X86_VPMAXUD, F_VRRR, 1, 2, 0 },
+    { "vpslldx", X86_VPSLLDX, F_VRRR, 1, 2, 0 },
+    { "vpsrldx", X86_VPSRLDX, F_VRRR, 1, 2, 0 },
+    { "vpslld", X86_VPSLLD, F_VSHI, 1, 1, 0 },
+    { "vpsrld", X86_VPSRLD, F_VSHI, 1, 1, 0 },
+    { "vprold", X86_VPROLD, F_VSHI, 1, 1, 0 },
+    { "vprolvd", X86_VPROLVD, F_VRRR, 1, 2, 0 },
+    { "vprorvd", X86_VPRORVD, F_VRRR, 1, 2, 0 },
+    { "vpcmpud", X86_VPCMPEQD_Y, F_VPCMP, 1, 2, 0 },
 };
 
 #undef LD
@@ -432,14 +449,29 @@ _slp_x86_vec(const slp_target_struct * t)
     return (bits == 512) ? 64 : 32;
 }
 
-/* four doubles or eight floats, in ymm registers, or twice as many in zmm
-   registers, and as many lanes of the masks that compares make */
+/* four doubles, or eight floats or limbs of 32 bits, in ymm registers, or
+   twice as many in zmm registers, and as many lanes of the masks that compares
+   make; shifts by a scalar */
 static int
 _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
 {
-    (void) limb;
-
-    if (fl == 0 || t == NULL || (t->features & _FEATURES_FP) != _FEATURES_FP)
+    if (t == NULL || (t->features & _FEATURES_FP) != _FEATURES_FP)
+        return 1;
+    if (limb == 32)
+        switch (op)
+        {
+            case SLP_OP_BROADCAST:
+            case SLP_OP_ADD: case SLP_OP_SUB: case SLP_OP_NEG: case SLP_OP_MUL:
+            case SLP_OP_MULLO: case SLP_OP_SQR: case SLP_OP_FMA:
+            case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP: case SLP_OP_ROTL: case SLP_OP_ROTR:
+            case SLP_OP_MIN: case SLP_OP_MAX:
+            case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
+            case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
+                return _slp_x86_vec(t) / 4;
+            default:
+                return 1;
+        }
+    if (fl == 0)
         return 1;
     switch (op)
     {
@@ -524,53 +556,108 @@ static const slp_op_cost_struct _zen4_cost[SLP_OP_COUNT][3] = {
 };
 
 static const slp_op_cost_struct _zen4_ymm_cost[SLP_OP_COUNT][3] = {
-    [SLP_OP_SEL] = { { 0 }, { 1, 1, 1, Z4_FMUL }, { 1, 1, 1, Z4_FMUL } },
+    [SLP_OP_SEL] = { { 1, 1, 1, Z4_FMUL }, { 1, 1, 1, Z4_FMUL }, { 1, 1, 1, Z4_FMUL } },
+    /* (only of limbs) */
+    [SLP_OP_LOAD] = { { 1, 1, 7, Z4_VLOAD } },
+    [SLP_OP_STORE] = { { 1, 1, 1, Z4_VSTORE } },
+    [SLP_OP_ADD] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_SUB] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_AND] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_OR] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_XOR] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_NEG] = { { 2, 1, 1, Z4_FP } },
+    [SLP_OP_NOT] = { { 2, 1, 1, Z4_FP } },
+    [SLP_OP_MUL] = { { 1, 1, 3, Z4_FMUL } },
+    [SLP_OP_MULLO] = { { 1, 1, 3, Z4_FMUL } },
+    [SLP_OP_SQR] = { { 1, 1, 3, Z4_FMUL } },
+    [SLP_OP_FMA] = { { 2, 1, 4, Z4_FMUL } },
+    [SLP_OP_MUL_2EXP] = { { 1, 1, 1, Z4_SHUF } },
+    [SLP_OP_DIV_2EXP] = { { 1, 1, 1, Z4_SHUF } },
+    [SLP_OP_ROTL] = { { 3, 2, 2, Z4_SHUF } },
+    [SLP_OP_ROTR] = { { 3, 2, 2, Z4_SHUF } },
+    [SLP_OP_MIN] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_MAX] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_EQ] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_NE] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_LT] = { { 2, 2, 2, Z4_FP } },
+    [SLP_OP_LE] = { { 2, 2, 2, Z4_FP } },
+    [SLP_OP_BROADCAST] = { { 2, 1, 4, Z4_IN } },
+    [SLP_OP_EXTRACT] = { { 3, 1, 5, Z4_OUT } },
+    [SLP_OP_INSERT] = { { 3, 1, 5, Z4_IN } },
 };
 
 /* With AVX-512: a SEL by vpternlogd, on a copy of the mask, and an INSERT by a
  * mask register: a cycle for the move from a general register, and another
  * that loops with these were measured to take. */
 static const slp_op_cost_struct _zen4_evex_cost[SLP_OP_COUNT][3] = {
-    [SLP_OP_SEL] = { { 0 }, { 2, 1, 1, Z4_FP }, { 2, 1, 1, Z4_FP } },
-    [SLP_OP_INSERT] = { { 0 }, { 3, 2, 3, Z4_IN }, { 3, 2, 3, Z4_IN } },
-    [SLP_OP_MUL_2EXP] = { { 0 }, { 2, 4, 3, Z4_FADD }, { 2, 4, 3, Z4_FADD } },
-    [SLP_OP_DIV_2EXP] = { { 0 }, { 2, 4, 3, Z4_FADD }, { 2, 4, 3, Z4_FADD } },
+    [SLP_OP_SEL] = { { 2, 1, 1, Z4_FP }, { 2, 1, 1, Z4_FP }, { 2, 1, 1, Z4_FP } },
+    [SLP_OP_INSERT] = { { 4, 2, 5, Z4_IN }, { 3, 2, 3, Z4_IN }, { 3, 2, 3, Z4_IN } },
+    [SLP_OP_MUL_2EXP] = { { 1, 1, 1, Z4_SHUF }, { 2, 4, 3, Z4_FADD }, { 2, 4, 3, Z4_FADD } },
+    [SLP_OP_DIV_2EXP] = { { 1, 1, 1, Z4_SHUF }, { 2, 4, 3, Z4_FADD }, { 2, 4, 3, Z4_FADD } },
+    /* (only of limbs) */
+    [SLP_OP_LOAD] = { { 1, 1, 7, Z4_VLOAD } },
+    [SLP_OP_STORE] = { { 1, 1, 1, Z4_VSTORE } },
+    [SLP_OP_ADD] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_SUB] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_AND] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_OR] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_XOR] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_NEG] = { { 2, 1, 1, Z4_FP } },
+    [SLP_OP_NOT] = { { 2, 1, 1, Z4_FP } },
+    [SLP_OP_MUL] = { { 1, 1, 3, Z4_FMUL } },
+    [SLP_OP_MULLO] = { { 1, 1, 3, Z4_FMUL } },
+    [SLP_OP_SQR] = { { 1, 1, 3, Z4_FMUL } },
+    [SLP_OP_FMA] = { { 2, 1, 4, Z4_FMUL } },
+    [SLP_OP_ROTL] = { { 1, 1, 2, Z4_SHUF } },
+    [SLP_OP_ROTR] = { { 1, 1, 2, Z4_SHUF } },
+    [SLP_OP_MIN] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_MAX] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_EQ] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_NE] = { { 1, 1, 1, Z4_FP } },
+    [SLP_OP_LT] = { { 2, 2, 2, Z4_FP } },
+    [SLP_OP_LE] = { { 2, 2, 2, Z4_FP } },
+    [SLP_OP_BROADCAST] = { { 2, 1, 4, Z4_IN } },
+    [SLP_OP_EXTRACT] = { { 3, 1, 5, Z4_OUT } },
 };
 
 /* Vectors of 512 bits, in two halves, by the same units one after the other. */
 static const slp_op_cost_struct _zen4_zmm_cost[SLP_OP_COUNT][3] = {
-    [SLP_OP_LOAD] = { { 0 }, { 1, 2, 8, Z4_VLOAD }, { 1, 2, 8, Z4_VLOAD } },
-    [SLP_OP_STORE] = { { 0 }, { 1, 2, 1, Z4_VSTORE }, { 1, 2, 1, Z4_VSTORE } },
-    [SLP_OP_ADD] = { { 0 }, { 1, 2, 3, Z4_FADD }, { 1, 2, 3, Z4_FADD } },
-    [SLP_OP_SUB] = { { 0 }, { 1, 2, 3, Z4_FADD }, { 1, 2, 3, Z4_FADD } },
+    [SLP_OP_LOAD] = { { 1, 2, 8, Z4_VLOAD }, { 1, 2, 8, Z4_VLOAD }, { 1, 2, 8, Z4_VLOAD } },
+    [SLP_OP_STORE] = { { 1, 2, 1, Z4_VSTORE }, { 1, 2, 1, Z4_VSTORE }, { 1, 2, 1, Z4_VSTORE } },
+    [SLP_OP_ADD] = { { 1, 2, 1, Z4_FP }, { 1, 2, 3, Z4_FADD }, { 1, 2, 3, Z4_FADD } },
+    [SLP_OP_SUB] = { { 1, 2, 1, Z4_FP }, { 1, 2, 3, Z4_FADD }, { 1, 2, 3, Z4_FADD } },
     [SLP_OP_ROUND] = { { 0 }, { 1, 2, 3, Z4_FADD }, { 1, 2, 3, Z4_FADD } },
     [SLP_OP_FLOOR] = { { 0 }, { 1, 2, 3, Z4_FADD }, { 1, 2, 3, Z4_FADD } },
     [SLP_OP_CEIL] = { { 0 }, { 1, 2, 3, Z4_FADD }, { 1, 2, 3, Z4_FADD } },
-    [SLP_OP_MUL] = { { 0 }, { 1, 2, 3, Z4_FMUL }, { 1, 2, 3, Z4_FMUL } },
-    [SLP_OP_SQR] = { { 0 }, { 1, 2, 3, Z4_FMUL }, { 1, 2, 3, Z4_FMUL } },
-    [SLP_OP_FMA] = { { 0 }, { 1, 2, 4, Z4_FMUL }, { 1, 2, 4, Z4_FMUL } },
+    [SLP_OP_MUL] = { { 1, 2, 3, Z4_FMUL }, { 1, 2, 3, Z4_FMUL }, { 1, 2, 3, Z4_FMUL } },
+    [SLP_OP_SQR] = { { 1, 2, 3, Z4_FMUL }, { 1, 2, 3, Z4_FMUL }, { 1, 2, 3, Z4_FMUL } },
+    [SLP_OP_FMA] = { { 2, 2, 4, Z4_FMUL }, { 1, 2, 4, Z4_FMUL }, { 1, 2, 4, Z4_FMUL } },
     [SLP_OP_DIV] = { { 0 }, { 1, 6, 11, Z4_FDIV }, { 1, 9, 13, Z4_FDIV } },
     [SLP_OP_INV] = { { 0 }, { 1, 6, 11, Z4_FDIV }, { 1, 9, 13, Z4_FDIV } },
     [SLP_OP_SQRT] = { { 0 }, { 1, 10, 15, Z4_FDIV }, { 1, 16, 21, Z4_FDIV } },
-    [SLP_OP_MIN] = { { 0 }, { 3, 4, 3, Z4_FADD }, { 3, 4, 3, Z4_FADD } },
-    [SLP_OP_MAX] = { { 0 }, { 4, 6, 8, Z4_FADD }, { 4, 6, 8, Z4_FADD } },
-    [SLP_OP_MUL_2EXP] = { { 0 }, { 2, 4, 3, Z4_FADD }, { 2, 4, 3, Z4_FADD } },
-    [SLP_OP_DIV_2EXP] = { { 0 }, { 2, 4, 3, Z4_FADD }, { 2, 4, 3, Z4_FADD } },
-    [SLP_OP_NEG] = { { 0 }, { 2, 6, 2, Z4_FADD }, { 2, 6, 2, Z4_FADD } },
+    [SLP_OP_MIN] = { { 1, 2, 1, Z4_FP }, { 3, 4, 3, Z4_FADD }, { 3, 4, 3, Z4_FADD } },
+    [SLP_OP_MAX] = { { 1, 2, 1, Z4_FP }, { 4, 6, 8, Z4_FADD }, { 4, 6, 8, Z4_FADD } },
+    [SLP_OP_MUL_2EXP] = { { 1, 2, 1, Z4_SHUF }, { 2, 4, 3, Z4_FADD }, { 2, 4, 3, Z4_FADD } },
+    [SLP_OP_DIV_2EXP] = { { 1, 2, 1, Z4_SHUF }, { 2, 4, 3, Z4_FADD }, { 2, 4, 3, Z4_FADD } },
+    [SLP_OP_NEG] = { { 2, 2, 1, Z4_FP }, { 2, 6, 2, Z4_FADD }, { 2, 6, 2, Z4_FADD } },
     [SLP_OP_ABS] = { { 0 }, { 2, 6, 2, Z4_FADD }, { 2, 6, 2, Z4_FADD } },
-    [SLP_OP_BROADCAST] = { { 0 }, { 1, 2, 3, Z4_SHUF }, { 1, 2, 3, Z4_SHUF } },
-    [SLP_OP_EXTRACT] = { { 0 }, { 2, 3, 3, Z4_SHUF }, { 2, 3, 3, Z4_SHUF } },
-    [SLP_OP_INSERT] = { { 0 }, { 3, 2, 3, Z4_IN }, { 3, 2, 3, Z4_IN } },
+    [SLP_OP_BROADCAST] = { { 2, 2, 4, Z4_IN }, { 1, 2, 3, Z4_SHUF }, { 1, 2, 3, Z4_SHUF } },
+    [SLP_OP_EXTRACT] = { { 3, 1, 5, Z4_OUT }, { 2, 3, 3, Z4_SHUF }, { 2, 3, 3, Z4_SHUF } },
+    [SLP_OP_INSERT] = { { 4, 2, 5, Z4_IN }, { 3, 2, 3, Z4_IN }, { 3, 2, 3, Z4_IN } },
     /* (a mask register, and vpmovm2q) */
-    [SLP_OP_EQ] = { { 0 }, { 2, 3, 5, Z4_FADD }, { 2, 3, 5, Z4_FADD } },
-    [SLP_OP_NE] = { { 0 }, { 2, 3, 5, Z4_FADD }, { 2, 3, 5, Z4_FADD } },
-    [SLP_OP_LT] = { { 0 }, { 2, 3, 5, Z4_FADD }, { 2, 3, 5, Z4_FADD } },
-    [SLP_OP_LE] = { { 0 }, { 2, 3, 5, Z4_FADD }, { 2, 3, 5, Z4_FADD } },
-    [SLP_OP_SEL] = { { 0 }, { 2, 4, 1, Z4_FP }, { 2, 4, 1, Z4_FP } },
-    [SLP_OP_AND] = { { 0 }, { 1, 2, 1, Z4_FP }, { 1, 2, 1, Z4_FP } },
-    [SLP_OP_OR] = { { 0 }, { 1, 2, 1, Z4_FP }, { 1, 2, 1, Z4_FP } },
-    [SLP_OP_XOR] = { { 0 }, { 1, 2, 1, Z4_FP }, { 1, 2, 1, Z4_FP } },
-    [SLP_OP_NOT] = { { 0 }, { 1, 2, 1, Z4_FP }, { 1, 2, 1, Z4_FP } },
+    [SLP_OP_EQ] = { { 2, 3, 6, Z4_FADD }, { 2, 3, 5, Z4_FADD }, { 2, 3, 5, Z4_FADD } },
+    [SLP_OP_NE] = { { 2, 3, 6, Z4_FADD }, { 2, 3, 5, Z4_FADD }, { 2, 3, 5, Z4_FADD } },
+    [SLP_OP_LT] = { { 2, 3, 6, Z4_FADD }, { 2, 3, 5, Z4_FADD }, { 2, 3, 5, Z4_FADD } },
+    [SLP_OP_LE] = { { 2, 3, 6, Z4_FADD }, { 2, 3, 5, Z4_FADD }, { 2, 3, 5, Z4_FADD } },
+    [SLP_OP_SEL] = { { 2, 2, 1, Z4_FP }, { 2, 4, 1, Z4_FP }, { 2, 4, 1, Z4_FP } },
+    [SLP_OP_AND] = { { 1, 2, 1, Z4_FP }, { 1, 2, 1, Z4_FP }, { 1, 2, 1, Z4_FP } },
+    [SLP_OP_OR] = { { 1, 2, 1, Z4_FP }, { 1, 2, 1, Z4_FP }, { 1, 2, 1, Z4_FP } },
+    [SLP_OP_XOR] = { { 1, 2, 1, Z4_FP }, { 1, 2, 1, Z4_FP }, { 1, 2, 1, Z4_FP } },
+    [SLP_OP_NOT] = { { 2, 2, 1, Z4_FP }, { 1, 2, 1, Z4_FP }, { 1, 2, 1, Z4_FP } },
+    /* (only of limbs) */
+    [SLP_OP_MULLO] = { { 1, 2, 3, Z4_FMUL } },
+    [SLP_OP_ROTL] = { { 1, 2, 2, Z4_SHUF } },
+    [SLP_OP_ROTR] = { { 1, 2, 2, Z4_SHUF } },
 };
 
 /* Of Golden Cove and Raptor Cove, as servers have them (measured on a Xeon
@@ -639,42 +726,72 @@ static const slp_op_cost_struct _gc_ymm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_DIV] = { { 0 }, { 1, 5, 11, GC_FDIV }, { 1, 8, 14, GC_FDIV } },
     [SLP_OP_INV] = { { 0 }, { 1, 5, 11, GC_FDIV }, { 1, 8, 14, GC_FDIV } },
     [SLP_OP_SQRT] = { { 0 }, { 1, 6, 12, GC_FDIV }, { 1, 12, 18, GC_FDIV } },
-    [SLP_OP_EQ] = { { 0 }, { 2, 1, 5, GC_FMUL }, { 2, 1, 5, GC_FMUL } },
-    [SLP_OP_NE] = { { 0 }, { 2, 1, 5, GC_FMUL }, { 2, 1, 5, GC_FMUL } },
-    [SLP_OP_LT] = { { 0 }, { 2, 1, 5, GC_FMUL }, { 2, 1, 5, GC_FMUL } },
-    [SLP_OP_LE] = { { 0 }, { 2, 1, 5, GC_FMUL }, { 2, 1, 5, GC_FMUL } },
-    [SLP_OP_SEL] = { { 0 }, { 1, 1, 2, GC_FP }, { 1, 1, 2, GC_FP } },
+    [SLP_OP_EQ] = { { 1, 1, 1, GC_FMUL }, { 2, 1, 5, GC_FMUL }, { 2, 1, 5, GC_FMUL } },
+    [SLP_OP_NE] = { { 1, 1, 1, GC_FMUL }, { 2, 1, 5, GC_FMUL }, { 2, 1, 5, GC_FMUL } },
+    [SLP_OP_LT] = { { 2, 2, 2, GC_FMUL }, { 2, 1, 5, GC_FMUL }, { 2, 1, 5, GC_FMUL } },
+    [SLP_OP_LE] = { { 2, 2, 2, GC_FMUL }, { 2, 1, 5, GC_FMUL }, { 2, 1, 5, GC_FMUL } },
+    [SLP_OP_SEL] = { { 2, 1, 1, GC_FP }, { 1, 1, 2, GC_FP }, { 1, 1, 2, GC_FP } },
+    /* (only of limbs) */
+    [SLP_OP_LOAD] = { { 1, 1, 7, GC_LOAD } },
+    [SLP_OP_STORE] = { { 1, 1, 1, GC_STORE } },
+    [SLP_OP_ADD] = { { 1, 1, 1, GC_FP } },
+    [SLP_OP_SUB] = { { 1, 1, 1, GC_FP } },
+    [SLP_OP_AND] = { { 1, 1, 1, GC_FP } },
+    [SLP_OP_OR] = { { 1, 1, 1, GC_FP } },
+    [SLP_OP_XOR] = { { 1, 1, 1, GC_FP } },
+    [SLP_OP_NEG] = { { 2, 1, 1, GC_FP } },
+    [SLP_OP_NOT] = { { 2, 1, 1, GC_FP } },
+    [SLP_OP_MUL] = { { 2, 2, 10, GC_FMUL } },
+    [SLP_OP_MULLO] = { { 2, 2, 10, GC_FMUL } },
+    [SLP_OP_SQR] = { { 2, 2, 10, GC_FMUL } },
+    [SLP_OP_FMA] = { { 3, 2, 11, GC_FMUL } },
+    [SLP_OP_MUL_2EXP] = { { 1, 1, 1, GC_FMUL } },
+    [SLP_OP_DIV_2EXP] = { { 1, 1, 1, GC_FMUL } },
+    [SLP_OP_ROTL] = { { 1, 1, 1, GC_FMUL } },
+    [SLP_OP_ROTR] = { { 1, 1, 1, GC_FMUL } },
+    [SLP_OP_MIN] = { { 1, 1, 1, GC_FMUL } },
+    [SLP_OP_MAX] = { { 1, 1, 1, GC_FMUL } },
+    [SLP_OP_BROADCAST] = { { 2, 2, 5, GC_P5 } },
+    [SLP_OP_EXTRACT] = { { 3, 2, 5, GC_P5 } },
+    [SLP_OP_INSERT] = { { 4, 2, 5, GC_P5 } },
 };
 
 static const slp_op_cost_struct _gc_zmm_cost[SLP_OP_COUNT][3] = {
-    [SLP_OP_LOAD] = { { 0 }, { 1, 1, 7, GC_ZLOAD }, { 1, 1, 7, GC_ZLOAD } },
-    [SLP_OP_STORE] = { { 0 }, { 1, 1, 1, GC_ZSTORE }, { 1, 1, 1, GC_ZSTORE } },
-    [SLP_OP_ADD] = { { 0 }, { 1, 1, 4, GC_ZFP }, { 1, 1, 4, GC_ZFP } },
-    [SLP_OP_SUB] = { { 0 }, { 1, 1, 4, GC_ZFP }, { 1, 1, 4, GC_ZFP } },
-    [SLP_OP_MUL] = { { 0 }, { 1, 1, 4, GC_ZFP }, { 1, 1, 4, GC_ZFP } },
-    [SLP_OP_SQR] = { { 0 }, { 1, 1, 4, GC_ZFP }, { 1, 1, 4, GC_ZFP } },
-    [SLP_OP_FMA] = { { 0 }, { 1, 1, 4, GC_ZFP }, { 1, 1, 4, GC_ZFP } },
+    [SLP_OP_LOAD] = { { 1, 1, 7, GC_ZLOAD }, { 1, 1, 7, GC_ZLOAD }, { 1, 1, 7, GC_ZLOAD } },
+    [SLP_OP_STORE] = { { 1, 1, 1, GC_ZSTORE }, { 1, 1, 1, GC_ZSTORE }, { 1, 1, 1, GC_ZSTORE } },
+    [SLP_OP_ADD] = { { 1, 1, 1, GC_ZFP }, { 1, 1, 4, GC_ZFP }, { 1, 1, 4, GC_ZFP } },
+    [SLP_OP_SUB] = { { 1, 1, 1, GC_ZFP }, { 1, 1, 4, GC_ZFP }, { 1, 1, 4, GC_ZFP } },
+    [SLP_OP_MUL] = { { 2, 2, 10, GC_ZFP }, { 1, 1, 4, GC_ZFP }, { 1, 1, 4, GC_ZFP } },
+    [SLP_OP_SQR] = { { 2, 2, 10, GC_ZFP }, { 1, 1, 4, GC_ZFP }, { 1, 1, 4, GC_ZFP } },
+    [SLP_OP_FMA] = { { 3, 2, 11, GC_ZFP }, { 1, 1, 4, GC_ZFP }, { 1, 1, 4, GC_ZFP } },
     [SLP_OP_DIV] = { { 0 }, { 1, 10, 17, GC_FDIV }, { 1, 16, 23, GC_FDIV } },
     [SLP_OP_INV] = { { 0 }, { 1, 10, 17, GC_FDIV }, { 1, 16, 23, GC_FDIV } },
     [SLP_OP_SQRT] = { { 0 }, { 1, 12, 20, GC_FDIV }, { 1, 24, 32, GC_FDIV } },
     [SLP_OP_ROUND] = { { 0 }, { 1, 2, 8, GC_ZFP }, { 1, 2, 8, GC_ZFP } },
     [SLP_OP_FLOOR] = { { 0 }, { 1, 2, 8, GC_ZFP }, { 1, 2, 8, GC_ZFP } },
     [SLP_OP_CEIL] = { { 0 }, { 1, 2, 8, GC_ZFP }, { 1, 2, 8, GC_ZFP } },
-    [SLP_OP_MIN] = { { 0 }, { 3, 3, 8, GC_ZFP }, { 3, 3, 8, GC_ZFP } },
-    [SLP_OP_MAX] = { { 0 }, { 4, 5, 12, GC_ZFP }, { 4, 5, 12, GC_ZFP } },
-    [SLP_OP_MUL_2EXP] = { { 0 }, { 2, 4, 4, GC_ZFP }, { 2, 2, 4, GC_ZFP } },
-    [SLP_OP_DIV_2EXP] = { { 0 }, { 2, 4, 4, GC_ZFP }, { 2, 2, 4, GC_ZFP } },
-    [SLP_OP_NEG] = { { 0 }, { 2, 3, 2, GC_P5 }, { 2, 3, 2, GC_P5 } },
+    [SLP_OP_MIN] = { { 1, 1, 1, GC_P0 }, { 3, 3, 8, GC_ZFP }, { 3, 3, 8, GC_ZFP } },
+    [SLP_OP_MAX] = { { 1, 1, 1, GC_P0 }, { 4, 5, 12, GC_ZFP }, { 4, 5, 12, GC_ZFP } },
+    [SLP_OP_MUL_2EXP] = { { 1, 1, 1, GC_P0 }, { 2, 4, 4, GC_ZFP }, { 2, 2, 4, GC_ZFP } },
+    [SLP_OP_DIV_2EXP] = { { 1, 1, 1, GC_P0 }, { 2, 4, 4, GC_ZFP }, { 2, 2, 4, GC_ZFP } },
+    [SLP_OP_NEG] = { { 2, 1, 1, GC_ZFP }, { 2, 3, 2, GC_P5 }, { 2, 3, 2, GC_P5 } },
     [SLP_OP_ABS] = { { 0 }, { 2, 3, 2, GC_P5 }, { 2, 3, 2, GC_P5 } },
-    [SLP_OP_EQ] = { { 0 }, { 2, 2, 4, GC_P5 }, { 2, 2, 4, GC_P5 } },
-    [SLP_OP_NE] = { { 0 }, { 2, 2, 4, GC_P5 }, { 2, 2, 4, GC_P5 } },
-    [SLP_OP_LT] = { { 0 }, { 2, 2, 4, GC_P5 }, { 2, 2, 4, GC_P5 } },
-    [SLP_OP_LE] = { { 0 }, { 2, 2, 4, GC_P5 }, { 2, 2, 4, GC_P5 } },
-    [SLP_OP_SEL] = { { 0 }, { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP } },
-    [SLP_OP_AND] = { { 0 }, { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP } },
-    [SLP_OP_OR] = { { 0 }, { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP } },
-    [SLP_OP_XOR] = { { 0 }, { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP } },
-    [SLP_OP_NOT] = { { 0 }, { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP } },
+    [SLP_OP_EQ] = { { 2, 1, 4, GC_P5 }, { 2, 2, 4, GC_P5 }, { 2, 2, 4, GC_P5 } },
+    [SLP_OP_NE] = { { 2, 1, 4, GC_P5 }, { 2, 2, 4, GC_P5 }, { 2, 2, 4, GC_P5 } },
+    [SLP_OP_LT] = { { 2, 1, 4, GC_P5 }, { 2, 2, 4, GC_P5 }, { 2, 2, 4, GC_P5 } },
+    [SLP_OP_LE] = { { 2, 1, 4, GC_P5 }, { 2, 2, 4, GC_P5 }, { 2, 2, 4, GC_P5 } },
+    [SLP_OP_SEL] = { { 2, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP } },
+    [SLP_OP_AND] = { { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP } },
+    [SLP_OP_OR] = { { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP } },
+    [SLP_OP_XOR] = { { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP } },
+    [SLP_OP_NOT] = { { 2, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP }, { 1, 1, 1, GC_ZFP } },
+    /* (only of limbs) */
+    [SLP_OP_MULLO] = { { 2, 2, 10, GC_ZFP } },
+    [SLP_OP_ROTL] = { { 1, 1, 1, GC_P0 } },
+    [SLP_OP_ROTR] = { { 1, 1, 1, GC_P0 } },
+    [SLP_OP_BROADCAST] = { { 2, 2, 5, GC_P5 } },
+    [SLP_OP_EXTRACT] = { { 3, 2, 5, GC_P5 } },
+    [SLP_OP_INSERT] = { { 4, 2, 5, GC_P5 } },
 };
 
 /* (the window and what an if costs that is predicted were not measured) */
@@ -1397,6 +1514,11 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         if (x->op == X86M_VZERO || x->op == X86M_VLOW || x->op == X86M_VONES
                 || x->op == X86M_VPTEST || x->op == X86M_VTESTK)
             op = info->base;
+        else if (x->op >= X86M_VPADDD && x->op < X86M_END)
+        {
+            FLINT_ASSERT(x->vec != 0);
+            op = (x->vec == 64) ? x86_zmm(info->base) : info->base;
+        }
         else if (x->vec != 0)
             op = _packed(info->base, x->single, x->vec == 64);
         else
@@ -1530,6 +1652,19 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                     break;
                 }
                 b->len += x86_vx_i8(s, op, D(0), U(0), U(1), (unsigned) x->imm);
+                break;
+            case F_VSHI:  b->len += x86_vx_shift(s, op, D(0), U(0), (unsigned) x->imm); break;
+            case F_VPCMP:
+                if (x->vec != 64 && (D(0) | U(0) | U(1)) < 16)
+                {
+                    FLINT_ASSERT(x->imm == X86_CMPU_EQ);
+                    b->len += x86_vex(s, op, D(0), U(0), U(1));
+                    break;
+                }
+                b->len += x86_vx_i8(s, (x->vec == 64) ? x86_zmm(X86_VPCMPUD) : X86_VPCMPUD, 1, U(0), U(1),
+                                    (unsigned) x->imm);
+                op = x86_sized(X86_VPMOVM2Q, 32);
+                b->len += x86_evex(AT(b), (x->vec == 64) ? x86_zmm(op) : op, D(0), 0, 1, 0);
                 break;
             case F_VUCOM: b->len += x86_vx(s, op, U(0), 0, U(1)); break;
             case F_VCVTSI:

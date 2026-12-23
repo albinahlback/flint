@@ -805,7 +805,7 @@ slp_plan chooses and by every other:
 | b_biquad: 2 second-order sections on 32 samples, floats | audio of many channels | a loop over arrays, shared coefficients, state updated in place |
 | b_raytri: a ray against triangles (Moller-Trumbore), floats | ray tracing, collisions | nested ifs, a shared ray, a returned value |
 | b_bschol: Black-Scholes call and put, doubles | finance (PARSEC) | exp and log by the bits of doubles: Z64 ops between vector ops |
-| b_chacha: ChaCha20 blocks, 32-bit limbs | stream ciphers | integers only: no SIMD yet |
+| b_chacha: ChaCha20 blocks, 32-bit limbs | stream ciphers | integers only: vectors of 32-bit limbs |
 | b_zeval: a polynomial of 16 terms at many points, mod a 32-bit prime | multipoint evaluation, coding theory | Z/nZ: no SIMD yet |
 
 The programs new here are checked against independent C (doubles, libm),
@@ -847,7 +847,7 @@ throttling of its floating-point units.)
 
 With vectors of 512 bits (SLP_BENCH_BITS=512; since then the default on the
 Xeon, where the table above has 256), the JIT's code for
-the W chosen, two runs each (b_chacha and b_zeval have no vectors):
+the W chosen, two runs each (b_chacha and b_zeval had no vectors then):
 
 | Kernel | Zen 4: 256 bits | 512 (W) | best W | Xeon: 256 bits | 512 (W) | best W |
 |---|---|---|---|---|---|---|
@@ -881,9 +881,12 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
 - **b_bschol**: the Z64 ops of exp and log are done lane by lane.  Slower than
   C on x86, by 1.2 with vectors as wide (Xeon) and by 1.9 against 512 bits.
 - **b_chacha**: the most to gain by vectors of integers: C takes 0.56 of the
-  JIT's time on M4, 0.14 on the Xeon and 0.11 on Zen 4.  Since then arm64 has
-  vectors of 32-bit limbs: 107 cycles a block on the M4 with W = 8, for 248
-  (C by vectors of its own: 95 with 16).  For b_zeval no compiler finds any.
+  JIT's time on M4, 0.14 on the Xeon and 0.11 on Zen 4.  Since then there are
+  vectors of 32-bit limbs, and with the W chosen a block takes 107 cycles on
+  the M4 (W = 8), 41 on Zen 4 and 33.5 on the Xeon (W = 16, 512 bits), for 248,
+  343 and 335 with W = 1; C with vectors written by hand takes 95, 39 and 33.
+  cost.c takes W = 1 for 245 and 196 on x86-64, as it does not see that 16
+  general registers are too few for the limbs.  For b_zeval no compiler finds any.
 - 64 lanes of b_fft and b_bschol are refused, for the slots of the spiller
   (SLP_MAX_SLOTS).
 

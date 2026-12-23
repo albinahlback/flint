@@ -705,15 +705,18 @@ _vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
     slp_arr a, z;
     slp_val i, len, m, cnt, v[60], u[60], x, y, s, f;
     slp_loop l;
-    uint32_t xs[60 * 8 + 16], cst;
+    uint32_t xs[60 * 16 + 16], cst;
     int64_t zs[8], ms = n_randint(state, 4), cs = n_randint(state, 2) ? (int64_t) n_randint(state, 300)
         : (int64_t) n_randbits(state, 40);
     void * args[4] = { xs, zs, &ms, &cs };
     size_t size[2] = { sizeof(xs), sizeof(zs) };
     slong k, nr_op = n + n_randint(state, 20), nr = 0;
 
-    for (k = 0; k < 60 * 8 + 16; k++)
+    for (k = 0; k < 60 * 16 + 16; k++)
         xs[k] = n_randint(state, 4) ? (uint32_t) n_randlimb(state) : edge[n_randint(state, 6)];
+    /* (also counts whose low half alone is small) */
+    if (n_randint(state, 4) == 0)
+        cs = ((int64_t) 1 << (32 + n_randint(state, 20))) + (int64_t) n_randint(state, 40);
     for (k = 0; k < 8; k++)
         zs[k] = n_randint(state, n_randint(state, 2) ? 70 : 300);
 
@@ -723,7 +726,7 @@ _vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
     z = slp_inplace(p, SLP_Z64);
     m = slp_scalar(p, SLP_Z64);
     cnt = slp_scalar(p, SLP_Z64);
-    slp_arr_len(p, a, slp_const_z64(p, 60 * 8 + 16));
+    slp_arr_len(p, a, slp_const_z64(p, 60 * 16 + 16));
     len = slp_const_z64(p, 8);
     slp_arr_len(p, z, len);
     i = slp_const_z64(p, 0);
@@ -878,45 +881,53 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
 
             for (iter = 0; iter < 400 * mult; iter++)
             {
-                int w = (iter % 3) ? 4 : 2 + (int) n_randint(state, 7);
+                int w = (iter % 3) ? _vec_lanes(1) : 2 + (int) n_randint(state, 15);
 
                 /* (a loop passes on at most 255 values, which are the lanes
-                   where there are no vectors of limbs) */
-                n = 1 + n_randint(state, (iter % 4) ? 10 : FLINT_MIN(40, 250 / w));
+                   of vectors that are not as many as a register has) */
+                n = 1 + n_randint(state, (iter % 4) ? 10 : (w % _vec_lanes(1)) ? FLINT_MIN(40, 250 / w) : 40);
                 nr_spill += _vec_limbs(c, n, w, state);
             }
-            if (arm && nr_spill == 0)
+            if (nr_spill == 0)
                 TEST_FUNCTION_FAIL("limbs: no vector spilled\n");
         }
 
         /* (a ^ b) rotated by 16, and by 12: rev32, and shl with sri, into the
-           register of what they are of */
-        if (arm)
+           register of what they are of; or on x86-64 vprold, or without
+           AVX-512 two shifts and an or */
         {
             gr_ctx_t ctx;
             slp_t p;
             slp_arr a;
             slp_val i, x, y, k16, k12;
-            uint32_t z[8] = { 1, 2, 3, 0x80000000, 0x12345678, 6, 7, 0xffffffff };
+            uint32_t z[32] = { 1, 2, 3, 0x80000000, 0x12345678, 6, 7, 0xffffffff };
+            int w = _vec_lanes(1), evex = (tgt >= 2);
+            slong k;
             void * args[1] = { z };
             size_t size[1] = { sizeof(z) };
 
             gr_ctx_init_uint(ctx, 32);
             slp_init(p, ctx);
             a = slp_inplace(p, SLP_MAIN);
-            slp_arr_len(p, a, slp_const_z64(p, 8));
+            for (k = 8; k < 32; k++)
+                z[k] = (uint32_t) n_randlimb(state);
+            slp_arr_len(p, a, slp_const_z64(p, 32));
             i = slp_const_z64(p, 0);
             k16 = slp_const_z64(p, 16);
             k12 = slp_const_z64(p, 12);
             slp_fit_length(p, 20, 20, 0);
-            x = slp_load_lanes(p, a, i, 0, 4);
-            y = slp_load_lanes(p, a, i, 4, 4);
+            x = slp_load_lanes(p, a, i, 0, w);
+            y = slp_load_lanes(p, a, i, w, w);
             x = slp_rotl(p, slp_xor(p, x, y), k16);
             y = slp_rotl(p, slp_xor(p, x, y), k12);
             slp_store(p, a, i, 0, x);
-            slp_store(p, a, i, 4, y);
+            slp_store(p, a, i, w, y);
             _vec_check(c, p, args, size, 1, "rotations");
-            if (_vec_count(c, A64M_VREV32) != 1 || _vec_count(c, A64M_VSHL) != 1 || _vec_count(c, A64M_VSRI) != 1
+            if (!arm ? (_vec_count(c, X86M_VPROLD) != 2 * evex || _vec_count(c, X86M_VPSLLD) != 2 * !evex
+                        || _vec_count(c, X86M_VPSRLD) != 2 * !evex || _vec_count(c, X86M_VORPD) != 2 * !evex
+                        || _vec_count(c, X86M_VXORPD) != 2 || _vec_count(c, X86M_VMOVQ_RX) != 0
+                        || _vec_count(c, SLP_MIR_COPY) != 1)
+                : _vec_count(c, A64M_VREV32) != 1 || _vec_count(c, A64M_VSHL) != 1 || _vec_count(c, A64M_VSRI) != 1
                     || _vec_count(c, A64M_VEOR) != 2 || _vec_count(c, A64M_VGETX) != 0
                     /* (that of the argument) */
                     || _vec_count(c, SLP_MIR_COPY) != 1)

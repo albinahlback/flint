@@ -735,6 +735,41 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
         return 1;
     }
 
+    /* limbs of 32 bits */
+    if (pp == 1 && !w && !mem && k[0] == 0)
+    {
+        const char * name = NULL;
+
+        if (map == 1)
+            name = (op == 0xfe) ? "vpaddd" : (op == 0xfa) ? "vpsubd" : (op == 0xf2) ? "vpslld"
+                 : (op == 0xd2) ? "vpsrld" : NULL;
+        else if (map == 2)
+            name = (op == 0x40) ? "vpmulld" : (op == 0x3b) ? "vpminud" : (op == 0x3f) ? "vpmaxud"
+                 : (evex && op == 0x15) ? "vprolvd" : (evex && op == 0x14) ? "vprorvd" : NULL;
+        if (name != NULL)
+        {
+            _out(s, n, "%s %s, %s, %s", name, r[reg], r[vvvv],
+                 (map == 1 && (op == 0xf2 || op == 0xd2)) ? _xmm[rm] : r[rm]);
+            return 1;
+        }
+        if (map == 1 && evex && op == 0x72 && reg == 1)
+        {
+            imm = _byte(d);
+            if (imm >= 32)
+                d->ok = 0;
+            _out(s, n, "vprold %s, %s, %u", r[vvvv], r[rm], imm);
+            return 1;
+        }
+        if (map == 3 && evex && op == 0x1e && reg < 8)
+        {
+            imm = _byte(d);
+            if (imm > 2 && imm != 4)
+                d->ok = 0;
+            _out(s, n, "vpcmp%sud k%u, %s, %s", _vcmp[imm & 7], reg, r[vvvv], r[rm]);
+            return 1;
+        }
+    }
+
     /* W is that of the size of the lanes for the FMAs, and with EVEX for all
        (vpternlogd as one on floats); else it is 0 */
     f = (map == 1) ? (pp == 0 || op == 0x72) : (!(op & 1) || (map == 3 && op == 0x25));
