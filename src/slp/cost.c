@@ -27,7 +27,10 @@
  * and an iteration is taken to need the most of these.  Loops of a count
  * not known are taken to run TRIPS times, and of the arms of an if, each
  * half the time, or as often as said (slp_if_prob); the branch is then taken
- * to be mispredicted whenever the arm is run that is run less often.  Where
+ * to be mispredicted whenever the arm is run that is run less often.  If
+ * nothing is said, this is taken to be a quarter of the time, the average over
+ * all probabilities.  An if whose condition stays the same throughout the
+ * innermost loop around it is taken to be predicted.  Where
  * more values of MAIN are live than there are registers, each one made is
  * taken to put one in memory and get it back.
  *
@@ -76,6 +79,8 @@ typedef struct
                                ELSE or FI, ELSE -> its FI */
     double * time;          /* value -> when it is there */
     char * full;            /* instruction -> whether the registers are */
+    slong loop;             /* the beginning of the innermost loop around what
+                               is looked at, or -1 */
     /* a Z64 add, which the control of loops and ifs is made of, and the load
        and store of a register for MAIN, a scalar and a vector */
     const slp_op_cost_struct * step, * load[2], * store[2];
@@ -375,6 +380,7 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     slp_cost_sum_struct x[2];
     double trips = TRIPS, start = s->end, step = 1, body, prev;
     int pass, nr_pass = (depth < MAX_TWICE && nr != 0) ? 2 : 1;
+    slong around = o->loop;
 
     if (!is_do && p->vals[in[0]].kind == SLP_VAL_CONST)
         trips = (double) (int64_t) p->cst64[p->vals[in[0]].aux];
@@ -384,6 +390,7 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     for (k = 0; k < top->nr_out; k++)
         o->time[top->out0 + k] = start;
 
+    o->loop = ix;
     for (pass = 0; pass < nr_pass; pass++)
     {
         memset(x + pass, 0, sizeof(slp_cost_sum_struct));
@@ -408,6 +415,8 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
         }
     }
 
+    o->loop = around;
+
     /* (the end of the loop is one instruction, a branch) */
     x[0].nr += 1;
     _use(o, x, o->step, 1);
@@ -427,6 +436,17 @@ static double
 _prob(slp_ins_srcptr ins)
 {
     return (ins->flags != 0) ? ins->flags / 256.0 : 0.5;
+}
+
+/* How often the branch of an IF is mispredicted. */
+static double
+_missed(const slp_cost_struct * o, slp_ins_srcptr ins)
+{
+    slp_val_info_srcptr c = o->p->vals + ins->in[0];
+
+    if (o->loop >= 0 && (c->kind != SLP_VAL_INS || (slong) c->aux < o->loop))
+        return 0;
+    return (ins->flags != 0) ? FLINT_MIN(_prob(ins), 1 - _prob(ins)) : 0.25;
 }
 
 /* Adds to s what the instructions from lo to hi - 1 take. */
@@ -462,8 +482,7 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
                 s->nr += 1;
                 _use(o, s, o->step, 1);
                 s->lost += any ? 0 : o->mach->branch;
-                if (ins->flags != 0)
-                    s->lost += FLINT_MIN(then, 1 - then) * o->mach->miss[any];
+                s->lost += _missed(o, ins) * o->mach->miss[any];
 
                 memset(&x, 0, sizeof(x));
                 x.end = s->end;
@@ -532,6 +551,7 @@ _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
     _units(&o, 0);
     _match(&o, a);
     _pressure(&o, a);
+    o.loop = -1;
 
     memset(&s, 0, sizeof(s));
     _range(&o, 0, p->nr_ins, 0, &s);

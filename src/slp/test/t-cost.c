@@ -200,6 +200,60 @@ _cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const i
     gr_ctx_clear(ctx);
 }
 
+/* An if in a loop, on what the loop loads (vary) or on what was there before
+ * it, said to be taken with probability prob[k] (nothing for k = 0): what is
+ * mispredicted more often takes longer, and what stays the same is not. */
+static void
+_cost_missed(slp_compiler_t c, const slp_machine_struct * mach)
+{
+    static const double prob[4] = { 0, 0.01, 0.5, 0.99 };
+    double x[2][4];
+    gr_ctx_t ctx;
+    int vary, k;
+
+    gr_ctx_init_ffloat(ctx);
+    for (vary = 0; vary < 2; vary++)
+        for (k = 0; k < 4; k++)
+        {
+            slp_t p;
+            slp_arr a, r;
+            slp_val i, len, y, z, same;
+            slp_loop l;
+            slp_cond h;
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 20, 20, 8);
+            a = slp_input(p, SLP_MAIN);
+            r = slp_inplace(p, SLP_MAIN);
+            len = slp_const_z64(p, 64);
+            slp_arr_len(p, a, len);
+            slp_arr_len(p, r, len);
+            z = slp_load(p, a, slp_const_z64(p, 0), 0);
+            same = slp_lt(p, z, slp_load(p, r, slp_const_z64(p, 0), 0));
+            l = slp_loop_begin(p, len, 64, 64, 0, NULL);
+            i = slp_loop_index(l);
+            y = slp_load(p, a, i, 0);
+            h = slp_if(p, vary ? slp_lt(p, y, z) : same, 0);
+            if (k != 0)
+                slp_if_prob(p, h, prob[k]);
+            slp_store(p, r, i, 0, y);
+            slp_fi(p, h, NULL, NULL);
+            slp_loop_end(p, l, NULL, NULL);
+
+            _slp_arena_reset(&c->arena);
+            x[vary][k] = _slp_cost(p, mach, &c->arena);
+            slp_clear(p);
+        }
+
+    /* (64 iterations, a quarter and a half of them mispredicted) */
+    if (!(x[1][1] < x[1][0] && x[1][0] < x[1][2] && x[1][3] < x[1][2])
+            || !(x[1][0] - x[0][0] > 63 * 0.2 * mach->miss[0])
+            || !(x[1][2] - x[0][2] > 63 * 0.4 * mach->miss[0]))
+        flint_throw(FLINT_TEST_FAIL, "mispredicted ifs: %f %f %f %f, constant: %f %f %f %f\n",
+                x[1][0], x[1][1], x[1][2], x[1][3], x[0][0], x[0][1], x[0][2], x[0][3]);
+    gr_ctx_clear(ctx);
+}
+
 /* Vectors of 512 bits: only where asked for and with AVX-512, and on Zen 4 at
  * twice the cost, where the units are what limits a program (butterflies). */
 static void
@@ -410,7 +464,10 @@ TEST_FUNCTION_START(slp_cost, state)
             t.model = (iter >= 10) ? SLP_MODEL_GOLDEN_COVE : (iter >= 8) ? SLP_MODEL_ZEN4 : SLP_MODEL_GENERIC;
             mach = _slp_backend(t.arch)->machine(&t);
             if (kind == 0 && ring)
+            {
                 _cost_guards(c, &t);
+                _cost_missed(c, mach);
+            }
 
             if (ring) gr_ctx_init_ffloat(ctx);
             else GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));

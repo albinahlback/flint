@@ -309,9 +309,12 @@ throughput:
     likely it is, and this is then weighed by it, the lanes taken to be
     independent.  Still missing: a profile to get it from, and lanes that go
     the same way more often than by chance;
-  - a mispredicted branch: about 40 cycles where measured, on the M4, Zen 4
-    and the Xeon, with the wait for what it depends on.  The cost of an if on
-    scalars (branch) is not from such a measurement, and too low;
+  - mispredicted branches: 40 cycles for an if by an ANY, and 24 (M4), 33
+    (Zen 4) and 27 (Xeon) for one on scalars, with the wait for what it
+    depends on.  An if of which nothing is said is taken to be mispredicted a
+    quarter of the time, unless its condition stays the same in the loop: too
+    often for data that the machine can predict, and too rarely for random
+    data where it is taken half of the time;
   - 16 registers of doubles on the M4 take up to 1.31 times as long with such
     an if as without, even where it is always taken (not looked into; such a
     W is not chosen);
