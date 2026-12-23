@@ -41,13 +41,24 @@ enum
     W_ONE,              /* W_PLAIN, then such a loop storing to r[i + 20]:
                            not marked, */
     W_TWO,              /* or marked, of 5 iterations */
+    W_SELECT,           /* x = a[i]; (r[i], y[i], y[i + 32]) = (x < n) ?
+                           (x + 3, i, n) : (x < 5) ? (x 3, n, n) : (n, 1, n),
+                           with assumes in the arms */
+    W_ARM,              /* a uniform if in such an arm */
+    W_SAME,             /* (r[i], y[i]) = (a[i], i) from both arms, with an
+                           assume of n in an arm, and one after it */
+    W_AFTER,            /* N_LOAD, and then W_PLAIN to r[i + 20] */
     W_NR,
 
     /* and these are not */
     N_UNMARKED = W_NR,
     N_COUNT,            /* n times */
     N_CARRIED,          /* s = s + a[i] */
-    N_IF,               /* a condition that varies, */
+    N_IF,               /* a condition that varies, of loads and stores, */
+    N_LOAD,             /* of a load, */
+    N_DIV,              /* of a quotient, */
+    N_ARM,              /* of a loop, */
+    N_REST,             /* of a load after an if in the arm */
     N_LOOP,             /* a count, */
     N_DO,               /* the condition of a do loop */
     N_STORE,            /* r[n] = a[i] */
@@ -161,6 +172,102 @@ _widen_program(slp_t p, int what, int w, gr_ctx_t ctx)
             slp_fi(p, f, &t, &x);
             slp_store(p, r, i, 0, x);
             break;
+        case W_SELECT:
+        {
+            slp_val y1[3], y2[3], five, nn;
+            slp_cond g;
+            ulong c5 = 5, c3 = 3;
+
+            five = slp_const_main(p, &c5);
+            t = slp_const_main(p, &c3);
+            slp_fit_length(p, 60, 60, 60);
+            nn = slp_set_z64(p, n);
+            x = slp_load(p, a, i, 0);
+            f = slp_if(p, slp_lt(p, x, nn), 3);
+            slp_assume(p, slp_lt(p, x, nn));
+            y1[0] = slp_add(p, x, t);
+            y1[1] = i;
+            y1[2] = n;
+            slp_else(p, f, y1);
+            slp_assume(p, slp_le(p, nn, x));
+            g = slp_if(p, slp_lt(p, x, five), 2);
+            y1[0] = slp_mul(p, x, t);
+            y1[1] = n;
+            slp_else(p, g, y1);
+            y1[0] = nn;
+            y1[1] = one;
+            slp_fi(p, g, y1, y2);
+            y2[2] = n;
+            slp_fi(p, f, y2, v);
+            slp_store(p, r, i, 0, v[0]);
+            slp_store(p, y, i, 0, v[1]);
+            slp_store(p, y, i, 32, v[2]);
+            break;
+        }
+        case W_ARM:
+        {
+            slp_cond g;
+
+            x = slp_load(p, a, i, 0);
+            t = slp_load(p, a, i, 1);
+            f = slp_if(p, slp_lt(p, x, t), 1);
+            g = slp_if(p, slp_lt(p, n, v[1]), 1);
+            u = slp_mul(p, x, t);
+            slp_else(p, g, &u);
+            slp_fi(p, g, &t, &u);
+            slp_else(p, f, &u);
+            slp_fi(p, f, &x, &u);
+            slp_store(p, r, i, 0, u);
+            break;
+        }
+        case W_SAME:
+        {
+            slp_val y1[3], y2[3], nn = slp_set_z64(p, n);
+
+            x = slp_load(p, a, i, 0);
+            f = slp_if(p, slp_lt(p, x, nn), 3);
+            slp_assume(p, slp_lt(p, zero, n));
+            y1[0] = y2[0] = x;
+            y1[1] = y2[1] = i;
+            y1[2] = x;
+            y2[2] = nn;
+            slp_else(p, f, y1);
+            slp_fi(p, f, y2, v);
+            slp_assume(p, slp_lt(p, n, len));
+            slp_store(p, r, i, 0, v[0]);
+            slp_store(p, y, i, 0, v[1]);
+            slp_store(p, r, i, 32, v[2]);
+            break;
+        }
+        case N_LOAD:
+        case N_DIV:
+        case N_ARM:
+        case N_REST:
+        case W_AFTER:
+            t = slp_load(p, a, i, 0);
+            f = slp_if(p, slp_lt(p, i, n), 1);
+            if (what == N_REST)
+            {
+                slp_cond g = slp_if(p, slp_lt(p, i, one), 1);
+
+                slp_else(p, g, &t);
+                slp_fi(p, g, init, &x);
+                x = slp_add(p, x, slp_load(p, a, i, 1));
+            }
+            else if (what == N_LOAD || what == W_AFTER)
+                x = slp_load(p, a, i, 1);
+            else if (what == N_DIV)
+                x = slp_div(p, t, slp_set_z64(p, n));
+            else
+            {
+                m = slp_loop_begin(p, n, 0, 1, 1, &t);
+                x = slp_add(p, slp_loop_carried(m, 0), t);
+                slp_loop_end(p, m, &x, &x);
+            }
+            slp_else(p, f, &x);
+            slp_fi(p, f, &t, &x);
+            slp_store(p, r, i, 0, x);
+            break;
         case W_CALLER:
             slp_store(p, y, i, 0, slp_add(p, one_n, i));
             break;
@@ -188,12 +295,12 @@ _widen_program(slp_t p, int what, int w, gr_ctx_t ctx)
         slp_store(p, r, zero, 0, v[0]);
     if (what == W_CALLER)
         slp_store(p, y, one_n, 30, one_n);
-    if (what == W_ONE || what == W_TWO)
+    if (what == W_ONE || what == W_TWO || what == W_AFTER)
     {
         c = slp_const_z64(p, 5);
         slp_fit_length(p, 10, 10, 10);
         l = slp_loop_begin(p, c, 0, 1, 0, NULL);
-        if (what == W_TWO)
+        if (what == W_TWO || what == W_AFTER)
             slp_loop_independent(p, l);
         i = slp_loop_index(l);
         slp_store(p, r, i, 20, slp_add(p, slp_load(p, r, i, 0), slp_load(p, a, i, 0)));
@@ -251,7 +358,7 @@ TEST_FUNCTION_START(slp_widen, state)
 
                 for (j = 0; j < LEN; j++)
                 {
-                    a0[j] = n_randlimb(state);
+                    a0[j] = n_randint(state, 2) ? n_randlimb(state) : n_randint(state, 10);
                     r[0][j] = n_randlimb(state);
                     y[0][j] = n_randint(state, 100);
                     z[j] = j;
@@ -300,6 +407,15 @@ TEST_FUNCTION_START(slp_widen, state)
             if (what == W_UNIFORM && (_widen_count(q[1], SLP_OP_LOAD) != 2
                         || _widen_count(q[1], SLP_OP_BROADCAST) != 1))
                 TEST_FUNCTION_FAIL("uniform loads\n");
+            /* no if is left, but for the uniform one, and no assume; what is
+               the same in both arms stays a scalar */
+            if ((what == W_SELECT || what == W_ARM)
+                    && (_widen_count(q[0], SLP_OP_IF) != (what == W_ARM)
+                        || _widen_count(q[0], SLP_OP_ASSUME) != 0
+                        || _widen_count(q[0], SLP_OP_SEL) != ((what == W_SELECT) ? 4 : 1)))
+                TEST_FUNCTION_FAIL("program %d: ifs, assumes or sels\n", what);
+            if (what == W_SAME && (_widen_count(q[0], SLP_OP_SEL) != 1 || _widen_count(q[0], SLP_OP_ASSUME) != 1))
+                TEST_FUNCTION_FAIL("program %d: sels or assumes\n", what);
             if (what == W_NESTED && _widen_count(q[1], SLP_OP_LOOP_BEGIN) != 1)
                 TEST_FUNCTION_FAIL("nested loops\n");
         }

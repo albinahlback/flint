@@ -35,9 +35,14 @@
  * lane.  A load at a uniform address is one of a scalar (no iteration then
  * writes the element, as all of them read it).
  *
- * All lanes must take the same way through the body: a loop is left as it
- * is if in it a trip count or the condition of an if or do loop is not
- * uniform.  An ASSUME that is not uniform is dropped.
+ * An if whose condition is not uniform is taken away: all lanes run both
+ * arms, and its results are SELs.  Its arms may then only have instructions
+ * that can run on any operands (_slp_safe), and ifs of such: a load could be
+ * of an element that is not there.  Otherwise all lanes must take the same
+ * way through the body: a loop is left as it is if in it a trip count or
+ * the condition of a do loop is not uniform, or that of an if that cannot be
+ * taken away.  An ASSUME that is not uniform, or in an arm that lanes not
+ * going there run too, is dropped.
  *
  * Nothing made here is shared: the same BROADCAST may be made many times,
  * and inside of loops, for simplify to merge and move out. */
@@ -54,6 +59,10 @@ typedef struct
     slp_val * map;          /* value of p -> its scalar or vector in q */
     uint32_t * imap;        /* instruction of p -> of q, for begins */
     slong * match;          /* LOOP_BEGIN -> its LOOP_END, ELSE -> its FI */
+    slong * other;          /* IF -> its ELSE, or -1 */
+    uint8_t * away;         /* IF -> whether SELs take its place */
+    int arms;               /* the arms of such ifs around the instruction
+                               being made */
     uint32_t * tmp;         /* room for the operands of an instruction */
     uint8_t * kind;         /* of the values of p, */
     int64_t * step;         /* and the k of linear ones */
@@ -159,6 +168,40 @@ _op_kind(const slp_widen_struct * o, slp_ins_srcptr ins, const uint32_t * s, int
     return (r == 0) ? UNIFORM : LINEAR;
 }
 
+/* Whether the arms of the ifs to be taken away in the body from begin to end
+ * have only what may run where it did not. */
+static int
+_arms_safe(const slp_widen_struct * o, slong begin, slong end)
+{
+    slp_srcptr p = o->p;
+    int limb = _slp_ctx_limb(p->ctx), flt = _slp_ctx_float(p->ctx), depth = 0;
+    slong ix;
+
+    for (ix = begin + 1; ix < end; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = _slots(p, ins);
+
+        switch (ins->op)
+        {
+            case SLP_OP_IF:
+                depth += o->away[ix];
+                break;
+            case SLP_OP_FI:
+                depth -= o->away[s[ins->nr_in]];
+                break;
+            case SLP_OP_ELSE:
+            case SLP_OP_ASSUME:
+                break;
+            default:
+                if (depth != 0 && (ins->op <= SLP_OP_STORE || !_slp_safe(p, ins, s, limb, flt)))
+                    return 0;
+        }
+    }
+
+    return 1;
+}
+
 /* Whether the loop at LOOP_BEGIN begin of p can be widened; this sets the
  * kinds of the values in it. */
 static int
@@ -238,14 +281,23 @@ _analyse(slp_widen_struct * o, slong begin)
                     }
                     break;
                 case SLP_OP_IF:
-                    if (o->kind[s[0]] != UNIFORM)
-                        return 0;
+                    o->away[ix] = (o->kind[s[0]] != UNIFORM);
                     break;
                 case SLP_OP_ELSE:
                     changed |= _join(o, p->ins[o->match[ix]].out0, s, nr);
                     break;
                 case SLP_OP_FI:
                     changed |= _join(o, r, s, nr);
+                    /* (a result is uniform only if it is the same value
+                       in both arms) */
+                    if (o->away[s[nr]] && nr != 0)
+                    {
+                        const uint32_t * t = _slots(p, p->ins + o->other[s[nr]]);
+
+                        for (k = 0; k < nr; k++)
+                            if (t[k] != s[k])
+                                changed |= _set(o, r + k, VARYING, 0);
+                    }
                     break;
                 case SLP_OP_LOAD:
                     changed |= _set(o, r, (o->kind[s[0]] == UNIFORM) ? UNIFORM : VARYING, 0);
@@ -261,6 +313,9 @@ _analyse(slp_widen_struct * o, slong begin)
         }
     }
     while (changed);
+
+    if (!_arms_safe(o, begin, end))
+        return 0;
 
     /* (all iterations store to the same element, against the mark, unless
        it is never reached) */
@@ -409,6 +464,37 @@ _access(slp_widen_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         o->map[ins->out0] = r;
 }
 
+/* The results of the FI fi of an if taken away. */
+static void
+_select(slp_widen_struct * o, slong fi)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    slp_ins_srcptr ins = p->ins + fi;
+    const uint32_t * s = _slots(p, ins), * t;
+    slong begin = s[ins->nr_in], k;
+    slp_val x, y, c, r;
+
+    if (ins->nr_in == 0)
+        return;
+
+    t = _slots(p, p->ins + o->other[begin]);
+    for (k = 0; k < ins->nr_in; k++)
+    {
+        r = ins->out0 + k;
+        if (t[k] == s[k])
+        {
+            o->map[r] = (o->kind[r] == UNIFORM) ? _map(o, s[k]) : _vector(o, s[k]);
+            continue;
+        }
+        c = _vector(o, p->ins[begin].in[0]);
+        x = _vector(o, t[k]);
+        y = _vector(o, s[k]);
+        slp_fit_length(q, 1, 1, 0);
+        o->map[r] = slp_sel(q, c, x, y);
+    }
+}
+
 /* Appends instruction ix of p, with vectors for its varying outputs (where
  * no loop is widened, all values are uniform). */
 static void
@@ -424,8 +510,23 @@ _instruction(slp_widen_struct * o, slong ix)
     slp_ins_ptr out;
     slp_val r;
 
-    if (op == SLP_OP_ASSUME && o->kind[s[0]] != UNIFORM)
+    if (op == SLP_OP_ASSUME && (o->arms != 0 || o->kind[s[0]] != UNIFORM))
         return;
+
+    if (op == SLP_OP_IF && o->away[ix])
+    {
+        o->arms++;
+        return;
+    }
+    if ((op == SLP_OP_ELSE || op == SLP_OP_FI) && o->away[s[nr_in]])
+    {
+        if (op == SLP_OP_FI)
+        {
+            _select(o, ix);
+            o->arms--;
+        }
+        return;
+    }
 
     if ((op == SLP_OP_LOAD && o->kind[s[0]] != UNIFORM)
             || (op == SLP_OP_STORE && o->kind[s[1]] != UNIFORM))
@@ -524,7 +625,7 @@ _signature(slp_widen_struct * o)
     }
 }
 
-/* Sets o->match. */
+/* Sets o->match and o->other. */
 static void
 _match(slp_widen_struct * o, slp_arena_ptr a)
 {
@@ -534,7 +635,7 @@ _match(slp_widen_struct * o, slp_arena_ptr a)
 
     for (ix = 0; ix < p->nr_ins; ix++)
     {
-        o->match[ix] = -1;
+        o->match[ix] = o->other[ix] = -1;
 
         switch (p->ins[ix].op)
         {
@@ -545,6 +646,7 @@ _match(slp_widen_struct * o, slp_arena_ptr a)
                 break;
             /* (the ELSE takes the place of its IF) */
             case SLP_OP_ELSE:
+                o->other[stack[depth - 1]] = ix;
                 stack[depth - 1] = ix;
                 break;
             case SLP_OP_LOOP_END:
@@ -580,7 +682,11 @@ _slp_widen(slp_t q, const slp_t p, slp_arena_ptr a)
     memset(o.kind, UNIFORM, nr_vals);
     o.step = _slp_arena_alloc(a, nr_vals * sizeof(int64_t));
     o.imap = _slp_arena_alloc(a, nr_ins * sizeof(uint32_t));
-    o.match = _slp_arena_alloc(a, nr_ins * sizeof(slong));
+    o.match = _slp_arena_alloc(a, 2 * nr_ins * sizeof(slong));
+    o.other = o.match + nr_ins;
+    o.away = _slp_arena_alloc(a, nr_ins);
+    memset(o.away, 0, nr_ins);
+    o.arms = 0;
     _match(&o, a);
 
     for (ix = 0; ix < p->nr_ins; ix++)
@@ -616,6 +722,7 @@ _slp_widen(slp_t q, const slp_t p, slp_arena_ptr a)
 
             /* (the kinds it has set are of no use) */
             memset(o.kind, UNIFORM, nr_vals);
+            memset(o.away, 0, nr_ins);
         }
 
         if (ix == end)

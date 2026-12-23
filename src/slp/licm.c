@@ -29,7 +29,7 @@
  *    runs on the same operands in its first run;
  *  - for an if, or a loop that may run its body no times, only if the
  *    instruction can neither fail nor be undefined, on any operands (see
- *    _safe): it may now run where it did not;
+ *    _slp_safe): it may now run where it did not;
  *  - for a LOAD, also only if the block stores nothing to its array, which
  *    no other array overlaps.
  *
@@ -85,12 +85,13 @@ _word_const(slp_srcptr p, slp_val v, int limb, uint64_t * w)
 }
 
 /* Whether ins of p, with operands s, neither fails nor is undefined on
- * any operands.  Over rings other than the limb ring and float rings, only
+ * any operands (limb and flt being _slp_ctx_limb and _slp_ctx_float of the
+ * ring, or whether they are not 0).  Over rings other than the limb ring and float rings, only
  * MOVE and SEL are counted, as gr may fail.  Over a float ring nothing
  * fails, and only a negative 2^k count and GET_Z64 out of range are
  * undefined. */
-static int
-_safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int flt)
+int
+_slp_safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int flt)
 {
     uint8_t type = p->vals[s[0]].type;
     int word = (type != SLP_MAIN || limb);
@@ -337,7 +338,7 @@ _slp_licm(slp_licm_ptr h, const slp_t p, slp_arena_ptr a)
                 if (t < d)
                 {
                     to = t;
-                    if (!_safe(p, ins, s, limb, flt))
+                    if (!_slp_safe(p, ins, s, limb, flt))
                         to = FLINT_MAX(to, blk[d].guard);
                     if (ins->op == SLP_OP_LOAD)
                         to = FLINT_MAX(to, _deepest(blk, d, last[s[1]], aux[ix]));

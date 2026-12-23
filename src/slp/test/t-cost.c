@@ -15,7 +15,7 @@
 #include "slp.h"
 #include "../jit.h"
 
-#define COST_KINDS 5
+#define COST_KINDS 7
 
 /* The program of a kind for one instance, over a ring of floats, or for
  * kind 0 of any; n is the count of its loop, if it has one. */
@@ -51,11 +51,23 @@ _cost_program(slp_t p, int kind, slong n)
         case 1:     /* products, that wait for nothing */
         case 2:     /* conversions, which vectors do not have (yet) */
         case 3:     /* quotients */
+        case 5:     /* one of two sums, by an if */
+        case 6:     /* ... with a load in an arm, which is not widened */
             l = slp_loop_begin(p, len, 0, 1, 0, NULL);
             i = slp_loop_index(l);
             s = slp_load(p, a, i, 0);
             t = slp_load(p, b, i, 0);
-            s = (kind == 1) ? slp_mul(p, s, t) : (kind == 3) ? slp_div(p, s, t)
+            if (kind >= 5)
+            {
+                slp_cond f = slp_if(p, slp_lt(p, s, t), 1);
+
+                v[0] = slp_add(p, s, t);
+                slp_else(p, f, v);
+                v[0] = slp_sub(p, s, (kind == 6) ? slp_load(p, r, i, 0) : t);
+                slp_fi(p, f, v, &s);
+            }
+            else
+                s = (kind == 1) ? slp_mul(p, s, t) : (kind == 3) ? slp_div(p, s, t)
                 : slp_add(p, slp_set_z64(p, slp_get_z64(p, s)), slp_set_z64(p, slp_get_z64(p, t)));
             slp_store(p, r, i, 0, s);
             slp_loop_end(p, l, NULL, NULL);
@@ -116,7 +128,7 @@ TEST_FUNCTION_START(slp_cost, state)
             if (slp_plan(plan, c, p, &opts) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("no plan (%d)\n", kind);
             lanes = plan->lanes;
-            ok = (kind == 0) ? (lanes >= 4 * w) : (kind == 2) ? (lanes == 1)
+            ok = (kind == 0) ? (lanes >= 4 * w) : (kind == 2 || kind == 6) ? (lanes == 1)
                     : (kind == 4) ? (lanes == w) : (lanes >= w);
             if (!ok || slp_layout_equal(plan->args + 2, plan->args + 0) == 0 || plan->args[2].lanes != lanes)
                 TEST_FUNCTION_FAIL("%d lanes for program %d, ring %d\n", lanes, kind, ring);
@@ -176,11 +188,14 @@ TEST_FUNCTION_START(slp_cost, state)
             x1 = _slp_cost(p, mach, &c->arena);
             _slp_arena_reset(&c->arena);
             x2 = _slp_cost(q, mach, &c->arena);
-            if (!(x1 > 0) || (kind < 4 && !(x2 > 1.6 * x1 && x2 < 2.1 * x1)) || (kind == 4 && x1 != x2))
+            if (!(x1 > 0) || (kind != 4 && !(x2 > 1.6 * x1 && x2 < 2.1 * x1)) || (kind == 4 && x1 != x2))
                 TEST_FUNCTION_FAIL("program %d: %f, then %f\n", kind, x1, x2);
             /* of a sum, at least the adds one after the other */
             if (kind == 0 && x1 < 32 * 2)
                 TEST_FUNCTION_FAIL("sum: %f\n", x1);
+            /* and of ifs, their branches */
+            if (kind == 5 && x1 < 32 * mach->branch)
+                TEST_FUNCTION_FAIL("ifs: %f\n", x1);
 
             _slp_reset(&c->work, c->limb);
             _slp_reset(&c->tmp, c->limb);

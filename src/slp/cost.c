@@ -15,7 +15,8 @@
  * The instructions of a loop body take at least
  *
  *  - the cycles that its busiest unit needs for them, or that it takes to
- *    issue them all;
+ *    issue them all, and those that it loses at ifs (a branch that is
+ *    taken, or mispredicted now and then);
  *  - the cycles that a value carried from one iteration to the next needs
  *    from one to the other (as a sum does, of the latency of the add);
  *  - the length of the longest chain of dependent instructions in the body,
@@ -28,8 +29,8 @@
  * half the time.  Where more values of MAIN are live than there are
  * registers, each one made is taken to put one in memory and get it back.
  *
- * Not seen are dependencies through memory, caches, branches mispredicted,
- * and what instruction selection makes of several ops together. */
+ * Not seen are dependencies through memory, caches, how well a branch is
+ * predicted, and what instruction selection makes of several ops together. */
 
 #include <string.h>
 #include "gr.h"
@@ -44,6 +45,7 @@
 typedef struct
 {
     double nr;                      /* instructions */
+    double lost;                    /* cycles in which none are issued */
     double use[SLP_UNIT_COUNT];     /* cycles of each kind of unit */
     double end;                     /* when the last result is there */
 }
@@ -179,7 +181,7 @@ _pressure(slp_cost_struct * o, slp_arena_ptr a)
 static double
 _cycles(const slp_cost_struct * o, const slp_cost_sum_struct * s)
 {
-    double t = s->nr / o->mach->issue;
+    double t = s->nr / o->mach->issue + s->lost;
     int k;
 
     for (k = 0; k < SLP_UNIT_COUNT; k++)
@@ -194,6 +196,7 @@ _add(slp_cost_sum_struct * s, const slp_cost_sum_struct * x, double c)
     int k;
 
     s->nr += c * x->nr;
+    s->lost += c * x->lost;
     for (k = 0; k < SLP_UNIT_COUNT; k++)
         s->use[k] += c * x->use[k];
 }
@@ -312,6 +315,7 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
                     _range(o, mid + 1, end, depth, &x);
                 }
                 _add(s, &x, 0.5);
+                s->lost += o->mach->branch;
                 s->end = x.end;
                 for (k = 0; k < p->ins[end].nr_out; k++)
                 {

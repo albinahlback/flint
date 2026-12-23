@@ -217,6 +217,7 @@ typedef struct
     uint8_t issue;                      /* instructions a cycle */
     uint8_t units[SLP_UNIT_COUNT];      /* how many there are of each kind */
     uint8_t nr_fregs;                   /* registers for MAIN */
+    uint8_t branch;                     /* cycles without issue for an if */
     int window;                         /* instructions in flight */
     /* Sets c to the cost of op, not a control op, on Z64 (fl = 0), or on
        floats of fl bits, a scalar or a vector that a register holds. */

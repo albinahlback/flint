@@ -330,7 +330,8 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
 
 /* Of the Apple M4 (its performance cores), measured by short loops of one
  * instruction; scalars and vectors take the same.  The window is that of the
- * floating-point schedulers rather than all there may be in flight.  (Used
+ * floating-point schedulers rather than all there may be in flight, and an
+ * if costs what one on random data was measured to, at least.  (Used
  * for all of arm64, until there are tables of others, or measurements at run
  * time.) */
 static void
@@ -388,7 +389,7 @@ _cost(slp_op_cost_struct * c, slp_op_t op, int fl)
 static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
-    static const slp_machine_struct m4 = { 10, { 6, 4, 3, 2 }, 31, 300, _cost };
+    static const slp_machine_struct m4 = { 10, { 6, 4, 3, 2 }, 31, 2, 300, _cost };
 
     (void) t;
     return &m4;

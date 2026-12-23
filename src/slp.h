@@ -1021,6 +1021,12 @@ typedef const slp_licm_struct * slp_licm_srcptr;
  * number. */
 slong _slp_licm(slp_licm_ptr h, const slp_t p, slp_arena_ptr a);
 
+/* Whether the instruction ins of p, not a control op, LOAD, STORE or ASSUME,
+ * with operands s, may run where it does not in p: it neither fails nor is
+ * undefined, whatever its operands (see licm.c).  limb and flt say whether
+ * the ring is the limb ring, or a float ring. */
+int _slp_safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int flt);
+
 /* Sets q to p with its short straight loops unrolled (see unroll.c), which
  * slp_compile does after slp_compiler_optimize, and returns how many were;
  * if none, q is left empty.  The target keeps at most carries carries in
@@ -1041,7 +1047,8 @@ slong _slp_columns(slp_t q, const slp_t p, int carries, slp_arena_ptr a);
 /* Sets q to p with its loops of a constant count from 2 to 64, whose
  * iterations are said to be independent and which carry nothing, replaced
  * by their bodies on values of as many lanes, where all lanes take the same
- * way through it (see widen.c), and returns how many were; if none, q is
+ * way through it, but for ifs that SELs can take the place of (see widen.c),
+ * and returns how many were; if none, q is
  * left empty.  Of nested loops only the outermost that can be is.  This is
  * to be done after slp_simplify, and followed by it, which merges what is
  * made more than once.  Scratch memory comes from a.  q must be empty and
