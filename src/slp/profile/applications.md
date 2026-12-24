@@ -1240,8 +1240,17 @@ of n = 1000 in 512 bits took 312 cycles, and 204 with the vpxor.  None of
 vpermpd, vpermilps, valignq, vpmulld, vpmuludq, vmovshdup, vscalefps, vrndscaleps,
 vprolvd, vextractf64x4, popcnt, lzcnt, tzcnt, rorx, shlx and mulx did so on either.
 
-Not used yet: on Golden Cove shlx takes 3 cycles, not 1, if its count was made by
-an add or lea of a small constant; a mov r, r between makes both take 2, not 3.
+On Golden Cove a 64-bit add, sub, inc, dec or lea of a constant from -1024 to 1023
+costs nothing before an addition, xor or product, but it and a shift of what it
+gives (as the count or the value; shlx, shrx, sarx, shl, rorx, bts, bzhi) take 3
+cycles, not 2.  A 32-bit one does not, nor does a larger constant.  So it is made one
+of 32 bits where only shifts read it, and only its low 32 bits
+(SLP_TUNE_SHIFT_OF_ADD, _shift_of_add in fold_x86.c).  Cycles per iteration on the
+Xeon, each iteration waiting for the last: x >> (k + 1) 8.0 before, 7.0 now; the
+double 2^k as (k + 1023) << 52 9.0 before, 8.0 now.  On Zen 4 the width makes no
+difference.  exp gains nothing, as 2^k is made beside a longer polynomial.  Where
+something else reads the sum too it is left (a mov between would also do, for one
+more instruction).
 
 mulx, adcx and adox: a mov rdx, rdx before the mulxs of a row makes some products
 faster, as if a second mulx by the same rdx were slow.  It is no property of rdx.

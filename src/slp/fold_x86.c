@@ -84,7 +84,12 @@
  * blocks with one) share the first of their block: each use
  * of a later one reads that, and copies it to where it is written.  On
  * Zen 4 the copy takes no ALU, as a mov of an immediate does: in
- * mpn_mul_8_8 the 7 of them cost about 7 cycles of 74. */
+ * mpn_mul_8_8 the 7 of them cost about 7 cycles of 74.
+ *
+ * Last, on Golden Cove, an add or lea of a small constant is made one of 32
+ * bits where only shifts read what it gives, and only its low 32 bits: as a
+ * count, as a value shifted by 32 bits, or as one shifted up by 32 or more
+ * (as (k + 1023) << 52, the double 2^k).  The two then take 2 cycles, not 3. */
 
 #include "jit.h"
 #include "x86.h"
@@ -590,6 +595,75 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
     _block_zero(m, a);
 }
 
+/* Whether x reads only the low 32 bits of its use j, and is a shift. */
+static int
+_shift_low(const slp_mins_struct * x, slong j)
+{
+    switch (x->op)
+    {
+        case X86M_SHLX: case X86M_SHRX: case X86M_SARX:
+        case X86M_SHL: case X86M_SHR: case X86M_SAR:
+            return j == 1 || x->width == 32;
+        case X86M_SHLI:
+            return x->width == 32 || x->imm >= 32;
+        case X86M_SHRI: case X86M_SARI:
+            return x->width == 32;
+        default:
+            return 0;
+    }
+}
+
+#define READ_LOW    1   /* by a shift, the low 32 bits */
+#define READ_OTHER  2
+#define READ_COPY   4
+
+/* The adds and leas of small constants that only shifts read, and only the low
+ * 32 bits of, made of 32 bits (see above), also through a copy, as there is
+ * before a shift that writes the register it reads. */
+static void
+_shift_of_add(slp_mir_ptr m, const slong * nr_def, slp_arena_ptr a)
+{
+    slong ix, j;
+    char * use = _slp_arena_alloc(a, FLINT_MAX(m->nr_vreg, 1));  /* READ_... of each vreg */
+
+    memset(use, 0, m->nr_vreg);
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        for (j = 0; j < x->nr_use; j++)
+            use[m->opnd[x->opnd + x->nr_def + j]] |= (x->op == SLP_MIR_COPY) ? READ_COPY
+                    : _shift_low(x, j) ? READ_LOW : READ_OTHER;
+    }
+
+    /* (a copy may be of several at once; a copy of a copy is not looked through) */
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        for (j = 0; x->op == SLP_MIR_COPY && j < x->nr_def; j++)
+        {
+            uint32_t d = m->opnd[x->opnd + j];
+
+            if (use[d] != READ_LOW || nr_def[d] != 1)
+                use[m->opnd[x->opnd + x->nr_def + j]] |= READ_OTHER;
+        }
+    }
+
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        slp_mins_struct * x = m->ins + ix;
+        uint32_t d;
+
+        if ((x->op != X86M_ADDI && x->op != X86M_SUBI && x->op != X86M_LEA)
+                || x->width != 0 || x->imm < -1024 || x->imm > 1023)
+            continue;
+        d = m->opnd[x->opnd];
+        if (use[d] != 0 && !(use[d] & READ_OTHER) && nr_def[d] == 1)
+            x->width = 32;
+    }
+}
+
 void
 _slp_x86_peep(slp_mir_ptr m, slp_arena_ptr a)
 {
@@ -639,4 +713,7 @@ _slp_x86_peep(slp_mir_ptr m, slp_arena_ptr a)
 
     if (any)
         _compact(m, dead);
+
+    if (_slp_tune(m->model) & SLP_TUNE_SHIFT_OF_ADD)
+        _shift_of_add(m, nr_def, a);
 }

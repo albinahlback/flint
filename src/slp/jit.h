@@ -781,6 +781,9 @@ int _slp_cpu_id(char s[SLP_CPU_ID]);
                                    what was in the register it writes */
 #define SLP_TUNE_ADCX_BY_MULX 4 /* adcx rather than adc beside a mulx (see
                                    fold_x86.c) */
+#define SLP_TUNE_SHIFT_OF_ADD 8 /* a shift takes longer if its count or value was
+                                   made by a 64-bit add or lea of a constant from
+                                   -1024 to 1023, not by a 32-bit one */
 
 /* Those of model. */
 unsigned _slp_tune(slp_model_t model);

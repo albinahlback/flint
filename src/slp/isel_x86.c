@@ -2068,6 +2068,7 @@ _scale(x86_isel_struct * o, uint32_t y, slp_val n, int div)
             u = _gpr(o);
             _op(o, X86M_LEA, 1, 1, OPS(u, t))->imm = up;
             u = _unary_imm(o, X86M_SHLI, u, shift);
+            _w32(o, o->single ? 32 : 0);
             g = _fpr(o);
             _op(o, X86M_VMOVQ_XR, 1, 1, OPS(g, u));
             y = _vop(o, X86M_VMULSD, y, g);

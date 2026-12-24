@@ -594,6 +594,95 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         }
     }
 
+    /* t = b + 5 (or b - 5, b + 2000), then shifts of it: of 32 bits on models
+       where a shift else waits, if only shifts read it, and its low 32 bits */
+    {
+        static const struct
+        {
+            unsigned op, shift;
+            int use, width, imm, more, narrow;
+        }
+        s[] = {
+            /* a count, of each shift */
+            { X86M_LEA,  X86M_SHLX, 1,  0,  0, 0, 1 },
+            { X86M_LEA,  X86M_SHRX, 1,  0,  0, 0, 1 },
+            { X86M_LEA,  X86M_SARX, 1,  0,  0, 0, 1 },
+            { X86M_ADDI, X86M_SHLX, 1,  0,  0, 0, 1 },
+            { X86M_SUBI, X86M_SHLX, 1,  0,  0, 0, 1 },
+            /* a value, of 64 bits and of 32 */
+            { X86M_LEA,  X86M_SHLX, 0,  0,  0, 0, 0 },
+            { X86M_LEA,  X86M_SHRX, 0,  0,  0, 0, 0 },
+            { X86M_LEA,  X86M_SHLX, 0, 32,  0, 0, 1 },
+            /* a value, by a constant */
+            { X86M_LEA,  X86M_SHLI, 0,  0, 31, 0, 0 },
+            { X86M_LEA,  X86M_SHLI, 0,  0, 32, 0, 1 },
+            { X86M_LEA,  X86M_SHLI, 0,  0, 52, 0, 1 },
+            { X86M_LEA,  X86M_SHRI, 0,  0, 52, 0, 0 },
+            { X86M_LEA,  X86M_SARI, 0,  0, 52, 0, 0 },
+            { X86M_LEA,  X86M_SHRI, 0, 32,  3, 0, 1 },
+            /* through a copy, as isel makes it; one also returned */
+            { X86M_LEA,  X86M_SHLI, 0,  0, 52, 3, 1 },
+            { X86M_LEA,  X86M_SHLI, 0,  0, 31, 3, 0 },
+            { X86M_LEA,  X86M_SHLI, 0,  0, 52, 4, 0 },
+            { X86M_LEA,  X86M_SHL,  1,  0,  0, 3, 1 },
+            /* also copied, second of two in one copy, to what is returned */
+            { X86M_LEA,  X86M_SHLI, 0,  0, 52, 5, 0 },
+            /* also returned; the constant too large */
+            { X86M_LEA,  X86M_SHLX, 1,  0,  0, 1, 0 },
+            { X86M_LEA,  X86M_SHLX, 1,  0,  0, 2, 0 },
+        };
+        static const slp_model_t models[] = { SLP_MODEL_GENERIC, SLP_MODEL_GOLDEN_COVE, SLP_MODEL_ZEN4 };
+        slong i;
+        int k;
+
+        for (i = 0; i < (slong) (sizeof(s) / sizeof(s[0])); i++)
+        for (k = 0; k < 3; k++)
+        {
+            uint32_t b, t, d, u, v;
+            slp_mins_ptr z;
+            slong ix, nr = 0;
+
+            _slp_mir_reset(&m, SLP_ARCH_X86_64);
+            m.model = models[k];
+            b = _slp_mir_vreg(&m, SLP_RC_GPR);
+            t = _slp_mir_vreg(&m, SLP_RC_GPR);
+            d = _slp_mir_vreg(&m, SLP_RC_GPR);
+            _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { b })->imm = 0;
+            _slp_mir_add(&m, s[i].op, 1, 1, (const uint32_t []) { t, b })->imm = (s[i].more == 2) ? 2000 : 5;
+            u = t;
+            v = t;
+            if (s[i].more >= 3)
+            {
+                u = v = _slp_mir_vreg(&m, SLP_RC_GPR);
+                if (s[i].more == 5)
+                {
+                    v = _slp_mir_vreg(&m, SLP_RC_GPR);
+                    _slp_mir_add(&m, SLP_MIR_COPY, 2, 2, (const uint32_t []) { u, v, t, t });
+                }
+                else
+                    _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { u, t });
+            }
+            if (s[i].shift == X86M_SHLI || s[i].shift == X86M_SHRI || s[i].shift == X86M_SARI)
+                z = _slp_mir_add(&m, s[i].shift, 1, 1, (const uint32_t []) { d, u });
+            else
+                z = _slp_mir_add(&m, s[i].shift, 1, 2, (const uint32_t []) { d, s[i].use ? b : u, s[i].use ? u : b });
+            z->imm = s[i].imm;
+            z->width = s[i].width;
+            _slp_mir_add(&m, SLP_MIR_RET, 0, (s[i].more == 1 || s[i].more >= 4) ? 2 : 1,
+                    (const uint32_t []) { d, v });
+
+            _slp_arena_reset(&a);
+            _slp_x86_peep(&m, &a);
+            for (ix = 0; ix < m.nr_ins; ix++)
+                nr += (m.ins[ix].op == s[i].op && m.ins[ix].width == 32);
+            if (nr != (s[i].narrow && models[k] != SLP_MODEL_ZEN4))
+            {
+                _slp_mir_print(&m);
+                TEST_FUNCTION_FAIL("shift of a sum, case %wd, model %d\n", i, (int) models[k]);
+            }
+        }
+    }
+
     _slp_arena_clear(&a);
     _slp_mir_clear(&m);
 
