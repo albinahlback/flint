@@ -244,6 +244,9 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0x6eb4c1ea, "umull2 v10.2d, v15.4s, v20.4s" },
     { 0x4e9b1ad1, "uzp1 v17.4s, v22.4s, v27.4s" },
     { 0x4e825bb8, "uzp2 v24.4s, v29.4s, v2.4s" },
+    { 0x4ea009c9, "rev64 v9.4s, v14.4s" },
+    { 0x6e032041, "ext v1.16b, v2.16b, v3.16b, #4" },
+    { 0x6e097a1f, "ext v31.16b, v16.16b, v9.16b, #15" },
 };
 
 static void
@@ -478,6 +481,9 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_rrr(A64_VUMULL2, 10, 15, 20);
     w[n++] = a64_rrr(A64_VUZP1, 17, 22, 27);
     w[n++] = a64_rrr(A64_VUZP2, 24, 29, 2);
+    w[n++] = a64_rr(A64_VREV64, 9, 14);
+    w[n++] = a64_vext(1, 2, 3, 4);
+    w[n++] = a64_vext(31, 16, 9, 15);
 }
 
 /* The value of the bitmask immediate with fields f = N:immr:imms, as the

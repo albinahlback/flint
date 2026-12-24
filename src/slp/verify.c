@@ -710,6 +710,13 @@ _verify_lanes(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s)
             ok = LANES(s[0]) >= 2 && LANES(r) == 1;
             break;
 
+        case SLP_OP_PERM:
+            w = LANES(r);
+            ok = LANES(s[0]) >= 2 && w >= 2 && w <= 64 && (slong) s[1] + w <= p->nr_perm;
+            for (k = 0; ok && k < w; k++)
+                ok = (p->perm[s[1] + k] < FLINT_MIN(LANES(s[0]), 64));
+            break;
+
         default:
             w = LANES(s[0]);
             for (k = 1; k < nr_in; k++)

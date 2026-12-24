@@ -149,6 +149,20 @@ _vec_rand(void * x, slong n, int single, flint_rand_t state)
     }
 }
 
+/* A PERM of v of w lanes: a rotation, an exchange, or any. */
+static slp_val
+_vec_perm(slp_t p, slp_val v, int w, flint_rand_t state)
+{
+    uint8_t ix[64];
+    int k = 1 + n_randint(state, w - 1), kind = n_randint(state, 5), j;
+
+    while (kind >= 3 && (k & (k - 1)) != 0)
+        k &= k - 1;
+    for (j = 0; j < w; j++)
+        ix[j] = (uint8_t) ((kind == 0) ? (int) n_randint(state, w) : (kind < 3) ? (j + k) % w : (j ^ k) % w);
+    return slp_perm(p, v, ix, w);
+}
+
 /* n vectors live at once, and some doubles and words among them. */
 static void
 _vec_pressure(slp_compiler_t c, int single, slong n, slong nr_word, flint_rand_t state)
@@ -491,8 +505,9 @@ _vec_sums(slp_compiler_t c, int single, slong nr, flint_rand_t state)
         slp_val t = u[n_randint(state, 5) ? last[at] : (slong) n_randint(state, nu)];
         slp_val f = u[n_randint(state, 5) ? nr : (slong) n_randint(state, nu)];
 
-        j = n_randint(state, 4);
+        j = n_randint(state, 5);
         u[nu] = (j == 0) ? slp_insert(p, t, n_randint(state, w), s)
+              : (j == 4) ? _vec_perm(p, t, w, state)
               : (j == 1) ? slp_fma(p, x, slp_neg(p, f), t) : slp_fma(p, x, f, t);
         last[at] = nu++;
     }
@@ -556,7 +571,7 @@ _vec_masks(slp_compiler_t c, int single, flint_rand_t state)
 
         t = u[n_randint(state, nu)];
         f = u[n_randint(state, nu)];
-        op = (int) n_randint(state, 15);
+        op = (int) n_randint(state, 16);
         t = (op == 0) ? slp_eq(p, b, d) : (op == 1) ? slp_ne(p, b, d)
                 : (op == 2) ? slp_lt(p, b, d) : (op == 3) ? slp_le(p, b, d)
                 : (op == 4) ? slp_and(p, t, f) : (op == 5) ? slp_or(p, t, f)
@@ -566,6 +581,7 @@ _vec_masks(slp_compiler_t c, int single, flint_rand_t state)
                 : (op == 11) ? slp_insert(p, t, n_randint(state, w), slp_extract(p, f, n_randint(state, w)))
                 : (op == 12) ? slp_insert(p, t, n_randint(state, w), slp_lt(p, slp_loop_index(l), m))
                 : (op == 13) ? slp_broadcast(p, slp_any(p, t), w)
+                : (op == 15) ? _vec_perm(p, t, w, state)
                 : slp_broadcast(p, slp_extract(p, t, n_randint(state, w)), w);
         u[nu++] = t;
         if (n_randint(state, 3) == 0)
@@ -739,7 +755,7 @@ _vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
     for (k = 0; k < nr_op; k++)
     {
         slong at = (k < n) ? k : (slong) n_randint(state, n);
-        int op = n_randint(state, 26);
+        int op = n_randint(state, 27);
 
         cst = n_randint(state, 2) ? edge[n_randint(state, 6)] : (uint32_t) n_randlimb(state);
         s = slp_const_main(p, &cst);
@@ -769,6 +785,7 @@ _vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
             case 14: x = slp_div_2exp(p, x, y); break;
             case 15: x = slp_insert(p, x, n_randint(state, w), slp_extract(p, f, n_randint(state, w))); break;
             case 16: x = slp_sqr(p, x); break;
+            case 26: x = _vec_perm(p, x, w, state); break;
             /* (also by one value in all lanes, and of the same) */
             case 23:
             case 24:
@@ -864,6 +881,63 @@ _vec_count(const slp_compiler_t c, unsigned op)
     for (k = 0; k < c->mir.nr_ins; k++)
         n += (c->mir.ins[k].op == op);
     return n;
+}
+
+/* Every rotation and exchange of the lanes of a register, of floats and of limbs
+ * of 32 bits, is one instruction; but the rotations of 8 lanes by an odd number
+ * without AVX-512, which are two. */
+static void
+_vec_perms(slp_compiler_t c, int evex)
+{
+    static const unsigned ops[] = { A64M_VREV64, A64M_VEXT },
+        ops_x86[] = { X86M_VPERMPD, X86M_VPERMILPS, X86M_VPERMILPD, X86M_VALIGND, X86M_VALIGNQ, X86M_VPALIGNR };
+    int arm = (_vec_target.arch == SLP_ARCH_ARM64), ring, kind, k, j;
+
+    for (ring = 0; ring < 3; ring++)
+    {
+        int single = (ring != 0), w = _vec_lanes(single);
+
+        for (kind = 0; kind < 2; kind++)
+            for (k = 1; k < w; k = kind ? 2 * k : k + 1)
+            {
+                gr_ctx_t ctx;
+                slp_t p;
+                slp_arr a;
+                slp_val i, x;
+                uint32_t z[32];
+                uint8_t ix[16];
+                void * args[1] = { z };
+                size_t size[1] = { sizeof(z) };
+                slong nr = 0;
+
+                if (ring == 2) gr_ctx_init_uint(ctx, 32);
+                else _vec_ring(ctx, single);
+                for (j = 0; j < 32; j++)
+                    z[j] = 0x40000000 + (uint32_t) j;
+                for (j = 0; j < w; j++)
+                    ix[j] = (uint8_t) (kind ? j ^ k : (j + k) % w);
+
+                slp_init(p, ctx);
+                a = slp_inplace(p, SLP_MAIN);
+                slp_arr_len(p, a, slp_const_z64(p, single ? 32 : 16));
+                i = slp_const_z64(p, 0);
+                slp_fit_length(p, 5, 5, 0);
+                x = slp_load_lanes(p, a, i, w, w);
+                slp_store(p, a, i, 0, slp_perm(p, x, ix, w));
+                _vec_check(c, p, args, size, 1, "permutations");
+                for (j = 0; j < (arm ? 2 : 6); j++)
+                    nr += _vec_count(c, arm ? ops[j] : ops_x86[j]);
+                if (nr != 1 + (!arm && !evex && !kind && w == 8 && k % 2 != 0)
+                        || _vec_count(c, arm ? A64M_VINS : X86M_VBLEND) != 0)
+                {
+                    _slp_mir_print(&c->mir);
+                    flint_throw(FLINT_ERROR, "vectors: %d lanes %s by %d\n", w, kind ? "exchanged" : "rotated", k);
+                }
+                slp_clear(p);
+                _compile_drop(c, ctx);
+                gr_ctx_clear(ctx);
+            }
+    }
 }
 
 /* The sum of the pairs (a0[0], a0[1]) and (b0[0], b0[1]) of limbs in r, with cy
@@ -1189,6 +1263,8 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             for (iter = 0; iter < 500 * mult; iter++)
                 _vec_memory(c, single, state);
         }
+
+        _vec_perms(c, tgt >= 2);
 
         /* limbs, in as many lanes as a register has and not */
         {

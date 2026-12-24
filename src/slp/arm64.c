@@ -58,7 +58,8 @@ enum
     F_VDUPX, F_VGETX,           /* vd; xn, and xd; vn, imm the lane */
     F_VINSX,                    /* vd; vd, xn, imm the lane */
     F_VSHI,                     /* vd; vn, imm the count */
-    F_VSRI                      /* vd; vd, vn, imm the count */
+    F_VSRI,                     /* vd; vd, vn, imm the count */
+    F_VEXT                      /* vd; vn, vm, imm in bytes */
 };
 
 #define LD SLP_MOP_LOAD
@@ -215,6 +216,8 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "ushl.4s", A64_VUSHL, F_RRR, 1, 2, 0 },
     { "neg.4s", A64_VNEG,  F_RR,  1, 1, 0 },
     { "rev32.8h", A64_VREV32, F_RR, 1, 1, 0 },
+    { "rev64.4s", A64_VREV64, F_RR, 1, 1, 0 },
+    { "ext.16b", A64_VEXT, F_VEXT, 1, 2, 0 },
     { "shl.4s", A64_VSHL,  F_VSHI, 1, 1, 0 },
     { "ushr.4s", A64_VUSHR, F_VSHI, 1, 1, 0 },
     { "sri.4s", A64_VSRI,  F_VSRI, 1, 2, SLP_MOP_TIED },
@@ -342,6 +345,7 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
             case SLP_OP_MIN: case SLP_OP_MAX:
             case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
             case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
+            case SLP_OP_PERM:
                 return 4;
             default:
                 return 1;
@@ -357,6 +361,7 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
         case SLP_OP_SQRT: case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
         case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
         case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
+        case SLP_OP_PERM:
             return 128 / fl;
         default:
             return 1;
@@ -454,6 +459,7 @@ static const slp_op_cost_struct _m4_vcost[SLP_OP_COUNT][3] = {
     [SLP_OP_AND] = { { 1, 1, 2, M4_FP } },
     [SLP_OP_OR] = { { 1, 1, 2, M4_FP } },
     [SLP_OP_XOR] = { { 1, 1, 2, M4_FP } },
+    [SLP_OP_PERM] = { { 1, 1, 2, M4_FP } },
     /* to and from the general registers */
     [SLP_OP_BROADCAST] = { { 1, 1, 6, M4_LOAD } },
     [SLP_OP_INSERT] = { { 1, 1, 6, M4_LOAD } },
@@ -1076,6 +1082,7 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 w = a64_vinsx(D, (unsigned) x->imm, U(1), x->single ? 4 : 8);
                 break;
             case F_VSHI: w = a64_vshift(info->base, D, U(0), (unsigned) x->imm); break;
+            case F_VEXT: w = a64_vext(D, U(0), U(1), (unsigned) x->imm); break;
             case F_VSRI:
                 FLINT_ASSERT(D == U(0));
                 w = a64_vshift(info->base, D, U(1), (unsigned) x->imm);

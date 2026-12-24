@@ -274,6 +274,12 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vmovsldup", X86_VMOVSLDUP, F_VRR, 1, 1, 0 },
     { "vpick",  X86_VPTERNLOGD | X86_SINGLE | X86_L256, F_VTERN, 1, 3, TI },
     { "vternlog", X86_VPTERNLOGD | X86_SINGLE | X86_L256, F_VTERN, 1, 3, TI },
+    { "vpermpd", X86_VPERMPD, F_VLANE, 1, 1, 0 },
+    { "vpermilps", X86_VPERMILPS_Y, F_VLANE, 1, 1, 0 },
+    { "vpermilpd", X86_VPERMILPD_Y, F_VLANE, 1, 1, 0 },
+    { "valignd", X86_VALIGND, F_VCMP, 1, 2, 0 },
+    { "valignq", X86_VALIGNQ, F_VCMP, 1, 2, 0 },
+    { "vpalignr", X86_VPALIGNR, F_VCMP, 1, 2, 0 },
 };
 
 #undef LD
@@ -476,6 +482,7 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
             case SLP_OP_MIN: case SLP_OP_MAX:
             case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
             case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
+            case SLP_OP_PERM:
                 return _slp_x86_vec(t) / 4;
             default:
                 return 1;
@@ -491,6 +498,7 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
         case SLP_OP_SQRT: case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
         case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
         case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
+        case SLP_OP_PERM:
             return 8 * _slp_x86_vec(t) / fl;
         default:
             return 1;
@@ -550,6 +558,7 @@ static const slp_op_cost_struct _zen4_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_ABS] = { { 0 }, { 2, 3, 1, Z4_FP }, { 2, 3, 1, Z4_FP } },
     [SLP_OP_BROADCAST] = { { 0 }, { 1, 1, 2, Z4_SHUF }, { 1, 1, 2, Z4_SHUF } },
     [SLP_OP_EXTRACT] = { { 0 }, { 2, 1, 3, Z4_SHUF }, { 2, 1, 3, Z4_SHUF } },
+    [SLP_OP_PERM] = { { 0 }, { 1, 1, 4, Z4_SHUF }, { 1, 1, 4, Z4_SHUF } },
     [SLP_OP_INSERT] = { { 0 }, { 2, 1, 3, Z4_SHUF }, { 2, 1, 3, Z4_SHUF } },
     /* to or from the general registers */
     [SLP_OP_SET_Z64] = { { 0 }, { 2, 1, 6, Z4_IN }, { 2, 1, 6, Z4_IN } },
@@ -597,6 +606,7 @@ static const slp_op_cost_struct _zen4_ymm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_LE] = { { 2, 2, 2, Z4_FP } },
     [SLP_OP_BROADCAST] = { { 2, 1, 4, Z4_IN } },
     [SLP_OP_EXTRACT] = { { 3, 1, 5, Z4_OUT } },
+    [SLP_OP_PERM] = { { 1, 1, 4, Z4_SHUF } },
     [SLP_OP_INSERT] = { { 3, 1, 5, Z4_IN } },
 };
 
@@ -636,6 +646,7 @@ static const slp_op_cost_struct _zen4_evex_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_LE] = { { 2, 2, 2, Z4_FP } },
     [SLP_OP_BROADCAST] = { { 2, 1, 4, Z4_IN } },
     [SLP_OP_EXTRACT] = { { 3, 1, 5, Z4_OUT } },
+    [SLP_OP_PERM] = { { 1, 1, 4, Z4_SHUF } },
 };
 
 /* Vectors of 512 bits, in two halves, by the same units one after the other. */
@@ -661,6 +672,7 @@ static const slp_op_cost_struct _zen4_zmm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_ABS] = { { 0 }, { 2, 6, 2, Z4_FADD }, { 2, 6, 2, Z4_FADD } },
     [SLP_OP_BROADCAST] = { { 2, 2, 4, Z4_IN }, { 1, 2, 3, Z4_SHUF }, { 1, 2, 3, Z4_SHUF } },
     [SLP_OP_EXTRACT] = { { 3, 1, 5, Z4_OUT }, { 2, 3, 3, Z4_SHUF }, { 2, 3, 3, Z4_SHUF } },
+    [SLP_OP_PERM] = { { 1, 2, 4, Z4_SHUF }, { 1, 2, 4, Z4_SHUF }, { 1, 2, 4, Z4_SHUF } },
     [SLP_OP_INSERT] = { { 4, 2, 5, Z4_IN }, { 3, 2, 3, Z4_IN }, { 3, 2, 3, Z4_IN } },
     /* (a mask register, and vpmovm2q) */
     [SLP_OP_EQ] = { { 2, 3, 6, Z4_FADD }, { 2, 3, 5, Z4_FADD }, { 2, 3, 5, Z4_FADD } },
@@ -732,6 +744,7 @@ static const slp_op_cost_struct _gc_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_ABS] = { { 0 }, { 2, 3, 1, GC_FP }, { 2, 3, 1, GC_FP } },
     [SLP_OP_BROADCAST] = { { 0 }, { 1, 1, 3, GC_P5 }, { 1, 1, 3, GC_P5 } },
     [SLP_OP_EXTRACT] = { { 0 }, { 2, 2, 3, GC_P5 }, { 2, 2, 3, GC_P5 } },
+    [SLP_OP_PERM] = { { 0 }, { 1, 1, 3, GC_P5 }, { 1, 1, 3, GC_P5 } },
     [SLP_OP_INSERT] = { { 0 }, { 2, 2, 3, GC_P5 }, { 2, 2, 3, GC_P5 } },
     [SLP_OP_SET_Z64] = { { 0 }, { 1, 2, 7, GC_P5 }, { 1, 1, 6, GC_P5 } },
     [SLP_OP_SET_BITS] = { { 0 }, { 1, 1, 2, GC_P5 }, { 1, 1, 2, GC_P5 } },
@@ -780,6 +793,7 @@ static const slp_op_cost_struct _gc_ymm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_MAX] = { { 1, 1, 1, GC_FMUL } },
     [SLP_OP_BROADCAST] = { { 2, 2, 5, GC_P5 } },
     [SLP_OP_EXTRACT] = { { 3, 2, 5, GC_P5 } },
+    [SLP_OP_PERM] = { { 1, 1, 3, GC_P5 } },
     [SLP_OP_INSERT] = { { 4, 3, 5, GC_P5 } },
 };
 
@@ -822,6 +836,7 @@ static const slp_op_cost_struct _gc_zmm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_ROTR] = { { 1, 1, 1, GC_P0 } },
     [SLP_OP_BROADCAST] = { { 2, 2, 5, GC_P5 } },
     [SLP_OP_EXTRACT] = { { 3, 2, 5, GC_P5 } },
+    [SLP_OP_PERM] = { { 1, 1, 3, GC_P5 } },
     [SLP_OP_INSERT] = { { 4, 3, 5, GC_P5 } },
 };
 

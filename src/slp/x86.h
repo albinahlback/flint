@@ -252,6 +252,17 @@ x86_cond_t;
                                                                before it, */
 #define X86_VMOVSLDUP (X86_OP(2, 1, 0x12, 0) | X86_VEX | X86_SINGLE | X86_L256)      /* or the
                                                                converse */
+/* moves of lanes, by an imm8 (x86_vx_i8, with vvvv 0): lane l of reg is that of
+   rm in bits 2 l and 2 l + 1, of the same 256 bits, or 128; or in bit l, of the
+   same 128 bits */
+#define X86_VPERMPD (X86_OP(1, 3, 0x01, 1) | X86_VEX | X86_L256)
+#define X86_VPERMILPS_Y (X86_OP(1, 3, 0x04, 0) | X86_VEX | X86_SINGLE | X86_L256)
+#define X86_VPERMILPD_Y (X86_OP(1, 3, 0x05, 0) | X86_VEX | X86_L256)
+/* the lanes from imm8 on of rm and then vvvv (AVX-512); and the bytes, in each
+   128 bits (VEX only) */
+#define X86_VALIGND (X86_OP(1, 3, 0x03, 0) | X86_EVEX | X86_SINGLE | X86_L256)
+#define X86_VALIGNQ (X86_OP(1, 3, 0x03, 1) | X86_EVEX | X86_L256)
+#define X86_VPALIGNR (X86_OP(1, 3, 0x0f, 0) | X86_VEX | X86_L256)
 /* by an imm8 below 32 (x86_vx_shift): vvvv = rm shifted */
 #define X86_VPSLLD  (_X86_VP(1, 0x72) | X86_VEX | X86_EXT(6))
 #define X86_VPSRLD  (_X86_VP(1, 0x72) | X86_VEX | X86_EXT(2))

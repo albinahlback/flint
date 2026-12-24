@@ -615,6 +615,23 @@ _write_ins(gr_stream_t out, slp_srcptr p, int width,
             break;
         }
 
+        case SLP_OP_PERM:
+        {
+            slong l, nr = p->vals[ins->out0].lanes;
+            char buf[32];
+
+            status |= _write_outs(out, p, width, ins);
+            status |= gr_stream_write(out, "perm ");
+            status |= _write_val(out, p, width, s[0]);
+            for (l = 0; l < nr && (slong) s[1] + l < p->nr_perm; l++)
+            {
+                snprintf(buf, sizeof(buf), "%s%d", (l == 0) ? "[" : " ", (int) p->perm[s[1] + l]);
+                status |= gr_stream_write(out, buf);
+            }
+            status |= gr_stream_write(out, (l == nr) ? "]" : "?");
+            break;
+        }
+
         case SLP_OP_RETURN:
             status |= gr_stream_write(out, "return ");
             status |= _write_vals(out, p, width, s,

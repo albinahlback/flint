@@ -39,6 +39,10 @@ slp_init(slp_t p, gr_ctx_t ctx)
     p->nr_cst64 = 0;
     p->alloc_cst64 = 0;
 
+    p->perm = NULL;
+    p->nr_perm = 0;
+    p->alloc_perm = 0;
+
     p->cst = NULL;
     p->nr_cst = 0;
     p->alloc_cst = 0;
@@ -137,6 +141,7 @@ _slp_reset(slp_t p, gr_ctx_t ctx)
     p->nr_arrs = 0;
     p->nr_args = 0;
     p->nr_cst64 = 0;
+    p->nr_perm = 0;
     p->nr_cst = 0;
     p->ctx = ctx;
     p->ins_flags = 0;
@@ -155,5 +160,6 @@ slp_clear(slp_t p)
     flint_free(p->arrs);
     flint_free(p->args);
     flint_free(p->cst64);
+    flint_free(p->perm);
     flint_free(p->cst);
 }

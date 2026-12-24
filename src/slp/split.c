@@ -28,6 +28,10 @@
  * by an EXTRACT; the vector is then left to dce if nothing uses it.  Loops
  * and ifs pass on the parts.
  *
+ * Each part of the result of a PERM is a part of its operand, if it is all of
+ * its lanes in order, or a PERM of it, if the target has that (see
+ * _slp_perm_kind), else it is put together from lanes.
+ *
  * So every program is split into one that the target can do, if maybe
  * slowly. */
 
@@ -127,28 +131,66 @@ _lane(slp_split_struct * o, slp_val v, int l)
     return slp_extract(o->q, r, l % o->w);
 }
 
-/* Makes the parts of v of p from its lanes, which are set. */
+/* Makes part k of v of p from its lanes, which are set. */
+static void
+_part_from_lanes(slp_split_struct * o, slp_val v, int k)
+{
+    const slp_val * s = o->lane + o->at[v];
+    int l, j, w = _part_lanes(o, v, k, &l);
+    slp_val r = s[l];
+
+    if (w > 1)
+    {
+        slp_fit_length(o->q, w, w, 0);
+        r = slp_broadcast(o->q, r, w);
+        for (j = 1; j < w; j++)
+            if (s[l + j] != s[l])
+                r = slp_insert(o->q, r, j, s[l + j]);
+    }
+    o->part[o->at[v] + k] = r;
+}
+
+/* Makes all of them. */
 static void
 _from_lanes(slp_split_struct * o, slp_val v)
 {
-    const slp_val * s = o->lane + o->at[v];
-    int k, l, j, w;
+    int k;
 
     for (k = 0; k < _nr_part(o, v); k++)
-    {
-        slp_val r;
+        _part_from_lanes(o, v, k);
+}
 
-        w = _part_lanes(o, v, k, &l);
-        r = s[l];
-        if (w > 1)
-        {
-            slp_fit_length(o->q, w, w, 0);
-            r = slp_broadcast(o->q, r, w);
-            for (j = 1; j < w; j++)
-                if (s[l + j] != s[l])
-                    r = slp_insert(o->q, r, j, s[l + j]);
-        }
-        o->part[o->at[v] + k] = r;
+/* Makes part k of r of p, that the PERM ix of v is. */
+static void
+_perm(slp_split_struct * o, slp_val r, int k, slp_val v, const uint8_t * ix)
+{
+    int l, j, i, w = _part_lanes(o, r, k, &l), from, kind = SLP_PERM_ANY;
+    uint8_t iy[64];
+
+    ix += l;
+    from = ix[0] / o->w;
+    if (w > 1 && from < _nr_vec(o, v))
+    {
+        for (j = 0; j < w && ix[j] / w == from; j++)
+            iy[j] = ix[j] % w;
+        if (j == w)
+            kind = _slp_perm_kind(&i, iy, w);
+    }
+
+    if (kind == SLP_PERM_SAME)
+        o->part[o->at[r] + k] = _part(o, v, from);
+    else if (kind != SLP_PERM_ANY && o->lanes[SLP_OP_PERM] == w)
+    {
+        slp_val a = _part(o, v, from);
+
+        slp_fit_length(o->q, 1, 1, 0);
+        o->part[o->at[r] + k] = slp_perm(o->q, a, iy, w);
+    }
+    else
+    {
+        for (j = 0; j < w; j++)
+            o->lane[o->at[r] + l + j] = _lane(o, v, ix[j]);
+        _part_from_lanes(o, r, k);
     }
 }
 
@@ -334,6 +376,18 @@ _instruction(slp_split_struct * o, slong ix)
         case SLP_OP_EXTRACT:
             o->part[o->at[r]] = _lane(o, s[0], (int) s[1]);
             return SLP_SUCCESS;
+
+        case SLP_OP_PERM:
+        {
+            const uint8_t * ix = p->perm + s[1];
+
+            /* (those that are scalars already) */
+            for (l = 0; l < lanes; l++)
+                o->lane[o->at[r] + l] = o->lane[o->at[s[0]] + ix[l]];
+            for (j = 0; j < _nr_part(o, r); j++)
+                _perm(o, r, j, s[0], ix);
+            return SLP_SUCCESS;
+        }
 
         case SLP_OP_ANY:
             /* of the OR of the vectors, and then with the scalars */

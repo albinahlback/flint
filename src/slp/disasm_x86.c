@@ -782,6 +782,27 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
         return 1;
     }
 
+    /* moves of lanes, by an imm8 */
+    if (map == 3 && pp == 1 && !mem && k[0] == 0 && vvvv == 0
+            && ((op == 0x01 && w) || (op == 0x04 && !w) || (op == 0x05 && w == (unsigned) evex)))
+    {
+        imm = _byte(d);
+        if (op == 0x05 && imm >= (zmm ? 256u : 16u))
+            d->ok = 0;
+        _out(s, n, "%s %s, %s, %u", (op == 0x01) ? "vpermpd" : (op == 0x04) ? "vpermilps" : "vpermilpd",
+             r[reg], r[rm], imm);
+        return 1;
+    }
+    if (map == 3 && pp == 1 && !mem && k[0] == 0 && ((op == 0x03 && evex) || (op == 0x0f && !evex && !w)))
+    {
+        imm = _byte(d);
+        if (imm >= (evex ? (zmm ? 16u : 8u) >> w : 32u))
+            d->ok = 0;
+        _out(s, n, "%s %s, %s, %s, %u", !evex ? "vpalignr" : w ? "valignq" : "valignd", r[reg], r[vvvv],
+             r[rm], imm);
+        return 1;
+    }
+
     /* W is that of the size of the lanes for the FMAs, and with EVEX for all
        (vpternlogd as one on floats); else it is 0 */
     f = (map == 1) ? (pp == 0 || op == 0x72) : (!(op & 1) || (map == 3 && op == 0x25));

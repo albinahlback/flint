@@ -1192,9 +1192,14 @@ _instruction_lane(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * 
 
     if (ins->op == SLP_OP_EXTRACT)
     {
-        /* past the INSERTs of other lanes */
-        while ((x = _made_by(o, t[0], SLP_OP_INSERT)) != NULL && x->in[2] != lane)
-            t[0] = x->in[0];
+        /* past PERMs, and the INSERTs of other lanes */
+        for ( ; ; t[0] = x->in[0])
+        {
+            if ((x = _made_by(o, t[0], SLP_OP_PERM)) != NULL)
+                lane = o->q->perm[x->in[1] + lane];
+            else if ((x = _made_by(o, t[0], SLP_OP_INSERT)) == NULL || x->in[2] == lane)
+                break;
+        }
 
         v = (x != NULL) ? x->in[1] : _scalar(o, t[0]);
         if (v != SLP_NONE)
@@ -1219,7 +1224,43 @@ _instruction_lane(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * 
     }
 
     t[ins->nr_in] = lane;
-    _merge(o, (slp_op_t) ins->op, fl, o->p->vals[ins->out0].lanes, ins->nr_in, ins, s, t, ins->nr_in + 1);
+    _merge(o, (slp_op_t) ins->op, fl, o->p->vals[ins->out0].lanes, ins->nr_in, ins, t, t, ins->nr_in + 1);
+}
+
+/* As _instruction below, for ins a PERM; t has room for two more. */
+static void
+_instruction_perm(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s,
+                  unsigned fl, uint32_t * t)
+{
+    int nr = o->p->vals[ins->out0].lanes, k, l;
+    uint8_t ix[64], iy[64];
+    slp_ins_srcptr x;
+
+    memcpy(ix, o->p->perm + s[1], nr);
+    /* two as one, unless a target may have both but not that */
+    while ((x = _made_by(o, t[0], SLP_OP_PERM)) != NULL)
+    {
+        const uint8_t * y = o->q->perm + x->in[1];
+
+        for (l = 0; l < nr; l++)
+            iy[l] = y[ix[l]];
+        if (_slp_perm_kind(&k, iy, nr) == SLP_PERM_ANY && _slp_perm_kind(&k, ix, nr) != SLP_PERM_ANY
+                && _slp_perm_kind(&k, y, o->q->vals[t[0]].lanes) != SLP_PERM_ANY)
+            break;
+        memcpy(ix, iy, nr);
+        t[0] = x->in[0];
+    }
+
+    if (_scalar(o, t[0]) != SLP_NONE)
+        o->map[ins->out0] = _broadcast(o, _scalar(o, t[0]), nr);
+    else if (o->q->vals[t[0]].lanes == nr && _slp_perm_kind(&k, ix, nr) == SLP_PERM_SAME)
+        o->map[ins->out0] = t[0];
+    else
+    {
+        t[1] = _slp_perm_add(o->q, ix, nr);
+        t[2] = nr;
+        _merge(o, SLP_OP_PERM, fl, nr, 1, ins, t, t, 3);
+    }
 }
 
 /* As _instruction below, for ins an ANY; t has room for one more. */
@@ -1332,6 +1373,12 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     if (op == SLP_OP_ANY)
     {
         _instruction_any(o, ins, s, fl, t);
+        return;
+    }
+
+    if (op == SLP_OP_PERM)
+    {
+        _instruction_perm(o, ins, s, fl, t);
         return;
     }
 
@@ -1802,6 +1849,7 @@ _signature(slp_simplify_struct * o)
             o->map[g->idx] = slp_scalar(q, (slp_type_t) p->vals[g->idx].type);
     }
     _slp_copy_words(q, p);
+    _slp_copy_perms(q, p);
 
     /* arrays are declared in the order of p, so they keep their indices */
     for (k = 0; k < p->nr_arrs; k++)

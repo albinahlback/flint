@@ -446,7 +446,7 @@ _lanes_block(_lanes_gen * g, slong nr, int depth)
 
     for ( ; nr > 0; nr--)
     {
-        int what = n_randint(g->state, 14), type = n_randint(g->state, 3), vec = n_randint(g->state, 4) != 0;
+        int what = n_randint(g->state, 15), type = n_randint(g->state, 3), vec = n_randint(g->state, 4) != 0;
         int lane = n_randint(g->state, g->w), op = n_randint(g->state, 3);
         /* (over floats, also ops that would make large integers) */
         int fop = _slp_ctx_float(p->ctx) ? n_randint(g->state, 8) : 0;
@@ -527,6 +527,33 @@ _lanes_block(_lanes_gen * g, slong nr, int depth)
             for (l = 1; l < PER(g, &a); l++)
                 r.v[0] = slp_or(p, r.v[0], a.v[l]);
             *_lanes_push(g, SLP_CARRY, 0) = (r.type = SLP_CARRY, r.vec = 0, r);
+        }
+        else if (what == 14)
+        {
+            /* PERMs, of all lanes, or to other lanes and back */
+            uint8_t ix[2][MAX_LANES];
+            int n1 = n_randint(g->state, 2) ? g->w : 2 + (int) n_randint(g->state, MAX_LANES - 1), kind[2];
+            slp_val u;
+
+            a = *_lanes_pick(g, type, 1);
+            for (op = 0; op < 2; op++)
+            {
+                int from = op ? n1 : g->w, k = n_randint(g->state, from);
+
+                kind[op] = n_randint(g->state, 3);
+                for (l = 0; l < (op ? g->w : n1); l++)
+                    ix[op][l] = (kind[op] == 0) ? n_randint(g->state, from)
+                              : (kind[op] == 1) ? (l + k) % from : (l ^ (1 << (k % 4))) % from;
+            }
+            if (g->split)
+                for (l = 0; l < g->w; l++)
+                    r.v[l] = a.v[ix[0][ix[1][l]]];
+            else
+            {
+                u = slp_perm(p, a.v[0], ix[0], n1);
+                r.v[0] = slp_perm(p, u, ix[1], g->w);
+            }
+            *_lanes_push(g, type, 1) = (r.type = type, r.vec = 1, r);
         }
         else if (what == 12)
         {

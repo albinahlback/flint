@@ -348,6 +348,12 @@ enum
     S_ANY_TWICE,    /* any(x < y) twice: one ANY */
     S_KNOWN,        /* assume n == 0; extract(insert(x, 1, n), 1) and
                        y + broadcast(n), on Z64: 0 and y */
+    S_PERM_BACK,    /* lanes rotated by 1 and then 3: x */
+    S_PERM_TWO,     /* ... by 1 and then 1, and by 2: one PERM */
+    S_PERM_BOTH,    /* ... by 1, and then neighbours exchanged: two PERMs, as
+                       a target may have no other */
+    S_PERM_SPLAT,   /* of a BROADCAST: that */
+    S_PERM_READ,    /* a lane of one: one of x */
     S_NR
 };
 
@@ -361,7 +367,11 @@ _sl_test_case(int what, slp_arena_ptr ar)
         { SLP_OP_INSERT, 1, 4, 1 }, { SLP_OP_INSERT, 0, 4, 0 }, { SLP_OP_BROADCAST, 1, 4, 1 },
         { SLP_OP_EXTRACT, 1, 1, 1 }, { SLP_OP_EXTRACT, 0, 1, 0 }, { SLP_OP_INSERT, 1, 4, 2 },
         { SLP_OP_INSERT, 1, 4, 2 }, { SLP_OP_ANY, 0, 1, 4 }, { SLP_OP_ANY, 1, 1, 5 },
-        { SLP_OP_ADD, 0, 4, 2 } };
+        { SLP_OP_ADD, 0, 4, 2 },
+        { SLP_OP_PERM, 0, 4, 0 }, { SLP_OP_PERM, 1, 4, 1 }, { SLP_OP_PERM, 2, 4, 2 }, { SLP_OP_BROADCAST, 1, 4, 1 },
+        { SLP_OP_EXTRACT, 1, 1, 1 } };
+    static const uint8_t by1[4] = { 1, 2, 3, 0 }, by2[4] = { 2, 3, 0, 1 }, by3[4] = { 3, 0, 1, 2 },
+        next[4] = { 1, 0, 3, 2 };
     gr_ctx_t ctx;
     slp_t p, q;
     slp_arr r, a, b;
@@ -441,6 +451,16 @@ _sl_test_case(int what, slp_arena_ptr ar)
             slp_assume(p, slp_eq(p, n, i));
             slp_store(p, b, i, 0, slp_add(p, u, v));
             slp_store(p, b, i, 4, slp_extract(p, t, 1));
+            break;
+        case S_PERM_BACK: x = slp_perm(p, slp_perm(p, x, by1, 4), by3, 4); break;
+        case S_PERM_TWO:
+            slp_store(p, r, i, 4, slp_perm(p, x, by2, 4));
+            x = slp_perm(p, slp_perm(p, x, by1, 4), by1, 4);
+            break;
+        case S_PERM_BOTH: x = slp_perm(p, slp_perm(p, x, by1, 4), next, 4); break;
+        case S_PERM_SPLAT: x = slp_perm(p, u, by1, 4); break;
+        case S_PERM_READ:
+            slp_store(p, r, i, 4, slp_extract(p, slp_perm(p, x, by1, 4), 2));
             break;
     }
     slp_store(p, r, i, 0, x);

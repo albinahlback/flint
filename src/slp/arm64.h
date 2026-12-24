@@ -242,6 +242,8 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
                                               lane of vm, signed */
 #define A64_VNEG    UINT32_C(0x6ea0b800)
 #define A64_VREV32  UINT32_C(0x6e600800)   /* the halves of each word swapped */
+#define A64_VREV64  UINT32_C(0x4ea00800)   /* words 0 and 1, and 2 and 3, swapped */
+#define A64_VEXT    UINT32_C(0x6e000000)   /* (with a64_vext) */
 /* (with a64_vshift) */
 #define A64_VSHL    UINT32_C(0x4f005400)
 #define A64_VUSHR   UINT32_C(0x6f000400)
@@ -669,6 +671,14 @@ static inline uint32_t
 a64_br(uint32_t op, unsigned rn)
 {
     return op | a64_reg(rn) << 5;
+}
+
+/* ext vd.16b, vn.16b, vm.16b, #k: the bytes from k < 16 on of vn and then vm */
+static inline uint32_t
+a64_vext(unsigned rd, unsigned rn, unsigned rm, unsigned k)
+{
+    FLINT_ASSERT(k < 16);
+    return a64_rrr(A64_VEXT, rd, rn, rm) | (uint32_t) k << 11;
 }
 
 /* Aliases *******************************************************************/

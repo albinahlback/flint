@@ -2367,6 +2367,7 @@ _signature(slp_col_struct * o)
             o->map[g->idx] = slp_scalar(q, (slp_type_t) p->vals[g->idx].type);
     }
     _slp_copy_words(q, p);
+    _slp_copy_perms(q, p);
     for (k = 0; k < p->nr_arrs; k++)
     {
         slp_arr_len(q, (slp_arr) k, _map(o, p->arrs[k].len));

@@ -590,6 +590,16 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
             snprintf(s, n, "rev32 v%u.8h, v%u.8h", RD, RN);
             return 1;
         }
+        if ((w & 0xfffffc00) == 0x4ea00800)
+        {
+            snprintf(s, n, "rev64 v%u.4s, v%u.4s", RD, RN);
+            return 1;
+        }
+        if ((w & 0xffe08400) == 0x6e000000)
+        {
+            snprintf(s, n, "ext v%u.16b, v%u.16b, v%u.16b, #%u", RD, RN, RM, (w >> 11) & 15);
+            return 1;
+        }
         if ((w & 0xffe0fc00) == 0x4f205400)
         {
             snprintf(s, n, "shl v%u.4s, v%u.4s, #%u", RD, RN, RM);

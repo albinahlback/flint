@@ -117,6 +117,7 @@ _slp_safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int fl
         case SLP_OP_INSERT:
         case SLP_OP_EXTRACT:
         case SLP_OP_ANY:
+        case SLP_OP_PERM:
             return 1;
         case SLP_OP_ROTL:
         case SLP_OP_ROTR:

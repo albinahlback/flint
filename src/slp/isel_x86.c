@@ -2886,6 +2886,53 @@ _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     return SLP_SUCCESS;
 }
 
+/* The vector a with its w lanes moved as the PERM ix does, a rotation or an
+ * exchange. */
+static uint32_t
+_perm(x86_isel_struct * o, uint32_t a, const uint8_t * ix, int w)
+{
+    int k, kind = _slp_perm_kind(&k, ix, w), rotate = (kind == SLP_PERM_ROTATE);
+    uint32_t t;
+
+    FLINT_ASSERT(rotate || kind == SLP_PERM_EXCHANGE);
+    /* (in 128 bits, which takes less time) */
+    if (!rotate && k <= (o->single ? 2 : 1))
+        return !o->single ? _vunary(o, X86M_VPERMILPD, a, 0x55 & ((1 << w) - 1))
+                          : _vunary(o, X86M_VPERMILPS, a, (k == 1) ? 0xb1 : 0x4e);
+
+    if (o->single && k % 2 != 0)
+    {
+        if (o->evex)
+        {
+            t = _vop(o, X86M_VALIGND, a, a);
+            o->m->ins[o->m->nr_ins - 1].imm = k;
+            return t;
+        }
+        /* (the halves swapped, and then in each) */
+        t = _vunary(o, X86M_VPERMPD, a, 0x4e);
+        t = (k < 4) ? _vop(o, X86M_VPALIGNR, t, a) : _vop(o, X86M_VPALIGNR, a, t);
+        o->m->ins[o->m->nr_ins - 1].imm = 4 * (k % 4);
+        return t;
+    }
+
+    /* lanes of 64 bits */
+    if (o->single)
+    {
+        k /= 2;
+        w /= 2;
+    }
+    if (rotate && w == 8)
+    {
+        t = _vop(o, X86M_VALIGNQ, a, a);
+        o->m->ins[o->m->nr_ins - 1].imm = k;
+        return t;
+    }
+    /* (exchanges in 256 bits are by 2) */
+    if (!rotate)
+        k = 2;
+    return _vunary(o, X86M_VPERMPD, a, (0xe4e4 >> (2 * k)) & 0xff);
+}
+
 /* An instruction ins of p (operands s) that makes a vector, or is an EXTRACT
  * from one. */
 static int
@@ -2900,7 +2947,7 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         return SLP_ERR_UNSUPPORTED;
 
     if (ins->op == SLP_OP_SEL || (o->p->vals[r].type == SLP_CARRY && ins->op != SLP_OP_EXTRACT
-                && ins->op != SLP_OP_BROADCAST && ins->op != SLP_OP_INSERT))
+                && ins->op != SLP_OP_BROADCAST && ins->op != SLP_OP_INSERT && ins->op != SLP_OP_PERM))
     {
         o->vec = o->bytes;
         st = _mask(o, ins, s);
@@ -2953,6 +3000,13 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_MOVE:
             o->map[r] = _get(o, s[0]);
+            return SLP_SUCCESS;
+
+        case SLP_OP_PERM:
+            a = _get(o, s[0]);
+            o->vec = o->bytes;
+            o->map[r] = _perm(o, a, o->p->perm + s[1], o->p->vals[r].lanes);
+            o->vec = 0;
             return SLP_SUCCESS;
 
         case SLP_OP_BROADCAST:

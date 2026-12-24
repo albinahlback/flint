@@ -71,13 +71,13 @@ static const _op_struct _ops[] = {
     { SLP_OP_GET_BITS, 0, 0 }, { SLP_OP_SET_BITS, 1, 0 },
     { SLP_OP_GET_Z64, 0, 0 }, { SLP_OP_SET_Z64, 1, 0 },
     { SLP_OP_LOAD, 1, 1 }, { SLP_OP_STORE, 1, 1 },
-    { SLP_OP_BROADCAST, 1, 2 }, { SLP_OP_EXTRACT, 1, 2 }, { SLP_OP_INSERT, 1, 2 },
+    { SLP_OP_BROADCAST, 1, 2 }, { SLP_OP_EXTRACT, 1, 2 }, { SLP_OP_INSERT, 1, 2 }, { SLP_OP_PERM, 1, 2 },
     { SLP_OP_MIN, 1, 1 }, { SLP_OP_MAX, 1, 1 }, { SLP_OP_MUL_2EXP, 1, 1 },
     { SLP_OP_ADD, 2, 1 }, { SLP_OP_MUL, 2, 1 }, { SLP_OP_MUL_2EXP, 2, 1 },
     { SLP_OP_ROTL, 2, 1 }, { SLP_OP_MIN, 2, 1 }, { SLP_OP_XOR, 2, 1 },
     { SLP_OP_SEL, 2, 1 }, { SLP_OP_EQ, 2, 1 }, { SLP_OP_LT, 2, 1 },
     { SLP_OP_NEG, 2, 1 }, { SLP_OP_NOT, 2, 1 }, { SLP_OP_FMA, 2, 1 },
-    { SLP_OP_BROADCAST, 2, 2 }, { SLP_OP_EXTRACT, 2, 2 }, { SLP_OP_INSERT, 2, 2 },
+    { SLP_OP_BROADCAST, 2, 2 }, { SLP_OP_EXTRACT, 2, 2 }, { SLP_OP_INSERT, 2, 2 }, { SLP_OP_PERM, 2, 2 },
     { SLP_OP_LOAD, 2, 1 }, { SLP_OP_STORE, 2, 1 },
     { SLP_OP_MULHI, 2, 1 }, { SLP_OP_MULFULL, 2, 1 },
     { SLP_OP_ADC, 2, 1 }
@@ -215,6 +215,18 @@ _updates(const _op_struct * d)
     return d->op == SLP_OP_FMA || d->op == SLP_OP_INSERT;
 }
 
+/* The halves of v of w lanes exchanged, as the first step of a sum of them does. */
+static slp_val
+_halves(slp_t p, slp_val v, int w)
+{
+    uint8_t ix[64];
+    int k;
+
+    for (k = 0; k < w; k++)
+        ix[k] = (uint8_t) (k ^ (w / 2));
+    return slp_perm(p, v, ix, w);
+}
+
 /* The op d in p, on the values that are there. */
 static void
 _put(loop_struct * o, slp_t p, const _op_struct * d)
@@ -262,6 +274,7 @@ _put(loop_struct * o, slp_t p, const _op_struct * d)
         case SLP_OP_GET_BITS: slp_get_bits(p, o->s[0]); break;
         case SLP_OP_BROADCAST: slp_broadcast(p, o->s[0], w); break;
         case SLP_OP_EXTRACT: slp_extract(p, x[0], w - 1); break;
+        case SLP_OP_PERM: _halves(p, x[0], w); break;
         default: *u = slp_insert(p, *u, w - 1, o->s[0]);
     }
 }
@@ -312,6 +325,7 @@ _link(loop_struct * o, slp_t p, const _op_struct * d, slp_val v)
         case SLP_OP_SET_Z64: case SLP_OP_GET_Z64: return slp_set_z64(p, slp_get_z64(p, v));
         case SLP_OP_SET_BITS: case SLP_OP_GET_BITS: return slp_set_bits(p, slp_get_bits(p, v));
         case SLP_OP_BROADCAST: case SLP_OP_EXTRACT: return slp_broadcast(p, slp_extract(p, v, w - 1), w);
+        case SLP_OP_PERM: return _halves(p, v, w);
         default: return slp_insert(p, v, w - 1, o->s[0]);
     }
 }

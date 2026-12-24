@@ -591,6 +591,21 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 5, { 0xc5, 0xf5, 0x73, 0xd2, 0x20 }, "vpsrlq ymm1, ymm2, 32" },
     { 7, { 0x62, 0xf1, 0xd5, 0x20, 0x73, 0xd2, 0x07 }, "vpsrlq ymm21, ymm2, 7" },
     { 7, { 0x62, 0xd1, 0xa5, 0x48, 0x73, 0xd4, 0x1d }, "vpsrlq zmm11, zmm12, 29" },
+    { 6, { 0xc4, 0xe3, 0xfd, 0x01, 0xca, 0x4e }, "vpermpd ymm1, ymm2, 78" },
+    { 7, { 0x62, 0xc3, 0xfd, 0x28, 0x01, 0xec, 0x39 }, "vpermpd ymm21, ymm12, 57" },
+    { 7, { 0x62, 0xb3, 0xfd, 0x48, 0x01, 0xce, 0x4e }, "vpermpd zmm1, zmm22, 78" },
+    { 6, { 0xc4, 0xe3, 0x7d, 0x04, 0xca, 0xb1 }, "vpermilps ymm1, ymm2, 177" },
+    { 6, { 0xc4, 0x43, 0x7d, 0x04, 0xcc, 0x4e }, "vpermilps ymm9, ymm12, 78" },
+    { 7, { 0x62, 0xb3, 0x7d, 0x28, 0x04, 0xca, 0xb1 }, "vpermilps ymm1, ymm18, 177" },
+    { 7, { 0x62, 0xf3, 0x7d, 0x48, 0x04, 0xca, 0x4e }, "vpermilps zmm1, zmm2, 78" },
+    { 6, { 0xc4, 0xe3, 0x7d, 0x05, 0xca, 0x05 }, "vpermilpd ymm1, ymm2, 5" },
+    { 7, { 0x62, 0x73, 0xfd, 0x48, 0x05, 0xda, 0x55 }, "vpermilpd zmm11, zmm2, 85" },
+    { 7, { 0x62, 0xf3, 0x6d, 0x28, 0x03, 0xcb, 0x03 }, "valignd ymm1, ymm2, ymm3, 3" },
+    { 7, { 0x62, 0xf3, 0x4d, 0x40, 0x03, 0xcb, 0x0f }, "valignd zmm1, zmm22, zmm3, 15" },
+    { 7, { 0x62, 0xf3, 0xed, 0x28, 0x03, 0xcb, 0x01 }, "valignq ymm1, ymm2, ymm3, 1" },
+    { 7, { 0x62, 0xe3, 0xed, 0x48, 0x03, 0xcb, 0x07 }, "valignq zmm17, zmm2, zmm3, 7" },
+    { 6, { 0xc4, 0xe3, 0x6d, 0x0f, 0xcb, 0x04 }, "vpalignr ymm1, ymm2, ymm3, 4" },
+    { 6, { 0xc4, 0x43, 0x1d, 0x0f, 0xcb, 0x0c }, "vpalignr ymm9, ymm12, ymm11, 12" },
 };
 
 static void
@@ -1721,6 +1736,36 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_vx_shift(s, X86_VPSRLQ | X86_L256, 21, 2, 7);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx_shift(s, x86_zmm(X86_VPSRLQ | X86_L256), 11, 12, 29);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VPERMPD, 1, 0, 2, 78);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VPERMPD, 21, 0, 12, 57);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_zmm(X86_VPERMPD), 1, 0, 22, 78);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VPERMILPS_Y, 1, 0, 2, 177);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VPERMILPS_Y, 9, 0, 12, 78);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VPERMILPS_Y, 1, 0, 18, 177);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_zmm(X86_VPERMILPS_Y), 1, 0, 2, 78);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VPERMILPD_Y, 1, 0, 2, 5);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_zmm(X86_VPERMILPD_Y), 11, 0, 2, 85);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VALIGND, 1, 2, 3, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_zmm(X86_VALIGND), 1, 22, 3, 15);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VALIGNQ, 1, 2, 3, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_zmm(X86_VALIGNQ), 17, 2, 3, 7);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VPALIGNR, 1, 2, 3, 4);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, X86_VPALIGNR, 9, 12, 11, 12);
 }
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))

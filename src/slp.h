@@ -119,7 +119,7 @@ slp_type_t;
  * A value has one lane (a scalar) or more, each holding an element of its
  * type.  Arguments and constants are scalars, and so are the conditions of
  * IF, DO_END and ASSUME, trip counts, the indices of loops, of LOAD and of
- * STORE, and what is returned.  Ops from MOVE on, but for the last four,
+ * STORE, and what is returned.  Ops from MOVE on, but for the last five,
  * act on each lane by itself: all their operands have the same number of
  * lanes, which their results get (SEL then selects by lane).  But the count
  * of a shift or rotation (the ops flagged SLP_OP_SHIFT) may also be a scalar,
@@ -128,7 +128,10 @@ slp_type_t;
  * elements, lane 0 that of the index.  BROADCAST puts a scalar in all
  * lanes, INSERT replaces one lane, EXTRACT reads one, and ANY says whether
  * any is 1; their operand or result that is not a scalar has at least 2
- * lanes.
+ * lanes.  PERM moves lanes: its result has 2 to 64, of the type of its
+ * operand, which may have another number of lanes; lane l is a copy of the
+ * lane of the operand that byte l of its permutation says (so not each needs
+ * to be used, or only once).
  *
  * Limbs are MAIN values over the limb ring: Z/2^w Z of width w = 64
  * (gr_ctx_init_limb) or 8, 16 or 32 (gr_ctx_init_uint), all called the
@@ -236,6 +239,8 @@ typedef enum
     SLP_OP_EXTRACT,         /* (v)              imm: lane
                              * -> this lane of v */
     SLP_OP_ANY,             /* (CARRY v) -> 1 if any lane of v is 1, else 0 */
+    SLP_OP_PERM,            /* (v)              imm: offset in perm
+                             * -> lane l is lane perm[offset + l] of v */
 
     SLP_OP_COUNT
 }
@@ -433,6 +438,13 @@ typedef struct
     uint64_t * cst64;           /* Z64 and CARRY constants */
     slong nr_cst64;
     slong alloc_cst64;
+
+    /* what PERMs do: byte l from the offset of one on is the lane of its
+       operand, in bits 0 to 5, that lane l of its result is (bits 6 and 7
+       are 0).  PERMs that do the same have the same offset. */
+    uint8_t * perm;
+    slong nr_perm;
+    slong alloc_perm;
 
     gr_ptr cst;                 /* MAIN constants, a gr vector */
     slong nr_cst;
@@ -653,6 +665,18 @@ int _slp_ctx_nmod(const gr_ctx_t ctx);
 
 /* Gives the arguments of q, declared as those of p are, their words. */
 void _slp_copy_words(slp_t q, const slp_t p);
+
+/* The offset in p->perm of the nr bytes ix, put there if they are not. */
+uint32_t _slp_perm_add(slp_t p, const uint8_t * ix, int nr);
+
+/* Gives q, which has none, the permutations of p, at the same offsets. */
+void _slp_copy_perms(slp_t q, const slp_t p);
+
+/* The kinds of permutations ix of nr lanes that every target with vectors has
+ * for a register: lane l is lane l; or l + k mod nr; or l xor k, for k a power
+ * of two (if this is also a rotation, it is said to be that). */
+enum { SLP_PERM_ANY, SLP_PERM_SAME, SLP_PERM_ROTATE, SLP_PERM_EXCHANGE };
+int _slp_perm_kind(int * k, const uint8_t * ix, int nr);
 
 /* The size in bytes of a MAIN argument k of p, or of its elements, held in
  * words when run (over the limb ring or a float ring). */
@@ -1158,7 +1182,8 @@ slong _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, slp_arena_ptr a)
  * of MAIN for which the target has it, or 1, and lanes[SLP_OP_BROADCAST]
  * that of its registers; if it is lanes[SLP_OP_SEL] too, the target also has
  * vectors of as many CARRYs.  A shift is one by the same count in all
- * lanes.  An op the target does not have is done on the lanes one by one.
+ * lanes, and a PERM one that rotates or exchanges lanes (see _slp_perm_kind).
+ * An op the target does not have is done on the lanes one by one.
  * Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if a loop or if would pass on
  * too many values, or an offset is too large.  Scratch memory comes from a.
  * q must be empty and not p. */
@@ -1734,6 +1759,10 @@ SLP_INLINE slp_val slp_extract(slp_t p, slp_val v, int lane)
     p->nr_vals++;
     return r;
 }
+
+/* A value of 2 <= lanes <= 64 lanes, of which lane l is lane ix[l] of a.  (Makes
+ * room for ix, but not for the instruction.) */
+slp_val slp_perm(slp_t p, slp_val a, const uint8_t * ix, int lanes);
 
 /* Whether any lane of the CARRY v is 1, as a scalar. */
 SLP_INLINE slp_val slp_any(slp_t p, slp_val v)

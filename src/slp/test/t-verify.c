@@ -747,6 +747,33 @@ TEST_FUNCTION_START(slp_verify, state)
         }
     }
 
+    /* PERM: from vectors to vectors, of lanes that are there */
+    {
+        int k;
+
+        for (k = 0; k < 8; k++)
+        {
+            slp_t p;
+            slp_val n, v, r;
+            uint8_t ix[4] = { 3, 0, 0, 2 };
+
+            if (k == 1) ix[2] = 4;
+            if (k == 2) ix[3] = 0x80;
+            slp_init(p, zz);
+            slp_fit_length(p, 5, 5, 0);
+            n = slp_scalar(p, SLP_Z64);
+            v = slp_broadcast(p, n, 4);
+            r = slp_perm(p, (k == 3) ? n : v, ix, (k == 4) ? 1 : (k == 5) ? 2 : 4);
+            slp_return(p, n);
+            if (k == 6) p->ins[1].in[1] = 1;
+            if (k == 7) p->vals[r].type = SLP_CARRY;
+            if (_check_verify(p, (k == 0 || k == 5) ? SLP_SUCCESS : (k == 7) ? SLP_ERR_TYPE : SLP_ERR_LANES,
+                              (k == 0 || k == 5) ? -1 : 1, "perm"))
+                TEST_FUNCTION_FAIL("case %d\n", k);
+            slp_clear(p);
+        }
+    }
+
     /* independent iterations: a flag of LOOP_BEGIN alone, and not of a loop
        with SEAMs */
     {

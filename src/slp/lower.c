@@ -731,6 +731,7 @@ _signature(slp_lower_struct * o)
                 && (g->is_array ? p->arrs[g->idx].type : p->vals[g->idx].type) == SLP_MAIN)
             q->args[k].word = (uint8_t) _slp_ctx_nmod(p->ctx);
     }
+    _slp_copy_perms(q, p);
 
     for (k = 0; k < p->nr_arrs; k++)
     {

@@ -882,6 +882,10 @@ typedef enum
                                                signed */
     A64M_VNEG,                              /* vd; vn */
     A64M_VREV32,                            /* vd; vn: rotated by 16 */
+    A64M_VREV64,                            /* vd; vn: words 0 and 1, and 2 and 3,
+                                               exchanged */
+    A64M_VEXT,                              /* vd; vn, vm, imm: the bytes from imm
+                                               < 16 on of vn and then vm */
     A64M_VSHL, A64M_VUSHR,                  /* vd; vn, imm the count */
     A64M_VSRI,                              /* vd; vd, vn, imm: vn >> imm below
                                                the top imm bits of vd */
@@ -1088,6 +1092,16 @@ typedef enum
                                                of fm are set, else of fb (AVX-512) */
     X86M_VTERNLOG,                          /* fd; fd, fa, fb, imm: each bit is bit
                                                4 d + 2 a + b of imm (AVX-512) */
+    /* moves of lanes: fd; fa, imm: lane l is that of bits 2 l and 2 l + 1 of
+       imm, of the same 256 bits, or of the same 128 bits */
+    X86M_VPERMPD, X86M_VPERMILPS,
+    X86M_VPERMILPD,                         /* fd; fa, imm: of bit l, of the same
+                                               128 bits */
+    X86M_VALIGND, X86M_VALIGNQ,             /* fd; fa, fb, imm: the lanes from imm on
+                                               of fb and then fa (AVX-512) */
+    X86M_VPALIGNR,                          /* fd; fa, fb, imm: the bytes from imm on
+                                               of fb and then fa, in each 128 bits
+                                               (not with AVX-512) */
     X86M_END
 }
 x86_mop_t;

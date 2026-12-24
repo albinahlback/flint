@@ -1164,6 +1164,22 @@ _broadcast(a64_isel_struct * o, slp_val v)
     return d;
 }
 
+/* The vector a, of lanes of 32 bits if four, with those moved as the PERM ix does,
+ * a rotation or an exchange of neighbours. */
+static uint32_t
+_perm(a64_isel_struct * o, uint32_t a, const uint8_t * ix, int w)
+{
+    uint32_t d = _vec(o);
+    int k, kind = _slp_perm_kind(&k, ix, w);
+
+    FLINT_ASSERT(kind == SLP_PERM_ROTATE || (kind == SLP_PERM_EXCHANGE && w == 4 && k == 1));
+    if (kind == SLP_PERM_EXCHANGE)
+        _op(o, A64M_VREV64, 1, 1, OPS(d, a));
+    else
+        _op(o, A64M_VEXT, 1, 2, OPS(d, a, a))->imm = 16 / w * k;
+    return d;
+}
+
 /* An instruction ins of p (operands s) that makes a mask, or is an EXTRACT
  * from one or an ANY of one, or a SEL by one. */
 static int
@@ -1226,6 +1242,11 @@ _mask(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_BROADCAST:
             d = _broadcast(o, s[0]);
+            break;
+
+        case SLP_OP_PERM:
+            d = _perm(o, o->map[s[0]], o->p->perm + s[1], o->p->vals[r].lanes);
+            inv = o->inv[s[0]];
             break;
 
         case SLP_OP_INSERT:
@@ -1444,6 +1465,10 @@ _vlimb(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             d = _get(o, s[0]);
             break;
 
+        case SLP_OP_PERM:
+            d = _perm(o, _get(o, s[0]), o->p->perm + s[1], o->p->vals[r].lanes);
+            break;
+
         case SLP_OP_EXTRACT:
             d = _gpr(o);
             _op(o, A64M_VGETX, 1, 1, OPS(d, _get(o, s[0])))->imm = s[1];
@@ -1560,6 +1585,11 @@ _vector(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     if (op == SLP_OP_MOVE)
     {
         o->map[r] = _get(o, s[0]);
+        return SLP_SUCCESS;
+    }
+    if (op == SLP_OP_PERM)
+    {
+        o->map[r] = _perm(o, _get(o, s[0]), o->p->perm + s[1], o->p->vals[r].lanes);
         return SLP_SUCCESS;
     }
 

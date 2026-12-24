@@ -1232,6 +1232,11 @@ _run_lanes(slp_runner * R, slong ix, int debug)
             SET(r, LANE(s[0], (slong) s[1]));
             break;
 
+        case SLP_OP_PERM:
+            for (l = 0; l < lanes; l++)
+                SET(LANE(r, l), LANE(s[0], (slong) p->perm[s[1] + l]));
+            break;
+
         case SLP_OP_ANY:
         {
             ulong any = 0;
