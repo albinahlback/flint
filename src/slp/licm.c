@@ -10,6 +10,7 @@
 */
 
 #include <string.h>
+#include "nmod.h"
 #include "gr.h"
 #include "slp.h"
 
@@ -86,8 +87,9 @@ _word_const(slp_srcptr p, slp_val v, int limb, uint64_t * w)
 
 /* Whether ins of p, with operands s, neither fails nor is undefined on
  * any operands (limb and flt being _slp_ctx_limb and _slp_ctx_float of the
- * ring, or whether they are not 0).  Over rings other than the limb ring and float rings, only
- * MOVE and SEL are counted, as gr may fail.  Over a float ring nothing
+ * ring, or whether they are not 0).  Over other rings gr may fail, so that only
+ * MOVE and SEL are counted, but for Z/nZ, where sums, products, comparisons
+ * and shifts by constants do not.  Over a float ring nothing
  * fails, and only a negative 2^k count and GET_Z64 out of range are
  * undefined. */
 int
@@ -135,29 +137,34 @@ _slp_safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int fl
         case SLP_OP_CLZ:
         case SLP_OP_CTZ:
         case SLP_OP_POPCNT:
-        case SLP_OP_EQ:
-        case SLP_OP_NE:
         case SLP_OP_LT:
         case SLP_OP_LE:
             return word;
+        case SLP_OP_EQ:
+        case SLP_OP_NE:
+            return word || _slp_ctx_nmod(p->ctx) != 0;
         /* Z64 may overflow */
         case SLP_OP_ADD:
         case SLP_OP_SUB:
         case SLP_OP_NEG:
         case SLP_OP_MUL:
+        case SLP_OP_FMA:
+        case SLP_OP_SQR:
+            return type == SLP_MAIN && (limb || _slp_ctx_nmod(p->ctx) != 0);
         case SLP_OP_MULLO:
         case SLP_OP_MULHI:
         case SLP_OP_MULFULL:
-        case SLP_OP_FMA:
-        case SLP_OP_SQR:
         case SLP_OP_ADC:
         case SLP_OP_SBB:
             return type == SLP_MAIN && limb;
         /* by a constant count k >= 0, and k < 64 for Z64 */
         case SLP_OP_MUL_2EXP:
         case SLP_OP_DIV_2EXP:
-            if (!word || !_word_const(p, s[1], limb, &w) || (int64_t) w < 0)
+            if (!_word_const(p, s[1], limb, &w) || (int64_t) w < 0)
                 return 0;
+            /* (over Z/nZ, 2 is a unit if n is odd) */
+            if (!word)
+                return _slp_ctx_nmod(p->ctx) && (ins->op == SLP_OP_MUL_2EXP || NMOD_CTX(p->ctx).n % 2 != 0);
             return type == SLP_MAIN || (ins->op == SLP_OP_DIV_2EXP && w < 64);
         /* by a constant other than 0, and -1 for Z64 */
         case SLP_OP_DIV:

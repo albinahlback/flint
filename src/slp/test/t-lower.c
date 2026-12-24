@@ -656,22 +656,23 @@ _lower_wide(slp_t p, gr_ctx_t ctx, int lanes, flint_rand_t state)
 /* ap, len -> the sum of the squares of ap by a loop, with facts on len of
  * kind (< _LOWER_FACTS), that say when compiling the loop that len is at
  * most 2^20 (returning 1), or not */
-#define _LOWER_FACTS 19
+#define _LOWER_FACTS 24
 
 static int
 _lower_facts(slp_t p, gr_ctx_t ctx, int kind)
 {
-    static const char used[_LOWER_FACTS] = { 0, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 1 };
+    static const char used[_LOWER_FACTS] = { 0, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 1,
+        1, 0, 1, 1, 0 };
     int64_t c = INT64_C(1) << 20;
     slp_arr ap;
-    slp_val len, x, zero, one, k, s, res;
+    slp_val len, x, zero, one, k, s, res, trip;
     slp_loop l, m;
     slp_cond h;
 
     slp_init(p, ctx);
     slp_fit_length(p, 64, 64, 64);
     ap = slp_input(p, SLP_MAIN);
-    len = slp_scalar(p, SLP_Z64);
+    len = trip = slp_scalar(p, SLP_Z64);
     slp_arr_len(p, ap, len);
     zero = _lower_const(p, 0);
     one = slp_const_z64(p, 1);
@@ -679,7 +680,7 @@ _lower_facts(slp_t p, gr_ctx_t ctx, int kind)
     s = zero;
 
 #define SUM(res) do { \
-        l = slp_loop_begin(p, len, 0, 1, 1, &zero); \
+        l = slp_loop_begin(p, trip, 0, 1, 1, &zero); \
         x = slp_load(p, ap, l.index, 0); \
         x = slp_fma(p, x, x, slp_loop_carried(l, 0)); \
         slp_loop_end(p, l, &x, res); \
@@ -752,6 +753,22 @@ _lower_facts(slp_t p, gr_ctx_t ctx, int kind)
     }
     else if (kind == 17)
         slp_assume(p, slp_lt(p, len, slp_const_z64(p, INT64_MIN + 1)));     /* never */
+    else if (kind == 19 || kind == 20)
+    {
+        /* a quotient, of what is known to be little enough or not */
+        _lower_assume(p, len, (kind == 19) ? 8 * c : INT64_C(1) << 60, 0);
+        trip = slp_div_2exp(p, len, slp_const_z64(p, 3));
+    }
+    else if (kind == 21)
+    {
+        /* a quotient of a quotient, known itself */
+        trip = slp_div_2exp(p, len, one);
+        _lower_assume(p, trip, 2 * c, 0);
+        trip = slp_div_2exp(p, trip, one);
+    }
+    else if (kind == 22 || kind == 23)
+        /* what a mask leaves, or one that leaves the sign */
+        trip = slp_and(p, len, slp_const_z64(p, (kind == 22) ? 7 : -8));
 
     SUM(&res);
     slp_return(p, res);

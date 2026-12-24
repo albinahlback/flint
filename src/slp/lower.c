@@ -83,8 +83,7 @@
  * are right mod n, masked only where they are used otherwise.
  *
  * Values of several lanes are lowered as scalars are, with the constants
- * broadcast.  (A loop over instances is lowered before it is widened, so that
- * it mostly has none yet.) */
+ * broadcast.  (A loop over instances is widened before it is lowered.) */
 
 #define RED_MASK    0
 #define RED_LEMIRE  1
@@ -1010,6 +1009,37 @@ _learn_most(slp_lower_struct * o, slp_val a, slp_val b, int strict)
     o->most[a] = c;
 }
 
+/* The most the Z64 v is known to be here, from what x is if it is x >> k; and
+ * x & c is at most c >= 0.  (Loops cut into pieces run so often, see cut.c.) */
+static int64_t
+_most(const slp_lower_struct * o, slp_val v)
+{
+    slp_srcptr p = o->p;
+    int64_t m = INT64_MAX;
+    uint64_t sh = 0;
+
+    for ( ; ; )
+    {
+        slp_val_info_srcptr info = p->vals + v;
+        slp_ins_srcptr ins = p->ins + info->aux;
+        uint64_t c;
+
+        if (info->kind == SLP_VAL_CONST)
+            return FLINT_MIN(m, (int64_t) p->cst64[info->aux] >> sh);
+        m = FLINT_MIN(m, o->most[v] >> sh);
+        if (info->kind != SLP_VAL_INS || (ins->op != SLP_OP_DIV_2EXP && ins->op != SLP_OP_AND)
+                || p->vals[ins->in[1]].kind != SLP_VAL_CONST)
+            return m;
+        c = p->cst64[p->vals[ins->in[1]].aux];
+        if (ins->op == SLP_OP_AND)
+            return ((int64_t) c < 0) ? m : FLINT_MIN(m, (int64_t) c >> sh);
+        if (c > 63 - sh)
+            return m;
+        sh += c;
+        v = ins->in[0];
+    }
+}
+
 /* Learns what the CARRY value v being 1 says of the most a Z64 may be. */
 static void
 _learn(slp_lower_struct * o, slp_val v)
@@ -1098,8 +1128,7 @@ _end_chains(slp_lower_struct * o, slong ix)
     slp_ins_srcptr begin = p->ins + b;
     slp_val nv = _slots(p, begin)[0];
     slong k, nr_slots = ins->nr_in;
-    ulong trip = (p->vals[nv].kind == SLP_VAL_CONST) ? p->cst64[p->vals[nv].aux]
-                                                     : (ulong) FLINT_MAX(o->most[nv], 0);
+    ulong trip = (ulong) FLINT_MAX(_most(o, nv), 0);
 
     for (k = 0; k < ins->nr_in; k++)
     {

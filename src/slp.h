@@ -1190,12 +1190,12 @@ slong _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, slp_arena_ptr a)
 int _slp_split(slp_t q, const slp_t p, const uint8_t * lanes, slp_arena_ptr a);
 
 /* Of c->work, optimised (by _slp_compiler_optimize), makes the program that
- * registers of the target t can hold: lowers it if it is over Z/nZ (see
- * _slp_lower_nmod and _slp_compiler_limb), widens its loops, those of n
+ * registers of the target t can hold: widens its loops, those of n
  * iterations cut by _slp_cut into pieces of the W found best, if that is
  * estimated to take less time than scalars, for Z/nZ those of 64 bits,
- * and if t has registers of several lanes of its ring, and splits the values
- * of several lanes.  Returns SLP_SUCCESS, or as those do. */
+ * and if t has registers of several lanes of its ring, then lowers it if it is
+ * over Z/nZ (see _slp_lower_nmod and _slp_compiler_limb), and splits the
+ * values of several lanes.  Returns SLP_SUCCESS, or as those do. */
 int _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp);
 
 /* Compiled code *************************************************************/

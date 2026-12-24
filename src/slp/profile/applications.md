@@ -364,8 +364,8 @@ model above:
 - **vectors of integers**: limbs of 32 bits are in vectors, but for CLZ,
   CTZ, POPCNT and divisions; Z64 and limbs of 8, 16 and 64 bits are done
   lane by lane, so batches of them gain nothing from SIMD.  Programs over
-  Z/nZ are lowered to limbs first, and so have vectors with elements of 32
-  bits (nmod32), and none with 64.
+  Z/nZ are lowered to limbs once widened, and so have vectors with elements
+  of 32 bits (nmod32), and none with 64.
 - **the width of the elements of Z/nZ**: it should not matter whether a
   program is over nmod, nmod32, nmod16 or nmod8: only the modulus should have
   to be given.  Whether elements are padded, to leave room for sums reduced

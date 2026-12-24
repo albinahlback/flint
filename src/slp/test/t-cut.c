@@ -554,6 +554,87 @@ _cut_compile(slp_compiler_t c, gr_ctx_t ctx, slong size, flint_rand_t state)
     }
 }
 
+/* Loops over Z/nZ are widened before they are lowered: r[i] = a[i] is said to
+ * be s ? f(r[i]) : g(r[i]), with ops that neither fail there nor are known on
+ * limbs, is one on vectors, on limbs of 32 bits. */
+static void
+_cut_arms(slp_compiler_t c, ulong m, flint_rand_t state)
+{
+    uint32_t r[2][LEN], a[LEN];
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_code_t f;
+    slp_arr y, x;
+    slp_val len, u, v, z, k3;
+    slp_loop l;
+    slp_cond h;
+    slong i;
+    int64_t n;
+    int j, wide = 0, nr_if = 0;
+
+    GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, (unsigned int) m));
+    slp_init(p, ctx);
+    slp_code_init(f);
+    slp_fit_length(p, 20, 20, 0);
+    y = slp_inplace(p, SLP_MAIN);
+    x = slp_input(p, SLP_MAIN);
+    len = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, y, len);
+    slp_arr_len(p, x, len);
+    k3 = slp_const_z64(p, 3);
+    l = slp_loop_begin(p, len, 0, 1, 0, NULL);
+    slp_loop_independent(p, l);
+    u = slp_load(p, x, l.index, 0);
+    v = slp_load(p, y, l.index, 0);
+    h = slp_if(p, slp_eq(p, u, v), 1);
+    z = slp_fma(p, u, v, slp_neg(p, slp_mul_2exp(p, v, k3)));
+    slp_else(p, h, &z);
+    z = slp_sub(p, slp_sqr(p, u), (m % 2) ? slp_div_2exp(p, v, k3) : v);
+    slp_fi(p, h, &z, &z);
+    slp_store(p, y, l.index, 0, z);
+    slp_loop_end(p, l, NULL, NULL);
+    GR_MUST_SUCCEED(slp_verify(NULL, p));
+
+    slp_compiler_optimize(c, p);
+    GR_MUST_SUCCEED(_slp_compiler_widen(c, &c->host, 0));
+    for (i = 0; i < c->work.nr_vals; i++)
+        wide |= (c->work.vals[i].lanes > 1);
+    for (i = 0; i < c->work.nr_ins; i++)
+        nr_if += (c->work.ins[i].op == SLP_OP_IF);
+    if (c->host.arch == SLP_ARCH_ARM64 && !wide)
+        flint_throw(FLINT_TEST_FAIL, "arms mod %wu: no vectors, %d ifs\n", m, nr_if);
+
+    GR_MUST_SUCCEED(slp_compile(f, c, p, NULL));
+    for (n = 0; n <= LEN; n++)
+    {
+        for (i = 0; i < LEN; i++)
+        {
+            a[i] = (uint32_t) n_randint(state, m);
+            r[0][i] = r[1][i] = n_randint(state, 2) ? a[i] : (uint32_t) n_randint(state, m);
+        }
+        for (j = 0; j < 2; j++)
+        {
+            void * args[3];
+
+            args[0] = r[j];
+            args[1] = a;
+            args[2] = &n;
+            if (j == 1)
+                ((_cut_boxed_fn) f->boxed)(NULL, args);
+            else if (slp_run(NULL, p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                flint_throw(FLINT_TEST_FAIL, "arms mod %wu: status\n", m);
+        }
+        if (memcmp(r[0], r[1], sizeof(r[0])) != 0)
+            flint_throw(FLINT_TEST_FAIL, "arms mod %wu, n = %wd\n", m, (slong) n);
+    }
+
+    _slp_reset(&c->work, c->limb);
+    _slp_reset(&c->tmp, c->limb);
+    slp_code_clear(f);
+    slp_clear(p);
+    gr_ctx_clear(ctx);
+}
+
 TEST_FUNCTION_START(slp_cut, state)
 {
     gr_ctx_t ctx;
@@ -678,6 +759,10 @@ TEST_FUNCTION_START(slp_cut, state)
                 gr_ctx_clear(ring[k]);
             }
             _cut_compile(c, dbl, 8, state);
+            _cut_arms(c, 998244353, state);
+            _cut_arms(c, 1009, state);
+            _cut_arms(c, 1000000, state);
+            _cut_arms(c, UINT32_C(1) << 20, state);
         }
 
         /* (the ring may be gone when c is used next) */
