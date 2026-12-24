@@ -927,21 +927,27 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
 
   | | M4: JIT (W) | W = 1 | C | Zen 4: JIT (W) | W = 1 | C | Xeon: JIT (W) | W = 1 | C |
   |---|---|---|---|---|---|---|---|---|---|
-  | b_zmul30 | 0.94 (16) | 2.56 | 0.82 | 0.66 (16) | 7.29 | 1.46 | 0.59 (32) | 4.35 | 1.45 |
-  | b_zaxpy30 | 1.15 (16) | 2.75 | 1.51 | 0.75 (16) | 6.58 | 1.62 | 0.77 (16) | 4.82 | 1.84 |
-  | b_zdot30 | 21.4 (16) | 94.0 | 91.9 | 14.8 (16) | 132 | 140 | 12.5 (16) | 142 | 124 |
-  | b_zdot16 | 15.0 (16) | 90.8 | 68.9 | 11.4 (16) | 123 | 125 | 10.6 (16) | 130 | 96.6 |
-  | b_zeval30 | 23.2 (32) | 198 | 144 | 15.4 (32) | 242 | 74.3 | 12.9 (64) | 236 | 87.6 |
-  | b_zntt30 | 21.8 (4) | 61.2 | 19.8 | 13.2 (16) | 142 | 12.7 | 13.9 (16) | 117 | 16.6 |
+  | b_zmul30 | 0.94 (16) | 2.56 | 0.82 | 0.63 (32) | 7.22 | 1.42 | 0.58 (32) | 4.33 | 1.45 |
+  | b_zaxpy30 | 1.15 (16) | 2.75 | 1.51 | 0.74 (16) | 6.49 | 1.59 | 0.68 (32) | 4.82 | 1.82 |
+  | b_zdot30 | 21.4 (16) | 94.0 | 91.9 | 14.6 (16) | 132 | 141 | 12.4 (16) | 142 | 124 |
+  | b_zdot16 | 15.0 (16) | 90.8 | 68.9 | 11.4 (16) | 122 | 127 | 10.7 (16) | 131 | 96.7 |
+  | b_zeval30 | 23.2 (32) | 198 | 144 | 12.6 (64) | 242 | 74.1 | 12.9 (64) | 236 | 87.6 |
+  | b_zntt30 | 21.8 (4) | 61.2 | 19.8 | 13.1 (16) | 143 | 12.6 | 13.9 (16) | 117 | 16.6 |
 
   With W = 1 this is slower than elements of 64 bits: b_zeval, for a prime
-  of 32 bits, takes 94, 152 and 135.  The W chosen is up to 1.22 times the
-  best (b_zeval30 on Zen 4, where 64 lanes take 12.6; b_zdot16 on the Xeon,
-  1.14): not looked into.  A dot product of any length is carried in 2 limbs,
-  the high one kept below n.  On x86-64 the 64-bit products of the even and
+  of 32 bits, takes 94, 152 and 135.  The W chosen is
+  within 1.16 of the best on all batch kernels, but for the dot products on
+  the Xeon with 512 bits (about 1.05 to 1.2, varying by run).  Those
+  lose in proportion to their length, so it is not a branch: an iteration has
+  a chain of 3 cycles and needs 5 of the two ports, and takes 6.5, but only 5.3
+  a vector with two vectors.  (Taking the p-norm of the two in cost.c for the
+  greater, p = 2, 3, 4, was no better on the whole, and chose b_biquad 1.27
+  times too slow on Zen 4 at 512 bits with p = 2.)  A dot product of any length
+  is carried in 2 limbs, the high one kept below n.  On x86-64 the 64-bit products of the even and
   the odd lanes stay two vectors through such sums, and through the shift of
-  a reduction (_pairs in isel_x86.c), and are joined into limbs only where
-  those are used; the cost model does not know this.
+  a reduction (see _slp_pairs), and are joined into limbs only where
+  those are used.  cost.c counts this so (t-cost.c compares it with the code),
+  which made b_zeval30 choose the best W, not one 1.22 times slower.
 - 64 lanes of b_fft and b_bschol are refused, for the slots of the spiller
   (SLP_MAX_SLOTS).
 

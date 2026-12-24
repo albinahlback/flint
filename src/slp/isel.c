@@ -96,6 +96,238 @@ _slp_carry_kind(slp_val * x, slp_val * y, const slp_t p, slp_ins_srcptr ins)
     return _below_ones(p, *y) ? SLP_CARRY_NEAR : SLP_CARRY_ANY;
 }
 
+/* Pairs *********************************************************************/
+
+/* (the constant shift count v of p) */
+static int
+_count(slp_srcptr p, slp_val v, uint64_t * w)
+{
+    return _const(p, v, w) || _const_lanes(p, v, w);
+}
+
+int
+_slp_zero_lanes(const slp_t p, slp_val v)
+{
+    uint64_t w;
+
+    return _const_lanes(p, v, &w) && w == 0;
+}
+
+/* The instruction of p that makes v, if it is an op; else -1. */
+static slong
+_made_by(slp_srcptr p, slp_val v, slp_op_t op)
+{
+    return (p->vals[v].kind == SLP_VAL_INS && p->ins[p->vals[v].aux].op == op) ? (slong) p->vals[v].aux : -1;
+}
+
+/* Whether the loop at LOOP_BEGIN ix of p has SEAMs. */
+static int
+_has_seams(slp_srcptr p, slong ix)
+{
+    slong depth = 1;
+
+    while (depth != 0)
+    {
+        unsigned op = p->ins[++ix].op;
+
+        if (op == SLP_OP_LOOP_BEGIN || op == SLP_OP_DO_BEGIN || op == SLP_OP_IF)
+            depth++;
+        else if (op == SLP_OP_LOOP_END || op == SLP_OP_DO_END || op == SLP_OP_FI)
+            depth--;
+        else if (op == SLP_OP_SEAM && depth == 1)
+            return 1;
+    }
+    return 0;
+}
+
+/* Whether lo and hi may be carried in a pair by a loop: they are values that
+ * it carries, and in no other (nor banned from being in one). */
+static int
+_may_carry(const slp_pairs_struct * x, slp_srcptr p, const uint8_t * ban, slp_val lo, slp_val hi)
+{
+    slong ix = _made_by(p, lo, SLP_OP_LOOP_BEGIN);
+    slp_val r;
+
+    if (ix < 0 || ix != _made_by(p, hi, SLP_OP_LOOP_BEGIN) || lo == hi)
+        return 0;
+    r = p->ins[ix].out0;
+    return lo != r && hi != r && !ban[lo] && !ban[hi] && !_has_seams(p, ix)
+        && (x->next[lo] == SLP_NONE || x->next[lo] == hi) && x->next[hi] == SLP_NONE
+        && x->lo[lo] == SLP_NONE && (x->lo[hi] == SLP_NONE || x->lo[hi] == lo);
+}
+
+/* What lo and hi are as a term of a sum: 2 for a pair, 1 for what can be made
+ * one, else 0. */
+static int
+_term(const slp_pairs_struct * x, slp_srcptr p, const uint8_t * ban, slp_val lo, slp_val hi)
+{
+    if (x->lo[hi] == lo && _made_by(p, hi, SLP_OP_LOOP_BEGIN) < 0)
+        return 2;
+    return _slp_zero_lanes(p, hi) || _may_carry(x, p, ban, lo, hi);
+}
+
+/* The sum at the ADC ix, the second, if it is one. */
+static void
+_find_sum(slp_pairs_struct * x, slp_srcptr p, const uint8_t * ban, slong ix)
+{
+    slp_ins_srcptr l, h = p->ins + ix;
+    const uint32_t * s, * t = _slots(p, h);
+    slong j = _made_by(p, t[2], SLP_OP_ADC), i, k;
+    int b, u, v;
+
+    if (j < 0 || t[2] != p->ins[j].out0 + 1 || x->nr_use[t[2]] != 1 || x->nr_use[h->out0 + 1] != 0)
+        return;
+    l = p->ins + j;
+    s = _slots(p, l);
+    if (!_slp_zero_lanes(p, s[2]))
+        return;
+
+    /* (the low sum is made with the high one: it is not used before) */
+    for (i = j + 1; i < ix; i++)
+        for (k = 0; k < p->ins[i].nr_in; k++)
+            if (p->ins[i].op <= SLP_OP_FI || _slots(p, p->ins + i)[k] == l->out0)
+                return;
+
+    for (b = 0; b < 2; b++)
+    {
+        slp_pair_op_struct * r = x->op + ix;
+
+        u = _term(x, p, ban, s[0], t[b]);
+        v = _term(x, p, ban, s[1], t[1 - b]);
+        if (FLINT_MIN(u, v) < 1 || FLINT_MAX(u, v) < 2)
+            continue;
+
+        x->op[j].kind = SLP_PAIR_SKIP;
+        r->kind = SLP_PAIR_SUM;
+        r->a[0] = s[0];
+        r->a[1] = t[b];
+        r->b[0] = s[1];
+        r->b[1] = t[1 - b];
+        x->lo[h->out0] = l->out0;
+        for (k = 0; k < 2; k++)
+        {
+            const slp_val * a = k ? r->b : r->a;
+
+            if (_slp_zero_lanes(p, a[1]) || !_may_carry(x, p, ban, a[0], a[1]))
+                continue;
+            x->next[a[0]] = a[1];
+            x->lo[a[1]] = a[0];
+        }
+        return;
+    }
+}
+
+int
+_slp_pairs(slp_pairs_struct * x, const slp_t p, slp_arena_ptr a)
+{
+    slong ix, k, j, i;
+    uint8_t * ban;
+    int again;
+    uint64_t c, e;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if ((p->ins[ix].op == SLP_OP_MULFULL || p->ins[ix].op == SLP_OP_MULHI)
+                && p->vals[p->ins[ix].out0].lanes > 1)
+            break;
+    if (ix == p->nr_ins)
+        return 0;
+
+    x->op = _slp_arena_alloc(a, p->nr_ins * sizeof(slp_pair_op_struct));
+    x->lo = _slp_arena_alloc(a, p->nr_vals * sizeof(slp_val));
+    x->next = _slp_arena_alloc(a, p->nr_vals * sizeof(slp_val));
+    x->nr_use = _slp_arena_alloc(a, p->nr_vals * sizeof(uint32_t));
+    x->nr_mul = _slp_arena_alloc(a, p->nr_vals * sizeof(uint32_t));
+    ban = _slp_arena_alloc(a, p->nr_vals);
+    for (k = 0; k < p->nr_vals; k++)
+        ban[k] = 0, x->nr_use[k] = x->nr_mul[k] = 0;
+    for (ix = 0; ix < p->nr_ins; ix++)
+        for (k = 0; k < p->ins[ix].nr_in; k++)
+        {
+            slp_val v = _slots(p, p->ins + ix)[k];
+
+            if (v == SLP_NONE)
+                continue;
+            x->nr_use[v]++;
+            x->nr_mul[v] += (p->ins[ix].op == SLP_OP_MULFULL || p->ins[ix].op == SLP_OP_MULHI);
+        }
+
+    do
+    {
+        again = 0;
+        for (k = 0; k < p->nr_vals; k++)
+            x->lo[k] = x->next[k] = SLP_NONE;
+        for (ix = 0; ix < p->nr_ins; ix++)
+            x->op[ix].kind = SLP_PAIR_NONE;
+
+        for (ix = 0; ix < p->nr_ins; ix++)
+        {
+            slp_ins_srcptr ins = p->ins + ix;
+            const uint32_t * s = _slots(p, ins);
+            slp_pair_op_struct * y = x->op + ix;
+            slp_val r = ins->out0;
+
+            if (ins->op == SLP_OP_LOOP_END)
+            {
+                /* a pair carried must be one again at the end */
+                slp_val in = s[ins->nr_in] + 1;
+
+                for (k = 0; k < ins->nr_in; k++)
+                {
+                    if (x->next[in + k] == SLP_NONE)
+                        continue;
+                    j = x->next[in + k] - in;
+                    if (x->lo[s[j]] == s[k])
+                        x->lo[r + j] = r + k;
+                    else
+                        again = ban[in + k] = ban[in + j] = 1;
+                }
+                continue;
+            }
+            if (ins->op <= SLP_OP_FI || r == SLP_NONE || p->vals[r].lanes == 1 || p->vals[r].type != SLP_MAIN)
+                continue;
+
+            if (ins->op == SLP_OP_MULFULL)
+                x->lo[r + 1] = r;
+            else if (ins->op == SLP_OP_ADC)
+                _find_sum(x, p, ban, ix);
+            else if (ins->op == SLP_OP_MIN || ins->op == SLP_OP_OR)
+                for (k = 0; k < 2 && y->kind == SLP_PAIR_NONE; k++)
+                {
+                    const uint32_t * t, * u;
+
+                    if (ins->op == SLP_OP_MIN)
+                    {
+                        if ((j = _made_by(p, s[1 - k], SLP_OP_SUB)) < 0 || x->lo[s[k]] == SLP_NONE)
+                            continue;
+                        t = _slots(p, p->ins + j);
+                        if (t[0] != s[k] || !_const_lanes(p, t[1], &c))
+                            continue;
+                        y->kind = SLP_PAIR_MIN;
+                        y->a[0] = x->lo[r] = x->lo[s[k]];
+                        y->a[1] = s[k];
+                    }
+                    else
+                    {
+                        if ((i = _made_by(p, s[k], SLP_OP_MUL_2EXP)) < 0
+                                || (j = _made_by(p, s[1 - k], SLP_OP_DIV_2EXP)) < 0)
+                            continue;
+                        t = _slots(p, p->ins + i);
+                        u = _slots(p, p->ins + j);
+                        if (x->lo[t[0]] != u[0] || !_count(p, t[1], &e) || !_count(p, u[1], &c)
+                                || c + e != 32 || c == 0 || e == 0)
+                            continue;
+                        y->kind = SLP_PAIR_SHIFT;
+                        y->a[0] = u[0];
+                        y->a[1] = t[0];
+                    }
+                    y->c = c;
+                }
+        }
+    }
+    while (again);
+    return 1;
+}
+
 /* Whether v of p is defined before instruction ix: an argument, a
  * constant, or made by an instruction before it. */
 static int

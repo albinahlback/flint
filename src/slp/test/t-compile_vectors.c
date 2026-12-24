@@ -1051,10 +1051,11 @@ _vec_pairs(slp_compiler_t c, int w, flint_rand_t state)
 }
 
 /* The sum of m products a[i] b[i] of vectors in two limbs, the high one kept
- * below cst if fold, or in all with c added to each; and the sum, or a factor
- * of it. */
+ * below cst if fold; and the sum, or a factor of it.  The vectors begin 16 limbs
+ * apart, or if near, one: such a loop may be unrolled, but not so that the sums
+ * are made as limbs. */
 static void
-_vec_dot(slp_compiler_t c, int fold, int factor, flint_rand_t state)
+_vec_dot(slp_compiler_t c, int fold, int factor, int near, flint_rand_t state)
 {
     gr_ctx_t ctx;
     slp_t p;
@@ -1062,7 +1063,7 @@ _vec_dot(slp_compiler_t c, int fold, int factor, flint_rand_t state)
     slp_val i, m, x, y, s[2], q[2], cy, zero;
     slp_loop l;
     uint32_t xs[16 * 16], cst = 0;
-    int64_t ms = 3;
+    int64_t ms = near ? 1 + n_randint(state, 20) : 3;
     void * args[2] = { xs, &ms };
     size_t size[1] = { sizeof(xs) };
     int w = _vec_lanes(1), evex = (_vec_target.features & SLP_X86_EVEX) != 0;
@@ -1081,8 +1082,9 @@ _vec_dot(slp_compiler_t c, int fold, int factor, flint_rand_t state)
     zero = s[0] = s[1] = slp_broadcast(p, slp_const_main(p, &cst), w);
     cst = 998244353;
     l = slp_loop_begin(p, m, 1, 1, 2, s);
-    y = slp_load_lanes(p, a, slp_mul_2exp(p, slp_loop_index(l), slp_const_z64(p, 4)), 0, w);
-    x = slp_load_lanes(p, a, slp_mul_2exp(p, slp_loop_index(l), slp_const_z64(p, 4)), 64, w);
+    x = near ? slp_loop_index(l) : slp_mul_2exp(p, slp_loop_index(l), slp_const_z64(p, 4));
+    y = slp_load_lanes(p, a, x, 0, w);
+    x = slp_load_lanes(p, a, x, near ? w : 64, w);
     slp_mulfull(p, &q[0], &q[1], x, y);
     slp_adc(p, &q[0], &x, slp_loop_carried(l, 0), q[0], cy);
     if (factor) slp_adc(p, &q[1], &x, q[1], slp_loop_carried(l, 1), x);
@@ -1105,7 +1107,10 @@ _vec_dot(slp_compiler_t c, int fold, int factor, flint_rand_t state)
     }
 
     _vec_check(c, p, args, size, 1, "dot");
-    if (_vec_target.arch == SLP_ARCH_X86_64
+    if (near)
+        join = (_vec_target.arch == SLP_ARCH_X86_64 && (_vec_count(c, X86M_VPADDQ) < 2
+                    || _vec_count(c, X86M_VPADDD) != 0 || _vec_count(c, X86M_VPSRAD) != 0));
+    if (near ? join : _vec_target.arch == SLP_ARCH_X86_64
             && (_vec_count(c, X86M_VPMULUDQ) != 2 + 2 * factor || _vec_count(c, X86M_VPADDQ) != 2 + 2 * factor
                 || _vec_count(c, X86M_VPSUBD) != 2 * fold || _vec_count(c, X86M_VPMINUD) != 2 * fold
                 || _vec_count(c, X86M_VPADDD) != 0 || _vec_count(c, X86M_VPSRAD) != 0
@@ -1114,7 +1119,7 @@ _vec_dot(slp_compiler_t c, int fold, int factor, flint_rand_t state)
                 || _vec_count(c, evex ? X86M_VPICK : X86M_VBLEND) != 2))
     {
         _slp_mir_print(&c->mir);
-        flint_throw(FLINT_ERROR, "vectors: dot: fold %d, factor %d\n", fold, factor);
+        flint_throw(FLINT_ERROR, "vectors: dot: fold %d, factor %d, near %d\n", fold, factor, near);
     }
     slp_clear(p);
     _compile_drop(c, ctx);
@@ -1202,8 +1207,8 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
                 TEST_FUNCTION_FAIL("limbs: no vector spilled\n");
             for (iter = 0; iter < 400 * mult; iter++)
                 _vec_pairs(c, (iter % 4) ? _vec_lanes(1) : 2 + (int) n_randint(state, 15), state);
-            for (iter = 0; iter < 4; iter++)
-                _vec_dot(c, iter % 2, iter / 2, state);
+            for (iter = 0; iter < 40; iter++)
+                _vec_dot(c, iter % 2, iter / 2 % 2, iter >= 4, state);
         }
 
         /* (a ^ b) rotated by 16, and by 12: rev32, and shl with sri, into the

@@ -845,6 +845,12 @@ _entered(const slp_unroll_struct * o, slong ix, slong end)
     slp_val seen[2 * (UNROLL_BODY + 1) * 4];
     slong arrs[UNROLL_BODY + 1];
 
+    /* (the products of vectors that a loop with SEAMs sums are not kept as
+       _slp_pairs has them) */
+    for (k = ix + 1; k < end && p->ins[ix].nr_out > 1; k++)
+        if ((p->ins[k].op == SLP_OP_MULFULL || p->ins[k].op == SLP_OP_MULHI) && p->vals[p->ins[k].out0].lanes > 1)
+            return 0;
+
     if (o->budget <= 0 || o->mh >= 0)
         return 0;
 

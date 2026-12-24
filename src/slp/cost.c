@@ -89,8 +89,11 @@ typedef struct
     int * moved;
     uint8_t * back;
     slong * at;
-    slp_op_cost_struct ** carry;    /* instruction -> what it takes, for an ADC
-                               or SBB on vectors that is not the dearest, or NULL */
+    slp_op_cost_struct ** own;      /* instruction -> what it takes if that is not
+                               in the table: some ADCs and SBBs on vectors, and
+                               ops on pairs (see _slp_pairs); or NULL */
+    slp_val * pair_lo;      /* instruction that makes a sum of pairs -> its low
+                               half, others -> SLP_NONE; or NULL */
     char * fold;            /* value -> whether it is a NEG that is only made
                                as a part of FMAs, or NULL */
     slong loop;             /* the beginning of the innermost loop around what
@@ -167,12 +170,33 @@ _ins_cost(const slp_cost_struct * o, slp_ins_srcptr ins)
 {
     slp_val v = _ins_val(o, ins);
 
-    if (o->carry != NULL && o->carry[ins - o->p->ins] != NULL)
-        return o->carry[ins - o->p->ins];
+    if (o->own != NULL && o->own[ins - o->p->ins] != NULL)
+        return o->own[ins - o->p->ins];
     return _op_cost(o->mach, (slp_op_t) ins->op, _in_freg(o->p, v) ? o->fl : 0, o->p->vals[v].lanes > 1);
 }
 
-/* Sets o->carry.  The table has what an ADC takes for any operands and carry in:
+/* Has instruction ix take nr of the c->nr instructions of the op of cost c, and
+ * its result be there after latency cycles. */
+static void
+_set_own(slp_cost_struct * o, slong ix, const slp_op_cost_struct * c, int nr, int latency, slp_arena_ptr a)
+{
+    slp_op_cost_struct * r = _slp_arena_alloc(a, sizeof(slp_op_cost_struct));
+    slong k;
+
+    if (o->own == NULL)
+    {
+        o->own = _slp_arena_alloc(a, o->p->nr_ins * sizeof(slp_op_cost_struct *));
+        for (k = 0; k < o->p->nr_ins; k++)
+            o->own[k] = NULL;
+    }
+    r->nr = (uint8_t) nr;
+    r->use = (uint8_t) ((c->use * nr + c->nr - 1) / c->nr);
+    r->latency = (uint8_t) latency;
+    r->units = c->units;
+    o->own[ix] = r;
+}
+
+/* Sets o->own for ADCs and SBBs.  The table has what an ADC takes for any operands and carry in:
  * two sums, and the carry out by two compares and an op, or as with AVX-512, by
  * two ops for any. */
 static void
@@ -182,12 +206,10 @@ _carries(slp_cost_struct * o, slp_arena_ptr a)
     char * used = NULL;
     slong ix, k;
 
-    o->carry = NULL;
     for (ix = 0; ix < p->nr_ins; ix++)
     {
         slp_ins_srcptr ins = p->ins + ix;
         const slp_op_cost_struct * c;
-        slp_op_cost_struct * r;
         slp_val x, y;
         int kind, out, nr;
 
@@ -207,9 +229,6 @@ _carries(slp_cost_struct * o, slp_arena_ptr a)
                     if (s[j] != SLP_NONE)
                         used[s[j]] = 1;
             }
-            o->carry = _slp_arena_alloc(a, p->nr_ins * sizeof(slp_op_cost_struct *));
-            for (k = 0; k < p->nr_ins; k++)
-                o->carry[k] = NULL;
         }
 
         c = _op_cost(o->mach, (slp_op_t) ins->op, o->fl, 1);
@@ -219,13 +238,164 @@ _carries(slp_cost_struct * o, slp_arena_ptr a)
         out = !used[ins->out0 + 1] ? 0
             : (kind == SLP_CARRY_ANY || c->nr == 4) ? c->nr - 2 : (c->nr - 3) / 2;
         nr = out + ((kind == SLP_CARRY_NONE || kind == SLP_CARRY_ZERO) ? 1 : 2);
-        r = _slp_arena_alloc(a, sizeof(slp_op_cost_struct));
-        *r = *c;
-        r->nr = nr;
-        r->use = (c->use * nr + c->nr - 1) / c->nr;
-        r->latency = FLINT_MIN(c->latency, nr);
-        o->carry[ix] = r;
+        _set_own(o, ix, c, nr, FLINT_MIN(c->latency, nr), a);
     }
+}
+
+/* What a value of a pair is needed as: one vector (JOINED), and as a half of
+ * numbers of 64 bits in two vectors (APART). */
+enum { JOINED = 1, APART = 2 };
+
+/* Sets o->own for ops on pairs (after _carries, whose ADCs may be part of
+ * them), as the x86-64 back end makes them.  Of a MULFULL as the table has it,
+ * 8 instructions, two are the products, two move the odd lanes of the operands,
+ * and two join either half; those not needed are not made.
+ * (What joins the values that a loop carries or leaves is not counted.) */
+static void
+_pairs(slp_cost_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    slp_pairs_struct x;
+    uint8_t * need;
+    slp_val * high;
+    slong ix, k;
+
+    if (!o->mach->pairs || _slp_ctx_limb(p->ctx) != 32 || !_slp_pairs(&x, p, a))
+        return;
+
+    o->pair_lo = _slp_arena_alloc(a, p->nr_ins * sizeof(slp_val));
+    for (ix = 0; ix < p->nr_ins; ix++)
+        o->pair_lo[ix] = (x.op[ix].kind == SLP_PAIR_SUM) ? x.lo[p->ins[ix].out0] : SLP_NONE;
+
+    need = _slp_arena_alloc(a, p->nr_vals);
+    memset(need, 0, p->nr_vals);
+    /* (a high half to each low one) */
+    high = _slp_arena_alloc(a, p->nr_vals * sizeof(slp_val));
+    for (k = 0; k < p->nr_vals; k++)
+        high[k] = SLP_NONE;
+    for (k = 0; k < p->nr_vals; k++)
+        if (x.lo[k] != SLP_NONE)
+            high[x.lo[k]] = (slp_val) k;
+
+#define NEED_PAIR(l, h) \
+    do { \
+        if (x.lo[h] == (l)) need[h] |= APART; \
+        else need[l] |= JOINED, need[h] |= JOINED; \
+    } while (0)
+
+    for (ix = p->nr_ins - 1; ix >= 0; ix--)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = _slots(p, ins);
+        const slp_pair_op_struct * y = x.op + ix;
+        slp_val r = ins->out0;
+        const slp_op_cost_struct * c;
+        int vec = (ins->op > SLP_OP_FI && r != SLP_NONE && p->vals[r].lanes > 1 && p->vals[r].type == SLP_MAIN);
+
+        if (ins->op == SLP_OP_LOOP_END || ins->op == SLP_OP_LOOP_BEGIN)
+        {
+            int end = (ins->op == SLP_OP_LOOP_END);
+            slp_val in = end ? s[ins->nr_in] + 1 : r + 1;
+            slong nr = ins->nr_in - !end;
+
+            if (!end)
+            {
+                if (s[0] != SLP_NONE)
+                    need[s[0]] |= JOINED;
+                s++;
+            }
+            for (k = 0; k < nr; k++)
+                if (x.next[in + k] != SLP_NONE)
+                    NEED_PAIR(s[k], s[x.next[in + k] - in]);
+                else if (x.lo[in + k] == SLP_NONE)
+                    need[s[k]] |= JOINED;
+            continue;
+        }
+
+        if (vec && y->kind == SLP_PAIR_SKIP)
+        {
+            _set_own(o, ix, _op_cost(o->mach, SLP_OP_ADD, 0, 1), 0, 0, a);
+            continue;
+        }
+        if (vec && y->kind == SLP_PAIR_SUM)
+        {
+            int nr = 2, join;
+
+            c = _op_cost(o->mach, SLP_OP_ADD, 0, 1);
+            for (k = 0; k < 2; k++)
+            {
+                const slp_val * v = k ? y->b : y->a;
+
+                NEED_PAIR(v[0], v[1]);
+                if (x.lo[v[1]] != v[0] && !_slp_zero_lanes(p, v[0]))
+                    nr += 2;
+            }
+            join = (need[r] & JOINED) + (need[x.lo[r]] & JOINED);
+            _set_own(o, ix, c, nr + 2 * join, c->latency * (1 + (nr > 2) + 2 * (join != 0)), a);
+            continue;
+        }
+        if (vec && y->kind == SLP_PAIR_MIN && (need[r] & APART))
+        {
+            /* (that SUB twice, on numbers) */
+            c = _op_cost(o->mach, SLP_OP_MIN, 0, 1);
+            _set_own(o, ix, c, 4 * c->nr + (need[r] & JOINED), 2 * c->latency, a);
+            need[y->a[1]] |= APART;
+            if (!(need[r] & JOINED))
+                continue;
+        }
+        if (vec && y->kind == SLP_PAIR_SHIFT && x.nr_mul[r] == x.nr_use[r])
+        {
+            c = _op_cost(o->mach, SLP_OP_DIV_2EXP, 0, 1);
+            _set_own(o, ix, c, 2 * c->nr, c->latency, a);
+            NEED_PAIR(y->a[0], y->a[1]);
+            continue;
+        }
+        if (vec && need[r] == 0 && (ins->op == SLP_OP_SUB || ins->op == SLP_OP_MUL_2EXP || ins->op == SLP_OP_DIV_2EXP))
+        {
+            /* (a part of one of the above) */
+            _set_own(o, ix, _op_cost(o->mach, (slp_op_t) ins->op, 0, 1), 0, 0, a);
+            continue;
+        }
+        if (vec && (ins->op == SLP_OP_MULFULL || ins->op == SLP_OP_MULHI))
+        {
+            slp_val hi = r + (ins->op == SLP_OP_MULFULL);
+            int nr = 2, join = (need[hi] & JOINED) + (hi != r && (need[r] & JOINED)), moved = 0;
+
+            for (k = 0; k < 1 + (s[0] != s[1]); k++)
+            {
+                slp_val v = s[k];
+                slong by = (p->vals[v].kind == SLP_VAL_INS) ? (slong) p->vals[v].aux : -1;
+
+                if (by >= 0 && p->ins[by].op == SLP_OP_BROADCAST)
+                    need[v] |= JOINED;
+                else if (high[v] != SLP_NONE)
+                    need[high[v]] |= APART;
+                else if (by >= 0 && x.op[by].kind == SLP_PAIR_SHIFT && x.nr_mul[v] == x.nr_use[v])
+                    ;
+                else if (x.lo[v] != SLP_NONE && x.nr_mul[v] == x.nr_use[v])
+                {
+                    need[v] |= APART;
+                    moved = 1;
+                    nr += 2;
+                }
+                else
+                {
+                    need[v] |= JOINED;
+                    moved = 1;
+                    nr++;
+                }
+            }
+            c = _op_cost(o->mach, SLP_OP_MULFULL, 0, 1);
+            k = c->latency - (c->nr == 8 ? 2 * (join == 0) + !moved : 0);
+            _set_own(o, ix, c, (c->nr == 8) ? nr + 2 * join : c->nr, (int) FLINT_MAX(k, 1), a);
+            continue;
+        }
+
+        for (k = 0; k < ins->nr_in; k++)
+            if (s[k] != SLP_NONE)
+                need[s[k]] |= JOINED;
+    }
+#undef NEED_PAIR
 }
 
 static void
@@ -952,6 +1122,9 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
         t = _latest(o, ix, in, ins->nr_in) + c->latency;
         for (k = 0; k < ins->nr_out; k++)
             o->time[ins->out0 + k] = t;
+        /* (a low sum made with this) */
+        if (o->pair_lo != NULL && o->pair_lo[ix] != SLP_NONE)
+            o->time[o->pair_lo[ix]] = t;
         s->end = FLINT_MAX(s->end, t);
     }
 }
@@ -970,7 +1143,10 @@ _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
     o.time = _slp_arena_alloc(a, nr_vals * sizeof(double));
     for (k = 0; k < p->nr_vals; k++)
         o.time[k] = 0;
+    o.own = NULL;
+    o.pair_lo = NULL;
     _carries(&o, a);
+    _pairs(&o, a);
     _units(&o, 0);
     _match(&o, a);
     _folded(&o, a);
@@ -1062,7 +1238,8 @@ _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach,
     o.mach = mach;
     o.fl = _slp_ctx_float(p->ctx);
     o.match = _slp_arena_alloc(a, nr_ins * sizeof(slong));
-    o.carry = NULL;
+    o.own = NULL;
+    o.pair_lo = NULL;
     _units(&o, 1);
     _match(&o, a);
     /* (of the ifs in the loop around the instruction: at depth k > 0) */

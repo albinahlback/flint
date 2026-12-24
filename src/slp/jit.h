@@ -219,6 +219,9 @@ typedef struct
     slp_op_cost_struct rest[3];
     const slp_op_cost_struct (* cost)[3];
     const slp_op_cost_struct (* vcost)[3];
+    int pairs;                          /* whether products of vectors of limbs
+                                           of 32 bits are kept as _slp_pairs has
+                                           them */
 }
 slp_machine_struct;
 
@@ -425,6 +428,46 @@ void _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * in, const uin
  * be added to it; or for any y. */
 enum { SLP_CARRY_NONE, SLP_CARRY_ZERO, SLP_CARRY_NEAR, SLP_CARRY_ANY };
 int _slp_carry_kind(slp_val * x, slp_val * y, const slp_t p, slp_ins_srcptr ins);
+
+/* A product of vectors of limbs of 32 bits is made on x86-64 as two vectors of
+ * 64-bit products, and joining those into its high and low halves takes four
+ * instructions.  These ops on a pair of halves can work on the numbers
+ * instead, so that the halves may not be needed:
+ *
+ *   - SUM: a + b, by an ADC with no carry in (SKIP) and one of its carry whose
+ *     own is not used, where one of the pairs is a product or made of one, and
+ *     the other too, or a limb and 0, or carried by a loop;
+ *   - MIN: min(hi, hi - c), of the high halves alone, for a constant c, as in the
+ *     sums that _slp_lower_nmod keeps below n 2^32;
+ *   - SHIFT: hi 2^(32 - c) + lo / 2^c, a factor of another product;
+ *   - a loop (without SEAMs) carrying the halves of such a pair. */
+enum { SLP_PAIR_NONE, SLP_PAIR_SKIP, SLP_PAIR_SUM, SLP_PAIR_MIN, SLP_PAIR_SHIFT };
+
+typedef struct
+{
+    uint8_t kind;
+    slp_val a[2], b[2];         /* the operands, low and high */
+    uint64_t c;
+}
+slp_pair_op_struct;
+
+typedef struct
+{
+    slp_pair_op_struct * op;    /* for each instruction */
+    slp_val * lo;               /* high half of a pair -> the low one, others ->
+                                   SLP_NONE */
+    slp_val * next;             /* low half carried by a loop in a pair -> the
+                                   high one */
+    uint32_t * nr_use;          /* value -> its uses, */
+    uint32_t * nr_mul;          /* ... and those by MULFULL and MULHI */
+}
+slp_pairs_struct;
+
+/* Finds the pairs of p; returns 0 if p has no products of vectors. */
+int _slp_pairs(slp_pairs_struct * x, const slp_t p, slp_arena_ptr a);
+
+/* Whether v of p is 0 in all lanes, made by a BROADCAST. */
+int _slp_zero_lanes(const slp_t p, slp_val v);
 
 /* Reorders the instructions of m from top, a straight body without pairs,
  * so that one value in a group of flags is used up before the next is made

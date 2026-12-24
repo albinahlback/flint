@@ -661,6 +661,152 @@ _cost_widths(slp_compiler_t c)
         flint_throw(FLINT_ERROR, "widths: %wd of 256 bits, %wd of 512\n", nr[0], nr[1]);
 }
 
+/* Programs on products of vectors of limbs of 32 bits, which x86-64 code keeps
+ * as numbers of 64 bits where it can: the instructions counted, on a machine
+ * that issues one a cycle, are those of the code, but for copies and
+ * constants. */
+static void
+_cost_pairs(slp_compiler_t c, uint64_t features, int bits)
+{
+    int kind, w = bits / 32;
+
+    for (kind = 0; kind < 12; kind++)
+    {
+        slp_target_struct t;
+        slp_opts_struct opts;
+        slp_machine_struct mach;
+        slp_code_t f;
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_arr a;
+        slp_val i, x[4], q[2], r[2], s[2], cy, zero, y, y1;
+        slp_loop l;
+        uint32_t cst = 0;
+        slong k, nr = 0, expect = 0;
+        double cost;
+        slp_op_cost_struct cost0[SLP_OP_COUNT][3], cost1[SLP_OP_COUNT][3];
+
+        memset(&t, 0, sizeof(t));
+        t.arch = SLP_ARCH_X86_64;
+        t.features = features;
+        t.vector_bits = bits;
+        memset(&opts, 0, sizeof(opts));
+        opts.target = &t;
+
+        gr_ctx_init_uint(ctx, 32);
+        slp_init(p, ctx);
+        slp_fit_length(p, 60, 80, 20);
+        a = slp_inplace(p, SLP_MAIN);
+        slp_arr_len(p, a, slp_const_z64(p, 100 * w));
+        i = slp_const_z64(p, 0);
+        cy = slp_broadcast(p, slp_const_carry(p, 0), w);
+        zero = slp_broadcast(p, slp_const_main(p, &cst), w);
+        cst = 998244353;
+        y = slp_broadcast(p, slp_const_main(p, &cst), w);
+        for (k = 0; k < 4; k++)
+            x[k] = slp_load_lanes(p, a, i, (int32_t) (k * w), w);
+        slp_mulfull(p, &q[0], &q[1], x[0], (kind == 1) ? y : (kind == 2) ? x[0] : x[1]);
+        slp_mulfull(p, &r[0], &r[1], x[2], x[3]);
+
+        /* 0 to 2: both halves of products; 3: the high ones; 4: a sum; 5: and
+           reduced; 6: a factor of a product shifted out of it; 7: of a product
+           and a limb; 8, 9: sums in a loop; 10: the low half of a sum as a
+           factor; 11: as 6, of a sum reduced twice */
+        s[0] = q[0];
+        s[1] = q[1];
+        if (kind >= 4)
+        {
+            if (kind == 7)
+                r[0] = x[2], r[1] = zero;
+            slp_adc(p, &s[0], &cy, q[0], r[0], cy);
+            slp_adc(p, &s[1], &cy, q[1], r[1], cy);
+            cy = slp_broadcast(p, slp_const_carry(p, 0), w);
+        }
+        if (kind == 5 || kind == 11)
+            s[1] = slp_min(p, s[1], slp_sub(p, s[1], y));
+        if (kind == 11)
+        {
+            cst = 7654321;
+            s[1] = slp_min(p, s[1], slp_sub(p, s[1], slp_broadcast(p, slp_const_main(p, &cst), w)));
+        }
+        if (kind == 10)
+            s[0] = slp_mulhi(p, s[0], y);
+        if (kind == 6 || kind == 7 || kind == 11)
+        {
+            s[0] = slp_or(p, slp_mul_2exp(p, s[1], slp_const_z64(p, 4)), slp_div_2exp(p, s[0], slp_const_z64(p, 28)));
+            s[1] = s[0] = slp_mulhi(p, s[0], y);
+        }
+        if (kind == 8 || kind == 9)
+        {
+            l = slp_loop_begin(p, slp_const_z64(p, 5), 5, 1, 2, s);
+            y1 = slp_mul(p, slp_loop_index(l), slp_const_z64(p, w));
+            slp_mulfull(p, &q[0], &q[1], slp_load_lanes(p, a, y1, 0, w), slp_load_lanes(p, a, y1, (int32_t) w, w));
+            slp_adc(p, &q[0], &cy, slp_loop_carried(l, 0), q[0], cy);
+            slp_adc(p, &q[1], &cy, slp_loop_carried(l, 1), q[1], cy);
+            if (kind == 9)
+                q[1] = slp_min(p, q[1], slp_sub(p, q[1], y));
+            slp_loop_end(p, l, q, s);
+        }
+        if (kind != 3)
+            slp_store(p, a, i, (int32_t) (4 * w), s[0]);
+        slp_store(p, a, i, (int32_t) (5 * w), s[1]);
+        if (kind < 4)
+        {
+            if (kind != 3)
+                slp_store(p, a, i, (int32_t) (6 * w), r[0]);
+            slp_store(p, a, i, (int32_t) (7 * w), r[1]);
+        }
+
+        slp_code_init(f);
+        if (slp_compile(f, c, p, &opts) != SLP_SUCCESS)
+            flint_throw(FLINT_ERROR, "cost: pairs %d not compiled\n", kind);
+        for (k = 0; k < c->mir.nr_ins; k++)
+        {
+            slp_mins_srcptr z = c->mir.ins + k;
+            int in = 0;
+            slong j;
+
+            if (z->op < SLP_MIR_TARGET || z->vec == 0 || z->op == X86M_VBCAST || z->op == X86M_VZERO
+                    || z->op == X86M_VONES)
+                continue;
+            /* (those of the loop each time) */
+            for (j = k; j < c->mir.nr_ins && c->mir.ins[j].op != SLP_MIR_LABEL; j++)
+                in |= (c->mir.ins[j].op == X86M_JCC);
+            nr += in ? 5 : 1;
+        }
+
+        /* (in the loop an index and a branch each time, and the joins of what it leaves,
+           which are not counted: four; nothing takes long but to issue) */
+        mach = *_slp_backend(SLP_ARCH_X86_64)->machine(&t);
+        mach.issue = 1;
+        memcpy(cost0, mach.cost, sizeof(cost0));
+        memcpy(cost1, mach.vcost, sizeof(cost1));
+        for (k = 0; k < SLP_OP_COUNT; k++)
+            cost0[k][0].use = cost1[k][0].use = cost0[k][0].latency = cost1[k][0].latency = 0;
+        mach.cost = (const slp_op_cost_struct (*)[3]) cost0;
+        mach.vcost = (const slp_op_cost_struct (*)[3]) cost1;
+        _slp_arena_reset(&c->arena);
+        cost = _slp_cost(&c->work, &mach, &c->arena);
+        for (k = 0; k < c->work.nr_ins; k++)
+            expect -= 2 * (c->work.ins[k].op == SLP_OP_BROADCAST);
+        expect += (slong) (cost + 0.5);
+        if (kind == 8 || kind == 9)
+            expect += 4 - 5 - 5;
+        if (nr != expect)
+        {
+            slp_print(&c->work);
+            _slp_mir_print(&c->mir);
+            flint_throw(FLINT_ERROR, "cost: pairs %d, %d bits: %wd instructions, %wd counted\n", kind, bits, nr, expect);
+        }
+        slp_code_clear(f);
+        slp_clear(p);
+        /* (the ring is gone when c is used next) */
+        _slp_reset(&c->work, c->limb);
+        _slp_reset(&c->tmp, c->limb);
+        gr_ctx_clear(ctx);
+    }
+}
+
 TEST_FUNCTION_START(slp_cost, state)
 {
     slp_compiler_t c;
@@ -671,6 +817,9 @@ TEST_FUNCTION_START(slp_cost, state)
     int kind;
 
     slp_compiler_init(c);
+    for (kind = 0; kind < 3; kind++)
+        _cost_pairs(c, SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_BMI2 | (kind ? SLP_X86_EVEX : 0),
+                (kind == 2) ? 512 : 256);
     _cost_512(c);
     _cost_widths(c);
     memset(&t, 0, sizeof(t));
