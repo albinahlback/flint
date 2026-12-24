@@ -263,6 +263,22 @@ _slp_cpu_id(char s[SLP_CPU_ID])
 #endif
 }
 
+/* (where nothing is known of the model, a wait is taken to be there: not to
+   wait costs an instruction at most) */
+unsigned
+_slp_tune(slp_model_t model)
+{
+    switch (model)
+    {
+        case SLP_MODEL_ZEN4:
+            return SLP_TUNE_ONES_WAIT | SLP_TUNE_ADCX_BY_MULX;
+        case SLP_MODEL_GOLDEN_COVE:
+            return SLP_TUNE_ONES_WAIT | SLP_TUNE_MASK_WAITS;
+        default:
+            return SLP_TUNE_ONES_WAIT | SLP_TUNE_MASK_WAITS;
+    }
+}
+
 void
 slp_target_host(slp_target_t t)
 {

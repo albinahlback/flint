@@ -966,11 +966,29 @@ _packed(uint32_t op, int single, int zmm)
     return zmm ? x86_zmm(op) : op;
 }
 
-/* all ones in xmm register d, or in a vector of vec bytes */
-static unsigned
-_ones(uint8_t * s, unsigned d, int vec)
+/* Appends all ones in xmm register d, or in a vector of vec bytes: by vpternlogd,
+ * which may wait for what was in d, unless that is made 0 before. */
+static void
+_ones(x86_emit_struct * e, unsigned d, int vec)
 {
-    return (vec == 64) ? x86_vones_z(s, d) : (vec != 0) ? x86_vones_y(s, d) : x86_vones(s, d);
+    slp_buf_ptr b = e->b;
+
+    if ((vec == 64 || d >= 16) && (_slp_tune(e->m->model) & SLP_TUNE_ONES_WAIT))
+        b->len += x86_vx(AT(b), X86_VXORPS, d, d, d);
+    b->len += (vec == 64) ? x86_vones_z(AT(b), d) : (vec != 0) ? x86_vones_y(AT(b), d) : x86_vones(AT(b), d);
+}
+
+/* Appends all ones in the lanes of vector d (of vec bytes, and lanes of 32 bits if
+ * single) that k1 has set, else 0.  This too may wait for what was in d. */
+static void
+_mask_lanes(x86_emit_struct * e, unsigned d, int single, int vec)
+{
+    slp_buf_ptr b = e->b;
+    uint32_t op = single ? x86_sized(X86_VPMOVM2Q, 32) : X86_VPMOVM2Q;
+
+    if (_slp_tune(e->m->model) & SLP_TUNE_MASK_WAITS)
+        b->len += x86_vx(AT(b), X86_VXORPS, d, d, d);
+    b->len += x86_evex(AT(b), (vec == 64) ? x86_zmm(op) : op, d, 0, 1, 0);
 }
 
 /* Slot k. */
@@ -1726,8 +1744,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                     FLINT_ASSERT(x->vec != 0);
                     b->len += x86_vx_i8(s, _packed(X86_VCMPSD_K, x->single, x->vec == 64), 1,
                                         U(0), U(1), (unsigned) x->imm);
-                    op = x->single ? x86_sized(X86_VPMOVM2Q, 32) : X86_VPMOVM2Q;
-                    b->len += x86_evex(AT(b), (x->vec == 64) ? x86_zmm(op) : op, D(0), 0, 1, 0);
+                    _mask_lanes(&e, D(0), x->single, x->vec);
                     break;
                 }
                 b->len += x86_vx_i8(s, op, D(0), U(0), U(1), (unsigned) x->imm);
@@ -1742,8 +1759,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 }
                 b->len += x86_vx_i8(s, (x->vec == 64) ? x86_zmm(X86_VPCMPUD) : X86_VPCMPUD, 1, U(0), U(1),
                                     (unsigned) x->imm);
-                op = x86_sized(X86_VPMOVM2Q, 32);
-                b->len += x86_evex(AT(b), (x->vec == 64) ? x86_zmm(op) : op, D(0), 0, 1, 0);
+                _mask_lanes(&e, D(0), 1, x->vec);
                 break;
             case F_VUCOM: b->len += x86_vx(s, op, U(0), 0, U(1)); break;
             case F_VCVTSI:
@@ -1755,7 +1771,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_VMOVRX: b->len += x86_vx(s, op, U(0), 0, D(0)); break;
             case F_VZERO: b->len += x86_vx(s, op, D(0), D(0), D(0)); break;
             case F_VMASK:
-                b->len += _ones(s, D(0), x->vec);
+                _ones(&e, D(0), x->vec);
                 b->len += x86_vx_shift(AT(b), op, D(0), D(0),
                         (x->op == X86M_VSIGN) ? (x->single ? 31 : 63) : 1);
                 break;
@@ -1811,7 +1827,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 b->len += x86_vex(s, X86_KMOVW_KR, 1, 0, U(2));
                 b->len += x86_evex(AT(b), op, D(0), 0, U(1), 1);
                 break;
-            case F_VONES: b->len += _ones(s, D(0), x->vec); break;
+            case F_VONES: _ones(&e, D(0), x->vec); break;
             case F_VBLENDV:
                 FLINT_ASSERT(x->vec != 0 && (D(0) | U(0) | U(1) | U(2)) < 16);
                 b->len += x86_vx_i8(s, op, D(0), U(2), U(1), U(0) << 4);
@@ -1827,10 +1843,8 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 break;
             case F_VMASKK:
                 FLINT_ASSERT(x->vec != 0);
-                if (x->single)
-                    op = x86_sized(op, 32);
                 b->len += x86_vex(s, X86_KMOVW_KR, 1, 0, U(0));
-                b->len += x86_evex(AT(b), (x->vec == 64) ? x86_zmm(op) : op, D(0), 0, 1, 0);
+                _mask_lanes(&e, D(0), x->single, x->vec);
                 break;
             case F_VTESTK:
             case F_VBITSK:

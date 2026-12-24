@@ -1927,6 +1927,40 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 3, { 0x40, 0x88, 0xc0 } },                    /* mov al, al */
 };
 
+/* Whether vxorps xmm1, xmm1, xmm1 comes before op, of a vector of vec bytes in
+ * register 1, in code for model. */
+static int
+_x86_breaks(unsigned op, int vec, slp_model_t model)
+{
+    static const uint8_t zero[] = { 0xc5, 0xf0, 0x57, 0xc9 };
+    slp_mir_struct m;
+    slp_buf_struct b = { NULL, 0, 0 };
+    slp_arena_struct a;
+    uint32_t d, g;
+    slp_mins_ptr x;
+    size_t k;
+    int res = 0;
+
+    _slp_mir_init(&m);
+    _slp_arena_init(&a);
+    _slp_mir_reset(&m, SLP_ARCH_X86_64);
+    m.model = model;
+    d = _slp_mir_vreg(&m, SLP_RC_FPR);
+    g = _slp_mir_vreg(&m, SLP_RC_GPR);
+    m.vreg[d].reg = SLP_FPR0 + 1;
+    m.vreg[g].reg = X86_RCX;
+    x = _slp_mir_add(&m, op, 1, op == X86M_VMASKK, (const uint32_t []) { d, g });
+    x->vec = (uint8_t) vec;
+    x->single = 1;
+    _slp_x86_emit(&b, &m, &a);
+    for (k = 0; k + sizeof(zero) <= b.len; k++)
+        res |= (memcmp(b.data + k, zero, sizeof(zero)) == 0);
+    _slp_arena_clear(&a);
+    flint_free(b.data);
+    _slp_mir_clear(&m);
+    return res;
+}
+
 TEST_FUNCTION_START(slp_x86, state)
 {
     uint8_t out[X86_MAX_LEN * NR_GOLDEN];
@@ -1935,6 +1969,18 @@ TEST_FUNCTION_START(slp_x86, state)
 
     memset(out, 0, sizeof(out));
     _x86_encode(out, len);
+
+    /* what waits for the register it writes does so for 0, on the models where it
+       would wait (not vpcmpeqd, of ymm registers) */
+    for (i = 0; i < 3; i++)
+    {
+        static const slp_model_t models[] = { SLP_MODEL_GENERIC, SLP_MODEL_ZEN4, SLP_MODEL_GOLDEN_COVE };
+
+        if (_x86_breaks(X86M_VONES, 64, models[i]) != 1 || _x86_breaks(X86M_VONES, 32, models[i]) != 0
+                || _x86_breaks(X86M_VMASKK, 64, models[i]) != (models[i] != SLP_MODEL_ZEN4)
+                || _x86_breaks(X86M_VMASKK, 32, models[i]) != (models[i] != SLP_MODEL_ZEN4))
+            TEST_FUNCTION_FAIL("false dependencies, model %d\n", (int) models[i]);
+    }
 
     for (i = 0; i < (slong) NR_GOLDEN; i++)
         if (len[i] != _x86_golden[i].len

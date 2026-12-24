@@ -1189,6 +1189,40 @@ What is left: where most values are in memory the estimates
 are too low, by 2 and more.  slp_plan takes up to twice as long as before for
 these kernels (0.1 to 0.8 ms on M4).
 
+### Quirks of single instructions
+
+What a processor does unlike others with one instruction is a flag of its model
+(SLP_TUNE_... in jit.h, the table in target.c), which the pass concerned asks for
+in place of the model.  Measured on Zen 4 (ifma) and Golden Cove (odefix),
+2026-12-24, in cycles, each followed by four additions that wait for it:
+
+| | Zen 4 | Golden Cove |
+|---|---|---|
+| vpternlogd r, r, r, 255 (all ones) | 13 | 15.5 |
+| the same after vpxor r, r, r | 4 | 2.5 |
+| vpmovm2d r, k1 | 4 | 15 |
+
+So these wait for the old value of r, though they do not depend on it, and calls
+or iterations that need not wait for each other then did: on the Xeon a float dot
+of n = 1000 in 512 bits took 312 cycles, and 204 with the vpxor.  None of
+vpermpd, vpermilps, valignq, vpmulld, vpmuludq, vmovshdup, vscalefps, vrndscaleps,
+vprolvd, vextractf64x4, popcnt, lzcnt, tzcnt, rorx, shlx and mulx did so on either.
+
+Not used yet: on Golden Cove shlx takes 3 cycles, not 1, if its count was made by
+an add or lea of a small constant; a mov r, r between makes both take 2, not 3.
+
+mulx, adcx and adox: a mov rdx, rdx before the mulxs of a row makes some products
+faster, as if a second mulx by the same rdx were slow.  It is no property of rdx.
+In rows with the sum in registers (medians over 8 offsets of the code), 4 x 4
+limbs on Zen 4 took 25.8 cycles, 24.1 with a mov of any register to itself before
+each mulx but the first, and 25.6 with a nop there; 8 x 8 did not change.  On
+Golden Cove 8 x 8 took 90.6, and 85 with one such mov after the first mulx, or with
+a nop; but 96 with mov rdi, rdi before each.  So it depends on the kernel and the
+place, probably by how instructions are grouped or spread over the units (not
+shown), and is no flag.  Whether our kernels meet it has not been checked; the
+code we make probably avoids it now.  To try when a product is slower than its
+bounds: such a mov or a nop, always with both as controls.
+
 ## Plan
 
 Kernels to add to p-bench first, each with its bounds: one or two from

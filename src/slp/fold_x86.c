@@ -230,7 +230,7 @@ _fold_all(slp_mir_ptr m, slong ix, const slong * nr_def, const slong * at)
 int
 _slp_x86_adcx_by_mulx(const slp_mir_struct * m)
 {
-    return m->model == SLP_MODEL_ZEN4 && (m->features & SLP_X86_ADX);
+    return (_slp_tune(m->model) & SLP_TUNE_ADCX_BY_MULX) && (m->features & SLP_X86_ADX);
 }
 
 /* The adds with carry of each straight run of m with a mulx made adcx,

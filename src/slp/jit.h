@@ -772,6 +772,19 @@ int _slp_compiler_two_widths(const slp_compiler_t c, const slp_target_struct * t
 #define SLP_CPU_ID 64
 int _slp_cpu_id(char s[SLP_CPU_ID]);
 
+/* What code for a processor of some model should heed, as measured, one bit for
+ * each.  Passes ask for these and not for the model, so that another model is one
+ * more row of the table in target.c. */
+#define SLP_TUNE_ONES_WAIT  1   /* vpternlogd of a register with itself, as all
+                                   ones, waits for what was in it */
+#define SLP_TUNE_MASK_WAITS 2   /* vpmovm2d (and, it is taken, vpmovm2q) waits for
+                                   what was in the register it writes */
+#define SLP_TUNE_ADCX_BY_MULX 4 /* adcx rather than adc beside a mulx (see
+                                   fold_x86.c) */
+
+/* Those of model. */
+unsigned _slp_tune(slp_model_t model);
+
 /* arm64 *********************************************************************/
 
 /* The ops, with their operands as defs; uses.  A flags operand f is a
@@ -1125,7 +1138,7 @@ unsigned _slp_x86_no_flags(unsigned op);
  * defines (adcx for adcs, with ADX among the features of m); else 0. */
 unsigned _slp_x86_narrow(const slp_mir_struct * m, unsigned op);
 
-/* Whether the model of m wants adcx for the adds with carry of a straight
+/* Whether m is tuned to have adcx for the adds with carry of a straight
  * run with a mulx (as _slp_x86_fold makes them). */
 int _slp_x86_adcx_by_mulx(const slp_mir_struct * m);
 
