@@ -85,6 +85,7 @@ _verify_tables(slp_srcptr p)
     for (ix = 0; ix < p->nr_args; ix++)
     {
         slp_arg_srcptr a = p->args + ix;
+        int type;
 
         if (a->is_array)
         {
@@ -93,6 +94,11 @@ _verify_tables(slp_srcptr p)
         }
         else if ((slong) a->idx >= p->nr_vals || p->vals[a->idx].kind != SLP_VAL_ARG
                 || p->vals[a->idx].aux != (uint32_t) ix)
+            return SLP_ERR_ARG;
+
+        type = a->is_array ? p->arrs[a->idx].type : p->vals[a->idx].type;
+        if (a->word != 0 && (type != SLP_MAIN || (a->word != 8 && a->word != 16 && a->word != 32)
+                || a->word >= _slp_ctx_limb(p->ctx)))
             return SLP_ERR_ARG;
     }
 

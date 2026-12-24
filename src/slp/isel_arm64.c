@@ -2860,15 +2860,15 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_a
 
         /* (narrow limbs, which the caller may pass with any upper bits,
            reduced) */
-        if (o.limb != 0 && o.limb < 64)
-            for (k = 0; k < p->nr_args; k++)
-                if (!p->args[k].is_array && p->vals[p->args[k].idx].type == SLP_MAIN)
-                {
-                    uint32_t v = _gpr(&o);
+        for (k = 0; k < p->nr_args; k++)
+            if (_slp_arg_narrow(p, k) != 0)
+            {
+                uint32_t v = _gpr(&o);
 
-                    _op(&o, A64M_ANDI, 1, 1, OPS(v, o.map[p->args[k].idx]))->imm = (int64_t) o.mask;
-                    o.map[p->args[k].idx] = v;
-                }
+                _op(&o, A64M_ANDI, 1, 1, OPS(v, o.map[p->args[k].idx]))->imm
+                    = (INT64_C(1) << _slp_arg_narrow(p, k)) - 1;
+                o.map[p->args[k].idx] = v;
+            }
     }
 
     /* the loads and stores of each straight run between control flow are

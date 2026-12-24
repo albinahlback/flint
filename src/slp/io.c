@@ -177,6 +177,20 @@ _val_width(slp_srcptr p)
     return width;
 }
 
+/* The word of an argument, if it is not as the ring has it. */
+static int
+_write_word(gr_stream_t out, slp_arg_srcptr arg)
+{
+    int status = GR_SUCCESS;
+
+    if (arg->word != 0)
+    {
+        status |= gr_stream_write(out, " as u");
+        status |= gr_stream_write_si(out, arg->word);
+    }
+    return status;
+}
+
 static int
 _write_signature(gr_stream_t out, slp_srcptr p, int width)
 {
@@ -201,6 +215,7 @@ _write_signature(gr_stream_t out, slp_srcptr p, int width)
                 status |= _write_type(out, p->vals[arg->idx].type);
             else
                 status |= gr_stream_write(out, "?");
+            status |= _write_word(out, arg);
         }
         else if ((slong) arg->idx >= p->nr_arrs)
         {
@@ -216,6 +231,7 @@ _write_signature(gr_stream_t out, slp_srcptr p, int width)
             status |= gr_stream_write(out, (arr->kind <= SLP_ARR_INPLACE) ? kinds[arr->kind] : "<kind ?>");
             status |= gr_stream_write(out, " ");
             status |= _write_type(out, arr->type);
+            status |= _write_word(out, arg);
             status |= gr_stream_write(out, "[");
             if (arr->len == SLP_NONE)
                 status |= gr_stream_write(out, "?");

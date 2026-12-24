@@ -1841,7 +1841,7 @@ _slp_x86_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
     slong k, n = p->nr_args, nx = 0, nd = 0, nst = 0;
     int32_t stack;
     int fl[2], nr_ret = _nr_ret(p, fl), fp = (_slp_ctx_float(p->ctx) != 0);
-    int single = (_slp_ctx_float(p->ctx) == 32), limb = _slp_ctx_limb(p->ctx);
+    int single = (_slp_ctx_float(p->ctx) == 32);
     int32_t * loc = flint_malloc(FLINT_MAX(n, 1) * sizeof(int32_t));
     size_t start;
 
@@ -1882,6 +1882,7 @@ _slp_x86_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
         unsigned r = (loc[k] < 16) ? (unsigned) loc[k] : X86_RAX;
         x86_mem at = x86_addr(X86_R12, X86_NOREG, 0, (int32_t) (8 * k));
         x86_mem v = x86_addr(X86_R10, X86_NOREG, 0, 0);
+        int narrow = _slp_arg_narrow(p, k);
 
         if (g->is_array)
             b->len += x86_rm(AT(b), X86_LOAD, r, at);
@@ -1900,8 +1901,8 @@ _slp_x86_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
                         loc[k] - SLP_FPR0, 0, v);
             else if (single && p->vals[g->idx].type == SLP_MAIN)
                 b->len += x86_rm(AT(b), X86_LOAD32, r, v);
-            else if (limb != 0 && limb < 64 && p->vals[g->idx].type == SLP_MAIN)
-                b->len += x86_rm(AT(b), (limb == 8) ? X86_MOVZX8 : (limb == 16) ? X86_MOVZX16
+            else if (narrow != 0)
+                b->len += x86_rm(AT(b), (narrow == 8) ? X86_MOVZX8 : (narrow == 16) ? X86_MOVZX16
                                         : X86_LOAD32, r, v);
             else
                 b->len += x86_rm(AT(b), X86_LOAD, r, v);

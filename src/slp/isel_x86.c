@@ -3955,15 +3955,15 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
         }
 
         /* (narrow limbs passed with any bits above theirs) */
-        if (o.limb != 0 && o.limb < 64)
-            for (k = 0; k < p->nr_args; k++)
-                if (!p->args[k].is_array && p->vals[p->args[k].idx].type == SLP_MAIN)
-                {
-                    uint32_t v = _gpr(&o);
+        for (k = 0; k < p->nr_args; k++)
+            if (_slp_arg_narrow(p, k) != 0)
+            {
+                uint32_t v = _gpr(&o);
 
-                    _op(&o, X86M_MOVZX, 1, 1, OPS(v, o.map[p->args[k].idx]))->width = (uint8_t) o.limb;
-                    o.map[p->args[k].idx] = v;
-                }
+                _op(&o, X86M_MOVZX, 1, 1, OPS(v, o.map[p->args[k].idx]))->width
+                    = (uint8_t) _slp_arg_narrow(p, k);
+                o.map[p->args[k].idx] = v;
+            }
     }
 
     for (o.ix = 0; o.ix < p->nr_ins && status == SLP_SUCCESS; o.ix++)

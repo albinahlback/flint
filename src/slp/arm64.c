@@ -1204,7 +1204,6 @@ _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
     unsigned stack;
     int fl, nr_ret = _nr_ret(p, &fl);
     int fp = (_slp_ctx_float(p->ctx) != 0), single = (_slp_ctx_float(p->ctx) == 32);
-    int limb = _slp_ctx_limb(p->ctx);
     unsigned * loc;
     size_t start;
 
@@ -1257,8 +1256,8 @@ _slp_arm64_boxed(slp_buf_ptr b, const slp_t p, size_t entry)
                 _slp_put32(b, a64_ldst(single ? A64_LDRS : A64_LDRD, l - 32, 10, 0));
             else if (single && p->vals[g->idx].type == SLP_MAIN)
                 _slp_put32(b, a64_ldr_w(r, 10, 0));
-            else if (limb != 0 && limb < 64 && p->vals[g->idx].type == SLP_MAIN)
-                _slp_put32(b, a64_ldst_size(a64_ldst(A64_LDR, r, 10, 0), limb / 8));
+            else if (_slp_arg_narrow(p, k) != 0)
+                _slp_put32(b, a64_ldst_size(a64_ldst(A64_LDR, r, 10, 0), _slp_arg_narrow(p, k) / 8));
             else
                 _slp_put32(b, a64_ldst(A64_LDR, r, 10, 0));
         }

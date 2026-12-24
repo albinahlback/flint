@@ -198,6 +198,28 @@ _lanes(uint8_t * lanes, const slp_backend_struct * B, const slp_target_struct * 
         lanes[k] = (uint8_t) B->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), (slp_op_t) k);
 }
 
+/* Whether p has values of several lanes. */
+static int
+_has_lanes(const slp_t p)
+{
+    slong v;
+
+    for (v = 0; v < p->nr_vals && p->vals[v].lanes == 1; v++) ;
+    return v < p->nr_vals;
+}
+
+/* Whether p has a loop that _slp_widen might widen. */
+static int
+_has_independent(const slp_t p)
+{
+    slong ix;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN && (p->ins[ix].flags & SLP_INS_INDEPENDENT))
+            return 1;
+    return 0;
+}
+
 /* Splits the values of several lanes of c->work, if there are any, into
  * those that registers of the target t hold (see _slp_split). */
 static int
@@ -205,11 +227,9 @@ _split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
 {
     gr_ctx_struct * ctx = c->work.ctx;
     uint8_t lanes[SLP_OP_COUNT];
-    slong v;
     int status;
 
-    for (v = 0; v < c->work.nr_vals && c->work.vals[v].lanes == 1; v++) ;
-    if (v == c->work.nr_vals)
+    if (!_has_lanes(&c->work))
         return SLP_SUCCESS;
 
     _lanes(lanes, B, t, ctx);
@@ -232,25 +252,18 @@ _slp_compiler_limb(slp_compiler_t c, const gr_ctx_t ctx)
     return (_slp_ctx_nmod(ctx) == 32) ? c->limb32 : c->limb;
 }
 
-/* c->work over limbs, if it is over Z/nZ: simplify has folded and merged
- * what it can there, and now does so with the limb arithmetic. */
+/* q set to c->work, over Z/nZ, on the limbs of a ring held by c. */
 static int
-_lower(slp_compiler_t c)
+_lower(slp_ptr q, slp_compiler_t c, gr_ctx_struct * limb)
 {
     int status;
 
-    if (!_slp_ctx_nmod(c->work.ctx))
-        return SLP_SUCCESS;
-
     _slp_arena_reset(&c->arena);
-    _slp_reset(&c->tmp, _slp_compiler_limb(c, c->work.ctx));
-    status = _slp_lower_nmod(&c->tmp, &c->work, &c->arena);
-    if (status != SLP_SUCCESS)
-        return status;
-    _check(&c->tmp, "_slp_lower_nmod");
-    FLINT_SWAP(slp_struct, c->work, c->tmp);
-    _optimize_again(c, 0);
-    return SLP_SUCCESS;
+    _slp_reset(q, limb);
+    status = _slp_lower_nmod(q, &c->work, &c->arena);
+    if (status == SLP_SUCCESS)
+        _check(q, "_slp_lower_nmod");
+    return status;
 }
 
 int
@@ -260,12 +273,36 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     gr_ctx_struct * ctx;
     uint8_t lanes[SLP_OP_COUNT], * guard;
     double cost = 0, cost0 = 0;
-    int status, status0;
+    int status, status0, both = 0;
 
-    status = _lower(c);
-    if (status != SLP_SUCCESS)
-        return status;
+    /* over Z/nZ, simplify has folded and merged what it can there, and does so
+       with the limb arithmetic after lowering.  Elements of 32 bits are
+       computed with in limbs of these in vectors, but as scalars in limbs of 64
+       bits, which hold a product: if there may be either, alt is the latter */
     ctx = c->work.ctx;
+    if (_slp_ctx_nmod(ctx))
+    {
+        gr_ctx_struct * limb = _slp_compiler_limb(c, ctx);
+
+        if (_slp_ctx_nmod(ctx) != 64 && !_has_lanes(&c->work))
+        {
+            both = B->lanes(t, 0, _slp_ctx_limb(limb), SLP_OP_BROADCAST) > 1 && _has_independent(&c->work);
+            if (!both)
+                limb = c->limb;
+        }
+        if (both)
+        {
+            status = _lower(&c->alt, c, c->limb);
+            if (status != SLP_SUCCESS)
+                return status;
+        }
+        status = _lower(&c->tmp, c, limb);
+        if (status != SLP_SUCCESS)
+            return status;
+        FLINT_SWAP(slp_struct, c->work, c->tmp);
+        _optimize_again(c, 0);
+        ctx = c->work.ctx;
+    }
 
     if (B->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), SLP_OP_BROADCAST) == 1)
         return _split(c, B, t);
@@ -276,11 +313,19 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     guard = _slp_arena_alloc(&c->arena, FLINT_MAX(c->work.nr_ins, 1));
     _slp_guards(guard, &c->work, _slp_compiler_machine(c, t), lanes, &c->arena);
     if (_slp_widen(&c->tmp, &c->work, guard, &c->arena) == 0)
+    {
+        if (both)
+        {
+            FLINT_SWAP(slp_struct, c->alt, c->work);
+            _optimize_again(c, 0);
+        }
         return _split(c, B, t);
+    }
     _check(&c->tmp, "_slp_widen");
 
-    /* alt: as it was; work: widened */
-    FLINT_SWAP(slp_struct, c->alt, c->work);
+    /* alt: as it was, or on limbs of 64 bits; work: widened */
+    if (!both)
+        FLINT_SWAP(slp_struct, c->alt, c->work);
     FLINT_SWAP(slp_struct, c->work, c->tmp);
     _optimize_again(c, fp);
     status = _split(c, B, t);
@@ -291,6 +336,8 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     }
 
     FLINT_SWAP(slp_struct, c->alt, c->work);
+    if (both)
+        _optimize_again(c, 0);
     status0 = _split(c, B, t);
     if (status0 == SLP_SUCCESS)
     {

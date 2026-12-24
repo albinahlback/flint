@@ -28,6 +28,7 @@ slp_scalar(slp_t p, slp_type_t type)
 
     arg = p->args + p->nr_args;
     arg->is_array = 0;
+    arg->word = 0;
     arg->idx = r;
 
     p->nr_vals++;
@@ -54,6 +55,7 @@ _slp_array(slp_t p, slp_type_t type, slp_arr_kind_t kind)
 
     arg = p->args + p->nr_args;
     arg->is_array = 1;
+    arg->word = 0;
     arg->idx = r;
 
     p->nr_arrs++;
@@ -75,4 +77,14 @@ void
 slp_arr_times(slp_t p, slp_arr arr, slp_val times)
 {
     p->arrs[arr].times = times;
+}
+
+void
+_slp_copy_words(slp_t q, const slp_t p)
+{
+    slong k;
+
+    FLINT_ASSERT(q->nr_args == p->nr_args);
+    for (k = 0; k < p->nr_args; k++)
+        q->args[k].word = p->args[k].word;
 }

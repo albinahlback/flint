@@ -17,7 +17,9 @@
 
 /* Programs over Z/nZ are turned into programs over the limb ring, with the
  * same instructions but for the arithmetic of MAIN values, which are kept in
- * [0, n).  The limbs are of W = 64 or 32 bits, of which n has b.  n is known
+ * [0, n).  The limbs are of W = 64 or 32 bits, of which n has b; elements of
+ * 32 bits may be computed with in limbs of 64, and are then zero-extended when
+ * read (see slp_arg_struct).  n is known
  * here, and so chooses how products are reduced; x below is a product a b, or
  * a b + c, of values in [0, n), so x <= n^2 - n:
  *
@@ -723,6 +725,11 @@ _signature(slp_lower_struct * o)
         }
         else
             o->map[g->idx] = slp_scalar(q, (slp_type_t) p->vals[g->idx].type);
+
+        /* (in memory as they were, which may be narrower than the limbs) */
+        if (_slp_ctx_nmod(p->ctx) < o->w
+                && (g->is_array ? p->arrs[g->idx].type : p->vals[g->idx].type) == SLP_MAIN)
+            q->args[k].word = (uint8_t) _slp_ctx_nmod(p->ctx);
     }
 
     for (k = 0; k < p->nr_arrs; k++)
@@ -1450,7 +1457,8 @@ _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr ar)
     uint32_t * t, * u;
 
     /* (the arguments of q are those of p) */
-    FLINT_ASSERT(_slp_ctx_nmod(p->ctx) != 0 && _slp_ctx_limb(q->ctx) == _slp_ctx_nmod(p->ctx));
+    FLINT_ASSERT(_slp_ctx_nmod(p->ctx) != 0);
+    FLINT_ASSERT(_slp_ctx_limb(q->ctx) == 64 || _slp_ctx_limb(q->ctx) == _slp_ctx_nmod(p->ctx));
 
     o.q = q;
     o.p = p;

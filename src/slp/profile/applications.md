@@ -370,7 +370,8 @@ model above:
   program is over nmod, nmod32, nmod16 or nmod8: only the modulus should have
   to be given.  Whether elements are padded, to leave room for sums reduced
   late, or packed, for more lanes, is then for the compiler to choose, by
-  the layouts of the arguments.  Till then the ring says it.  lower.c takes n and
+  the layouts of the arguments.  Till then the ring says it, for memory; scalars
+  are computed with in 64 bits in any case.  lower.c takes n and
   the width of a limb, and has the reductions for limbs of 64 and 32 bits
   (nmod and nmod32), the latter all by ops that vectors have.
 - **layouts of another radix**: a layout can describe digits (radix 2^52 for
@@ -934,8 +935,8 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
   | b_zeval30 | 23.2 (32) | 198 | 144 | 12.6 (64) | 242 | 74.1 | 12.9 (64) | 236 | 87.6 |
   | b_zntt30 | 21.8 (4) | 61.2 | 19.8 | 13.1 (16) | 143 | 12.6 | 13.9 (16) | 117 | 16.6 |
 
-  With W = 1 this is slower than elements of 64 bits: b_zeval, for a prime
-  of 32 bits, takes 94, 152 and 135.  The W chosen is
+  (W = 1 was then computed on limbs of 32 bits; see "The width of elements in
+  memory" for limbs of 64.)  The W chosen is
   within 1.16 of the best on all batch kernels, but for the dot products on
   the Xeon with 512 bits (about 1.05 to 1.2, varying by run).  Those
   lose in proportion to their length, so it is not a branch: an iteration has
@@ -950,6 +951,46 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
   which made b_zeval30 choose the best W, not one 1.22 times slower.
 - 64 lanes of b_fft and b_bschol are refused, for the slots of the spiller
   (SLP_MAX_SLOTS).
+
+### The width of elements in memory
+
+Elements of Z/nZ of 32 bits are computed with in limbs of 64 bits by scalar
+code (2026-12-24): loads zero-extend, and the elements stay packed in memory.
+Vectors stay on limbs of 32, and cost.c chooses between the two.  W = 1,
+cycles an instance, before and after:
+
+| | M4 | after | Zen 4 | after | Xeon | after |
+|---|---|---|---|---|---|---|
+| b_zmul30 | 2.50 | 1.51 | 7.22 | 4.60 | 4.33 | 3.02 |
+| b_zaxpy30 | 2.75 | 1.55 | 6.49 | 4.64 | 4.82 | 3.03 |
+| b_zdot30 | 93.7 | 44.8 | 132 | 84.4 | 142 | 69.4 |
+| b_zdot16 | 91.1 | 43.0 | 122 | 78.5 | 131 | 69.3 |
+| b_zeval30 | 198 | 91.1 | 242 | 167 | 236 | 122 |
+| b_zntt30 | 61.0 | 35.9 | 143 | 91.5 | 117 | 66.2 |
+
+p-memory runs loops over Z/nZ, n = 998244353, on arrays in the first cache (2^10
+elements) and far larger than the caches (2^26, or 2^25 on x86-64), one
+thread.  Cycles an element, by the bits of the elements / of the limbs:
+
+| | n | M4: 64/64 | 32/64 | 32/32 | vector | Zen 4: 64/64 | 32/64 | 32/32 | vector | Xeon: 64/64 | 32/64 | 32/32 | vector |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| mul | small | 1.64 | 1.64 | 2.66 | 0.94 | 5.54 | 5.95 | 7.02 | 0.83 | 3.01 | 3.01 | 4.37 | 0.58 |
+| | large | 1.65 | 1.58 | 2.68 | 0.95 | 6.02 | 5.73 | 7.23 | 1.87 | 6.21 | 3.53 | 4.61 | 2.74 |
+| axpy | small | 1.78 | 1.53 | 2.81 | 1.14 | 4.80 | 5.01 | 6.34 | 0.92 | 3.03 | 3.03 | 4.84 | 0.76 |
+| | large | 1.80 | 1.71 | 2.92 | 1.15 | 5.46 | 5.01 | 7.01 | 1.37 | 5.37 | 3.44 | 5.01 | 2.19 |
+| dot | small | 1.05 | 1.05 | 3.96 | | 1.68 | 1.71 | 4.35 | | 1.45 | 1.61 | 5.11 | |
+| | large | 1.10 | 1.06 | 4.01 | | 2.29 | 1.89 | 4.60 | | 4.33 | 2.41 | 5.25 | |
+| eval | small | 13.8 | 13.8 | 20.0 | | 14.9 | 14.9 | 19.0 | | 14.9 | 14.9 | 21.0 | |
+| | large | 14.0 | 14.0 | 20.2 | | 15.0 | 15.0 | 19.0 | | 15.1 | 15.0 | 21.1 | |
+
+So padding in memory gains little in cache (at most 11 percent, the dot
+product on the Xeon, probably for the loads no longer folded into the
+products), and loses out of it where the memory is the bound: on the Xeon up
+to 1.8 times.
+
+Left: elements of 8 and
+16 bits have no ring that is compiled yet, but a word (slp_arg_struct) may be
+of these too.
 
 ### The choice of W
 

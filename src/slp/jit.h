@@ -365,14 +365,29 @@ typedef struct
 slp_ptr_scan_struct;
 
 /* The size in bytes of an element of array arr of p in memory: 4 for
- * floats, w / 8 for limbs of width w or elements of Z/nZ of that width, else
- * 8. */
+ * floats, w / 8 for limbs of width w (or of the word of the argument) or
+ * elements of Z/nZ of that width, else 8. */
 static inline int
 _slp_elem_size(const slp_t p, slong arr)
 {
     return (p->arrs[arr].type != SLP_MAIN) ? 8 : (_slp_ctx_float(p->ctx) == 32) ? 4
+         : (p->args[p->arrs[arr].arg].word != 0) ? p->args[p->arrs[arr].arg].word / 8
          : (_slp_ctx_limb(p->ctx) != 0) ? _slp_ctx_limb(p->ctx) / 8
          : (_slp_ctx_nmod(p->ctx) != 0) ? _slp_ctx_nmod(p->ctx) / 8 : 8;
+}
+
+/* The bits that a scalar argument k of p is passed in, if it is a limb of less
+ * than 64, whose upper bits the caller may leave as they are; else 0. */
+static inline int
+_slp_arg_narrow(const slp_t p, slong k)
+{
+    int w = _slp_ctx_limb(p->ctx);
+
+    if (p->args[k].is_array || p->vals[p->args[k].idx].type != SLP_MAIN || w == 0)
+        return 0;
+    if (p->args[k].word != 0)
+        return p->args[k].word;
+    return (w < 64) ? w : 0;
 }
 
 /* The s with 2^s that size. */

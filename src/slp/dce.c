@@ -510,6 +510,7 @@ _signature(slp_dce_out_struct * o, slp_srcptr p)
         else
             o->map[g->idx] = slp_scalar(q, (slp_type_t) p->vals[g->idx].type);
     }
+    _slp_copy_words(q, p);
 
     /* arrays are declared in the order of p, so they keep their indices */
     for (k = 0; k < p->nr_arrs; k++)

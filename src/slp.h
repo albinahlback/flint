@@ -357,11 +357,19 @@ slp_arr_info_struct;
 typedef slp_arr_info_struct * slp_arr_info_ptr;
 typedef const slp_arr_info_struct * slp_arr_info_srcptr;
 
-/* Arguments in ABI order.  idx is the value (scalar) or the array index. */
+/* Arguments in ABI order.  idx is the value (scalar) or the array index.
+ *
+ * Over the limb ring of width w, MAIN arguments may be narrower in memory
+ * than the limbs computed with: if word is not 0, it is 8, 16 or 32, less
+ * than w, and the elements are of so many bits (and a scalar is passed as an
+ * integer of these).  Those read are zero-extended, and it is undefined
+ * behaviour to store a value not below 2^word.  This is made by
+ * _slp_lower_nmod; the builders set word to 0. */
 typedef struct
 {
     uint8_t is_array;
-    uint8_t _unused[3];
+    uint8_t word;
+    uint8_t _unused[2];
     uint32_t idx;
 }
 slp_arg_struct;
@@ -641,6 +649,16 @@ int _slp_ctx_limb(const gr_ctx_t ctx);
  * word, in [0, n): 64 (gr_ctx_init_nmod) or 32 (gr_ctx_init_nmod32); else 0.
  * (The programs are the same: only n and the arrays in memory matter.) */
 int _slp_ctx_nmod(const gr_ctx_t ctx);
+
+/* Gives the arguments of q, declared as those of p are, their words. */
+void _slp_copy_words(slp_t q, const slp_t p);
+
+/* The size in bytes of a MAIN argument k of p, or of its elements, held in
+ * words when run (over the limb ring or a float ring). */
+SLP_INLINE int _slp_arg_size(const slp_struct * p, slong k)
+{
+    return (p->args[k].word != 0) ? p->args[k].word / 8 : (int) p->ctx->sizeof_elem;
+}
 
 /* Whether the doubles with bits x and y are the same result: equal bits, or
  * both NaN (whose sign and payload are unspecified). */
@@ -1045,14 +1063,17 @@ void _slp_dce(slp_t q, const slp_t p, slp_arena_ptr a);
 void _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a);
 
 /* Sets q, which must be empty and over the limb ring of width W, to p, over
- * Z/nZ with elements of W bits (see _slp_ctx_nmod), its arithmetic written out on limbs (see
+ * Z/nZ with elements of W bits (see _slp_ctx_nmod), or of 32 where W = 64,
+ * its arithmetic written out on limbs (see
  * lower.c), with scratch memory from a.  The arguments, arrays and returned
- * values of q are those of p, as words.  Returns SLP_SUCCESS, or
+ * values of q are those of p, as words, of the size they have in p.  Returns SLP_SUCCESS, or
  * SLP_ERR_UNSUPPORTED for an op that has no such form, with q then only good
  * for being cleared or reset. */
 int _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr a);
 
-/* The ring that programs over ctx, Z/nZ, are lowered to, held by c. */
+/* The limb ring of the width of the elements of ctx, Z/nZ, held by c: that
+ * which programs over ctx are lowered to if vectors are used, or if they have
+ * values of several lanes, while else they are lowered to limbs of 64 bits. */
 gr_ctx_struct * _slp_compiler_limb(slp_compiler_t c, const gr_ctx_t ctx);
 
 /* The instructions of a program to move out of loops (see licm.c).  Those
@@ -1134,7 +1155,8 @@ int _slp_split(slp_t q, const slp_t p, const uint8_t * lanes, slp_arena_ptr a);
 
 /* Of c->work, optimised (by _slp_compiler_optimize), makes the program that
  * registers of the target t can hold: lowers it if it is over Z/nZ (see
- * _slp_lower_nmod), widens its loops if that is estimated to take less time,
+ * _slp_lower_nmod and _slp_compiler_limb), widens its loops if that is
+ * estimated to take less time than scalars, for Z/nZ those of 64 bits,
  * and if t has registers of several lanes of its ring, and splits the values
  * of several lanes.  Returns SLP_SUCCESS, or as those do. */
 int _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp);

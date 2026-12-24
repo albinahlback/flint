@@ -154,6 +154,13 @@ _fail(slp_runner * R, slong ix, const char * what)
  * nothing when it is 0. */
 #define CHECK(cond, what) do { if (debug && !(cond)) _fail(R, ix, what); } while (0)
 
+/* Whether the word w is that of an element of sz bytes. */
+static int
+_fits(uint64_t w, slong sz)
+{
+    return sz == 8 || (w >> (8 * sz)) == 0;
+}
+
 static int
 _is_word(const slp_runner * R, slp_val v)
 {
@@ -474,7 +481,7 @@ _load_entry(slp_runner * R, void * const * args, int debug)
                 break;
             default:
                 if (R->limb || R->flt)
-                    W(v) = _slp_word_get(args[ix], R->sz);
+                    W(v) = _slp_word_get(args[ix], _slp_arg_size(p, ix));
                 else
                     status |= gr_set(M(v), args[ix], R->ctx);
         }
@@ -1193,7 +1200,7 @@ _run_lanes(slp_runner * R, slong ix, int debug)
         case SLP_OP_STORE:
         {
             int store = (op == SLP_OP_STORE);
-            slong sz = (p->vals[v].type == SLP_Z64) ? 8 : R->sz;
+            slong sz = (p->vals[v].type == SLP_Z64) ? 8 : _slp_arg_size(R->p, R->p->arrs[d->aux].arg);
 
             for (l = 0; l < lanes; l++)
             {
@@ -1202,6 +1209,7 @@ _run_lanes(slp_runner * R, slong ix, int debug)
                 k = _entry(R, ix, d->aux, s[store], (int64_t) (int32_t) s[2 + store] + l, store, debug);
                 x = GR_ENTRY(R->base[d->aux], k, sz);
 
+                CHECK(!word || !store || _fits(W(LANE(v, l)), sz), "stored value too wide");
                 if (word && store) _slp_word_set(x, W(LANE(v, l)), sz);
                 else if (word) W(LANE(v, l)) = _slp_word_get(x, sz);
                 else if (store) status |= gr_set(x, M(LANE(v, l)), R->ctx);
@@ -1271,7 +1279,7 @@ _run(uint64_t * ret, slp_runner * R, int debug)
 {
     const slp_dins_struct * dins = R->dins;
     const slong nr_ins = R->p->nr_ins;
-    slong ix = 0, k;
+    slong ix = 0, k, sz;
 
     while (ix < nr_ins)
     {
@@ -1527,14 +1535,16 @@ _run(uint64_t * ret, slp_runner * R, int debug)
 
             case CODE(CLS_LIMB, SLP_OP_LOAD):
                 k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], 0, debug);
-                W(r) = ((const ulong *) R->base[s[1]])[k];
+                sz = _slp_arg_size(R->p, R->p->arrs[d->aux].arg);
+                W(r) = _slp_word_get((const char *) R->base[s[1]] + k * sz, sz);
                 ix++;
                 break;
 
             case CODE(CLS_FLOAT, SLP_OP_LOAD):
             case CODE(CLS_UINT, SLP_OP_LOAD):
                 k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], 0, debug);
-                W(r) = _slp_word_get(GR_ENTRY(R->base[s[1]], k, R->sz), R->sz);
+                sz = _slp_arg_size(R->p, R->p->arrs[d->aux].arg);
+                W(r) = _slp_word_get((const char *) R->base[s[1]] + k * sz, sz);
                 ix++;
                 break;
 
@@ -1552,14 +1562,18 @@ _run(uint64_t * ret, slp_runner * R, int debug)
 
             case CODE(CLS_LIMB, SLP_OP_STORE):
                 k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], 1, debug);
-                ((ulong *) R->base[s[2]])[k] = W(s[0]);
+                sz = _slp_arg_size(R->p, R->p->arrs[d->aux].arg);
+                CHECK(_fits(W(s[0]), sz), "stored value too wide");
+                _slp_word_set((char *) R->base[s[2]] + k * sz, W(s[0]), sz);
                 ix++;
                 break;
 
             case CODE(CLS_FLOAT, SLP_OP_STORE):
             case CODE(CLS_UINT, SLP_OP_STORE):
                 k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], 1, debug);
-                _slp_word_set(GR_ENTRY(R->base[s[2]], k, R->sz), W(s[0]), R->sz);
+                sz = _slp_arg_size(R->p, R->p->arrs[d->aux].arg);
+                CHECK(_fits(W(s[0]), sz), "stored value too wide");
+                _slp_word_set((char *) R->base[s[2]] + k * sz, W(s[0]), sz);
                 ix++;
                 break;
 

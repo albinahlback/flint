@@ -48,20 +48,15 @@ _lower_const(slp_t p, ulong c)
     return slp_const_main(p, (p->ctx->sizeof_elem == 4) ? (gr_srcptr) &h : (gr_srcptr) &c);
 }
 
-/* Z/nZ with elements of w bits, and the ring of those limbs. */
+/* Z/nZ with elements of e bits, and the ring of limbs of w bits. */
 static void
-_lower_ctx(gr_ctx_t ctx, gr_ctx_t limb, ulong n, int w)
+_lower_ctx(gr_ctx_t ctx, gr_ctx_t limb, ulong n, int e, int w)
 {
-    if (w == 32)
-    {
+    if (e == 32)
         GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, n));
-        gr_ctx_init_uint(limb, 32);
-    }
     else
-    {
         GR_MUST_SUCCEED(gr_ctx_init_nmod(ctx, n));
-        gr_ctx_init_limb(limb);
-    }
+    gr_ctx_init_uint(limb, w);
 }
 
 /* A modulus of at most w bits, near a bound of the reductions if it may be. */
@@ -116,7 +111,7 @@ typedef void (* _lower_boxed_fn)(uint64_t *, void * const *);
 
 /* Whether slp_run does the same with p and q, which is p lowered (or that
  * optimised), or if f is not NULL, the code f of p does, on random
- * arguments: the elements of Z/nZ are words, so that q takes those of p. */
+ * arguments: q takes the elements of Z/nZ as they are in p. */
 static int
 _lower_agrees(const slp_t p, const slp_struct * q, const slp_code_struct * f,
         const slp_randtest_spec_t spec, flint_rand_t state, slong nr)
@@ -791,24 +786,27 @@ TEST_FUNCTION_START(slp_lower, state)
 #if FLINT_BITS == 64
     slp_compiler_t c;
     slong iter;
-    int w;
+    int w, e, k0;
 
     slp_compiler_init(c);
 
-    for (w = 32; w <= 64; w += 32)
+    /* elements of e bits on limbs of w */
+    for (k0 = 0; k0 < 3; k0++)
     {
+        e = (k0 == 1) ? 64 : 32;
+        w = (k0 == 0) ? 32 : 64;
 
         /* every op, for moduli near every bound, as slp_run has it over Z/nZ */
         for (iter = 0; iter < 3000 * flint_test_multiplier(); iter++)
         {
-            ulong n = _lower_modulus(state, w), x[3], cst[3];
+            ulong n = _lower_modulus(state, e), x[3], cst[3];
             _lower_elems z[3], y[2];
             uint64_t ret[2][2];
             gr_ctx_t ctx, limb;
             slp_t p, q;
             slong i, j;
 
-            _lower_ctx(ctx, limb, n, w);
+            _lower_ctx(ctx, limb, n, e, w);
             _lower_operands(cst, n, state);
             _lower_every_op(p, ctx, cst[n_randint(state, 3)], n_randint(state, 200));
             slp_init(q, limb);
@@ -874,7 +872,7 @@ TEST_FUNCTION_START(slp_lower, state)
                     continue;
 
                 nr++;
-                _lower_ctx(ctx, limb, n, w);
+                _lower_ctx(ctx, limb, n, e, w);
                 _lower_set(&x, 0, n - 1, ctx);
                 slp_init(p, ctx);
                 slp_init(q, limb);
@@ -900,12 +898,12 @@ TEST_FUNCTION_START(slp_lower, state)
 
             for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
             {
-                ulong n = _lower_modulus(state, w);
+                ulong n = _lower_modulus(state, e);
                 slong i, k, where;
                 gr_ctx_t ctx, limb;
                 slp_t p, q;
 
-                _lower_ctx(ctx, limb, n, w);
+                _lower_ctx(ctx, limb, n, e, w);
                 _lower_sums(p, ctx, state);
                 slp_init(q, limb);
                 if (_lower(q, p) != SLP_SUCCESS)
@@ -930,7 +928,8 @@ TEST_FUNCTION_START(slp_lower, state)
                 gr_ctx_clear(limb);
             }
 
-            if (nr_wide < nr_loops / 4)
+            /* (sums of products of 32 bits mostly fit in a limb of 64) */
+            if (e == w && nr_wide < nr_loops / 4)
                 TEST_FUNCTION_FAIL("%wd limbs more carried by %wd loops\n", nr_wide, nr_loops);
         }
 
@@ -950,13 +949,13 @@ TEST_FUNCTION_START(slp_lower, state)
             /* (or b + 31, up to which two corrections may do) */
             if (w == 32 && n_randint(state, 3) == 0)
                 n = (UWORD(1) << 31) / (ulong) nr;
-            if (w == 32)
+            if (e == 32)
                 n = FLINT_MIN(n, UINT32_MAX - 4);
             n += n_randint(state, 9) - 4;
             if (n < 3)
                 n = 3;
 
-            _lower_ctx(ctx, limb, n, w);
+            _lower_ctx(ctx, limb, n, e, w);
             _lower_one_sum(p, ctx, nr, loop, sub);
             slp_init(q, limb);
             if (_lower(q, p) != SLP_SUCCESS)
@@ -988,11 +987,11 @@ TEST_FUNCTION_START(slp_lower, state)
         /* the results of several loops, each nearly too great to be carried */
         for (iter = 0; iter < 200 * flint_test_multiplier(); iter++)
         {
-            ulong n = n_randint(state, 2) ? (UWORD_MAX >> (64 - w)) - n_randint(state, 1000) : _lower_modulus(state, w);
+            ulong n = n_randint(state, 2) ? (UWORD_MAX >> (64 - e)) - n_randint(state, 1000) : _lower_modulus(state, e);
             gr_ctx_t ctx, limb;
             slp_t p, q;
 
-            _lower_ctx(ctx, limb, n, w);
+            _lower_ctx(ctx, limb, n, e, w);
             _lower_many_sums(p, ctx, 1 + n_randint(state, 8), state);
             slp_init(q, limb);
             if (_lower(q, p) != SLP_SUCCESS)
@@ -1008,11 +1007,11 @@ TEST_FUNCTION_START(slp_lower, state)
         /* on several lanes */
         for (iter = 0; iter < 500 * flint_test_multiplier(); iter++)
         {
-            ulong n = _lower_modulus(state, w);
+            ulong n = _lower_modulus(state, e);
             gr_ctx_t ctx, limb;
             slp_t p, q;
 
-            _lower_ctx(ctx, limb, n, w);
+            _lower_ctx(ctx, limb, n, e, w);
             _lower_wide(p, ctx, 2 + n_randint(state, 15), state);
             slp_init(q, limb);
             if (_lower(q, p) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
@@ -1028,13 +1027,14 @@ TEST_FUNCTION_START(slp_lower, state)
         /* where a fact on the trip count holds: two limbs carried, not three,
            by a loop of products modulo n of 50 bits; as the program is, and
            simplified */
+        if (e == w)
         {
             /* (with 32 bits 3 limbs carried, not 4, for n > 2^31) */
             ulong n = n_nextprime(UWORD(1) << ((w == 64) ? 49 : 31), 1);
             gr_ctx_t ctx, limb;
             int k, simplify;
 
-            _lower_ctx(ctx, limb, n, w);
+            _lower_ctx(ctx, limb, n, e, w);
             for (k = 0; k < 2 * _LOWER_FACTS; k++)
             {
                 slp_t p, q;
@@ -1065,7 +1065,7 @@ TEST_FUNCTION_START(slp_lower, state)
                 slp_t p, q;
 
                 n = (k % 2) ? 998244353 : UINT32_C(0x7fffffff);
-                _lower_ctx(ctx, limb, n, w);
+                _lower_ctx(ctx, limb, n, e, w);
                 _lower_facts(p, ctx, k / 2);
                 slp_init(q, limb);
                 if (_lower(q, p) != SLP_SUCCESS || _lower_carried(q) != ((k / 2 == 17) ? 1 : 2))
@@ -1080,7 +1080,7 @@ TEST_FUNCTION_START(slp_lower, state)
         /* random programs, as they are and simplified before and after */
         for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
         {
-            ulong n = _lower_modulus(state, w);
+            ulong n = _lower_modulus(state, e);
             slp_randtest_opts_struct o;
             slp_randtest_spec_t spec;
             gr_ctx_t ctx, limb;
@@ -1088,7 +1088,7 @@ TEST_FUNCTION_START(slp_lower, state)
             slong where;
             int status, simplify = (int) n_randint(state, 2), loop = (n_randint(state, 5) == 0);
 
-            _lower_ctx(ctx, limb, n, w);
+            _lower_ctx(ctx, limb, n, e, w);
             slp_init(q, limb);
             slp_randtest_opts_init(&o, ctx, n_randint(state, SLP_RAND_MIXED + 1));
             o.nr_ins = 1 + n_randint(state, 100);
@@ -1201,7 +1201,7 @@ TEST_FUNCTION_START(slp_lower, state)
             slong i, j, k;
 
             for (i = 0; i < (slong) (sizeof(t) / sizeof(t[0])); i++)
-                for (j = 0; j < 2 && t[i].w == w; j++)
+                for (j = 0; j < 2 && t[i].w == w && (t[i].n >> (e - 1)) <= 1; j++)
                 {
                     /* (about 0.618 n: for constants such as n - 2 and these n, close
                        to powers of 2, the first way may do beyond 2^32) */
@@ -1210,7 +1210,7 @@ TEST_FUNCTION_START(slp_lower, state)
                     slp_t p, q;
                     slp_val a, b;
 
-                    _lower_ctx(ctx, limb, t[i].n, w);
+                    _lower_ctx(ctx, limb, t[i].n, e, w);
                     slp_init(p, ctx);
                     slp_init(q, limb);
                     slp_fit_length(p, 8, 8, 0);
@@ -1239,7 +1239,7 @@ TEST_FUNCTION_START(slp_lower, state)
                 slp_t p, q;
                 slp_val a, k;
 
-                _lower_ctx(ctx, limb, 10, w);
+                _lower_ctx(ctx, limb, 10, e, w);
                 slp_init(p, ctx);
                 slp_init(q, limb);
                 slp_fit_length(p, 8, 8, 0);
@@ -1272,7 +1272,7 @@ TEST_FUNCTION_START(slp_lower, state)
             gr_ctx_t ctx, limb;
             slp_t p;
 
-            _lower_ctx(ctx, limb, 10, w);
+            _lower_ctx(ctx, limb, 10, e, w);
             slp_init(p, ctx);
             slp_fit_length(p, 8, 8, 0);
             slp_return(p, slp_mul(p, slp_scalar(p, SLP_MAIN), slp_inv(p, _lower_const(p, 7))));
