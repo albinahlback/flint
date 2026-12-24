@@ -1184,10 +1184,16 @@ int _slp_sums(uint8_t * op, const slp_t p, slong begin, slong end, slp_arena_ptr
  * which carry nothing but sums (see _slp_sums), but for those that _slp_widen
  * takes as they are, cut into loops of w = 2, 4, ..., 64 iterations, that it
  * does take, and a rest, that first into such of v < w (a power of 2, or 0:
- * not) iterations (see cut.c), and returns how many were; if none, q is left empty.  Of nested loops
- * only the innermost that can be is, and only if it loads or stores consecutive
- * elements.  Scratch memory comes from a.  q must be empty and not p. */
-slong _slp_cut(slp_t q, const slp_t p, int w, int v, slp_arena_ptr a);
+ * not) iterations (see cut.c), and returns how many were; if none, q is left
+ * empty.  The last rest is a loop that runs as often as there are iterations left
+ * (SLP_REST_SINGLE), or, where it can be, one of as many as before for _slp_widen, of
+ * which only those do anything (SLP_REST_MASKED), or this but if there were fewer
+ * from the start and there are sums (SLP_REST_AFTER).  Of nested loops only the
+ * innermost that can be is, and only if it loads or stores consecutive elements.
+ * Scratch memory comes from a.  q must be empty and not p. */
+enum { SLP_REST_SINGLE, SLP_REST_MASKED, SLP_REST_AFTER };
+
+slong _slp_cut(slp_t q, const slp_t p, int w, int v, int masks, slp_arena_ptr a);
 
 /* Sets q to p with its loops of a constant count from 2 to 64, whose
  * iterations are said to be independent and which carry nothing but sums, replaced
@@ -1203,9 +1209,9 @@ slong _slp_cut(slp_t q, const slp_t p, int w, int v, slp_arena_ptr a);
  * followed by it, which merges what is made more than once.  Sums are kept in
  * lanes, also by the loops around that only pass them on, and then added up
  * by PERMs of at most reg lanes, as a register of the target holds, or by
- * EXTRACTs if reg is 1.  Scratch memory comes from a.  q must be empty and
- * not p. */
-slong _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, int reg, slp_arena_ptr a);
+ * EXTRACTs if reg is 1.  With masks, loads and stores in arms may be LOAD_IFs
+ * and STORE_IFs.  Scratch memory comes from a.  q must be empty and not p. */
+slong _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, int reg, int masks, slp_arena_ptr a);
 
 /* Sets q to p with each value of several lanes split into values that a
  * register holds (see split.c): for op, lanes[op] is the number of lanes

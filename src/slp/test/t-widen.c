@@ -66,6 +66,7 @@ enum
     W_SUMS,             /* sums by each op, of a[i], a[i] < n, ..., s_k = r[k]
                            before and r[32 + k] after the loop, */
     W_LIFTED,           /* the same with loops for j < 2, j < n around it */
+    W_BITS,             /* y[i] = (n >> i) & 1 ? n >> i : i */
     W_NR,
 
     /* and these are not */
@@ -243,6 +244,13 @@ _widen_program(slp_t p, int what, int w, gr_ctx_t ctx)
             slp_store(p, y, i, 0, n);
             slp_fi(p, f, &t, &x);
             slp_store(p, r, i, 0, x);
+            break;
+        case W_BITS:
+            t = slp_div_2exp(p, n, i);
+            f = slp_if(p, slp_bits(p, t, 1), 1);
+            slp_else(p, f, &t);
+            slp_fi(p, f, &i, &t);
+            slp_store(p, y, i, 0, t);
             break;
         case W_SELECT:
         {
@@ -633,7 +641,7 @@ _widen_random(slp_compiler_t c, gr_ctx_t ctx, slp_arena_ptr a, flint_rand_t stat
     guard = _slp_arena_alloc(a, p->nr_ins);
     for (j = 0; j < p->nr_ins; j++)
         guard[j] = n_randint(state, 3) != 0;
-    res = (_slp_widen(q[0], p, n_randint(state, 4) ? guard : NULL, 1 << n_randint(state, 4), a) != 0);
+    res = (_slp_widen(q[0], p, n_randint(state, 4) ? guard : NULL, 1 << n_randint(state, 4), n_randint(state, 2), a) != 0);
     nr_any += _widen_count(q[0], SLP_OP_ANY);
     if (res)
     {
@@ -702,7 +710,7 @@ TEST_FUNCTION_START(slp_widen, state)
     gr_ctx_t ctx;
     slp_arena_struct a;
     slong iter;
-    int what, k, j, all;
+    int what, k, j, all, masks, nr_masked = 0;
 
     gr_ctx_init_limb(ctx);
     _slp_arena_init(&a);
@@ -710,6 +718,7 @@ TEST_FUNCTION_START(slp_widen, state)
     for (what = 0; what < N_NR; what++)
     for (k = 0; k < 4; k++)
     for (all = 0; all < 2; all++)
+    for (masks = 0; masks < 2; masks++)
     {
         slp_t p, q[2];
         slong nr, where;
@@ -724,8 +733,11 @@ TEST_FUNCTION_START(slp_widen, state)
         /* (and with every arm only run if a lane takes it) */
         guard = _slp_arena_alloc(&a, p->nr_ins);
         memset(guard, 1, p->nr_ins);
-        nr = _slp_widen(q[0], p, all ? guard : NULL, 1 << n_randint(state, 4), &a);
-        if (nr != (what < W_NR) + (what == W_TWO) || (nr == 0 && q[0]->nr_ins != 0))
+        nr = _slp_widen(q[0], p, all ? guard : NULL, 1 << n_randint(state, 4), masks, &a);
+        /* (under masks some more can be) */
+        nr_masked += (masks && what >= W_NR && nr != 0);
+        if ((masks ? nr < (what < W_NR) + (what == W_TWO) : nr != (what < W_NR) + (what == W_TWO))
+                || (nr == 0 && q[0]->nr_ins != 0))
             TEST_FUNCTION_FAIL("program %d, %d lanes: %wd widened\n", what, widths[k], nr);
 
         if (nr != 0)
@@ -807,7 +819,7 @@ TEST_FUNCTION_START(slp_widen, state)
                 TEST_FUNCTION_FAIL("program %d: sels or assumes\n", what);
             /* what both arms store is one store, that loads nothing (y by
                lanes) */
-            if (!all && ((what == W_BOTH && (_widen_count(q[1], SLP_OP_STORE) != 1 + widths[k]
+            if (!all && !masks && ((what == W_BOTH && (_widen_count(q[1], SLP_OP_STORE) != 1 + widths[k]
                             || _widen_count(q[1], SLP_OP_LOAD) != 1))
                     || ((what == W_CHAIN || what == W_CHAIN2) && (_widen_count(q[1], SLP_OP_STORE) != 1
                             || _widen_count(q[1], SLP_OP_LOAD) != 2))
@@ -825,6 +837,9 @@ TEST_FUNCTION_START(slp_widen, state)
         slp_clear(q[0]);
         slp_clear(q[1]);
     }
+
+    if (nr_masked == 0)
+        TEST_FUNCTION_FAIL("nothing widened by masks alone\n");
 
     {
         slp_compiler_t c;

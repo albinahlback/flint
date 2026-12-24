@@ -52,6 +52,9 @@
  *    else a lane could write back what was there before another stored, so
  *    the address must be linear.  Between the load and the store no lane
  *    does anything else, so what is written back is what is there.
+ *  - If the target has them, a load of consecutive elements that may not be
+ *    there is a LOAD_IF, and such a store is a STORE_IF, by the lanes that come
+ *    there: then no element need be there for the others, nor is written back.
  *
  * An arm that takes long (see _slp_guards) is run only if any lane takes it:
  * it is put in an if, by an ANY of the lanes that come to it, which passes on
@@ -75,10 +78,13 @@
  * are set to what changes nothing (0, -0 for floats, or 1 for a product), and
  * after it, they and what s was before it are added up; or, for MIN, MAX, AND
  * and OR, they are all set to that, which may be used more than once.  Where
- * the next such loop, of fewer lanes, goes on with s (the pieces of V that
+ * the next such loop, of no more lanes, goes on with s (the pieces of V that
  * _slp_cut makes after those of W), the lanes are only added up to as many as
  * it has, and it goes on with these; also out of an if around the first loop,
  * which passes on empty lanes if it is not taken.
+ *
+ * Bit l of a word x in iteration l, as BITS of one lane of x >> l, is lane l of
+ * a BITS of x; no other BITS that is not uniform is widened.
  *
  * Nothing made here is shared: the same BROADCAST may be made many times,
  * and inside of loops, for simplify to merge and move out. */
@@ -102,6 +108,9 @@ typedef struct
     uint32_t * tmp;         /* room for the operands of an instruction */
     uint8_t * exists;       /* whether SLP_INS_EXISTS holds */
     uint8_t * use;          /* of the values of p: USE_* */
+    uint8_t * skip;         /* whether an instruction, a shift, is only
+                               a part of a BITS that is widened */
+    int masks;              /* whether there are LOAD_IF and STORE_IF */
     int added;              /* whether lanes access what they did not */
 
     /* Where instructions are: 2 ix in the then arm and 2 ix + 1 in the else
@@ -252,6 +261,28 @@ _in_arm(const slp_widen_struct * o, uint32_t at)
         if (o->away[at / 2])
             return 1;
     return 0;
+}
+
+/* Whether loads and stores at v of p may be under a mask. */
+static int
+_by_mask(const slp_widen_struct * o, slp_val v)
+{
+    return o->masks && o->kind[v] == LINEAR && o->step[v] == 1;
+}
+
+/* The shift that makes the operand of the BITS ins of one lane, if it has bit l
+ * of a word in iteration l, or NULL. */
+static slp_ins_srcptr
+_bit_shift(const slp_widen_struct * o, slp_ins_srcptr ins)
+{
+    slp_srcptr p = o->p;
+    slp_ins_srcptr sh;
+
+    if (p->vals[ins->in[0]].kind != SLP_VAL_INS)
+        return NULL;
+    sh = p->ins + p->vals[ins->in[0]].aux;
+    return (sh->op == SLP_OP_DIV_2EXP && o->kind[sh->in[0]] == UNIFORM && o->kind[sh->in[1]] == LINEAR
+            && o->step[sh->in[1]] == 1) ? sh : NULL;
 }
 
 /* More loads and stores than this in the arms of an if are not compared. */
@@ -406,15 +437,15 @@ _arms_safe(slp_widen_struct * o, slong begin, slong end, slp_arena_ptr a)
             addr = 0;
             if (depth != 0)
             {
-                if (!o->exists[ix])
+                if (!o->exists[ix] && !_by_mask(o, s[0]))
                     return 0;
-                o->added = 1;
+                o->added |= o->exists[ix];
             }
         }
         else if (op == SLP_OP_STORE)
         {
             addr = 1;
-            if (o->by[ix] == SLP_NONE && _in_arm(o, o->at[ix]))
+            if (o->by[ix] == SLP_NONE && _in_arm(o, o->at[ix]) && !_by_mask(o, s[1]))
             {
                 if (!o->exists[ix] || o->kind[s[1]] != LINEAR
                         || p->arrs[s[2]].kind != SLP_ARR_INPLACE)
@@ -467,11 +498,12 @@ _analyse(slp_widen_struct * o, slong begin, slp_arena_ptr a)
         const uint32_t * s = _slots(p, ins);
 
         if (ins->op == SLP_OP_SEAM || ins->op == SLP_OP_LOAD_IF || ins->op == SLP_OP_STORE_IF
-                || ins->op >= SLP_OP_BROADCAST)
+                || (ins->op >= SLP_OP_BROADCAST && ins->op != SLP_OP_BITS))
             return 0;
         for (k = 0; k < ins->nr_in; k++)
             if (p->vals[s[k]].lanes > 1)
                 return 0;
+        o->skip[ix] = 0;
         for (k = 0; k < ins->nr_out; k++)
         {
             if (p->vals[ins->out0 + k].lanes > 1)
@@ -550,6 +582,14 @@ _analyse(slp_widen_struct * o, slong begin, slp_arena_ptr a)
                     break;
                 case SLP_OP_STORE:
                 case SLP_OP_ASSUME:
+                    break;
+                case SLP_OP_BITS:
+                    if (o->kind[s[0]] == UNIFORM)
+                        break;
+                    if (_bit_shift(o, ins) == NULL)
+                        return 0;
+                    changed |= _set(o, r, VARYING, 0);
+                    o->skip[p->vals[s[0]].aux] = (o->nr_use[s[0]] == 1);
                     break;
                 default:
                     kind = _op_kind(o, ins, s, &step);
@@ -825,6 +865,13 @@ _store(slp_widen_struct * o, slong ix)
         return;
     }
 
+    if (m != SLP_NONE && _by_mask(o, s[1]))
+    {
+        c = _map(o, s[1]);
+        slp_fit_length(q, 1, 0, 5);
+        slp_store_if(q, s[2], c, off, m, x);
+        return;
+    }
     if (m != SLP_NONE)
     {
         old = _access(o, 1, s[2], s[1], off, SLP_NONE, SLP_NONE);
@@ -891,8 +938,9 @@ _before(slp_srcptr p, slp_val c)
 }
 
 /* Has the outermost loops that carry the lanes of a sum go on with those of the
- * one before, if that has more, and its sum is of no other use.  That one may be
- * in the then arm of an if, whose result is else what the sum was before it. */
+ * one before, if that has as many or more, and its sum is of no other use.  That
+ * one may be in the then arm of an if, whose result is else what the sum was before
+ * it. */
 static void
 _chain(slp_widen_struct * o)
 {
@@ -928,7 +976,7 @@ _chain(slp_widen_struct * o)
         if (end->op != SLP_OP_LOOP_END)
             continue;
         d = _slots(p, end)[end->nr_in] + 1 + (v - end->out0);
-        if (!o->sum_top[d] || o->sum[d] != o->sum[c] || o->sum_width[c] < o->reg || o->sum_width[d] <= o->sum_width[c]
+        if (!o->sum_top[d] || o->sum[d] != o->sum[c] || o->sum_width[c] < o->reg || o->sum_width[d] < o->sum_width[c]
                 || (o->sum_width[c] & (o->sum_width[c] - 1)) || (o->sum_width[d] & (o->sum_width[d] - 1)))
             continue;
         if (r != SLP_NONE && _before(p, d) != other)
@@ -1266,6 +1314,27 @@ _instruction(slp_widen_struct * o, slong ix)
         return;
     }
 
+    if (o->skip[ix])
+        return;
+    if (op == SLP_OP_BITS && o->kind[ins->out0] == VARYING)
+    {
+        slp_ins_srcptr sh = _bit_shift(o, ins);
+
+        r = _map(o, sh->in[0]);
+        c = _map(o, sh->in[1]);
+        slp_fit_length(q, 2, 2, 0);
+        o->map[ins->out0] = slp_bits(q, slp_div_2exp(q, r, c), o->w);
+        return;
+    }
+
+    if (op == SLP_OP_LOAD && o->arms != 0 && !o->exists[ix] && _by_mask(o, s[0]))
+    {
+        c = _mask(o, o->at[ix]);
+        r = _map(o, s[0]);
+        slp_fit_length(q, 1, 1, 0);
+        o->map[ins->out0] = slp_load_if(q, s[1], r, (int32_t) s[2], c, o->w);
+        return;
+    }
     if (op == SLP_OP_LOAD && o->kind[s[0]] != UNIFORM)
     {
         o->map[ins->out0] = _access(o, 1, s[1], s[0], (int32_t) s[2], SLP_NONE, SLP_NONE);
@@ -1471,7 +1540,7 @@ _match(slp_widen_struct * o, slp_arena_ptr a)
 }
 
 slong
-_slp_widen(slp_t q, const slp_t p, const uint8_t * guard, int reg, slp_arena_ptr a)
+_slp_widen(slp_t q, const slp_t p, const uint8_t * guard, int reg, int masks, slp_arena_ptr a)
 {
     slp_widen_struct o;
     slong ix, j, k, begin = -1, nr = 0, nr_vals = FLINT_MAX(p->nr_vals, 1), nr_ins = FLINT_MAX(p->nr_ins, 1), width = 4;
@@ -1496,6 +1565,9 @@ _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, int reg, slp_arena_ptr
     o.other = o.match + nr_ins;
     o.away = _slp_arena_alloc(a, nr_ins);
     memset(o.away, 0, nr_ins);
+    o.skip = _slp_arena_alloc(a, nr_ins);
+    memset(o.skip, 0, nr_ins);
+    o.masks = masks;
     o.arms = 0;
     o.added = 0;
     o.at = _slp_arena_alloc(a, 5 * nr_ins * sizeof(uint32_t));
@@ -1553,7 +1625,7 @@ _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, int reg, slp_arena_ptr
             /* (the kinds it has set are of no use) */
             for (j = ix; j <= end; j++)
             {
-                o.away[j] = 0;
+                o.away[j] = o.skip[j] = 0;
                 for (k = 0; k < p->ins[j].nr_out; k++)
                     o.kind[p->ins[j].out0 + k] = UNIFORM;
             }

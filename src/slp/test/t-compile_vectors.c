@@ -971,7 +971,8 @@ _vec_conds(slp_compiler_t c, int kind, flint_rand_t state)
             case 0: f[nf++] = slp_lt(p, u, w); break;
             case 1: f[nf++] = slp_not(p, g); other = 1; break;
             case 2: f[nf++] = slp_bits(p, (loop && !direct) ? slp_xor(p, q, slp_loop_index(l)) : q, wl); break;
-            case 3: v[nr++] = slp_sel(p, g, u, w); other = 1; break;
+            /* (by bits as they are, but else by a mask in a vector) */
+            case 3: v[nr++] = slp_sel(p, g, u, w); other |= (p->ins[p->vals[g].aux].op != SLP_OP_BITS); break;
             case 4: slp_store_if(p, r, at, off, g, u); break;
             case 5: v[nr++] = slp_load_if(p, r, at, off, g, wl); break;
             default: v[nr++] = slp_add(p, slp_load_if(p, r, at, off, g, wl), u);

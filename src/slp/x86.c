@@ -258,6 +258,7 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vlane",  X86_VPERMILPD, F_VLANE, 1, 1, 0 },
     { "vblend", X86_VBLENDPD, F_VCMP, 1, 2, 0 },
     { "vbcastk", X86_VBROADCASTSD, F_VBCASTK, 1, 3, TI },
+    { "vmovk",  X86_VMOVSD_XM, F_VBCASTK, 1, 3, TI },
     { "vones",  X86_VPCMPEQD, F_VONES, 1, 0, 0 },
     { "vblendv", X86_VBLENDVPD, F_VBLENDV, 1, 3, 0 },
     { "vbsl",   X86_VPTERNLOGD, F_VTERN, 1, 3, TI },
@@ -952,11 +953,22 @@ typedef struct
                                    ops, as the program has doubles */
     int ymm;                    /* some are ymm registers, */
     int zmm;                    /* ... or zmm registers, not ymm */
+    unsigned k1;                /* the register k1 was last set from, and has
+                                   the low bits of, or X86_NOREG */
 }
 x86_emit_struct;
 
 /* where the next instruction goes */
 #define AT(b) ((b)->data + (b)->len)
+
+/* Appends kmovw k1, r, if k1 is not that already. */
+static void
+_kmov(x86_emit_struct * e, unsigned r)
+{
+    if (e->k1 != r)
+        e->b->len += x86_vex(AT(e->b), X86_KMOVW_KR, 1, 0, r);
+    e->k1 = r;
+}
 
 /* The op on ymm registers, or on zmm registers, of one on xmm registers. */
 static uint32_t
@@ -1450,6 +1462,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
     e.m = m;
     e.vex = e.ymm = 0;
     e.align = 0;
+    e.k1 = X86_NOREG;
     for (k = 0; k < m->nr_vreg; k++)
         if (m->vreg[k].cls == SLP_RC_FPR)
         {
@@ -1502,6 +1515,15 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
 
         /* the longest besides copies: return moves and an epilogue */
         _slp_buf_fit(b, 64);
+
+        /* (what the last one wrote may be what k1 was set from; and it may have
+           come from elsewhere) */
+        if (ix > 0)
+            for (k = 0; k < x[-1].nr_def; k++)
+                if (m->vreg[m->opnd[x[-1].opnd + k]].reg == e.k1)
+                    e.k1 = X86_NOREG;
+        if (x->op == SLP_MIR_LABEL)
+            e.k1 = X86_NOREG;
 
         switch (x->op)
         {
@@ -1742,6 +1764,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 if (x->op == X86M_VCMPSD && (x->vec == 64 || (D(0) | U(0) | U(1)) >= 16))
                 {
                     FLINT_ASSERT(x->vec != 0);
+                    e.k1 = X86_NOREG;
                     b->len += x86_vx_i8(s, _packed(X86_VCMPSD_K, x->single, x->vec == 64), 1,
                                         U(0), U(1), (unsigned) x->imm);
                     _mask_lanes(&e, D(0), x->single, x->vec);
@@ -1757,6 +1780,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                     b->len += x86_vex(s, op, D(0), U(0), U(1));
                     break;
                 }
+                e.k1 = X86_NOREG;
                 b->len += x86_vx_i8(s, (x->vec == 64) ? x86_zmm(X86_VPCMPUD) : X86_VPCMPUD, 1, U(0), U(1),
                                     (unsigned) x->imm);
                 _mask_lanes(&e, D(0), 1, x->vec);
@@ -1791,26 +1815,28 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_VLOADXK:
                 FLINT_ASSERT(x->vec != 0);
                 k = (info->fmt == F_VLOADXK);
-                b->len += x86_vex(s, X86_KMOVW_KR, 1, 0, U(1 + k));
+                _kmov(&e, U(1 + k));
                 b->len += x86_evex_mk(AT(b), op, D(0), x86_addr(U(0), k ? U(1) : X86_NOREG, k ? sc : 0, IMM32), 1, 1);
                 break;
             case F_VSTOREK:
             case F_VSTOREXK:
                 FLINT_ASSERT(x->vec != 0);
                 k = (info->fmt == F_VSTOREXK);
-                b->len += x86_vex(s, X86_KMOVW_KR, 1, 0, U(2 + k));
+                _kmov(&e, U(2 + k));
                 b->len += x86_evex_mk(AT(b), op, U(0), x86_addr(U(1), k ? U(2) : X86_NOREG, k ? sc : 0, IMM32), 1, 0);
                 break;
             case F_VCMPK:
+                e.k1 = X86_NOREG;
                 /* (vcmpsd into k1 clears its other bits) */
                 b->len += x86_vx_i8(s, op, 1, U(0), U(1), (unsigned) x->imm);
                 b->len += x86_vex(AT(b), X86_KMOVW_RK, D(0), 0, 1);
                 break;
             case F_VSELK:
-                b->len += x86_vex(s, X86_KMOVW_KR, 1, 0, U(2));
+                _kmov(&e, U(2));
                 b->len += x86_evex(AT(b), op, D(0), D(0), U(1), 1);
                 break;
             case F_VNANK:
+                e.k1 = X86_NOREG;
                 b->len += x86_vx_i8(s, x->vec ? _packed(X86_VCMPSD_K, x->single, x->vec == 64)
                         : x->single ? x86_single(X86_VCMPSD_K) : X86_VCMPSD_K,
                         1, U(1), U(2), X86_CMP_UNORD_Q);
@@ -1824,7 +1850,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_VHIGH: b->len += x86_vx_i8(s, op, U(0), 0, D(0), (unsigned) x->imm); break;
             case F_VLANE: b->len += x86_vx_i8(s, op, D(0), 0, U(0), (unsigned) x->imm); break;
             case F_VBCASTK:
-                b->len += x86_vex(s, X86_KMOVW_KR, 1, 0, U(2));
+                _kmov(&e, U(2));
                 b->len += x86_evex(AT(b), op, D(0), 0, U(1), 1);
                 break;
             case F_VONES: _ones(&e, D(0), x->vec); break;
@@ -1843,12 +1869,13 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 break;
             case F_VMASKK:
                 FLINT_ASSERT(x->vec != 0);
-                b->len += x86_vex(s, X86_KMOVW_KR, 1, 0, U(0));
+                _kmov(&e, U(0));
                 _mask_lanes(&e, D(0), x->single, x->vec);
                 break;
             case F_VTESTK:
             case F_VBITSK:
                 FLINT_ASSERT(x->vec != 0);
+                e.k1 = X86_NOREG;
                 if (x->imm)
                     op = X86_VPTESTNMQ;
                 if (x->single)

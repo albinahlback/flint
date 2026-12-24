@@ -1078,6 +1078,8 @@ typedef enum
     X86M_VBCASTK,                           /* fd; fd, fa, rc: the float fa in the
                                                lanes l with bit l of rc set, by k1
                                                (AVX-512) */
+    X86M_VMOVK,                             /* fd; fd, fa, rc: the same of the lanes
+                                               of the vector fa */
     X86M_VONES,                             /* fd: all ones */
     X86M_VBLENDV,                           /* fd; fm, fa, fb: the lanes of fa where
                                                the mask fm is set, else of fb (AVX2) */

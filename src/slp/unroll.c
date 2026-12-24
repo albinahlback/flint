@@ -16,7 +16,8 @@
 
 /* A loop whose body is straight (no loop, if or return) and short, and
  * uses its index only as the index of loads and stores, at small offsets,
- * is unrolled into u copies of its body (u = 2 or 4):
+ * is unrolled into u copies of its body (u = 2 or 4), unless slp_loop_expect
+ * says that it runs UNROLL_FEW times or less:
  *
  *     rem = n & (u - 1)
  *     loop rem (min 0): body                  (the rest)
@@ -109,6 +110,11 @@
  * not counted. */
 #define UNROLL_BODY     32
 #define UNROLL_BODY_4   8
+
+/* Loops expected to run this often at most are not unrolled: the way into the
+ * copies is then mispredicted about as often as the end of the loop, which costs
+ * more than the copies gain. */
+#define UNROLL_FEW      8
 
 /* The farthest offset from the index of a load or store in a loop that is
  * unrolled: the copies are then in what loads and stores at a pointer
@@ -307,6 +313,9 @@ _factor(const slp_unroll_struct * o, slong ix, slong * end)
     slp_ins_srcptr B = p->ins + ix;
     slp_val index = B->out0;
     slong e, k, size = 0;
+
+    if (_slp_loop_expected(B) != 0 && _slp_loop_expected(B) <= UNROLL_FEW)
+        return 1;
 
     for (e = ix + 1; e < p->nr_ins && e - ix <= UNROLL_BODY + 1; e++)
     {

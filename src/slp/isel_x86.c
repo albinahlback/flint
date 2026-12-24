@@ -202,7 +202,7 @@ typedef struct
     uint32_t rdx_reg;
     uint32_t * nr_mul;          /* value of p -> its uses by mulx still to come */
     uint32_t * nr_use;          /* value of p -> its uses */
-    uint32_t * nr_cond;         /* ... as the condition of a LOAD_IF or STORE_IF */
+    uint32_t * nr_cond;         /* ... as a condition that is taken as bits */
     uint32_t * bits;            /* value of p made by a BITS -> the register of
                                    its bits, others -> SLP_NONE */
     slp_val * twin;             /* value of p -> the other half of its
@@ -2421,6 +2421,14 @@ _mask(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             break;
 
         case SLP_OP_SEL:
+            if (o->evex && o->bits[s[0]] != SLP_NONE)
+            {
+                a = _get(o, s[1]);
+                t = _copy(o, _get(o, s[2]), SLP_NOREG);
+                d = _fpr(o);
+                _op(o, X86M_VMOVK, 1, 3, OPS(d, t, a, o->bits[s[0]]));
+                break;
+            }
             x = o->inv[s[0]];
             a = _get(o, s[1 + x]);
             b = _get(o, s[2 - x]);
@@ -3970,6 +3978,10 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
                 o.nr_use[s[k]]++;
         if (ins->op == SLP_OP_LOAD_IF || ins->op == SLP_OP_STORE_IF)
             o.nr_cond[s[ins->nr_in - 1]]++;
+        /* (and of a SEL by bits, see _mask) */
+        if (ins->op == SLP_OP_SEL && o.evex && p->vals[s[0]].kind == SLP_VAL_INS
+                && p->ins[p->vals[s[0]].aux].op == SLP_OP_BITS)
+            o.nr_cond[s[0]]++;
 
         if (ins->op == SLP_OP_MULFULL || ins->op == SLP_OP_MULHI)
         {

@@ -53,7 +53,7 @@ _cost_program(slp_t p, int kind, slong n)
         case 3:     /* quotients */
         case 5:     /* one of two sums, by an if */
         case 6:     /* ... with a load in an arm that may be of an element that
-                       is not there, which is not widened */
+                       is not there, which is widened only by masks */
         case 7:     /* a store and a load in an arm */
             l = slp_loop_begin(p, len, 0, 1, 0, NULL);
             i = slp_loop_index(l);
@@ -703,7 +703,7 @@ _cost_guards(slp_compiler_t c, const slp_target_struct * t)
 
                     slp_init(q, ctx);
                     slp_init(s, ctx);
-                    if (_slp_widen(q, p, k ? guard : NULL, lanes[SLP_OP_BROADCAST], &c->arena) != 1
+                    if (_slp_widen(q, p, k ? guard : NULL, lanes[SLP_OP_BROADCAST], 0, &c->arena) != 1
                             || _slp_split(s, q, lanes, &c->arena) != SLP_SUCCESS)
                         flint_throw(FLINT_TEST_FAIL, "guards: not widened\n");
                     x[k] = _slp_cost(s, B->machine(t), &c->arena);
@@ -982,6 +982,53 @@ _cost_pairs(slp_compiler_t c, uint64_t features, int bits)
     }
 }
 
+/* A long chain in an arm that is said to be run seldom does not make what comes
+ * after the if wait for it each time. */
+static void
+_cost_seldom(slp_compiler_t c, const slp_machine_struct * mach)
+{
+    double x[2];
+    gr_ctx_t ctx;
+    int often, k;
+
+    GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+    for (often = 0; often < 2; often++)
+    {
+        slp_t p;
+        slp_arr a;
+        slp_val n, zero, s, t, y;
+        slp_loop l;
+        slp_cond f;
+
+        slp_init(p, ctx);
+        a = slp_inplace(p, SLP_MAIN);
+        n = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, a, n);
+        zero = slp_const_z64(p, 0);
+        slp_fit_length(p, 60, 60, 60);
+        s = slp_load(p, a, zero, 0);
+        l = slp_loop_begin(p, n, 1, 1, 1, &s);
+        s = slp_loop_carried(l, 0);
+        y = slp_load(p, a, slp_loop_index(l), 0);
+        f = slp_if(p, slp_lt(p, y, s), 1);
+        slp_if_prob(p, f, often ? 0.99 : 0.01);
+        for (k = 0, t = s; k < 20; k++)
+            t = slp_mul(p, t, y);
+        slp_else(p, f, &t);
+        slp_fi(p, f, &s, &t);
+        slp_loop_end(p, l, &t, &t);
+        slp_store(p, a, zero, 0, t);
+        if (slp_verify(NULL, p) != SLP_SUCCESS)
+            flint_throw(FLINT_ERROR, "a chain in an arm: not valid\n");
+        _slp_arena_reset(&c->arena);
+        x[often] = _slp_cost(p, mach, &c->arena);
+        slp_clear(p);
+    }
+    if (4 * x[0] > x[1])
+        flint_throw(FLINT_ERROR, "a chain in an arm: %f if run seldom, %f if often\n", x[0], x[1]);
+    gr_ctx_clear(ctx);
+}
+
 TEST_FUNCTION_START(slp_cost, state)
 {
     slp_compiler_t c;
@@ -1027,6 +1074,7 @@ TEST_FUNCTION_START(slp_cost, state)
                 _cost_missed(c, mach);
                 _cost_inner_loops(c, mach);
                 _cost_expect(c, mach);
+                _cost_seldom(c, mach);
             }
 
             if (ring) gr_ctx_init_ffloat(ctx);
@@ -1044,7 +1092,7 @@ TEST_FUNCTION_START(slp_cost, state)
             lanes = plan->lanes;
             /* (fewer sums at once fill units that take two cycles for each) */
             ok = (kind == 0) ? (lanes >= ((zmm && t.model == SLP_MODEL_ZEN4) ? 2 : 4) * w)
-                    : (kind == 2 || kind == 6) ? (lanes == 1)
+                    : (kind == 2 || (kind == 6 && iter < 4)) ? (lanes == 1)
                     : (kind == 4) ? (lanes == w) : (lanes >= w);
             if (!ok || slp_layout_equal(plan->args + 2, plan->args + 0) == 0 || plan->args[2].lanes != lanes)
                 TEST_FUNCTION_FAIL("%d lanes for program %d, ring %d\n", lanes, kind, ring);

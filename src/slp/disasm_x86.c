@@ -818,10 +818,13 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
     mov = (map == 1 && pp <= 1 && (op == 0x10 || op == 0x11));
     if (mem && !arith && !fma && !mov && !(map == 1 && pp <= 1 && op == 0x51))
         return 0;
-    if (k[0] != 0 && !(mov && mem)
+    /* (a move of registers only under a mask) */
+    if (mov && !mem && (op != 0x10 || k[0] == 0 || strchr(k, 'z') != NULL || vvvv != 0))
+        return 0;
+    if (k[0] != 0 && !mov
             && (mem || strchr(k, 'z') != NULL || !((arith && op == 0x58) || (map == 2 && (op == 0x18 || op == 0x19)))))
         return 0;
-    if (k[0] != 0 && mov && (op == 0x10) != (strchr(k, 'z') != NULL))
+    if (k[0] != 0 && mov && mem && (op == 0x10) != (strchr(k, 'z') != NULL))
         return 0;
     if (mem)
         snprintf(b, sizeof(b), "%s ptr %s", zmm ? "zmmword" : "ymmword", d->mem);
@@ -880,7 +883,7 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
     else if (vvvv != 0)
         return 0;
     /* (with vvvv 0) */
-    else if (mov && mem && op == 0x10)
+    else if (mov && op == 0x10)
         _out(s, n, "vmovu%s %s%s, %s", sx, r[reg], k, b);
     else if (mov && mem)
         _out(s, n, "vmovu%s %s%s, %s", sx, b, k, r[reg]);

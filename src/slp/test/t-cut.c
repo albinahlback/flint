@@ -401,7 +401,7 @@ _cut_random(slp_compiler_t c, gr_ctx_t ctx, int w, slp_arena_ptr a, flint_rand_t
     slp_code_t f;
     slong where, j;
     int64_t n;
-    int k, v, wide, compiled, limb = _slp_ctx_limb(ctx);
+    int k, v, wide, compiled, masks = n_randint(state, 3), limb = _slp_ctx_limb(ctx);
 
     slp_init(p, ctx);
     for (k = 0; k < 3; k++)
@@ -451,12 +451,12 @@ _cut_random(slp_compiler_t c, gr_ctx_t ctx, int w, slp_arena_ptr a, flint_rand_t
     _slp_arena_reset(a);
     v = (n_randint(state, 3) == 0) ? 0 : 1 << n_randint(state, FLINT_BIT_COUNT((ulong) w) - 1);
     v = (v < 2) ? 0 : v;
-    if (_slp_cut(q[0], p, w, v, a) != 1)
+    if (_slp_cut(q[0], p, w, v, masks, a) != 1)
         flint_throw(FLINT_TEST_FAIL, "random program not cut\n");
     slp_simplify(q[1], q[0]);
     slp_dce(q[1], q[1]);
     _slp_arena_reset(a);
-    wide = (_slp_widen(q[2], q[1], NULL, 1 << n_randint(state, 5), a) != 0);
+    wide = (_slp_widen(q[2], q[1], NULL, 1 << n_randint(state, 5), masks, a) != 0);
     compiled = (slp_compile(f, c, wide ? q[2] : q[1], NULL) == SLP_SUCCESS);
 
     for (n = 0; n <= 3 * w; n++)
@@ -567,7 +567,7 @@ _cut_expect(gr_ctx_t ctx, slp_arena_ptr a)
 
             _slp_arena_reset(a);
             _slp_reset(q[2], ctx);
-            _slp_cut(q[2], q[1], w, 0, a);
+            _slp_cut(q[2], q[1], w, 0, 0, a);
             for (ix = 0, k = 0; ix < q[2]->nr_ins; ix++)
                 if (q[2]->ins[ix].op == SLP_OP_LOOP_BEGIN)
                 {
@@ -635,7 +635,7 @@ _cut_check(slp_compiler_t c, gr_ctx_t ctx, slp_arena_ptr a)
             flint_throw(FLINT_TEST_FAIL, "sum %d not valid\n", kind);
 
         _slp_arena_reset(a);
-        if (_slp_cut(q, p, w, (w > 4) ? 4 : 0, a) != 1 || slp_verify(NULL, q) != SLP_SUCCESS)
+        if (_slp_cut(q, p, w, (w > 4) ? 4 : 0, 0, a) != 1 || slp_verify(NULL, q) != SLP_SUCCESS)
             flint_throw(FLINT_TEST_FAIL, "sum %d, pieces of %d: not cut\n", kind, w);
         ifs = _cut_count(q, SLP_OP_IF);
         if (ifs != ((kind == 2) ? 0 : 1 + (w > 4)))
@@ -975,12 +975,154 @@ _cut_sums(slp_compiler_t c, gr_ctx_t ctx, slong size, int kind, uint32_t fp, fli
     slp_clear(p);
 }
 
+/* The rest of a loop of n floats (r[i] = a[i] b[i] and the sum of these) is done under
+ * a mask where the target has them, else one by one. */
+static void
+_cut_masked(slp_compiler_t c)
+{
+    slp_target_struct t;
+    slp_opts_struct opts = { NULL, SLP_FP_REASSOC | SLP_FP_CONTRACT, SLP_OBJECTIVE_DEFAULT };
+    gr_ctx_t ctx;
+    int evex;
+
+    gr_ctx_init_ffloat(ctx);
+    opts.target = &t;
+    for (evex = 0; evex < 2; evex++)
+    {
+        slp_t p;
+        slp_code_t f;
+        slp_arr r, a, b;
+        slp_val n, zero, s, x;
+        slp_loop l;
+        slong k, nr = 0, nr_store = 0, nr_single = 0;
+
+        memset(&t, 0, sizeof(t));
+        t.arch = SLP_ARCH_X86_64;
+        t.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_BMI2 | (evex ? SLP_X86_EVEX : 0);
+        t.vector_bits = 256;
+
+        slp_init(p, ctx);
+        r = slp_output(p, SLP_MAIN);
+        a = slp_input(p, SLP_MAIN);
+        b = slp_input(p, SLP_MAIN);
+        n = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, r, n);
+        slp_arr_len(p, a, n);
+        slp_arr_len(p, b, n);
+        zero = slp_const_z64(p, 0);
+        slp_fit_length(p, 20, 20, 20);
+        s = slp_load(p, a, zero, 0);
+        l = slp_loop_begin(p, n, 1, 1, 1, &s);
+        slp_loop_independent(p, l);
+        x = slp_mul(p, slp_load(p, a, slp_loop_index(l), 0), slp_load(p, b, slp_loop_index(l), 0));
+        slp_store(p, r, slp_loop_index(l), 0, x);
+        s = slp_add(p, slp_loop_carried(l, 0), x);
+        slp_loop_end(p, l, &s, &s);
+        slp_return(p, s);
+
+        /* (as slp_batch says it, of the iterations that there are) */
+        for (k = 0; k < p->nr_ins; k++)
+            if (p->ins[k].op == SLP_OP_LOAD)
+                p->ins[k].flags |= SLP_INS_EXISTS;
+
+        slp_code_init(f);
+        if (slp_verify(NULL, p) != SLP_SUCCESS || slp_compile(f, c, p, &opts) != SLP_SUCCESS)
+            flint_throw(FLINT_ERROR, "rest under a mask: not compiled\n");
+        for (k = 0; k < c->mir.nr_ins; k++)
+        {
+            unsigned op = c->mir.ins[k].op;
+
+            nr += (op == X86M_VLOADK || op == X86M_VLOADXK);
+            nr_store += (op == X86M_VSTOREK || op == X86M_VSTOREXK);
+            nr_single += ((op == X86M_VSTORE || op == X86M_VSTOREX) && c->mir.ins[k].vec == 0);
+        }
+        /* (once each: a loop that runs once at most is not unrolled) */
+        if (nr != 2 * evex || nr_store != evex || (nr_single == 0) != evex)
+            flint_throw(FLINT_ERROR, "rest under a mask: %wd loads, %wd stores, %wd of scalars (%d)\n", nr, nr_store,
+                    nr_single, evex);
+        slp_code_clear(f);
+        slp_clear(p);
+        _slp_reset(&c->work, c->limb);
+        _slp_reset(&c->tmp, c->limb);
+    }
+    gr_ctx_clear(ctx);
+}
+
+/* The sum of a[i] b[i] for i < n, by masks: with floats for all n, but over Z/nZ,
+ * where adding up the lanes takes long, by scalars if n is less than a vector. */
+static void
+_cut_few(slp_compiler_t c)
+{
+    slp_target_struct t;
+    slp_opts_struct opts = { NULL, SLP_FP_REASSOC | SLP_FP_CONTRACT, SLP_OBJECTIVE_DEFAULT };
+    int nmod, wide;
+
+    memset(&t, 0, sizeof(t));
+    t.arch = SLP_ARCH_X86_64;
+    t.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_BMI2 | SLP_X86_EVEX;
+    opts.target = &t;
+    for (wide = 0; wide < 2; wide++)
+    for (nmod = 0; nmod < 2; nmod++)
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_code_t f;
+        slp_arr r, a, b;
+        slp_val n, zero, s, x;
+        slp_loop l;
+        slong k, nr = 0, nr_one = 0;
+
+        t.vector_bits = wide ? 512 : 256;
+        t.model = wide ? SLP_MODEL_GOLDEN_COVE : SLP_MODEL_ZEN4;
+        if (nmod) GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, 998244353));
+        else gr_ctx_init_ffloat(ctx);
+
+        slp_init(p, ctx);
+        r = slp_inplace(p, SLP_MAIN);
+        a = slp_input(p, SLP_MAIN);
+        b = slp_input(p, SLP_MAIN);
+        n = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, r, slp_const_z64(p, 1));
+        slp_arr_len(p, a, n);
+        slp_arr_len(p, b, n);
+        zero = slp_const_z64(p, 0);
+        slp_fit_length(p, 20, 20, 20);
+        s = slp_load(p, r, zero, 0);
+        l = slp_loop_begin(p, n, 0, 1, 1, &s);
+        slp_loop_independent(p, l);
+        x = slp_load(p, a, slp_loop_index(l), 0);
+        s = slp_fma(p, x, slp_load(p, b, slp_loop_index(l), 0), slp_loop_carried(l, 0));
+        slp_loop_end(p, l, &s, &s);
+        slp_store(p, r, zero, 0, s);
+
+        slp_code_init(f);
+        if (slp_verify(NULL, p) != SLP_SUCCESS || slp_compile(f, c, p, &opts) != SLP_SUCCESS)
+            flint_throw(FLINT_ERROR, "few iterations: not compiled\n");
+        for (k = 0; k < c->work.nr_ins; k++)
+        {
+            slp_ins_srcptr ins = c->work.ins + k;
+
+            nr += (ins->op == SLP_OP_LOAD_IF);
+            nr_one += (ins->op == SLP_OP_LOAD && c->work.vals[ins->out0].lanes == 1);
+        }
+        /* (r[0], and a[i] and b[i], as a loop of a few iterations is not unrolled) */
+        if (nr != 2 || nr_one != (nmod ? 3 : 1))
+            flint_throw(FLINT_ERROR, "few iterations: %wd masked loads, %wd of scalars (%d, %d)\n", nr, nr_one,
+                    nmod, wide);
+        slp_code_clear(f);
+        slp_clear(p);
+        _slp_reset(&c->work, c->limb);
+        _slp_reset(&c->tmp, c->limb);
+        gr_ctx_clear(ctx);
+    }
+}
+
 TEST_FUNCTION_START(slp_cut, state)
 {
     gr_ctx_t ctx;
     slp_arena_struct a;
     slong iter;
-    int what, w, v, j, k;
+    int what, w, v, j, k, masks;
 
     gr_ctx_init_limb(ctx);
     _slp_arena_init(&a);
@@ -989,6 +1131,7 @@ TEST_FUNCTION_START(slp_cut, state)
     for (what = 0; what < NOT_NR; what++)
     for (w = 2; w <= 64; w *= 2)
     for (v = 0; v < w; v = (v == 0) ? 2 : 2 * v)
+    for (masks = 0; masks < 3; masks++)
     {
         slp_t p, q[3];
         slong nr, wide, where, loops;
@@ -1000,7 +1143,7 @@ TEST_FUNCTION_START(slp_cut, state)
         for (k = 0; k < 3; k++)
             slp_init(q[k], ctx);
         _slp_arena_reset(&a);
-        nr = _slp_cut(q[0], p, w, v, &a);
+        nr = _slp_cut(q[0], p, w, v, masks, &a);
         if (nr != (what < CUT_NR) + (what == CUT_TWO) || (nr == 0 && q[0]->nr_ins != 0))
             TEST_FUNCTION_FAIL("program %d, pieces of %d: %wd cut\n", what, w, nr);
 
@@ -1009,7 +1152,7 @@ TEST_FUNCTION_START(slp_cut, state)
             slp_simplify(q[1], q[0]);
             slp_dce(q[1], q[1]);
             _slp_arena_reset(&a);
-            wide = _slp_widen(q[2], q[1], NULL, 1 << n_randint(state, 5), &a);
+            wide = _slp_widen(q[2], q[1], NULL, 1 << n_randint(state, 5), masks, &a);
             /* (and a rest of 6 in a constant count) */
             if (wide < nr)
             {
@@ -1021,10 +1164,14 @@ TEST_FUNCTION_START(slp_cut, state)
                any */
             loops = _cut_count(q[0], SLP_OP_LOOP_BEGIN);
             k = (v != 0) ? v : w;
-            if ((what == CUT_PLAIN && loops != 3 + 2 * (v != 0))
+            if (!masks && ((what == CUT_PLAIN && loops != 3 + 2 * (v != 0))
                     || (what == CUT_MULT && loops != 2 + 2 * (v != 0 && w > 4) + (k > 4))
-                    || (what == CUT_CONST && loops != 2 + 2 * (v != 0 && 70 % w >= v) + (70 % k != 0)))
+                    || (what == CUT_CONST && loops != 2 + 2 * (v != 0 && 70 % w >= v) + (70 % k != 0))))
                 TEST_FUNCTION_FAIL("program %d, pieces of %d: %wd loops\n", what, w, loops);
+
+            /* (the rest too, if that is asked for) */
+            if (what == CUT_PLAIN && (_cut_count(q[2], SLP_OP_STORE_IF) != 0) != (masks != 0))
+                TEST_FUNCTION_FAIL("program %d, pieces of %d: rest under a mask\n", what, w);
 
             /* (vectors of the pieces, not of the loop over these) */
             for (j = 0, k = 1; what == CUT_CONST && j < q[2]->nr_ins; j++)
@@ -1090,6 +1237,8 @@ TEST_FUNCTION_START(slp_cut, state)
 
         slp_compiler_init(c);
         _cut_check(c, ctx, &a);
+        _cut_masked(c);
+        _cut_few(c);
         GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
         for (iter = 0; iter < nr_iter; iter++)
             nr += _cut_random(c, (iter % 2) ? ctx : dbl, 2 << n_randint(state, 4), &a, state);

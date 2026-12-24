@@ -224,6 +224,24 @@ _has_independent(const slp_t p)
     return 0;
 }
 
+/* Whether p has a loop for _slp_widen with a bit for each iteration, as the rests
+ * under masks that _slp_cut makes. */
+static int
+_has_rest(const slp_t p)
+{
+    slong ix;
+    int in = 0;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN)
+            in = (p->ins[ix].flags & SLP_INS_INDEPENDENT) != 0;
+        if (in && p->ins[ix].op == SLP_OP_BITS && p->vals[p->ins[ix].out0].lanes == 1)
+            return 1;
+    }
+    return 0;
+}
+
 /* Whether p has ops that _slp_split takes away on scalars too. */
 static int
 _has_conditional(const slp_t p)
@@ -348,35 +366,44 @@ _guards(slp_compiler_t c, slp_srcptr p, const slp_machine_struct * mach, const u
 
 /* Sets c->work to c->base with its loops widened, after those of n iterations
  * are cut into pieces of w, then v, if w is not 0, on limbs of the ring limb if it is
- * over Z/nZ, and cost to its estimated time.  Returns 0 if there is nothing to
- * be widened, or cut, or it can not be done. */
+ * over Z/nZ, and cost to its estimated time.  rest is how to do the rests, if there
+ * are masks for that (SLP_REST_...).  Returns 0 if there is nothing to be widened, or
+ * cut, or it can not be done. */
 static int
 _widened(double * cost, slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t,
-        gr_ctx_struct * limb, int w, int v, uint32_t fp)
+        gr_ctx_struct * limb, int w, int v, int rest, uint32_t fp)
 {
     gr_ctx_struct * ctx = c->base.ctx;
     const slp_machine_struct * mach = _slp_compiler_machine(c, t);
     slp_ptr p = &c->base;
     uint8_t lanes[SLP_OP_COUNT], * guard;
-
-    _slp_arena_reset(&c->arena);
-    if (w != 0)
-    {
-        _slp_reset(&c->work, ctx);
-        if (_slp_cut(&c->work, p, w, (w > v) ? v : 0, &c->arena) == 0)
-            return 0;
-        _check(&c->work, "_slp_cut");
-        p = &c->work;
-    }
+    int masks;
 
     _lanes(lanes, B, t, limb);
-    guard = _guards(c, p, mach, lanes, limb);
-    if (guard == NULL)
-        return 0;
-    _slp_reset(&c->tmp, ctx);
-    if (_slp_widen(&c->tmp, p, guard, lanes[SLP_OP_BROADCAST], &c->arena) == 0)
-        return 0;
-    _check(&c->tmp, "_slp_widen");
+    masks = (lanes[SLP_OP_LOAD_IF] > 1);
+    /* (cut again without a rest under masks, if _slp_widen did not take that) */
+    for (rest = masks ? rest : SLP_REST_SINGLE; ; rest = SLP_REST_SINGLE)
+    {
+        _slp_arena_reset(&c->arena);
+        if (w != 0)
+        {
+            _slp_reset(&c->work, ctx);
+            if (_slp_cut(&c->work, &c->base, w, (w > v) ? v : 0, rest, &c->arena) == 0)
+                return 0;
+            _check(&c->work, "_slp_cut");
+            p = &c->work;
+        }
+
+        guard = _guards(c, p, mach, lanes, limb);
+        if (guard == NULL)
+            return 0;
+        _slp_reset(&c->tmp, ctx);
+        if (_slp_widen(&c->tmp, p, guard, lanes[SLP_OP_BROADCAST], masks, &c->arena) == 0)
+            return 0;
+        _check(&c->tmp, "_slp_widen");
+        if (w == 0 || !rest || !_has_rest(&c->tmp))
+            break;
+    }
 
     FLINT_SWAP(slp_struct, c->work, c->tmp);
     _optimize_again(c, fp);
@@ -387,13 +414,73 @@ _widened(double * cost, slp_compiler_t c, const slp_backend_struct * B, const sl
     return 1;
 }
 
+/* How to do the rests of the loops of c->base, by pieces of the v lanes of a
+ * register: under masks, but only after whole pieces if v - 1 iterations in all are
+ * estimated to take DEAR times that of scalars (of the ring scalar if over Z/nZ) or
+ * more, as where the lanes of a sum are dear to add up.  (What loops of a few
+ * iterations take is estimated at about half, as the misprediction of their ends is
+ * not seen.) */
+#define DEAR 2.0
+
+static int
+_rests(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, gr_ctx_struct * limb,
+        gr_ctx_struct * scalar, int v, uint32_t fp)
+{
+    slp_ptr p = &c->base;
+    uint8_t lanes[SLP_OP_COUNT], * flags;
+    double x, y;
+    slong ix;
+    int sums = 0, res = SLP_REST_MASKED;
+
+    _lanes(lanes, B, t, limb);
+    if (lanes[SLP_OP_LOAD_IF] <= 1)
+        return SLP_REST_SINGLE;
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN && (p->ins[ix].flags & SLP_INS_INDEPENDENT))
+            sums |= (p->ins[ix].nr_in > 1);
+    if (!sums)
+        return res;
+
+    /* (with what is expected of the loops set to that) */
+    flags = flint_malloc(p->nr_ins);
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        flags[ix] = p->ins[ix].flags;
+        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN && (p->ins[ix].flags & SLP_INS_INDEPENDENT))
+        {
+            slp_loop l;
+
+            l.index = p->ins[ix].out0;
+            l.nr_carried = p->ins[ix].nr_in - 1;
+            slp_loop_expect(p, l, v - 1);
+        }
+    }
+    if (_widened(&x, c, B, t, limb, v, v, SLP_REST_MASKED, fp))
+    {
+        _slp_arena_reset(&c->arena);
+        _slp_reset(&c->work, p->ctx);
+        _slp_dce(&c->work, p, &c->arena);
+        if (_lower_work(c, scalar) == SLP_SUCCESS && _split(c, B, t) == SLP_SUCCESS)
+        {
+            _slp_arena_reset(&c->arena);
+            y = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena);
+            if (x > DEAR * y)
+                res = SLP_REST_AFTER;
+        }
+    }
+    for (ix = 0; ix < p->nr_ins; ix++)
+        p->ins[ix].flags = flags[ix];
+    flint_free(flags);
+    return res;
+}
+
 int
 _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
 {
     const slp_backend_struct * B = _slp_backend(t->arch);
     gr_ctx_struct * ctx = c->work.ctx, * wide = ctx, * scalar = ctx;
     double cost = 0, x;
-    int status, any = 0, v, w;
+    int status, any = 0, v, w, rest;
 
     /* Z/nZ is lowered after widening, as what it is lowered to for sums is no
        longer seen to be one.  Elements of 32 bits are computed with in limbs of
@@ -416,8 +503,9 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
        of n iterations too, by one to four registers of lanes (eight were as
        often worse than better, sums too) */
     FLINT_SWAP(slp_struct, c->base, c->work);
+    rest = _rests(c, B, t, wide, scalar, v, fp);
     for (w = 0; w <= 4 * v; w = (w == 0) ? v : 2 * w)
-        if (_widened(&x, c, B, t, wide, w, v, fp) && (!any || MORE * x < cost))
+        if (_widened(&x, c, B, t, wide, w, v, rest, fp) && (!any || MORE * x < cost))
         {
             FLINT_SWAP(slp_struct, c->best, c->work);
             cost = x;

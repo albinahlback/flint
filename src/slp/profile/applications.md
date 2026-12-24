@@ -1159,12 +1159,44 @@ those of a piece.
 
 With AVX-512, LOAD_IF, STORE_IF and BITS of the lanes of a register are masked
 moves and moves to a mask register, so what pieces of V leave can be one more
-piece, under a condition; cut.c and widen.c do not do that yet.  By hand, on 16
-floats and n = 15, a dot product then takes 8 cycles in place of 22 on Zen 4 (7
-in place of 23 on the Xeon), and a sum of two arrays 7 in place of 21 (6, 30).
-A masked load or store takes a cycle of the unit that moves words to mask
-registers, and else what one of all lanes does.  Elsewhere they are split into
-ifs.
+piece, under a condition, and is where the body has no loops and accesses
+consecutive elements (cut.c, widen.c).  Elsewhere they are split into ifs.
+
+For fewer than V iterations in all, a sum then sets up and adds up lanes for
+little.  Where that is dear, as over Z/nZ, these are done one by one, and only what
+whole pieces leave is under a mask (SLP_REST_AFTER): if V - 1 iterations are
+estimated to take more than twice as long by vectors (DEAR in compiler.c).  Cycles
+per call with the rest one by one, and as now, for W = V, the default width of each
+(8 lanes of 32 bits on Zen 4, 16 on the Xeon), medians over four offsets of the
+code; for n the same in all calls, and for n at random:
+
+| | 1 | 7 | 15 | 31 | 300 | 1-7 | 8-15 | 16-31 |
+|---|---|---|---|---|---|---|---|---|
+| float dot, Zen 4 | 9, 11 | 20, 11 | 22, 12 | 26, 16 | 98, 88 | 18, 11 | 19, 12 | 23, 16 |
+| uint32 xor, Zen 4 | 9, 10 | 16, 10 | 17, 11 | 20, 13 | 72, 58 | 16, 11 | 17, 11 | 21, 15 |
+| nmod32 add, Zen 4 | 10, 10 | 24, 10 | 28, 12 | 33, 19 | 151, 144 | 18, 9 | 19, 12 | 23, 16 |
+| nmod32 dot, Zen 4 | 13, 11 | 29, 29 | 48, 39 | 58, 49 | 202, 187 | 23, 27 | 44, 44 | 52, 52 |
+| nmod32 sum, Zen 4 | 10, 11 | 20, 23 | 35, 27 | 42, 34 | 140, 136 | 17, 19 | 30, 25 | 36, 29 |
+| float dot, Xeon | 10, 11 | 21, 11 | 33, 11 | 38, 12 | 76, 46 | 28, 11 | 49, 11 | 46, 13 |
+| uint32 xor, Xeon | 10, 10 | 19, 10 | 38, 10 | 32, 11 | 52, 31 | 30, 9 | 43, 9 | 37, 12 |
+| nmod32 add, Xeon | 9, 11 | 23, 10 | 41, 11 | 42, 11 | 72, 52 | 32, 10 | 54, 10 | 48, 12 |
+| nmod32 dot, Xeon | 15, 12 | 29, 32 | 48, 64 | 87, 65 | 183, 178 | 33, 36 | 60, 66 | 81, 63 |
+| nmod32 sum, Xeon | 9, 10 | 20, 25 | 27, 50 | 65, 39 | 109, 103 | 31, 35 | 50, 54 | 59, 38 |
+
+With n the same the end of a scalar loop is predicted, so that this flatters what
+is done one by one: at random a mask gains from n = 1 on for most.  On the Xeon
+the dot and sum over Z/nZ are slower than before for n from 8 to 15: by 4 to 6
+cycles at random, but by 16 and 23 for n = 15 in all calls (why is not known, as
+the scalar loop is the same).  Under a mask the sum would take 35 for all n < 16.  By hand a float dot
+takes 8 cycles for n = 15 on Zen 4, 7 on the Xeon.
+
+Loops expected to run 8 times or less are not unrolled (UNROLL_FEW in unroll.c):
+with n at random the jump into the copies is mispredicted as well as the end.  For
+n from 1 to 7 the nmod32 dot took 43 cycles with the copies, 27 without (Zen 4).
+
+A load, store or SEL under bits takes one instruction, after one kmovw for all
+that use the same bits (x86.c keeps track of what k1 has).  Left: an op and the
+SEL after it in one instruction, a cycle less for each step of a sum.
 
 ### 256 or 512 bits
 

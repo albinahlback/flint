@@ -38,9 +38,10 @@
  * as said (slp_if_prob); the branch is then taken
  * to be mispredicted whenever the arm is run that is run less often.  If
  * nothing is said, this is taken to be a quarter of the time, the average over
- * all probabilities.  An if whose condition stays the same throughout the
- * innermost loop around it is taken to be predicted.  Where
- * more values are live than there are registers, vector or general ones, the
+ * all probabilities.  What an if gives is there when the arm run gives it: on
+ * average, if it is said how often each is, else when the later one does.  An if
+ * whose condition stays the same throughout the innermost loop around it is taken
+ * to be predicted.  Where more values are live than there are registers, vector or general ones, the
  * loads and stores of those kept in memory are counted, by going through the
  * program with a file of each (see _pressure); a value that comes back from
  * there is there later by the time of a store and a load.
@@ -454,7 +455,10 @@ _units(slp_cost_struct * o, int vec)
                 _add_set(o, _op_cost(o->mach, (slp_op_t) o->p->ins[ix].op, o->fl, 1)->units);
         }
     if (vec)
+    {
         _add_set(o, _op_cost(o->mach, SLP_OP_SEL, o->fl, 1)->units);
+        _add_set(o, _op_cost(o->mach, SLP_OP_STORE_IF, o->fl, 1)->units);
+    }
 
     for (i = 0; i < o->nr_set; i++)
         o->group[i].units = o->set[i];
@@ -1160,7 +1164,8 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
                 slp_cost_sum_struct x;
                 slp_val_info_srcptr v = p->vals + in[0];
                 int any = (v->kind == SLP_VAL_INS && p->ins[v->aux].op == SLP_OP_ANY);
-                double then = _prob(ins);
+                double then = _prob(ins), end0 = s->end, front0 = s->front;
+                int said = (ins->flags != 0);
 
                 s->nr += 1;
                 _use(o, s, o->step, 1);
@@ -1177,11 +1182,21 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
                     slp_cost_sum_struct y = x;
 
                     memset(&x, 0, sizeof(x));
-                    x.end = y.end;
-                    x.front = y.front;
+                    x.end = said ? end0 : y.end;
+                    x.front = said ? front0 : y.front;
                     end = o->match[mid];
                     _range(o, mid + 1, end, depth, &x);
                     _add(s, &x, 1 - then);
+                    if (said)
+                    {
+                        x.end = then * y.end + (1 - then) * x.end;
+                        x.front = then * y.front + (1 - then) * x.front;
+                    }
+                }
+                else if (said)
+                {
+                    x.end = then * x.end + (1 - then) * end0;
+                    x.front = then * x.front + (1 - then) * front0;
                 }
                 s->end = x.end;
                 s->front = x.front;
@@ -1189,7 +1204,11 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
                 {
                     t = o->time[_slots(p, p->ins + end)[k]];
                     if (end != mid)
-                        t = FLINT_MAX(t, o->time[_slots(p, p->ins + mid)[k]]);
+                    {
+                        double t0 = o->time[_slots(p, p->ins + mid)[k]];
+
+                        t = said ? then * t0 + (1 - then) * t : FLINT_MAX(t, t0);
+                    }
                     o->time[p->ins[end].out0 + k] = t;
                 }
                 ix = end;
@@ -1263,6 +1282,10 @@ _add_wide(slp_cost_struct * o, slp_cost_sum_struct * s, slp_ins_srcptr ins, slon
     const slp_op_cost_struct * c;
     int l = (op == SLP_OP_LOAD || op == SLP_OP_STORE) ? lanes[SLP_OP_BROADCAST] : lanes[op];
     double n;
+
+    /* (consecutive elements, which most are) */
+    if (op == SLP_OP_STORE && lanes[SLP_OP_STORE_IF] > 1)
+        op = SLP_OP_STORE_IF;
 
     /* (a count made in the loop is taken to be one for each lane) */
     if (slp_op_info[op].flags & SLP_OP_SHIFT)
