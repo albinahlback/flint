@@ -1,0 +1,520 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include <string.h>
+#include "test_helpers.h"
+#include "ulong_extras.h"
+#include "dfloat.h"
+#include "gr.h"
+#include "slp.h"
+
+/* the most iterations, 3 of the largest W tested, and the length of arrays */
+#define MOST 48
+#define LEN (4 * MOST + 40)
+
+/* What the loops of _cut_program do, for i < n, on arrays r and a of limbs and
+ * z of Z64, a permutation. */
+enum
+{
+    /* these are cut */
+    CUT_PLAIN,          /* r[i] = a[i] + a[i + 5] */
+    CUT_INPLACE,        /* r[i] = r[i] a[i] */
+    CUT_MULT,           /* CUT_PLAIN, for n a multiple of 4 */
+    CUT_FROM,           /* r[i + n - 1] = a[2 i] */
+    CUT_BACK,           /* r[n - i] = a[i - n + n] */
+    CUT_GATHER,         /* r[i] = a[z[i]] */
+    CUT_LOOP,           /* r[i] = sum of a[i + 2 j] for j < 3 */
+    CUT_DO,             /* the same, by a do loop and with ifs */
+    CUT_INNER,          /* for j < 3, marked if J: r[60 j + i] = a[i] + a[j] */
+    CUT_INNER_J,
+    CUT_OUTER,          /* for j < n, marked: r[4 i + 2 j] = a[i], if j < 2 */
+    CUT_TWO,            /* CUT_PLAIN, and then r[i + 60] = r[i] */
+    CUT_CONST,          /* CUT_PLAIN, for i < 70 */
+    CUT_NR,
+
+    /* and these are not */
+    NOT_UNMARKED = CUT_NR,
+    NOT_CARRIED,        /* s = s + a[i] */
+    NOT_FEW,            /* CUT_PLAIN, for i < 64 */
+    NOT_LANES,          /* for i < 4, marked: CUT_PLAIN's loop to r[i + 4 j] */
+    NOT_BLOCKS,         /* the same with the loops the other way around */
+    NOT_STEPS,          /* r[2 i] = a[3 i] */
+    NOT_DOWN,           /* r[n - i] = a[n - i] */
+    NOT_COUNT,          /* r[i] = sum of a[j] for j < i */
+    NOT_NR
+};
+
+static void
+_cut_program(slp_t p, int what, gr_ctx_t ctx)
+{
+    slp_arr r, a, z;
+    slp_val n, len, count, zero, one, two, three, v60, four, i, j, x, t, s, init, y[2];
+    slp_loop l, m;
+    slp_do h;
+    slp_cond f;
+    ulong o = 0;
+    int nested = 0, mult = (what == CUT_MULT) ? 4 : 1;
+
+    slp_init(p, ctx);
+    r = slp_inplace(p, SLP_MAIN);
+    a = slp_input(p, SLP_MAIN);
+    z = slp_input(p, SLP_Z64);
+    n = slp_scalar(p, SLP_Z64);
+    len = slp_const_z64(p, LEN);
+    slp_arr_len(p, r, len);
+    slp_arr_len(p, a, len);
+    slp_arr_len(p, z, len);
+    zero = slp_const_z64(p, 0);
+    one = slp_const_z64(p, 1);
+    two = slp_const_z64(p, 2);
+    three = slp_const_z64(p, 3);
+    four = slp_const_z64(p, 4);
+    v60 = slp_const_z64(p, 60);
+    init = slp_const_main(p, &o);
+    count = (what == CUT_CONST) ? slp_const_z64(p, 70) : (what == NOT_FEW) ? slp_const_z64(p, 64) : n;
+    slp_fit_length(p, 60, 60, 60);
+
+    if (what == CUT_INNER || what == CUT_INNER_J || what == NOT_LANES)
+    {
+        m = slp_loop_begin(p, (what == NOT_LANES) ? four : n, 0, 1, 0, NULL);
+        if (what != CUT_INNER)
+            slp_loop_independent(p, m);
+        nested = 1;
+        j = slp_loop_index(m);
+    }
+
+    l = slp_loop_begin(p, count, 0, mult, (what == NOT_CARRIED), &init);
+    if (what != NOT_UNMARKED)
+        slp_loop_independent(p, l);
+    i = slp_loop_index(l);
+
+    switch (what)
+    {
+        case CUT_INPLACE:
+            slp_store(p, r, i, 0, slp_mul(p, slp_load(p, r, i, 0), slp_load(p, a, i, 0)));
+            break;
+        case CUT_FROM:
+            slp_store(p, r, slp_add(p, n, i), -1, slp_load(p, a, slp_mul_2exp(p, i, one), 0));
+            break;
+        case CUT_BACK:
+            slp_store(p, r, slp_sub(p, n, i), 0, slp_load(p, a, slp_add(p, slp_sub(p, i, n), n), 0));
+            break;
+        case CUT_GATHER:
+            slp_store(p, r, i, 0, slp_load(p, a, slp_load(p, z, i, 0), 0));
+            break;
+        case CUT_LOOP:
+        case NOT_COUNT:
+            m = slp_loop_begin(p, (what == NOT_COUNT) ? i : three, 0, 1, 1, &init);
+            j = slp_loop_index(m);
+            x = slp_load(p, a, (what == NOT_COUNT) ? j : slp_add(p, slp_mul(p, j, two), i), 0);
+            x = slp_add(p, x, slp_loop_carried(m, 0));
+            slp_loop_end(p, m, &x, &x);
+            slp_store(p, r, i, 0, x);
+            break;
+        case CUT_DO:
+            y[0] = init;
+            y[1] = zero;
+            h = slp_do_begin(p, 2, y);
+            t = slp_do_carried(h, 1);
+            x = slp_load(p, a, slp_add(p, i, slp_mul_2exp(p, t, one)), 0);
+            s = slp_add(p, x, slp_do_carried(h, 0));
+            f = slp_if(p, slp_lt(p, x, init), 1);
+            slp_else(p, f, &x);
+            slp_fi(p, f, &s, &x);
+            y[0] = x;
+            y[1] = slp_add(p, t, one);
+            slp_do_end(p, h, slp_lt(p, y[1], three), y, y);
+            slp_store(p, r, i, 0, y[0]);
+            break;
+        case CUT_INNER:
+        case CUT_INNER_J:
+            f = slp_if(p, slp_lt(p, j, three), 0);
+            x = slp_add(p, slp_load(p, a, i, 0), slp_load(p, a, j, 0));
+            slp_store(p, r, slp_add(p, slp_mul(p, j, v60), i), 0, x);
+            slp_else(p, f, NULL);
+            slp_fi(p, f, NULL, NULL);
+            break;
+        case CUT_OUTER:
+        case NOT_BLOCKS:
+            m = slp_loop_begin(p, (what == CUT_OUTER) ? n : four, 0, 1, 0, NULL);
+            slp_loop_independent(p, m);
+            j = slp_loop_index(m);
+            if (what == CUT_OUTER)
+            {
+                f = slp_if(p, slp_lt(p, j, two), 0);
+                j = slp_mul_2exp(p, j, one);
+            }
+            slp_store(p, r, slp_add(p, slp_mul_2exp(p, i, two), j), 0, slp_load(p, a, i, 0));
+            if (what == CUT_OUTER)
+            {
+                slp_else(p, f, NULL);
+                slp_fi(p, f, NULL, NULL);
+            }
+            slp_loop_end(p, m, NULL, NULL);
+            break;
+        case NOT_LANES:
+            slp_store(p, r, slp_add(p, slp_mul_2exp(p, i, two), j), 0, slp_load(p, a, i, 0));
+            break;
+        case NOT_CARRIED:
+            x = slp_add(p, slp_loop_carried(l, 0), slp_load(p, a, i, 0));
+            break;
+        case NOT_DOWN:
+            j = slp_sub(p, n, i);
+            slp_store(p, r, j, 0, slp_load(p, a, j, 0));
+            break;
+        case NOT_STEPS:
+            x = slp_load(p, a, slp_mul(p, i, three), 0);
+            slp_store(p, r, slp_mul_2exp(p, i, one), 0, x);
+            break;
+        default:
+            slp_store(p, r, i, 0, slp_add(p, slp_load(p, a, i, 0), slp_load(p, a, i, 5)));
+    }
+
+    slp_loop_end(p, l, &x, &x);
+    if (nested)
+        slp_loop_end(p, m, NULL, NULL);
+    if (what == NOT_CARRIED)
+        slp_store(p, r, zero, 0, x);
+    if (what == CUT_TWO)
+    {
+        slp_fit_length(p, 10, 10, 0);
+        l = slp_loop_begin(p, n, 0, 1, 0, NULL);
+        slp_loop_independent(p, l);
+        slp_store(p, r, slp_loop_index(l), 60, slp_load(p, r, slp_loop_index(l), 0));
+        slp_loop_end(p, l, NULL, NULL);
+    }
+}
+
+static slong
+_cut_count(const slp_t p, slp_op_t op)
+{
+    slong ix, nr = 0;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        nr += (p->ins[ix].op == op);
+    return nr;
+}
+
+typedef void (* _cut_boxed_fn)(uint64_t *, void * const *);
+
+/* Random bodies: iteration i has the elements i + MOST k, k < NR_OWN, of r to
+ * itself. */
+#define NR_OWN 4
+#define NR_POOL 10
+
+typedef struct
+{
+    slp_ptr p;
+    slp_arr r, a;
+    slp_val i, n, step, zero, two;      /* (step is MOST) */
+    slp_val pool[NR_POOL];              /* the values that may be used, */
+    slong nr;                           /* and how many there are */
+}
+cut_gen;
+
+static void
+_cut_push(cut_gen * g, slp_val v)
+{
+    if (g->nr < NR_POOL)
+        g->pool[g->nr++] = v;
+    else
+        g->pool[NR_POOL - 1] = v;
+}
+
+static void
+_cut_block(cut_gen * g, int depth, flint_rand_t state)
+{
+    slp_ptr p = g->p;
+    slong nr = 1 + n_randint(state, 5), k;
+
+    for (k = 0; k < nr; k++)
+    {
+        slp_val x = g->pool[n_randint(state, g->nr)], y = g->pool[n_randint(state, g->nr)], i = g->i, v, last;
+        int32_t off = MOST * (int32_t) n_randint(state, NR_OWN);
+        slong nr0 = g->nr;
+        slp_loop l;
+        slp_cond f;
+
+        slp_fit_length(p, 8, 8, 0);
+        if (off != 0 && n_randint(state, 3) == 0)
+        {
+            i = slp_add(p, i, g->step);
+            off -= MOST;
+        }
+
+        switch (n_randint(state, (depth < 2) ? 9 : 6))
+        {
+            case 0:
+            case 1: _cut_push(g, slp_add(p, x, y)); break;
+            case 2: _cut_push(g, slp_load(p, n_randint(state, 3) ? g->r : g->a, i, off)); break;
+            case 3:
+            case 4: slp_store(p, g->r, i, off, x); break;
+            /* (what all iterations have in common) */
+            case 5: _cut_push(g, slp_load(p, g->a, g->n, off)); break;
+            /* (what is made in an arm or a loop is not seen after it) */
+            case 6:
+            case 7:
+                f = slp_if(p, slp_lt(p, x, y), 1);
+                last = g->pool[NR_POOL - 1];
+                _cut_block(g, depth + 1, state);
+                v = g->pool[n_randint(state, g->nr)];
+                g->nr = nr0;
+                g->pool[NR_POOL - 1] = last;
+                slp_fit_length(p, 3, 3, 0);
+                slp_else(p, f, &v);
+                slp_fi(p, f, &x, &v);
+                _cut_push(g, v);
+                break;
+            default:
+                l = slp_loop_begin(p, g->two, 0, 1, 1, &x);
+                last = g->pool[NR_POOL - 1];
+                _cut_push(g, slp_loop_carried(l, 0));
+                _cut_block(g, depth + 1, state);
+                v = g->pool[n_randint(state, g->nr)];
+                g->nr = nr0;
+                g->pool[NR_POOL - 1] = last;
+                slp_fit_length(p, 1, 1, 0);
+                slp_loop_end(p, l, &v, &v);
+                _cut_push(g, v);
+        }
+    }
+}
+
+/* A random program, cut into pieces of w, then simplified, widened and
+ * compiled, for all counts up to 3 w.  Returns whether it was widened. */
+static int
+_cut_random(slp_compiler_t c, gr_ctx_t ctx, int w, slp_arena_ptr a, flint_rand_t state)
+{
+    cut_gen g;
+    slp_t p, q[3];
+    slp_val len;
+    slp_loop l;
+    slp_code_t f;
+    slong where, j;
+    int64_t n;
+    int k, wide, compiled, limb = _slp_ctx_limb(ctx);
+
+    slp_init(p, ctx);
+    for (k = 0; k < 3; k++)
+        slp_init(q[k], ctx);
+    slp_code_init(f);
+
+    g.p = p;
+    g.r = slp_inplace(p, SLP_MAIN);
+    g.a = slp_input(p, SLP_MAIN);
+    g.n = slp_scalar(p, SLP_Z64);
+    len = slp_const_z64(p, LEN);
+    g.step = slp_const_z64(p, MOST);
+    g.zero = slp_const_z64(p, 0);
+    g.two = slp_const_z64(p, 2);
+    slp_arr_len(p, g.r, len);
+    slp_arr_len(p, g.a, len);
+    slp_fit_length(p, 10, 10, 0);
+    l = slp_loop_begin(p, g.n, 0, 1, 0, NULL);
+    slp_loop_independent(p, l);
+    g.i = slp_loop_index(l);
+    g.pool[0] = slp_load(p, g.a, g.i, 0);
+    g.pool[1] = slp_load(p, g.r, g.i, MOST);
+    g.nr = 2;
+    g.pool[NR_POOL - 1] = g.pool[0];
+    _cut_block(&g, 0, state);
+    slp_fit_length(p, 1, 0, 0);
+    slp_loop_end(p, l, NULL, NULL);
+    if (slp_verify(&where, p) != SLP_SUCCESS)
+        flint_throw(FLINT_TEST_FAIL, "random program not valid, at %wd\n", where);
+
+    _slp_arena_reset(a);
+    if (_slp_cut(q[0], p, w, a) != 1)
+        flint_throw(FLINT_TEST_FAIL, "random program not cut\n");
+    slp_simplify(q[1], q[0]);
+    slp_dce(q[1], q[1]);
+    _slp_arena_reset(a);
+    wide = (_slp_widen(q[2], q[1], NULL, a) != 0);
+    compiled = (slp_compile(f, c, wide ? q[2] : q[1], NULL) == SLP_SUCCESS);
+
+    for (n = 0; n <= 3 * w; n++)
+    {
+        /* (small integers, in limbs or doubles) */
+        ulong r[5][LEN], b[LEN];
+
+        for (j = 0; j < LEN; j++)
+        {
+            ulong x = n_randint(state, 20), y = n_randint(state, 20);
+            double d = x, e = y;
+
+            if (!limb)
+            {
+                memcpy(&x, &d, sizeof(double));
+                memcpy(&y, &e, sizeof(double));
+            }
+            b[j] = x;
+            for (k = 0; k < 5; k++)
+                r[k][j] = y;
+        }
+
+        for (k = 0; k < 4 + compiled; k++)
+        {
+            void * args[3];
+            slp_srcptr s = (k == 0) ? p : q[(k < 4) ? k - 1 : 0];
+
+            if (k == 3 && !wide)
+                continue;
+            args[0] = r[k];
+            args[1] = b;
+            args[2] = &n;
+            if (k < 4 && slp_verify(&where, s) != SLP_SUCCESS)
+            {
+                slp_print(s);
+                flint_throw(FLINT_TEST_FAIL, "random program (%d) not valid, at %wd\n", k, where);
+            }
+            if (k == 4)
+                ((_cut_boxed_fn) f->boxed)(NULL, args);
+            else if (slp_run(NULL, s, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                flint_throw(FLINT_TEST_FAIL, "random program (%d): status\n", k);
+            if (memcmp(r[k], r[0], sizeof(r[0])) != 0)
+            {
+                slp_print(p);
+                slp_print(s);
+                flint_throw(FLINT_TEST_FAIL, "random program (%d), pieces of %d, n = %wd\n", k, w, (slong) n);
+            }
+        }
+    }
+
+    slp_code_clear(f);
+    slp_clear(p);
+    for (k = 0; k < 3; k++)
+        slp_clear(q[k]);
+    return wide;
+}
+
+TEST_FUNCTION_START(slp_cut, state)
+{
+    gr_ctx_t ctx;
+    slp_arena_struct a;
+    slong iter;
+    int what, w, j, k;
+
+    gr_ctx_init_limb(ctx);
+    _slp_arena_init(&a);
+
+    for (what = 0; what < NOT_NR; what++)
+    for (w = 2; w <= 64; w *= 2)
+    {
+        slp_t p, q[3];
+        slong nr, wide, where, loops;
+        int64_t n;
+
+        _cut_program(p, what, ctx);
+        if (slp_verify(&where, p) != SLP_SUCCESS)
+            TEST_FUNCTION_FAIL("program %d not valid, at %wd\n", what, where);
+        for (k = 0; k < 3; k++)
+            slp_init(q[k], ctx);
+        _slp_arena_reset(&a);
+        nr = _slp_cut(q[0], p, w, &a);
+        if (nr != (what < CUT_NR) + (what == CUT_TWO) || (nr == 0 && q[0]->nr_ins != 0))
+            TEST_FUNCTION_FAIL("program %d, pieces of %d: %wd cut\n", what, w, nr);
+
+        if (nr != 0)
+        {
+            slp_simplify(q[1], q[0]);
+            slp_dce(q[1], q[1]);
+            _slp_arena_reset(&a);
+            wide = _slp_widen(q[2], q[1], NULL, &a);
+            /* (and a rest of 6 in a constant count) */
+            if (wide < nr)
+            {
+                slp_print(q[1]);
+                TEST_FUNCTION_FAIL("program %d, pieces of %d: %wd widened\n", what, w, wide);
+            }
+
+            /* a loop of loops, and the rest if there may be any */
+            loops = _cut_count(q[0], SLP_OP_LOOP_BEGIN);
+            if ((what == CUT_PLAIN && loops != 3) || (what == CUT_MULT && loops != ((w <= 4) ? 2 : 3))
+                    || (what == CUT_CONST && loops != ((w == 2) ? 2 : 3)))
+                TEST_FUNCTION_FAIL("program %d, pieces of %d: %wd loops\n", what, w, loops);
+
+            for (n = 0; n <= MOST; n += (what == CUT_MULT) ? 4 : 1)
+            {
+                ulong r[4][LEN], a0[LEN];
+                int64_t z[LEN];
+
+                for (j = 0; j < LEN; j++)
+                {
+                    a0[j] = n_randlimb(state);
+                    r[0][j] = n_randlimb(state);
+                    z[j] = j;
+                }
+                for (j = LEN - 1; j > 0; j--)
+                {
+                    slong i = n_randint(state, j + 1);
+                    FLINT_SWAP(int64_t, z[j], z[i]);
+                }
+                for (j = 1; j < 4; j++)
+                    memcpy(r[j], r[0], sizeof(r[0]));
+
+                for (j = 0; j < 4; j++)
+                {
+                    slp_srcptr s = (j == 0) ? p : q[j - 1];
+                    void * args[4];
+
+                    args[0] = r[j];
+                    args[1] = a0;
+                    args[2] = z;
+                    args[3] = &n;
+                    if (slp_verify(&where, s) != SLP_SUCCESS)
+                    {
+                        slp_print(s);
+                        TEST_FUNCTION_FAIL("program %d (%d) not valid, at %wd\n", what, j, where);
+                    }
+                    if (slp_run(NULL, s, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                        TEST_FUNCTION_FAIL("program %d (%d): status\n", what, j);
+                    if (memcmp(r[j], r[0], sizeof(r[0])) != 0)
+                    {
+                        slp_print(p);
+                        slp_print(s);
+                        TEST_FUNCTION_FAIL("program %d (%d), pieces of %d, n = %wd\n", what, j, w, (slong) n);
+                    }
+                }
+            }
+        }
+
+        slp_clear(p);
+        for (k = 0; k < 3; k++)
+            slp_clear(q[k]);
+    }
+
+    {
+        slp_compiler_t c;
+        gr_ctx_t dbl;
+        slong nr = 0, nr_iter = 1000 * flint_test_multiplier();
+
+        slp_compiler_init(c);
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
+        for (iter = 0; iter < nr_iter; iter++)
+            nr += _cut_random(c, (iter % 2) ? ctx : dbl, 2 << n_randint(state, 4), &a, state);
+        /* (not those with a loop in an arm) */
+        if (3 * nr < nr_iter)
+            TEST_FUNCTION_FAIL("%wd of %wd random programs widened\n", nr, nr_iter);
+        /* (the ring may be gone when c is used next) */
+        slp_compiler_clear(c);
+        gr_ctx_clear(dbl);
+    }
+
+    _slp_arena_clear(&a);
+    gr_ctx_clear(ctx);
+
+    TEST_FUNCTION_END(state);
+}
+
+#undef MOST
+#undef LEN
+#undef NR_OWN
+#undef NR_POOL

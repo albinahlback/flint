@@ -20,6 +20,7 @@
 #include "t-compile_vectors.c"
 #include "t-compile_x86.c"
 #include "t-compiler.c"
+#include "t-cut.c"
 #include "t-dce.c"
 #include "t-disasm.c"
 #include "t-exists.c"
@@ -62,6 +63,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_compile_vectors),
     TEST_FUNCTION(slp_compile_x86),
     TEST_FUNCTION(slp_compiler),
+    TEST_FUNCTION(slp_cut),
     TEST_FUNCTION(slp_dce),
     TEST_FUNCTION(slp_disasm),
     TEST_FUNCTION(slp_exists),
