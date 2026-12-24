@@ -537,8 +537,9 @@ static const slp_op_cost_struct _zen4_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_DIVREM] = { { 1, 7, 12, Z4_DIV }, { 0 }, { 0 } },
     [SLP_OP_SQRT] = { { 0 }, { 1, 5, 15, Z4_FDIV }, { 1, 8, 21, Z4_FDIV } },
     /* made as IEEE 754-2019 has them */
-    [SLP_OP_MIN] = { { 0 }, { 3, 2, 3, Z4_FADD }, { 3, 2, 3, Z4_FADD } },
-    [SLP_OP_MAX] = { { 0 }, { 4, 3, 7, Z4_FADD }, { 4, 3, 7, Z4_FADD } },
+    /* (of words, a compare and a cmov) */
+    [SLP_OP_MIN] = { { 2, 1, 2, Z4_CMOV }, { 3, 2, 3, Z4_FADD }, { 3, 2, 3, Z4_FADD } },
+    [SLP_OP_MAX] = { { 2, 1, 2, Z4_CMOV }, { 4, 3, 7, Z4_FADD }, { 4, 3, 7, Z4_FADD } },
     /* by several instructions, on both sides (AVX-512 has one, below) */
     [SLP_OP_MUL_2EXP] = { { 1, 1, 1, Z4_SHIFT }, { 8, 4, 12, Z4_FMUL }, { 8, 4, 12, Z4_FMUL } },
     [SLP_OP_DIV_2EXP] = { { 1, 1, 1, Z4_SHIFT }, { 8, 4, 12, Z4_FMUL }, { 8, 4, 12, Z4_FMUL } },
@@ -718,8 +719,9 @@ static const slp_op_cost_struct _gc_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_ROUND] = { { 0 }, { 1, 2, 8, GC_FMUL }, { 1, 2, 8, GC_FMUL } },
     [SLP_OP_FLOOR] = { { 0 }, { 1, 2, 8, GC_FMUL }, { 1, 2, 8, GC_FMUL } },
     [SLP_OP_CEIL] = { { 0 }, { 1, 2, 8, GC_FMUL }, { 1, 2, 8, GC_FMUL } },
-    [SLP_OP_MIN] = { { 0 }, { 3, 3, 5, GC_FP }, { 3, 3, 5, GC_FP } },
-    [SLP_OP_MAX] = { { 0 }, { 4, 5, 9, GC_FP }, { 4, 5, 9, GC_FP } },
+    /* (of words, a compare and a cmov) */
+    [SLP_OP_MIN] = { { 2, 1, 2, GC_CMOV }, { 3, 3, 5, GC_FP }, { 3, 3, 5, GC_FP } },
+    [SLP_OP_MAX] = { { 2, 1, 2, GC_CMOV }, { 4, 5, 9, GC_FP }, { 4, 5, 9, GC_FP } },
     [SLP_OP_MUL_2EXP] = { { 1, 1, 1, GC_SHIFT }, { 2, 4, 4, GC_FMUL }, { 2, 2, 4, GC_FMUL } },
     [SLP_OP_DIV_2EXP] = { { 1, 1, 1, GC_SHIFT }, { 2, 4, 4, GC_FMUL }, { 2, 2, 4, GC_FMUL } },
     [SLP_OP_ROTL] = { { 1, 1, 1, GC_CMOV }, { 0 }, { 0 } },
@@ -830,11 +832,11 @@ static const slp_op_cost_struct _gc_zmm_cost[SLP_OP_COUNT][3] = {
 static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
-    static const slp_machine_struct zen4 = { 6, 14, 14, 2, { 33, 40 }, 200, ZEN4_REST, _zen4_cost, _zen4_ymm_cost, 1 };
-    static const slp_machine_struct zen4_evex = { 6, 30, 14, 2, { 33, 40 }, 200, ZEN4_REST, _zen4_cost, _zen4_evex_cost, 1 };
-    static const slp_machine_struct zen4_zmm = { 6, 30, 14, 2, { 33, 40 }, 200, ZEN4_REST, _zen4_cost, _zen4_zmm_cost, 1 };
-    static const slp_machine_struct gc = { 6, 30, 14, 2, { 27, 40 }, 300, GC_REST, _gc_cost, _gc_ymm_cost, 1 };
-    static const slp_machine_struct gc_zmm = { 6, 30, 14, 2, { 27, 40 }, 300, GC_REST, _gc_cost, _gc_zmm_cost, 1 };
+    static const slp_machine_struct zen4 = { 6, 14, 14, 2, { 33, 40 }, 320, 200, ZEN4_REST, _zen4_cost, _zen4_ymm_cost, 1 };
+    static const slp_machine_struct zen4_evex = { 6, 30, 14, 2, { 33, 40 }, 320, 200, ZEN4_REST, _zen4_cost, _zen4_evex_cost, 1 };
+    static const slp_machine_struct zen4_zmm = { 6, 30, 14, 2, { 33, 40 }, 320, 200, ZEN4_REST, _zen4_cost, _zen4_zmm_cost, 1 };
+    static const slp_machine_struct gc = { 6, 30, 14, 2, { 27, 40 }, 128, 300, GC_REST, _gc_cost, _gc_ymm_cost, 1 };
+    static const slp_machine_struct gc_zmm = { 6, 30, 14, 2, { 27, 40 }, 128, 300, GC_REST, _gc_cost, _gc_zmm_cost, 1 };
     int zmm = (_slp_x86_vec(t) == 64);
 
     if (t == NULL || (t->features & SLP_X86_EVEX) != SLP_X86_EVEX)

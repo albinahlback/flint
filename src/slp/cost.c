@@ -16,7 +16,11 @@
  *
  *  - the cycles that its busiest units need for them (see below), or that it
  *    takes to issue them all, and those that it loses at ifs (a branch that
- *    is taken, or mispredicted now and then);
+ *    is taken, or mispredicted now and then) and at the end of each loop in it,
+ *    if that is of more iterations than the machine foresees;
+ *  - a cycle for each iteration of the loops in it, as a machine goes back to
+ *    the beginning of a loop once a cycle at most (measured on the M4, Zen 4 and
+ *    Golden Cove), also where the loops of several iterations overlap;
  *  - the cycles that a value carried from one iteration to the next needs
  *    from one to the other (as a sum does, of the latency of the add);
  *  - a share of the length of the longest chain of dependent instructions in
@@ -68,6 +72,7 @@ typedef struct
 {
     double nr;                      /* instructions */
     double lost;                    /* cycles in which none are issued */
+    double jumps;                   /* branches back to the beginning of a loop */
     double use[MAX_SETS + 1];       /* cycles of each set of units (of those
                                        not seen, the last) */
     double end;                     /* when the last result is there */
@@ -872,7 +877,7 @@ _pressure(slp_cost_struct * o, slp_arena_ptr a)
 static double
 _cycles(const slp_cost_struct * o, const slp_cost_sum_struct * s)
 {
-    double t = s->nr / o->mach->issue + s->lost;
+    double t = FLINT_MAX(s->nr / o->mach->issue, s->jumps) + s->lost;
     int i, k;
 
     for (i = 0; i < o->nr_group; i++)
@@ -895,6 +900,7 @@ _add(slp_cost_sum_struct * s, const slp_cost_sum_struct * x, double c)
 
     s->nr += c * x->nr;
     s->lost += c * x->lost;
+    s->jumps += c * x->jumps;
     for (k = 0; k < MAX_SETS; k++)
         s->use[k] += c * x->use[k];
 }
@@ -1007,9 +1013,12 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     }
 
     o->loop = around;
+    if (around >= 0 && trips > o->mach->exits)
+        s->lost += o->mach->miss[0];
 
     /* (the end of the loop is one instruction, a branch) */
     x[0].nr += 1;
+    x[0].jumps += 1;
     _use(o, x, o->step, 1);
     _moves(o, x, o->match[ix]);
     _moves(o, s, ix);

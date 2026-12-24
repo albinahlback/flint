@@ -367,7 +367,8 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
  * instruction, or of two kinds, to see which units they share; scalars and
  * vectors take the same.  One unit both loads and stores.  The window is that
  * of the floating-point schedulers rather than all there may be in flight,
- * and an if costs what one on random data was measured to, at least.  (Used
+ * and an if costs what one on random data was measured to, at least.  The end
+ * of an inner loop was mispredicted from 50 to 60 iterations on.  (Used
  * for all of arm64, until there are tables of others, or measurements at run
  * time.) */
 #define M4_INT     0x00ff
@@ -392,6 +393,9 @@ static const slp_op_cost_struct _m4_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_ADC] = { { 1, 1, 1, M4_FLAGS }, { 0 }, { 0 } },
     [SLP_OP_SBB] = { { 1, 1, 1, M4_FLAGS }, { 0 }, { 0 } },
     [SLP_OP_SEL] = { { 1, 1, 1, M4_FLAGS }, { 0 }, { 0 } },
+    /* (a compare and a csel) */
+    [SLP_OP_MIN] = { { 2, 2, 2, M4_FLAGS }, { 0 }, { 0 } },
+    [SLP_OP_MAX] = { { 2, 2, 2, M4_FLAGS }, { 0 }, { 0 } },
     [SLP_OP_EQ] = { { 1, 1, 1, M4_FLAGS }, { 0 }, { 0 } },
     [SLP_OP_NE] = { { 1, 1, 1, M4_FLAGS }, { 0 }, { 0 } },
     [SLP_OP_LT] = { { 1, 1, 1, M4_FLAGS }, { 0 }, { 0 } },
@@ -458,7 +462,7 @@ static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct m4 = {
-        10, 31, 28, 2, { 24, 40 }, 300,
+        10, 31, 28, 2, { 24, 40 }, 48, 300,
         { { 1, 1, 1, M4_INT }, { 1, 1, 2, M4_FP }, { 1, 1, 2, M4_FP } },
         _m4_cost, _m4_vcost
     };

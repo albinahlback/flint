@@ -387,6 +387,134 @@ _cost_missed(slp_compiler_t c, const slp_machine_struct * mach)
     gr_ctx_clear(ctx);
 }
 
+/* 64 times a sum of n elements, on a machine that could do any number of
+ * instructions at once: it goes back to the beginning of a loop once a cycle,
+ * and does not foresee the end of a loop of more than mach->exits iterations. */
+static void
+_cost_inner_loops(slp_compiler_t c, const slp_machine_struct * mach)
+{
+    slp_machine_struct m = *mach;
+    ulong zero = 0;
+    double x[3];
+    gr_ctx_t ctx;
+    int k;
+
+    gr_ctx_init_limb(ctx);
+    m.issue = 255;
+    m.window = 1000000;
+    m.exits = 40;
+    for (k = 0; k < 3; k++)
+    {
+        slp_t p;
+        slp_arr a, r;
+        slp_val n, len, s;
+        slp_loop l, h;
+
+        slp_init(p, ctx);
+        slp_fit_length(p, 20, 20, 16);
+        a = slp_input(p, SLP_MAIN);
+        r = slp_output(p, SLP_MAIN);
+        n = slp_const_z64(p, 64);
+        len = slp_const_z64(p, 40 + (k != 0));
+        slp_arr_len(p, a, slp_const_z64(p, 128));
+        slp_arr_len(p, r, n);
+        h = slp_loop_begin(p, n, 1, 1, 0, NULL);
+        s = slp_const_main(p, &zero);
+        l = slp_loop_begin(p, len, 1, 1, 1, &s);
+        s = slp_add(p, slp_loop_carried(l, 0), slp_load(p, a, slp_add(p, h.index, l.index), 0));
+        slp_loop_end(p, l, &s, &s);
+        slp_store(p, r, h.index, 0, s);
+        slp_loop_end(p, h, NULL, NULL);
+
+        /* (the same again, but foreseen) */
+        if (k == 2)
+            m.exits = 41;
+        _slp_arena_reset(&c->arena);
+        x[k] = _slp_cost(p, &m, &c->arena);
+        slp_clear(p);
+    }
+
+    if (!(x[0] >= 64 * 41) || !(x[2] >= 64 * 42) || !(x[1] - x[2] > 63 * 0.9 * m.miss[0])
+            || !(x[2] - x[0] < 64 * 2))
+        flint_throw(FLINT_TEST_FAIL, "inner loops: %f, %f, foreseen %f\n", x[0], x[1], x[2]);
+    gr_ctx_clear(ctx);
+}
+
+/* A batch of dot products of unknown length over Z/nZ on elements of 32 bits,
+ * of w instances at once on the M4: whether it is done by vectors, which 4 lanes
+ * fill, or if not, on limbs of 64 bits. */
+static void
+_cost_dots(slp_compiler_t c, int w)
+{
+    static const ulong mod[2] = { 998244353, 65521 };
+    slp_target_struct t;
+    slp_opts_struct opts;
+    int i;
+
+    slp_target_host(&t);
+    t.arch = SLP_ARCH_ARM64;
+    t.features = 0;
+    t.model = SLP_MODEL_GENERIC;
+    t.vector_bits = 0;
+    memset(&opts, 0, sizeof(opts));
+    opts.target = &t;
+
+    for (i = 0; i < 2; i++)
+    {
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_arr a, b;
+        slp_val n, s;
+        slp_loop l;
+        slp_plan_t plan;
+        slp_layout_t y;
+        uint32_t zero = 0;
+        slong v;
+        int k, vec = 0;
+
+        GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, mod[i]));
+        slp_init(p, ctx);
+        slp_fit_length(p, 16, 32, 8);
+        a = slp_input(p, SLP_MAIN);
+        b = slp_input(p, SLP_MAIN);
+        n = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, a, n);
+        slp_arr_len(p, b, n);
+        s = slp_const_main(p, &zero);
+        l = slp_loop_begin(p, n, 1, 1, 1, &s);
+        s = slp_load(p, a, l.index, 0);
+        s = slp_fma(p, s, slp_load(p, b, l.index, 0), slp_loop_carried(l, 0));
+        slp_loop_end(p, l, &s, &s);
+        slp_return(p, s);
+
+        slp_plan_init(plan, p, 1);
+        for (k = 0; k < 2; k++)
+        {
+            if (slp_layout_native(y, SLP_MAIN, ctx, w) != SLP_SUCCESS)
+                flint_throw(FLINT_TEST_FAIL, "dots: no layout\n");
+            slp_plan_fix(plan, k, y);
+        }
+        slp_init(q, ctx);
+        if (slp_plan(plan, c, p, &opts) != SLP_SUCCESS || slp_batch(q, p, plan) != SLP_SUCCESS)
+            flint_throw(FLINT_TEST_FAIL, "dots: no batch\n");
+        slp_compiler_optimize(c, q);
+        if (_slp_compiler_widen(c, &t, 0) != SLP_SUCCESS)
+            flint_throw(FLINT_TEST_FAIL, "dots: not widened\n");
+        for (v = 0; v < c->work.nr_vals; v++)
+            vec |= (c->work.vals[v].lanes > 1);
+        if (vec != (w >= 4) || _slp_ctx_limb(c->work.ctx) != (vec ? 32 : 64))
+            flint_throw(FLINT_TEST_FAIL, "dots of %d lanes modulo %wu: vectors %d, limbs of %d bits\n",
+                    w, mod[i], vec, _slp_ctx_limb(c->work.ctx));
+
+        _slp_reset(&c->work, c->limb);
+        _slp_reset(&c->tmp, c->limb);
+        slp_plan_clear(plan);
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(ctx);
+    }
+}
+
 /* Vectors of 512 bits: only with AVX-512, and where asked for or, if nothing
  * is, on Golden Cove, and on Zen 4 at
  * twice the cost, where the units are what limits a program (butterflies). */
@@ -850,6 +978,7 @@ TEST_FUNCTION_START(slp_cost, state)
             {
                 _cost_guards(c, &t);
                 _cost_missed(c, mach);
+                _cost_inner_loops(c, mach);
             }
 
             if (ring) gr_ctx_init_ffloat(ctx);
@@ -969,6 +1098,10 @@ TEST_FUNCTION_START(slp_cost, state)
         }
         _cost_shared(c, nr, units, use, n, n_randint(state, 2) ? 0 : 1 + n_randint(state, 100));
     }
+
+    if (FLINT_BITS == 64)
+        for (iter = 1; iter <= 8; iter *= 2)
+            _cost_dots(c, (int) iter);
 
     /* two files of registers */
     _cost_addresses(c);

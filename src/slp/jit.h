@@ -212,6 +212,8 @@ typedef struct
     uint8_t miss[2];                    /* cycles lost by a mispredicted if, until
                                            it is known too, on scalars and by
                                            an ANY */
+    uint16_t exits;                     /* the most iterations of a loop in a loop
+                                           whose end is predicted */
     int window;                         /* instructions in flight */
     /* The cost of an op, not a control op, on Z64 (0), or on floats (1) or
        doubles (2): cost[op], or where its nr is 0 (not given), rest.  For a

@@ -62,7 +62,8 @@ _op_struct;
 static const _op_struct _ops[] = {
     { SLP_OP_ADD, 0, 0 }, { SLP_OP_MUL, 0, 0 }, { SLP_OP_MUL_2EXP, 0, 0 },
     { SLP_OP_DIV, 0, 0 }, { SLP_OP_REM, 0, 0 }, { SLP_OP_SEL, 0, 0 },
-    { SLP_OP_LT, 0, 0 }, { SLP_OP_LOAD, 0, 0 }, { SLP_OP_STORE, 0, 0 },
+    { SLP_OP_LT, 0, 0 }, { SLP_OP_MIN, 0, 0 }, { SLP_OP_MAX, 0, 0 },
+    { SLP_OP_LOAD, 0, 0 }, { SLP_OP_STORE, 0, 0 },
     { SLP_OP_ADD, 1, 1 }, { SLP_OP_MUL, 1, 1 }, { SLP_OP_FMA, 1, 1 },
     { SLP_OP_DIV, 1, 1 }, { SLP_OP_INV, 1, 1 }, { SLP_OP_SQRT, 1, 1 },
     { SLP_OP_NEG, 1, 1 }, { SLP_OP_ABS, 1, 1 }, { SLP_OP_ROUND, 1, 1 },

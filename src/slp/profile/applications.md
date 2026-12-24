@@ -988,6 +988,31 @@ product on the Xeon, probably for the loads no longer folded into the
 products), and loses out of it where the memory is the bound: on the Xeon up
 to 1.8 times.
 
+cost.c at first took such scalars to be faster than they are, and chose them for
+the dot products with W = 4 fixed on the M4 (45 cycles, vectors 32).  Not
+seen were (2026-12-24):
+
+- that a machine goes back to the beginning of a loop once a cycle at most,
+  also where the inner loops of several iterations overlap (an inner loop of 64
+  whose body takes no longer: 1.05 to 1.34 cycles an iteration);
+- that the end of an inner loop is mispredicted from some count on: about 50 on
+  the M4, 350 on Zen 4, 150 on Golden Cove, for 20 to 40 cycles.  (Loops of
+  unknown length are taken to be of 64, so that only the M4 pays this for them);
+- that MIN and MAX of words are a compare and a select, of 2 cycles, not 1.
+
+The dot product modulo 998244353 of 64 terms on the M4, cycles an instance:
+
+| W | before | after | time |
+|---|---|---|---|
+| 1 | 47.0 | 89.0 | 82.7 |
+| 2 | 53.3 | 89.5 | 88.7 |
+| 4 | 54.3 (scalars) | 75.7 (vectors) | 91 (scalars), 66.9 (vectors) |
+
+From about 200 terms on scalars are faster for W = 4, which a program can not
+tell (a loop of unknown length is taken to be of 64).  (The times of p-bench are
+for 32 terms, the estimates for 64: they are not to be compared but for the
+order.)  The W that slp_plan chooses are as before on all three machines.
+
 Left: elements of 8 and
 16 bits have no ring that is compiled yet, but a word (slp_arg_struct) may be
 of these too.
