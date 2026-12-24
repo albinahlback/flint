@@ -104,6 +104,8 @@ slp_compiler_init(slp_compiler_t c)
     slp_init(&c->work, NULL);
     slp_init(&c->tmp, NULL);
     slp_init(&c->alt, NULL);
+    slp_init(&c->base, NULL);
+    slp_init(&c->best, NULL);
     _slp_mir_init(&c->mir);
     c->code.data = NULL;
     c->code.len = 0;
@@ -121,6 +123,8 @@ slp_compiler_clear(slp_compiler_t c)
     slp_clear(&c->work);
     slp_clear(&c->tmp);
     slp_clear(&c->alt);
+    slp_clear(&c->base);
+    slp_clear(&c->best);
     _slp_mir_clear(&c->mir);
     flint_free(c->code.data);
     flint_free(c->costs);
@@ -266,14 +270,55 @@ _lower(slp_ptr q, slp_compiler_t c, gr_ctx_struct * limb)
     return status;
 }
 
+/* A larger W is only taken if the time estimated is less by this factor, as it
+ * leaves a longer rest (see plan.c, which does so too). */
+#define MORE 1.05
+
+/* Sets c->work to c->base with its loops widened, after those of n iterations
+ * are cut into pieces of w if that is not 0, and cost to its estimated time.
+ * Returns 0 if there is nothing to be widened, or cut, or it can not be done. */
+static int
+_widened(double * cost, slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, int w, uint32_t fp)
+{
+    gr_ctx_struct * ctx = c->base.ctx;
+    const slp_machine_struct * mach = _slp_compiler_machine(c, t);
+    slp_ptr p = &c->base;
+    uint8_t lanes[SLP_OP_COUNT], * guard;
+
+    _slp_arena_reset(&c->arena);
+    if (w != 0)
+    {
+        _slp_reset(&c->work, ctx);
+        if (_slp_cut(&c->work, p, w, &c->arena) == 0)
+            return 0;
+        _check(&c->work, "_slp_cut");
+        p = &c->work;
+    }
+
+    _slp_reset(&c->tmp, ctx);
+    _lanes(lanes, B, t, ctx);
+    guard = _slp_arena_alloc(&c->arena, FLINT_MAX(p->nr_ins, 1));
+    _slp_guards(guard, p, mach, lanes, &c->arena);
+    if (_slp_widen(&c->tmp, p, guard, &c->arena) == 0)
+        return 0;
+    _check(&c->tmp, "_slp_widen");
+
+    FLINT_SWAP(slp_struct, c->work, c->tmp);
+    _optimize_again(c, fp);
+    if (_split(c, B, t) != SLP_SUCCESS)
+        return 0;
+    _slp_arena_reset(&c->arena);
+    *cost = _slp_cost(&c->work, mach, &c->arena);
+    return 1;
+}
+
 int
 _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
 {
     const slp_backend_struct * B = _slp_backend(t->arch);
     gr_ctx_struct * ctx;
-    uint8_t lanes[SLP_OP_COUNT], * guard;
-    double cost = 0, cost0 = 0;
-    int status, status0, both = 0;
+    double cost = 0, x;
+    int status, both = 0, any = 0, v, w;
 
     /* over Z/nZ, simplify has folded and merged what it can there, and does so
        with the limb arithmetic after lowering.  Elements of 32 bits are
@@ -304,54 +349,41 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
         ctx = c->work.ctx;
     }
 
-    if (B->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), SLP_OP_BROADCAST) == 1)
+    v = B->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), SLP_OP_BROADCAST);
+    if (v == 1 || !_has_independent(&c->work))
         return _split(c, B, t);
 
-    _slp_arena_reset(&c->arena);
-    _slp_reset(&c->tmp, ctx);
-    _lanes(lanes, B, t, ctx);
-    guard = _slp_arena_alloc(&c->arena, FLINT_MAX(c->work.nr_ins, 1));
-    _slp_guards(guard, &c->work, _slp_compiler_machine(c, t), lanes, &c->arena);
-    if (_slp_widen(&c->tmp, &c->work, guard, &c->arena) == 0)
-    {
-        if (both)
+    /* the loops of a constant count that can be widened as they are, then those
+       of n iterations too, by one to four registers of lanes */
+    FLINT_SWAP(slp_struct, c->base, c->work);
+    for (w = 0; w <= 4 * v; w = (w == 0) ? v : 2 * w)
+        if (_widened(&x, c, B, t, w, fp) && (!any || MORE * x < cost))
         {
-            FLINT_SWAP(slp_struct, c->alt, c->work);
-            _optimize_again(c, 0);
+            FLINT_SWAP(slp_struct, c->best, c->work);
+            cost = x;
+            any = 1;
         }
-        return _split(c, B, t);
-    }
-    _check(&c->tmp, "_slp_widen");
 
-    /* alt: as it was, or on limbs of 64 bits; work: widened */
-    if (!both)
-        FLINT_SWAP(slp_struct, c->alt, c->work);
-    FLINT_SWAP(slp_struct, c->work, c->tmp);
-    _optimize_again(c, fp);
-    status = _split(c, B, t);
-    if (status == SLP_SUCCESS)
-    {
-        _slp_arena_reset(&c->arena);
-        cost = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena);
-    }
-
-    FLINT_SWAP(slp_struct, c->alt, c->work);
+    /* and as it was, or on limbs of 64 bits */
+    FLINT_SWAP(slp_struct, c->work, *(both ? &c->alt : &c->base));
     if (both)
         _optimize_again(c, 0);
-    status0 = _split(c, B, t);
-    if (status0 == SLP_SUCCESS)
+    status = _split(c, B, t);
+    if (any && status == SLP_SUCCESS)
     {
         _slp_arena_reset(&c->arena);
-        cost0 = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena);
+        any = (cost < _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena));
+    }
+    if (any)
+    {
+        FLINT_SWAP(slp_struct, c->best, c->work);
+        status = SLP_SUCCESS;
     }
 
-    if (status == SLP_SUCCESS && (status0 != SLP_SUCCESS || cost < cost0))
-        FLINT_SWAP(slp_struct, c->alt, c->work);
-    else
-        status = status0;
-
-    /* (the ring may be gone when alt is used next) */
+    /* (the ring may be gone when these are used next) */
     _slp_reset(&c->alt, c->limb);
+    _slp_reset(&c->base, c->limb);
+    _slp_reset(&c->best, c->limb);
     return status;
 }
 

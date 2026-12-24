@@ -34,7 +34,8 @@
  * as likely, or, if n < W, n times (W - 1 at most), and the pieces make the
  * others.
  *
- * It is done where vectors may come of it:
+ * It is done where vectors may come of it (compiler.c then takes the W that is
+ * estimated to be best, or the loop as it was):
  *
  *  - not if n is a constant that _slp_widen takes as it is (from 2 to 64), or
  *    smaller;

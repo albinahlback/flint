@@ -402,6 +402,7 @@ _cost_inner_loops(slp_compiler_t c, const slp_machine_struct * mach)
     gr_ctx_init_limb(ctx);
     m.issue = 255;
     m.window = 1000000;
+    m.words = 0;
     m.exits = 40;
     for (k = 0; k < 3; k++)
     {

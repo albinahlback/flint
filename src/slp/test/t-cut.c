@@ -469,6 +469,91 @@ _cut_expect(gr_ctx_t ctx, slp_arena_ptr a)
     }
 }
 
+/* slp_compile, for r[i] = a[i] r[i] + a[i] over the ring of ctx, of elements of
+ * size bytes: with vectors by default (if the host has them), without if few
+ * iterations are expected, and right for any count. */
+static void
+_cut_compile(slp_compiler_t c, gr_ctx_t ctx, slong size, flint_rand_t state)
+{
+    unsigned char r[2][8 * LEN], a[8 * LEN];
+    slong i;
+    int64_t n;
+    int k, j, wide;
+
+    /* (0: nothing said, 1: once, 2: a multiple of 16) */
+    for (k = 0; k < 3; k++)
+    {
+        slp_t p;
+        slp_code_t f;
+        slp_arr y, x;
+        slp_val len, u, v;
+        slp_loop l;
+
+        slp_init(p, ctx);
+        slp_code_init(f);
+        slp_fit_length(p, 10, 10, 0);
+        y = slp_inplace(p, SLP_MAIN);
+        x = slp_input(p, SLP_MAIN);
+        len = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, y, len);
+        slp_arr_len(p, x, len);
+        l = slp_loop_begin(p, len, 0, (k == 2) ? 16 : 1, 0, NULL);
+        slp_loop_independent(p, l);
+        if (k == 1)
+            slp_loop_expect(p, l, 1);
+        u = slp_load(p, x, l.index, 0);
+        v = slp_load(p, y, l.index, 0);
+        slp_store(p, y, l.index, 0, slp_add(p, slp_mul(p, u, v), u));
+        slp_loop_end(p, l, NULL, NULL);
+
+        slp_compiler_optimize(c, p);
+        GR_MUST_SUCCEED(_slp_compiler_widen(c, &c->host, 0));
+        for (i = 0, wide = 0; i < c->work.nr_vals; i++)
+            wide |= (c->work.vals[i].lanes > 1);
+        if (_slp_backend(c->host.arch)->lanes(&c->host, _slp_ctx_float(c->work.ctx), 32, SLP_OP_BROADCAST) > 1
+                && c->host.arch == SLP_ARCH_ARM64 && wide != (k != 1))
+            flint_throw(FLINT_TEST_FAIL, "loop %d of elements of %wd bytes: vectors %d\n", k, size, wide);
+
+        if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
+            flint_throw(FLINT_TEST_FAIL, "loop %d not compiled\n", k);
+
+        for (n = 0; n <= LEN; n += (k == 2) ? 16 : 1)
+        {
+            for (i = 0; i < LEN; i++)
+                for (j = 0; j < 2; j++)
+                {
+                    unsigned char * z = (j ? a : r[0]) + size * i;
+                    ulong t = n_randint(state, 1000);
+
+                    if (_slp_ctx_float(ctx) == 64) *(double *) z = (double) t;
+                    else if (_slp_ctx_float(ctx) == 32) *(float *) z = (float) t;
+                    else if (size == 4) *(uint32_t *) z = (uint32_t) t;
+                    else *(uint64_t *) z = t;
+                }
+            memcpy(r[1], r[0], sizeof(r[0]));
+            for (j = 0; j < 2; j++)
+            {
+                void * args[3];
+
+                args[0] = r[j];
+                args[1] = a;
+                args[2] = &n;
+                if (j == 1)
+                    ((_cut_boxed_fn) f->boxed)(NULL, args);
+                else if (slp_run(NULL, p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                    flint_throw(FLINT_TEST_FAIL, "loop %d: status\n", k);
+            }
+            if (memcmp(r[0], r[1], size * LEN) != 0)
+                flint_throw(FLINT_TEST_FAIL, "loop %d of elements of %wd bytes, n = %wd\n", k, size, (slong) n);
+        }
+
+        _slp_reset(&c->work, c->limb);
+        _slp_reset(&c->tmp, c->limb);
+        slp_code_clear(f);
+        slp_clear(p);
+    }
+}
+
 TEST_FUNCTION_START(slp_cut, state)
 {
     gr_ctx_t ctx;
@@ -578,6 +663,23 @@ TEST_FUNCTION_START(slp_cut, state)
         /* (not those with a loop in an arm) */
         if (3 * nr < nr_iter)
             TEST_FUNCTION_FAIL("%wd of %wd random programs widened\n", nr, nr_iter);
+
+        if (FLINT_BITS == 64)
+        {
+            gr_ctx_t ring[5];
+
+            GR_MUST_SUCCEED(gr_ctx_init_nmod32(ring[0], 998244353));
+            GR_MUST_SUCCEED(gr_ctx_init_nmod32(ring[1], 1009));
+            gr_ctx_init_uint(ring[2], 32);
+            gr_ctx_init_ffloat(ring[3]);
+            for (k = 0; k < 4; k++)
+            {
+                _cut_compile(c, ring[k], 4, state);
+                gr_ctx_clear(ring[k]);
+            }
+            _cut_compile(c, dbl, 8, state);
+        }
+
         /* (the ring may be gone when c is used next) */
         slp_compiler_clear(c);
         gr_ctx_clear(dbl);

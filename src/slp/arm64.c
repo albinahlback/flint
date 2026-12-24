@@ -369,7 +369,9 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
  * of the floating-point schedulers rather than all there may be in flight,
  * and an if costs what one on random data was measured to, at least.  The end
  * of an inner loop was mispredicted from 40 iterations on, at first now and
- * then, and always from about 60.  (Used
+ * then, and always from about 60.  Chains of 3 to 8 products mod n overlapped as if
+ * 170 instructions on words were in flight at once.  Loops of products of words
+ * took 1.3 times as long by loads that move on their pointers as by offsets.  (Used
  * for all of arm64, until there are tables of others, or measurements at run
  * time.) */
 #define M4_INT     0x00ff
@@ -463,7 +465,7 @@ static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct m4 = {
-        10, 31, 28, 2, { 24, 40 }, 40, 300,
+        10, 31, 28, 2, { 24, 40 }, 40, 300, 170, 1,
         { { 1, 1, 1, M4_INT }, { 1, 1, 2, M4_FP }, { 1, 1, 2, M4_FP } },
         _m4_cost, _m4_vcost
     };

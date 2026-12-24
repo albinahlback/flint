@@ -377,10 +377,9 @@ model above:
 - **layouts of another radix**: a layout can describe digits (radix 2^52 for
   IFMA), but slp_plan refuses it.  Needs the conversions in and out, the
   arithmetic on digits, and the choice between it and full limbs.
-- **vectorizing a program of one instance**: only a loop marked independent
-  that runs a constant number of times W is widened, which slp_batch makes.
-  A loop of length n so marked could be cut into pieces of W and a rest.
-  Isomorphic straight-line ops are not packed either (left out on purpose for
+- **vectorizing a program of one instance**: a loop of length n marked
+  independent is cut into pieces of W and a rest (2026-12-24, see "Loops of one
+  instance" below).  The rest is done one by one.  Isomorphic straight-line ops are not packed either (left out on purpose for
   now): FFT codelets, dmat.
 - **reductions across lanes**: a widened loop may carry nothing, so sums, dot
   products and maxima of one instance are not vectorised (nor split into
@@ -1057,6 +1056,42 @@ same run, as its clock varies, the median of three):
 | b_lorenz | 0.78 (16) | 0.61 (16) | 0.65 (32) |
 | b_biquad | 0.93 (32) | | 0.86, or 0.4 against the slow runs (64) |
 | b_bschol | 0.95 (16) | | 1.00 (8) |
+
+### Loops of one instance
+
+A loop of n independent iterations is cut into pieces of W = V, 2V or 4V, for V
+the lanes of a register, and a rest of scalars (cut.c); cost.c chooses, for the
+length that slp_loop_expect says, or 64 (2026-12-24).  Cycles a call, scalars
+and what is chosen if nothing is said (W: 4 or 8 on the M4, 8 on Zen 4, 16 on the
+Xeon), for r = a b, r += a b and a cubic polynomial at a[i], modulo 998244353:
+
+| | n | M4 | after | Zen 4 | after | Xeon | after |
+|---|---|---|---|---|---|---|---|
+| mul | 7 | 11.5 | 12.2 | 45 | 50 | 24 | 40 |
+| | 15 | 23.7 | 17.3 | 85 | 54 | 56 | 78 |
+| | 16 | 25.5 | 17.0 | 72 | 21 | 60 | 15 |
+| | 64 | 102 | 59 | 266 | 70 | 219 | 42 |
+| | 1000 | 1616 | 927 | 4119 | 1073 | 3014 | 700 |
+| axpy | 7 | 18 | 37 | 37 | 51 | 26 | 45 |
+| | 64 | 113 | 83 | 324 | 82 | 202 | 50 |
+| | 1000 | 1804 | 1152 | 5876 | 1184 | 3031 | 820 |
+| cubic | 7 | 42 | 100 | 91 | 150 | 71 | 153 |
+| | 15 | 87 | 103 | 194 | 158 | 150 | 325 |
+| | 64 | 366 | 284 | 815 | 192 | 629 | 170 |
+| | 1000 | 5738 | 4435 | 12790 | 3040 | 9809 | 2920 |
+
+So a rest costs up to 2.4 times what scalars do, as it is on limbs of 32 bits;
+saying that n is small keeps the scalars.  Compiling such a loop takes 2 to 4 times
+as long, up to 0.12 ms, as each W is tried.
+
+Batches of a fixed layout with W = 1 are loops of m instances, and get vectors
+so too: b_lorenz 1287 to 430 cycles (M4), 1725 to 387 (Zen 4), 1652 to 240 (Xeon);
+b_zeval30 91 to 31, 157 to 20 and 122 to 27.
+
+For this cost.c learnt that what follows a loop does not wait for it to end (it
+had put 48 cycles too much on the pieces and the rest); and for the M4, that
+only about 170 instructions on words are in flight, and that moving on the pointers
+takes units from products.
 
 ### 256 or 512 bits
 

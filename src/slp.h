@@ -1006,6 +1006,8 @@ typedef struct
     slp_struct work;            /* the program being transformed */
     slp_struct tmp;             /* the output of a pass, before work */
     slp_struct alt;             /* work done in another way */
+    slp_struct base;            /* work before its loops are widened, */
+    slp_struct best;            /* and as widened in the best way so far */
     slp_mir_struct mir;
     slp_buf_struct code;        /* the machine code of the last compilation */
     slp_target_struct host;     /* detected at init */
@@ -1164,7 +1166,8 @@ int _slp_split(slp_t q, const slp_t p, const uint8_t * lanes, slp_arena_ptr a);
 
 /* Of c->work, optimised (by _slp_compiler_optimize), makes the program that
  * registers of the target t can hold: lowers it if it is over Z/nZ (see
- * _slp_lower_nmod and _slp_compiler_limb), widens its loops if that is
+ * _slp_lower_nmod and _slp_compiler_limb), widens its loops, those of n
+ * iterations cut by _slp_cut into pieces of the W found best, if that is
  * estimated to take less time than scalars, for Z/nZ those of 64 bits,
  * and if t has registers of several lanes of its ring, and splits the values
  * of several lanes.  Returns SLP_SUCCESS, or as those do. */
@@ -1914,7 +1917,10 @@ slp_loop_begin(slp_t p, slp_val n, int32_t min, int32_t mult,
 SLP_INLINE slp_val slp_loop_index(slp_loop l) { return l.index; }
 
 /* Says that the iterations of l are independent (see SLP_INS_INDEPENDENT),
- * after slp_loop_begin. */
+ * after slp_loop_begin.  slp_compile may then compute several at once in vectors,
+ * if l carries nothing, where it takes that to be faster: for a count that is not
+ * a constant, for the one that slp_loop_expect says, as a loop that runs less
+ * often than a vector has lanes is slower so. */
 SLP_INLINE void slp_loop_independent(slp_t p, slp_loop l)
 {
     p->ins[p->vals[l.index].aux].flags |= SLP_INS_INDEPENDENT;

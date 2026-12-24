@@ -214,7 +214,11 @@ typedef struct
                                            an ANY */
     uint16_t exits;                     /* the most iterations of a loop in a loop
                                            whose end is predicted */
-    int window;                         /* instructions in flight */
+    int window;                         /* instructions in flight, */
+    int words;                          /* and of them, those on words but for
+                                           loads and stores, or 0 if any number */
+    int pointers;                       /* whether to count the adds by which a loop
+                                           moves on the pointers to its arrays */
     /* The cost of an op, not a control op, on Z64 (0), or on floats (1) or
        doubles (2): cost[op], or where its nr is 0 (not given), rest.  For a
        vector that a register holds, first vcost[op], unless vcost is NULL. */

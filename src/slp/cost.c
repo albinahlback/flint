@@ -25,9 +25,11 @@
  *    from one to the other (as a sum does, of the latency of the add);
  *  - a share of the length of the longest chain of dependent instructions in
  *    the body, as far as iterations overlap in the window of instructions that
- *    the machine looks at (see _overlap);
+ *    the machine looks at, or that of those on words (see _overlap);
  *
- * and an iteration is taken to need the most of these.  Loops of a count
+ * and an iteration is taken to need the most of these.  What comes after a loop
+ * does not wait for it to end, but only for its results if it needs them, and
+ * till its last iteration is issued.  Loops of a count
  * not known are taken to run SLP_TRIPS times, or as often as said
  * (slp_loop_expect), and of the arms of an if, each half the time, or as often
  * as said (slp_if_prob); the branch is then taken
@@ -70,11 +72,13 @@ enum { KIND_FLOAT, KIND_VEC, KIND_WORD, NR_KINDS };
 typedef struct
 {
     double nr;                      /* instructions */
+    double words;                   /* of them on words, but loads and stores */
     double lost;                    /* cycles in which none are issued */
     double jumps;                   /* branches back to the beginning of a loop */
     double use[MAX_SETS + 1];       /* cycles of each set of units (of those
                                        not seen, the last) */
-    double end;                     /* when the last result is there */
+    double end;                     /* when the last result is there, */
+    double front;                   /* and when what comes next is issued */
 }
 slp_cost_sum_struct;
 
@@ -177,6 +181,15 @@ _ins_cost(const slp_cost_struct * o, slp_ins_srcptr ins)
     if (o->own != NULL && o->own[ins - o->p->ins] != NULL)
         return o->own[ins - o->p->ins];
     return _op_cost(o->mach, (slp_op_t) ins->op, _in_freg(o->p, v) ? o->fl : 0, o->p->vals[v].lanes > 1);
+}
+
+/* Whether ins computes with words, and does not load or store. */
+static int
+_on_words(const slp_cost_struct * o, slp_ins_srcptr ins)
+{
+    slp_val v = _ins_val(o, ins);
+
+    return ins->op != SLP_OP_LOAD && ins->op != SLP_OP_STORE && !_in_freg(o->p, v) && o->p->vals[v].lanes == 1;
 }
 
 /* Has instruction ix take nr of the c->nr instructions of the op of cost c, and
@@ -898,6 +911,7 @@ _add(slp_cost_sum_struct * s, const slp_cost_sum_struct * x, double c)
     int k;
 
     s->nr += c * x->nr;
+    s->words += c * x->words;
     s->lost += c * x->lost;
     s->jumps += c * x->jumps;
     for (k = 0; k < MAX_SETS; k++)
@@ -962,6 +976,36 @@ _moves(const slp_cost_struct * o, slp_cost_sum_struct * s, slong ix)
 
 static void _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct * s);
 
+/* The arrays that the loop at ix, but not a loop in it, loads from or stores to
+ * at indices that change (32 at most): it has a pointer into each. */
+static int
+_pointers(const slp_cost_struct * o, slong ix)
+{
+    slp_srcptr p = o->p;
+    uint32_t arr[32];
+    slong jx;
+    int nr = 0, k;
+
+    for (jx = ix + 1; jx < o->match[ix]; jx++)
+    {
+        slp_ins_srcptr ins = p->ins + jx;
+        slp_val_info_srcptr v;
+        int store = (ins->op == SLP_OP_STORE);
+
+        if (ins->op == SLP_OP_LOOP_BEGIN || ins->op == SLP_OP_DO_BEGIN)
+            jx = o->match[jx];
+        if (!store && ins->op != SLP_OP_LOAD)
+            continue;
+        v = p->vals + ins->in[store];
+        if (v->kind != SLP_VAL_INS || (slong) v->aux < ix)
+            continue;
+        for (k = 0; k < nr && arr[k] != ins->in[1 + store]; k++) ;
+        if (k == nr && nr < 32)
+            arr[nr++] = ins->in[1 + store];
+    }
+    return nr;
+}
+
 /* The loop beginning at ix, starting once all before it is done (as far as
  * iterations of a loop around it overlap, so do these). */
 static void
@@ -974,7 +1018,7 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     slong nr = top->nr_in - !is_do, k;
     slp_val c = top->out0 + !is_do;
     slp_cost_sum_struct x[2];
-    double trips = SLP_TRIPS, start = s->end, step = 1, body, prev;
+    double trips = SLP_TRIPS, start = s->front, step = 1, body, prev, end, miss = 0;
     int pass, nr_pass = (depth < MAX_TWICE && nr != 0) ? 2 : 1;
     slong around = o->loop;
 
@@ -985,6 +1029,10 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     if (trips <= 0)
         trips = 0;
 
+    /* (all that is carried is taken to be there at once) */
+    for (k = 0; k < top->nr_in; k++)
+        if (p->vals[in[k]].kind != SLP_VAL_CONST)
+            start = FLINT_MAX(start, o->time[in[k]]);
     for (k = 0; k < top->nr_out; k++)
         o->time[top->out0 + k] = start;
 
@@ -992,7 +1040,7 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     for (pass = 0; pass < nr_pass; pass++)
     {
         memset(x + pass, 0, sizeof(slp_cost_sum_struct));
-        x[pass].end = start;
+        x[pass].end = x[pass].front = start;
         _range(o, ix + 1, o->match[ix], depth + 1, x + pass);
 
         for (k = 0; k < nr; k++)
@@ -1015,23 +1063,42 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
 
     o->loop = around;
     if (around >= 0 && trips > o->mach->exits)
-        s->lost += o->mach->miss[0];
+    {
+        miss = o->mach->miss[0];
+        s->lost += miss;
+    }
 
     /* (the end of the loop is one instruction, a branch) */
     x[0].nr += 1;
+    x[0].words += 1;
     x[0].jumps += 1;
     _use(o, x, o->step, 1);
+    if (o->mach->pointers)
+    {
+        int nr_ptr = _pointers(o, ix);
+
+        /* (they are part of the loads and stores) */
+        x[0].words += nr_ptr;
+        _use(o, x, o->step, nr_ptr);
+    }
     _moves(o, x, o->match[ix]);
     _moves(o, s, ix);
     body = x[0].end - start;
     step = FLINT_MAX(step, _cycles(o, x));
     step = FLINT_MAX(step, body * _overlap(o->mach->window / x[0].nr));
+    if (o->mach->words != 0)
+        step = FLINT_MAX(step, body * _overlap(o->mach->words / x[0].words));
 
     _add(s, x, trips);
+    end = start;
     if (trips > 0)
-        s->end = start + (trips - 1) * step + FLINT_MAX(body, step);
+    {
+        end = start + (trips - 1) * step + FLINT_MAX(body, step);
+        s->front = start + (trips - 1) * step + FLINT_MIN(step, body) + miss;
+    }
+    s->end = FLINT_MAX(s->end, end);
     for (k = 0; k < bot->nr_out; k++)
-        o->time[bot->out0 + k] = s->end;
+        o->time[bot->out0 + k] = end;
 }
 
 /* How often the then arm of an IF is run. */
@@ -1089,18 +1156,22 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
 
                 memset(&x, 0, sizeof(x));
                 x.end = s->end;
+                x.front = s->front;
                 _range(o, ix + 1, mid, depth, &x);
                 _add(s, &x, then);
                 if (p->ins[mid].op == SLP_OP_ELSE)
                 {
-                    t = x.end;
+                    slp_cost_sum_struct y = x;
+
                     memset(&x, 0, sizeof(x));
-                    x.end = t;
+                    x.end = y.end;
+                    x.front = y.front;
                     end = o->match[mid];
                     _range(o, mid + 1, end, depth, &x);
                     _add(s, &x, 1 - then);
                 }
                 s->end = x.end;
+                s->front = x.front;
                 for (k = 0; k < p->ins[end].nr_out; k++)
                 {
                     t = o->time[_slots(p, p->ins + end)[k]];
@@ -1127,6 +1198,8 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
 
         c = _ins_cost(o, ins);
         s->nr += c->nr;
+        s->words += _on_words(o, ins) * c->nr;
+        s->front += c->nr / (double) o->mach->issue;
         _use(o, s, c, 1);
         _moves(o, s, ix);
         t = _latest(o, ix, in, ins->nr_in) + c->latency;
