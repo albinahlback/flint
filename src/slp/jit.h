@@ -228,6 +228,8 @@ typedef struct
     int pairs;                          /* whether products of vectors of limbs
                                            of 32 bits are kept as _slp_pairs has
                                            them */
+    int masks;                          /* whether an op on vectors and a SEL by
+                                           BITS of what it gives are one op */
 }
 slp_machine_struct;
 

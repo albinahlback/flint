@@ -1241,7 +1241,28 @@ on Zen 4 (medians of 7 rounds, old and new code in turn).  On the Xeon uint32 xo
 the sum of doubles took 1 cycle more for n < 32; but with the same op put in the old
 code, and a nop for the 6 bytes saved, nothing is slower and the sum of doubles takes
 278 cycles before, 266 after for n = 1000.  So that cycle is due to where the code after
-it is placed.  The cost model still counts the two as two.
+it is placed.
+
+The cost model counts the two as one (_masked in cost.c; 2026-12-25), as often as
+_merge makes them so in all random programs and 14 kernels.  For these, with 12 trip
+counts expected and 6 targets, 10 of 1008 choices change.  Cycles a call, before and
+after, for the n expected in all calls, n within half of it, and n from 1 to twice it:
+
+| | n | same n | near | 1 to 2 n |
+|---|---|---|---|---|
+| Zen 4, 256, uint32 xor | 5 | 12.2, 8.4 | 14.5, 8.4 | 14.7, 10.2 |
+| Zen 4, 512, double sum | 8 | 9.7, 10.3 | 10.9, 11.6 | 11.0, 11.6 |
+| Zen 4, 512, double sum | 12 | 11.1, 11.7 | 11.8, 12.3 | 12.2, 12.6 |
+| Zen 4, 512, double sum | 15 | 11.4, 12.0 | 12.5, 12.8 | 13.5, 13.7 |
+| Zen 4, 512, float dot | 100 | 28.3, 27.6 | 27.9, 28.0 | 27.8, 27.7 |
+| Xeon, 512, double sum | 15 | 10.3, 13.0 | 13.2, 15.1 | 13.4, 14.5 |
+| Xeon, 512, uint32 xor | 100 | 16.5, 16.0 | 24.4, 26.6 | 18.6, 20.0 |
+| Xeon, 512, float dot | not said | 20.0, 20.0 | 24.2, 23.4 | 19.7, 19.4 |
+
+(On the Xeon 5% of the times of code that is the same differ by 14% or more.)  The sums of
+doubles are close calls: the larger W is estimated at 5% more, which MORE in compiler.c
+allows.  The estimates are not nearer to the times on the whole: these are 1.4 to 1.7
+times as long, and spread about that as much as before.
 
 ### Alignment
 

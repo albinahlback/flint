@@ -883,8 +883,44 @@ _vec_count(const slp_compiler_t c, unsigned op)
     return n;
 }
 
-/* The ops under a mask (vmerge) in the code of _vec_conds. */
-static slong _vec_nr_merged;
+/* The ops under a mask (vmerge) in the code of _vec_conds, and those of them that
+ * _slp_cost was found to see. */
+static slong _vec_nr_merged, _vec_nr_seen;
+
+/* The SELs that _slp_cost takes to be one with an op, in a program without loops and
+ * ifs: how much less it takes on a machine with masks, where SELs take 100 cycles of
+ * a unit, and all else next to none. */
+static slong
+_vec_merged(slp_compiler_t c)
+{
+    slp_op_cost_struct cost[SLP_OP_COUNT][3];
+    slp_machine_struct m;
+    double x[2];
+    slong k;
+
+    memset(cost, 0, sizeof(cost));
+    memset(&m, 0, sizeof(m));
+    m.issue = 255;
+    m.nr_regs = 14;
+    m.nr_fregs = 30;
+    m.window = 1000000;
+    m.cost = (const slp_op_cost_struct (*)[3]) cost;
+    for (k = 0; k < 3; k++)
+    {
+        m.rest[k].nr = m.rest[k].use = 1;
+        m.rest[k].units = 0xfffffffe;
+        cost[SLP_OP_SEL][k].nr = 1;
+        cost[SLP_OP_SEL][k].use = 100;
+        cost[SLP_OP_SEL][k].units = 1;
+    }
+    for (k = 0; k < 2; k++)
+    {
+        m.masks = (int) k;
+        _slp_arena_reset(&c->arena);
+        x[k] = _slp_cost(&c->work, &m, &c->arena);
+    }
+    return (slong) ((x[0] - x[1]) / 100 + 0.5);
+}
 
 /* The entries of the arrays of _vec_conds, and what is there after them, which
  * must stay as it is. */
@@ -982,9 +1018,12 @@ _vec_conds(slp_compiler_t c, int kind, flint_rand_t state)
                     case 1: e = slp_sub(p, u, e); break;
                     case 2: e = slp_mul(p, u, e); break;
                     case 3: e = slp_max(p, u, e); break;
-                    default: e = slp_fma(p, u, e, w);
+                    default: e = slp_fma(p, u, e, n_randint(state, 2) ? w : v[n_randint(state, nr)]);
                 }
                 v[nr++] = slp_sel(p, g, e, w);
+                /* (or not, if it is read again) */
+                if (n_randint(state, 4) == 0)
+                    v[nr++] = e;
                 break;
             case 0: f[nf++] = slp_lt(p, u, w); break;
             case 1: f[nf++] = slp_not(p, g); other = 1; break;
@@ -1034,7 +1073,22 @@ _vec_conds(slp_compiler_t c, int kind, flint_rand_t state)
             _slp_mir_print(&c->mir);
             flint_throw(FLINT_ERROR, "vectors: conditions: %wd masked stores\n", nk);
         }
-        _vec_nr_merged += _vec_count(c, X86M_VMERGE);
+        nk = _vec_count(c, X86M_VMERGE);
+        _vec_nr_merged += nk;
+
+        for (m = 0; m < c->work.nr_ins && c->work.ins[m].op > SLP_OP_FI; m++) ;
+        if (m == c->work.nr_ins && (_vec_target.features & SLP_X86_EVEX) != 0)
+        {
+            slong seen = _vec_merged(c);
+
+            _vec_nr_seen += seen;
+            if (seen != nk)
+            {
+                slp_print(&c->work);
+                _slp_mir_print(&c->mir);
+                flint_throw(FLINT_ERROR, "vectors: %wd ops under a mask, %wd by _slp_cost\n", nk, seen);
+            }
+        }
     }
 
     slp_clear(p);
@@ -1489,12 +1543,14 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
                 _vec_memory(c, single, state);
         }
 
-        _vec_nr_merged = 0;
+        _vec_nr_merged = _vec_nr_seen = 0;
         for (iter = 0; iter < 1000 * mult; iter++)
             _vec_conds(c, iter % 3, state);
         if ((_vec_nr_merged != 0) != (_vec_target.arch == SLP_ARCH_X86_64
                     && (_vec_target.features & SLP_X86_EVEX) != 0))
             TEST_FUNCTION_FAIL("conditions: %wd ops under a mask, target %d\n", _vec_nr_merged, tgt);
+        if (_vec_nr_merged != 0 && _vec_nr_seen == 0)
+            TEST_FUNCTION_FAIL("conditions: _slp_cost saw no ops under a mask, target %d\n", tgt);
 
         _vec_perms(c, tgt >= 2);
         for (iter = 0; iter < 90; iter++)

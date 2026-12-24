@@ -55,7 +55,8 @@
  * not takes no longer than the one of them that takes longer.
  *
  * Not seen are dependencies through memory, caches, how well a branch is
- * predicted, and what instruction selection makes of several ops together. */
+ * predicted, and what instruction selection makes of several ops together, but for
+ * products of pairs and ops under a mask (see _pairs and _masked). */
 
 #include <string.h>
 #include "gr.h"
@@ -102,8 +103,9 @@ typedef struct
     uint8_t * back;
     slong * at;
     slp_op_cost_struct ** own;      /* instruction -> what it takes if that is not
-                               in the table: some ADCs and SBBs on vectors, and
-                               ops on pairs (see _slp_pairs); or NULL */
+                               in the table: some ADCs and SBBs on vectors, ops
+                               on pairs (see _slp_pairs), and ops under a mask
+                               (see _masked); or NULL */
     slp_val * pair_lo;      /* instruction that makes a sum of pairs -> its low
                                half, others -> SLP_NONE; or NULL */
     char * fold;            /* value -> whether it is a NEG that is only made
@@ -417,6 +419,85 @@ _pairs(slp_cost_struct * o, slp_arena_ptr a)
                 need[s[k]] |= JOINED;
     }
 #undef NEED_PAIR
+}
+
+/* Whether the last instruction that ins, on vectors, is made of can be under a mask,
+ * where the lanes not in it are those of old. */
+static int
+_maskable(const slp_cost_struct * o, slp_ins_srcptr ins, slp_val old)
+{
+    switch (ins->op)
+    {
+        case SLP_OP_ADD: case SLP_OP_SUB: case SLP_OP_MUL: case SLP_OP_SQR:
+        case SLP_OP_MIN: case SLP_OP_NEG:
+            return 1;
+        case SLP_OP_DIV: case SLP_OP_INV: case SLP_OP_ABS:
+            return o->fl != 0;
+        case SLP_OP_MULLO: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_NOT:
+            return o->fl == 0;
+        /* (of floats that may be NaNs, last is what makes them) */
+        case SLP_OP_MAX:
+            return o->fl == 0 || (ins->flags & (SLP_INS_FINITE | SLP_INS_NO_SIGNED_ZEROS))
+                                        == (SLP_INS_FINITE | SLP_INS_NO_SIGNED_ZEROS);
+        /* (of floats, it writes where its addend was) */
+        case SLP_OP_FMA:
+            return o->fl == 0 || _slots(o->p, ins)[2] == old;
+        default:
+            return 0;
+    }
+}
+
+/* Sets o->own for an op whose value only a SEL by BITS reads, in the same block, and
+ * for the SEL, where the two are one op under a mask (as _slp_x86_fold makes them):
+ * the SEL is taken to do it all, as that starts when the mask and the lanes to
+ * keep are there too, and the op nothing. */
+static void
+_masked(slp_cost_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    uint8_t * nr_use = NULL;
+    slong ix, k, top = 0;
+
+    if (!o->mach->masks)
+        return;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = _slots(p, ins);
+        const slp_op_cost_struct * c;
+        slong jx;
+
+        if (ins->op <= SLP_OP_FI)
+            top = ix + 1;
+        if (ins->op != SLP_OP_SEL || p->vals[ins->out0].lanes == 1 || p->vals[ins->out0].type != SLP_MAIN
+                || p->vals[s[0]].kind != SLP_VAL_INS || p->ins[p->vals[s[0]].aux].op != SLP_OP_BITS
+                || p->vals[s[1]].kind != SLP_VAL_INS)
+            continue;
+
+        /* (up to 2) */
+        if (nr_use == NULL)
+        {
+            nr_use = _slp_arena_alloc(a, p->nr_vals);
+            memset(nr_use, 0, p->nr_vals);
+            for (jx = 0; jx < p->nr_ins; jx++)
+                for (k = 0; k < p->ins[jx].nr_in; k++)
+                {
+                    slp_val v = _slots(p, p->ins + jx)[k];
+
+                    if (v != SLP_NONE)
+                        nr_use[v] = FLINT_MIN(nr_use[v] + 1, 2);
+                }
+        }
+
+        jx = p->vals[s[1]].aux;
+        if (jx < top || nr_use[s[1]] != 1 || (o->own != NULL && o->own[jx] != NULL)
+                || !_maskable(o, p->ins + jx, s[2]))
+            continue;
+        c = _ins_cost(o, p->ins + jx);
+        _set_own(o, ix, c, c->nr, c->latency, a);
+        _set_own(o, jx, c, 0, 0, a);
+    }
 }
 
 static void
@@ -1262,6 +1343,7 @@ _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
     o.pair_lo = NULL;
     _carries(&o, a);
     _pairs(&o, a);
+    _masked(&o, a);
     _units(&o, 0);
     _match(&o, a);
     _folded(&o, a);
