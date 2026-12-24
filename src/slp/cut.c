@@ -25,18 +25,19 @@
  *     loop n & (W - 1): with j = b + l, body at j
  *
  * where the rest is left out if W divides mult.  It comes last, so that the
- * pieces start where the arrays do, which may be aligned.  All of these are
- * again independent, and pass on what the loop carried from one to the next.
- * If n is a constant, so are m and the count of the rest,
- * and a loop that would not run is left out.  If the loop carries sums, and n
- * may be less than W, the pieces are in an if (m != 0), as there is more to do
- * for these than to run the loop: setting up the lanes, and adding them up.
- * (Not if a loop around it carries them too: that is then done outside it.)
+ * pieces start where the arrays do, which may be aligned.  Where W is more than
+ * the V lanes of a register, the rest is itself cut into pieces of V, fewer than
+ * W / V, and a rest of less than V.  All of these are again independent, and
+ * pass on what the loop carried from one to the next.  If n is a constant, so
+ * are m and the other counts, and a loop that would not run is left out.  If the
+ * loop carries sums, and n may be less than V, the pieces are in an if, as there
+ * is more to do for these than to run the loop: setting up the lanes, and adding
+ * them up.  So are those of W, in one of their own, if there may be others.
  *
  * Where the loop is expected to run n times (slp_loop_expect, or else as cost.c
- * takes it), the rest is expected to run (W - 1) / 2 times, as if all rests were
- * as likely, or, if n < W, n times (W - 1 at most), and the pieces make the
- * others.
+ * takes it), the rest is expected to run (V - 1) / 2 times, as if all rests were
+ * as likely, or, if n < V, n times, and so for the pieces of V; those of W make
+ * the others.
  *
  * It is done where vectors may come of it (compiler.c then takes the W that is
  * estimated to be best, or the loop as it was):
@@ -319,100 +320,153 @@ _piece(slp_cut_struct * o, slong ix, slp_val base, slp_val n, int32_t min, int32
     slp_loop_end(q, l, s, s);
 }
 
-/* Whether the loop at ix carries a value, and none that a loop around it does. */
-static int
-_alone(const slp_cut_struct * o, slong ix)
+/* Appends the pieces of w iterations, m of them (c if that is a constant, else
+ * c < 0), of the loop at ix, from iteration base on (or 0 if that is SLP_NONE).
+ * x is how many are expected, and s as for _piece. */
+static void
+_pieces(slp_cut_struct * o, slong ix, slp_val base, int w, slp_val m, int64_t c, int32_t min, int32_t mult,
+        double x, slp_val * s)
 {
-    slp_srcptr p = o->p;
-    slong nr = p->ins[ix].nr_in - 1, k;
+    slp_ptr q = o->q;
+    slong nr = o->p->ins[ix].nr_in - 1, j;
+    slp_val k = slp_const_z64(q, FLINT_BIT_COUNT((ulong) w) - 1), vw = slp_const_z64(q, w), b;
+    slp_loop l;
 
-    for (k = 0; k < nr; k++)
-    {
-        slp_val_info_srcptr v = p->vals + _slots(p, p->ins + ix)[1 + k];
-
-        if (v->kind == SLP_VAL_INS && p->ins[v->aux].op == SLP_OP_LOOP_BEGIN)
-            return 0;
-    }
-    return nr != 0;
+    slp_fit_length(q, 2, 2 + nr, 3 + nr);
+    l = slp_loop_begin(q, m, min, mult, nr, s);
+    /* (of a count that _slp_widen takes, it would take this loop, not that of
+       a piece) */
+    if (c < 2 || c > MAX_WIDTH)
+        slp_loop_independent(q, l);
+    if (c < 0)
+        slp_loop_expect(q, l, x);
+    slp_fit_length(q, 2, 2, 0);
+    b = slp_mul_2exp(q, slp_loop_index(l), k);
+    if (base != SLP_NONE)
+        b = slp_add(q, base, b);
+    for (j = 0; j < nr; j++)
+        s[j] = slp_loop_carried(l, j);
+    _piece(o, ix, b, vw, w, w, 0, s);
+    slp_fit_length(q, 1, nr, 1 + nr);
+    slp_loop_end(q, l, s, s);
 }
 
-/* Appends the loop at ix, cut into pieces of w. */
+/* Begins an if (m != 0), taken with probability x, for nr sums, */
+static slp_cond
+_if_any(slp_ptr q, slp_val m, double x, slong nr)
+{
+    slp_val zero = slp_const_z64(q, 0);
+    slp_cond h;
+
+    slp_fit_length(q, 2, 1, 4);
+    h = slp_if(q, slp_ne(q, m, zero), nr);
+    slp_if_prob(q, h, x);
+    return h;
+}
+
+/* and ends it: they are t if it is taken, else t0, and t is set to that. */
 static void
-_cut(slp_cut_struct * o, slong ix, int w)
+_fi_any(slp_ptr q, slp_cond h, slp_val * t, const slp_val * t0, slong nr)
+{
+    slp_fit_length(q, 2, nr, 2 * (nr + 1));
+    slp_else(q, h, t);
+    slp_fi(q, h, t0, t);
+}
+
+/* Appends the loop at ix, cut into pieces of w, then of v < w if v is not 0. */
+static void
+_cut(slp_cut_struct * o, slong ix, int w, int v)
 {
     slp_srcptr p = o->p;
     slp_ptr q = o->q;
     const uint32_t * s = _slots(p, p->ins + ix);
     slong nr = p->ins[ix].nr_in - 1, j;
     int32_t min = (int32_t) s[1 + nr], mult = (int32_t) s[2 + nr];
-    int sh = FLINT_BIT_COUNT((ulong) w) - 1, whole = (mult % w == 0), cn, check;
-    slp_val n = _map(o, s[0]), k = slp_const_z64(q, sh), vw = slp_const_z64(q, w), m, b, rest;
-    slp_loop l;
-    int64_t c = 0;
-    double x = _slp_loop_expected(p->ins + ix), y;
+    int last = v ? v : w, sh = FLINT_BIT_COUNT((ulong) w) - 1, lsh = FLINT_BIT_COUNT((ulong) last) - 1;
+    int cn, check, check_w = 0;
+    slp_val n = _map(o, s[0]), m, m2 = SLP_NONE, b2 = SLP_NONE, all = SLP_NONE, vsh, vlsh, mask;
+    slp_cond h = { 0 }, h_w = { 0 };
+    int64_t c = -1, c2 = -1;
+    double x = _slp_loop_expected(p->ins + ix), x0, x2 = 0;
     slp_val * t = o->next, * t0 = o->next + nr;
-    slp_cond h = { 0 };
 
     for (j = 0; j < nr; j++)
         t[j] = t0[j] = _map(o, s[1 + j]);
     cn = _const(p, s[0], &c);
+
+    /* how many iterations are expected in the rest, and pieces of v */
     if (x == 0)
         x = SLP_TRIPS;
-    y = whole ? 0 : (x < w) ? FLINT_MIN(x, w - 1) : (w - 1) / 2.0;
-    slp_fit_length(q, 3, 3, 0);
-    m = cn ? slp_const_z64(q, c >> sh) : slp_div_2exp(q, n, k);
+    x0 = (mult % last == 0) ? 0 : (x < last) ? FLINT_MIN(x, last - 1) : (last - 1) / 2.0;
+    if (v != 0)
+        x2 = (x < w) ? (x - x0) / v : (w / v - 1) / 2.0;
 
-    check = !cn && min < w && _alone(o, ix);
+    /* (constants take their own space) */
+    vsh = slp_const_z64(q, sh);
+    vlsh = slp_const_z64(q, lsh);
+    slp_fit_length(q, 1, 1, 0);
+    m = cn ? slp_const_z64(q, c >> sh) : slp_div_2exp(q, n, vsh);
+    if (v != 0 && mult % w != 0)
+    {
+        if (cn)
+        {
+            c2 = (c & (w - 1)) >> lsh;
+            m2 = slp_const_z64(q, c2);
+            b2 = slp_const_z64(q, (c >> sh) << sh);
+        }
+        else
+        {
+            mask = slp_const_z64(q, w / v - 1);
+            slp_fit_length(q, 3, 3, 0);
+            all = slp_div_2exp(q, n, vlsh);
+            m2 = slp_and(q, all, mask);
+            b2 = slp_mul_2exp(q, m, vsh);
+        }
+    }
+    if (all == SLP_NONE)
+        all = m;
+
+    /* (without a rest a loop around may keep the lanes of sums, and there are
+       pieces unless n = 0) */
+    check = !cn && min < last && mult % last != 0 && nr != 0;
     if (check)
+        h = _if_any(q, all, x >= last, nr);
+    /* (and those of w by themselves, if there are others) */
+    if (check && m2 != SLP_NONE)
     {
-        slp_val zero = slp_const_z64(q, 0);
-
-        slp_fit_length(q, 2, 1, 4);
-        h = slp_if(q, slp_ne(q, m, zero), nr);
-        slp_if_prob(q, h, x >= w);
+        check_w = 1;
+        h_w = _if_any(q, m, x >= w, nr);
     }
 
-    slp_fit_length(q, 2, 2 + nr, 3 + nr);
-    l = slp_loop_begin(q, m, min >> sh, whole ? mult >> sh : 1, nr, t);
-    /* (of a count that _slp_widen takes, it would take this loop, not that of
-       a piece) */
-    if (!cn || (c >> sh) < 2 || (c >> sh) > MAX_WIDTH)
-        slp_loop_independent(q, l);
-    if (!cn)
-        slp_loop_expect(q, l, check ? FLINT_MAX((x - y) / w, 1) : (x - y) / w);
-    b = slp_mul_2exp(q, slp_loop_index(l), k);
-    for (j = 0; j < nr; j++)
-        t[j] = slp_loop_carried(l, j);
-    _piece(o, ix, b, vw, w, w, 0, t);
-    slp_fit_length(q, 1, nr, 1 + nr);
-    slp_loop_end(q, l, t, t);
+    _pieces(o, ix, SLP_NONE, w, m, cn ? c >> sh : -1, min >> sh, (mult % w == 0) ? mult >> sh : 1,
+            check ? FLINT_MAX((x - x0 - x2 * v) / w, 1) : FLINT_MAX(x - x0 - x2 * v, 0) / w, t);
+    if (check_w)
+        _fi_any(q, h_w, t, t0, nr);
+    if (m2 != SLP_NONE && c2 != 0)
+        _pieces(o, ix, b2, v, m2, c2, 0, FLINT_MIN(mult & -mult, w) > v ? (mult & -mult) / v : 1, x2, t);
+
     if (check)
-    {
-        slp_fit_length(q, 2, nr, 2 * (nr + 1));
-        slp_else(q, h, t);
-        slp_fi(q, h, t0, t);
-    }
-    for (j = 0; j < nr; j++)
-        o->map[p->ins[o->end[ix]].out0 + j] = t[j];
+        _fi_any(q, h, t, t0, nr);
 
-    if (whole || (cn && (c & (w - 1)) == 0))
-        return;
-
-    if (cn)
+    if (mult % last != 0 && !(cn && (c & (last - 1)) == 0))
     {
-        rest = slp_const_z64(q, c & (w - 1));
-        b = slp_const_z64(q, c - (c & (w - 1)));
-    }
-    else
-    {
-        slp_val mask = slp_const_z64(q, w - 1);
+        slp_val b, rest;
 
-        slp_fit_length(q, 2, 2, 0);
-        rest = slp_and(q, n, mask);
-        b = slp_mul_2exp(q, m, k);
+        if (cn)
+        {
+            rest = slp_const_z64(q, c & (last - 1));
+            b = slp_const_z64(q, c - (c & (last - 1)));
+        }
+        else
+        {
+            mask = slp_const_z64(q, last - 1);
+            slp_fit_length(q, 2, 2, 0);
+            rest = slp_and(q, n, mask);
+            b = slp_mul_2exp(q, all, vlsh);
+        }
+        /* (what divides n and the last pieces divides the rest) */
+        _piece(o, ix, b, rest, 0, mult & -mult, cn ? 0 : x0, t);
     }
-    /* (what divides n and w divides the rest) */
-    _piece(o, ix, b, rest, 0, mult & -mult, cn ? 0 : y, t);
     for (j = 0; j < nr; j++)
         o->map[p->ins[o->end[ix]].out0 + j] = t[j];
 }
@@ -453,12 +507,13 @@ _signature(slp_cut_struct * o)
 }
 
 slong
-_slp_cut(slp_t q, const slp_t p, int w, slp_arena_ptr a)
+_slp_cut(slp_t q, const slp_t p, int w, int v, slp_arena_ptr a)
 {
     slp_cut_struct o;
     slong ix, nr, nr_vals = FLINT_MAX(p->nr_vals, 1), width = 1;
 
     FLINT_ASSERT(w >= 2 && w <= MAX_WIDTH && (w & (w - 1)) == 0);
+    FLINT_ASSERT(v == 0 || (v >= 2 && v < w && (v & (v - 1)) == 0));
 
     /* (q is left empty if nothing is cut) */
     for (ix = 0; ix < p->nr_ins; ix++)
@@ -491,7 +546,7 @@ _slp_cut(slp_t q, const slp_t p, int w, slp_arena_ptr a)
     {
         if (o.end[ix] != 0)
         {
-            _cut(&o, ix, w);
+            _cut(&o, ix, w, v);
             ix = o.end[ix];
         }
         else

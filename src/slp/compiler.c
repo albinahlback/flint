@@ -325,17 +325,22 @@ _guards(slp_compiler_t c, slp_srcptr p, const slp_machine_struct * mach, const u
     return guard;
 }
 
-/* A larger W is only taken if the time estimated is less by this factor, as it
- * leaves a longer rest (see plan.c, which does so too). */
-#define MORE 1.05
+/* A larger W is taken if this times the time estimated is less, so also if it
+ * seems a little slower: it is faster if there are more iterations than thought,
+ * and hardly slower if there are fewer, as the rest is in vectors too. */
+#define MORE 0.95
+
+/* But vectors are only taken if this times their time is less than that of
+ * scalars: where these are close, the vectors were mostly slower. */
+#define VECTORS 1.05
 
 /* Sets c->work to c->base with its loops widened, after those of n iterations
- * are cut into pieces of w if that is not 0, on limbs of the ring limb if it is
+ * are cut into pieces of w, then v, if w is not 0, on limbs of the ring limb if it is
  * over Z/nZ, and cost to its estimated time.  Returns 0 if there is nothing to
  * be widened, or cut, or it can not be done. */
 static int
 _widened(double * cost, slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t,
-        gr_ctx_struct * limb, int w, uint32_t fp)
+        gr_ctx_struct * limb, int w, int v, uint32_t fp)
 {
     gr_ctx_struct * ctx = c->base.ctx;
     const slp_machine_struct * mach = _slp_compiler_machine(c, t);
@@ -346,7 +351,7 @@ _widened(double * cost, slp_compiler_t c, const slp_backend_struct * B, const sl
     if (w != 0)
     {
         _slp_reset(&c->work, ctx);
-        if (_slp_cut(&c->work, p, w, &c->arena) == 0)
+        if (_slp_cut(&c->work, p, w, (w > v) ? v : 0, &c->arena) == 0)
             return 0;
         _check(&c->work, "_slp_cut");
         p = &c->work;
@@ -400,7 +405,7 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
        often worse than better, sums too) */
     FLINT_SWAP(slp_struct, c->base, c->work);
     for (w = 0; w <= 4 * v; w = (w == 0) ? v : 2 * w)
-        if (_widened(&x, c, B, t, wide, w, fp) && (!any || MORE * x < cost))
+        if (_widened(&x, c, B, t, wide, w, v, fp) && (!any || MORE * x < cost))
         {
             FLINT_SWAP(slp_struct, c->best, c->work);
             cost = x;
@@ -415,7 +420,7 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     if (any && status == SLP_SUCCESS)
     {
         _slp_arena_reset(&c->arena);
-        any = (cost < _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena));
+        any = (VECTORS * cost < _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena));
     }
     if (any)
     {

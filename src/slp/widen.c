@@ -74,7 +74,11 @@
  * so on for the loops around that one.  Before the outermost of these, the lanes
  * are set to what changes nothing (0, -0 for floats, or 1 for a product), and
  * after it, they and what s was before it are added up; or, for MIN, MAX, AND
- * and OR, they are all set to that, which may be used more than once.
+ * and OR, they are all set to that, which may be used more than once.  Where
+ * the next such loop, of fewer lanes, goes on with s (the pieces of V that
+ * _slp_cut makes after those of W), the lanes are only added up to as many as
+ * it has, and it goes on with these; also out of an if around the first loop,
+ * which passes on empty lanes if it is not taken.
  *
  * Nothing made here is shared: the same BROADCAST may be made many times,
  * and inside of loops, for simplify to merge and move out. */
@@ -133,6 +137,10 @@ typedef struct
     /* of a value carried that is a sum kept in lanes: its op, or 0, how many
        lanes, and whether this is the outermost loop that does so */
     uint8_t * sum, * sum_width, * sum_top;
+    /* and of the outermost: whose lanes, once added up to fewer, it goes on
+       with, and which goes on with its (or SLP_NONE); and of the result of an
+       if that passes these on, the latter too */
+    slp_val * sum_from, * sum_to, * sum_if;
     int reg;                /* the lanes of a register */
 }
 slp_widen_struct;
@@ -872,10 +880,68 @@ _idempotent(int op)
     return op != SLP_OP_ADD && op != SLP_OP_MUL && op != SLP_OP_XOR;
 }
 
-/* What the lanes of the sum that c of p carries are before its loop, where it
- * is v. */
+/* What the value c that a loop of p carries is before that. */
 static slp_val
-_sum_begin(slp_widen_struct * o, slp_val c, slp_val v)
+_before(slp_srcptr p, slp_val c)
+{
+    slp_ins_srcptr ins = p->ins + p->vals[c].aux;
+
+    return _slots(p, ins)[c - ins->out0];
+}
+
+/* Has the outermost loops that carry the lanes of a sum go on with those of the
+ * one before, if that has more, and its sum is of no other use.  That one may be
+ * in the then arm of an if, whose result is else what the sum was before it. */
+static void
+_chain(slp_widen_struct * o)
+{
+    slp_srcptr p = o->p;
+    slp_val c, d, v;
+
+    for (c = 0; c < p->nr_vals; c++)
+        o->sum_from[c] = o->sum_to[c] = o->sum_if[c] = SLP_NONE;
+    for (c = 0; c < p->nr_vals && o->reg > 1; c++)
+    {
+        slp_ins_srcptr end;
+        slp_val r = SLP_NONE, other = SLP_NONE;
+
+        if (!o->sum_top[c] || p->vals[c].type != SLP_MAIN)
+            continue;
+        v = _before(p, c);
+        if (p->vals[v].kind != SLP_VAL_INS || o->nr_use[v] != 1)
+            continue;
+        end = p->ins + p->vals[v].aux;
+        if (end->op == SLP_OP_FI)
+        {
+            slong k = v - end->out0, begin = _slots(p, end)[end->nr_in];
+
+            if (o->away[begin] || o->other[begin] < 0)
+                continue;
+            r = v;
+            other = _slots(p, end)[k];
+            v = _slots(p, p->ins + o->other[begin])[k];
+            if (p->vals[v].kind != SLP_VAL_INS || o->nr_use[v] != 1)
+                continue;
+            end = p->ins + p->vals[v].aux;
+        }
+        if (end->op != SLP_OP_LOOP_END)
+            continue;
+        d = _slots(p, end)[end->nr_in] + 1 + (v - end->out0);
+        if (!o->sum_top[d] || o->sum[d] != o->sum[c] || o->sum_width[c] < o->reg || o->sum_width[d] <= o->sum_width[c]
+                || (o->sum_width[c] & (o->sum_width[c] - 1)) || (o->sum_width[d] & (o->sum_width[d] - 1)))
+            continue;
+        if (r != SLP_NONE && _before(p, d) != other)
+            continue;
+        if (r != SLP_NONE)
+            o->sum_if[r] = c;
+        o->sum_from[c] = d;
+        o->sum_to[d] = c;
+    }
+}
+
+/* Lanes of the sum that c of p carries, and is v before, with no terms yet. */
+static slp_val
+_sum_empty(slp_widen_struct * o, slp_val c, slp_val v)
 {
     slp_ptr q = o->q;
     slp_val r;
@@ -899,12 +965,23 @@ _sum_begin(slp_widen_struct * o, slp_val c, slp_val v)
     return slp_broadcast(q, r, o->sum_width[c]);
 }
 
-/* That sum, of the lanes x after the loop. */
+/* What the lanes of the sum that c of p carries are before its loop. */
 static slp_val
-_sum_end(slp_widen_struct * o, slp_val c, slp_val v, slp_val x)
+_sum_begin(slp_widen_struct * o, slp_val c)
+{
+    slp_val v = _before(o->p, c);
+
+    return (o->sum_from[c] != SLP_NONE) ? _map(o, v) : _sum_empty(o, c, v);
+}
+
+/* That sum, of the lanes x after the loop, or as many lanes as the loop has
+ * that goes on with it. */
+static slp_val
+_sum_end(slp_widen_struct * o, slp_val c, slp_val x)
 {
     slp_ptr q = o->q;
     int op = o->sum[c], w = o->sum_width[c], j, h;
+    int to = (o->sum_to[c] != SLP_NONE) ? o->sum_width[o->sum_to[c]] : o->reg;
     slp_val t[MAX_WIDTH], y;
     uint8_t ix[2][MAX_WIDTH];
 
@@ -914,8 +991,8 @@ _sum_end(slp_widen_struct * o, slp_val c, slp_val v, slp_val x)
         return (op == SLP_OP_OR) ? slp_any(q, x) : slp_not(q, slp_any(q, slp_not(q, x)));
     }
 
-    /* halves, down to a register, */
-    for (; w > o->reg && o->reg > 1 && w % 2 == 0; w /= 2)
+    /* halves, down to a register, or to what is wanted, */
+    for (; w > to && o->reg > 1 && w % 2 == 0; w /= 2)
     {
         for (j = 0; j < w / 2; j++)
         {
@@ -926,6 +1003,9 @@ _sum_end(slp_widen_struct * o, slp_val c, slp_val v, slp_val x)
         y = slp_perm(q, x, ix[0], w / 2);
         x = _regroup(q, op, y, slp_perm(q, x, ix[1], w / 2));
     }
+
+    if (o->sum_to[c] != SLP_NONE)
+        return x;
 
     /* then in it, or lane by lane */
     if (w == o->reg && (w & (w - 1)) == 0)
@@ -946,7 +1026,11 @@ _sum_end(slp_widen_struct * o, slp_val c, slp_val v, slp_val x)
         for (j = 0; j < w / 2; j++)
             t[j] = _regroup(q, op, t[j], t[w - 1 - j]);
 
-    return _idempotent(op) ? t[0] : _regroup(q, op, _map(o, v), t[0]);
+    if (_idempotent(op))
+        return t[0];
+    while (o->sum_from[c] != SLP_NONE)
+        c = o->sum_from[c];
+    return _regroup(q, op, _map(o, _before(o->p, c)), t[0]);
 }
 
 /* The arm after lo, an IF or ELSE of p, that ends the if at fi. */
@@ -1215,7 +1299,9 @@ _instruction(slp_widen_struct * o, slong ix)
             to = SLP_NONE;
 
         if (op == SLP_OP_LOOP_BEGIN && k != 0 && o->sum_top[to])
-            t[k] = _sum_begin(o, to, s[k]);
+            t[k] = _sum_begin(o, to);
+        else if (op == SLP_OP_FI && o->sum_if[to] != SLP_NONE)
+            t[k] = _sum_empty(o, o->sum_if[to], s[k]);
         else
             t[k] = (to != SLP_NONE && o->kind[to] == VARYING) ? _vector(o, s[k]) : _map(o, s[k]);
     }
@@ -1259,6 +1345,8 @@ _instruction(slp_widen_struct * o, slong ix)
         c = (op == SLP_OP_LOOP_BEGIN) ? v : (op == SLP_OP_LOOP_END) ? s[nr_in] + 1 + k : SLP_NONE;
         if (c != SLP_NONE && o->sum_width[c] != 0)
             q->vals[r].lanes = o->sum_width[c];
+        if (op == SLP_OP_FI && o->sum_if[v] != SLP_NONE)
+            q->vals[r].lanes = o->sum_width[o->sum_if[v]];
     }
 
     o->imap[ix] = (uint32_t) q->nr_ins;
@@ -1269,7 +1357,7 @@ _instruction(slp_widen_struct * o, slong ix)
         {
             c = s[nr_in] + 1 + k;
             if (o->sum_top[c])
-                o->map[ins->out0 + k] = _sum_end(o, c, _slots(p, p->ins + p->vals[s[nr_in]].aux)[1 + k], o->map[ins->out0 + k]);
+                o->map[ins->out0 + k] = _sum_end(o, c, o->map[ins->out0 + k]);
         }
 }
 
@@ -1285,7 +1373,7 @@ _body_begin(slp_widen_struct * o, slong ix)
     o->added = o->adds[ix];
     o->map[ins->out0] = slp_const_z64(o->q, 0);
     for (k = 1; k < ins->nr_in; k++)
-        o->map[ins->out0 + k] = o->sum_top[ins->out0 + k] ? _sum_begin(o, ins->out0 + k, s[k]) : _map(o, s[k]);
+        o->map[ins->out0 + k] = o->sum_top[ins->out0 + k] ? _sum_begin(o, ins->out0 + k) : _map(o, s[k]);
 }
 
 static void
@@ -1293,14 +1381,14 @@ _body_end(slp_widen_struct * o, slong ix)
 {
     slp_srcptr p = o->p;
     slp_ins_srcptr begin = p->ins + ix, end = p->ins + o->match[ix];
-    const uint32_t * s = _slots(p, begin), * t = _slots(p, end);
+    const uint32_t * t = _slots(p, end);
     slong k;
 
     for (k = 0; k < end->nr_in; k++)
     {
         slp_val c = begin->out0 + 1 + k, x = _vector(o, t[k]);
 
-        o->map[end->out0 + k] = o->sum_top[c] ? _sum_end(o, c, s[1 + k], x) : x;
+        o->map[end->out0 + k] = o->sum_top[c] ? _sum_end(o, c, x) : x;
     }
     o->added = 0;
 }
@@ -1433,6 +1521,9 @@ _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, int reg, slp_arena_ptr
     memset(o.sum, 0, 3 * nr_vals);
     o.sum_width = o.sum + nr_vals;
     o.sum_top = o.sum_width + nr_vals;
+    o.sum_from = _slp_arena_alloc(a, 3 * nr_vals * sizeof(slp_val));
+    o.sum_to = o.sum_from + nr_vals;
+    o.sum_if = o.sum_to + nr_vals;
     _match(&o, a);
 
     for (ix = 0; ix < p->nr_ins; ix++)
@@ -1479,6 +1570,7 @@ _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, int reg, slp_arena_ptr
     }
     if (nr == 0)
         return 0;
+    _chain(&o);
 
     o.added = 0;
     _signature(&o);

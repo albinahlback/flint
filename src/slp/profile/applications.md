@@ -383,9 +383,10 @@ model above:
   now): FFT codelets, dmat.
 - **sums across lanes** (done 2026-12-24, see below): not of Z64, nor through do
   loops or SELs, nor Horner's rule.
-- **the rest of a loop** cut into pieces: up to W - 1 iterations one by one,
-  the most that is lost now for n from 16 to 100.  By a second loop of fewer
-  lanes, or masks (AVX-512).
+- **the rest of a loop** cut into pieces: up to V - 1 iterations one by one,
+  for V the lanes of a register (more are in vectors of V, see "The rest of a
+  loop" below).  With AVX-512 by masks: one piece of which only the first lanes
+  count takes 8 cycles for 15 floats, where scalars take 22 (by hand).
 - **moves in sums of two limbs on x86**: the code of a scalar dot product has
   four moves an iteration that adding in place would not need (1.9 cycles an
   iteration on Zen 4, where the chain takes 1).
@@ -1130,6 +1131,31 @@ one instance (9 of them sums) and n = 1, 3, 7, 16, 31, 64, 100, 300 and 1000:
 | nothing said (64 taken) | 1.21 | 1.19 | 1.23 | 1.12 | 1.37 | 1.21 |
 
 W up to 8V changes these by at most 0.01, either way, so 4V stays the most.
+
+### The rest of a loop
+
+What pieces of W = 2V or 4V leave is cut again into pieces of V, the lanes of a
+register, and only what those leave is done one by one (cut.c, 2026-12-24).  The
+lanes of a sum go from the first pieces into the second, and are added up once.
+Pieces of V / 2 after these gained nothing.
+
+A wrong W now costs less, so a larger one is taken even if it is estimated to be
+5% slower (MORE in compiler.c; before, only if 5% faster), but vectors only if
+they are estimated to be 5% faster than scalars.  The time by the W chosen over
+that by the best, as in "Sums across lanes", of the code before and after:
+
+| | M4 | after | Zen 4 | after | Xeon | after |
+|---|---|---|---|---|---|---|
+| n said by slp_loop_expect | 1.11 | 1.09 | 1.12 | 1.07 | 1.13 | 1.08 |
+| nothing said (64 taken) | 1.24 | 1.14 | 1.17 | 1.12 | 1.27 | 1.21 |
+| the same, n >= 300 | 1.19 | 1.10 | 1.28 | 1.07 | 1.38 | 1.15 |
+
+For n < V calls take up to 5 cycles more on x86, if nothing is said.  Compiling
+a marked loop takes 10 to 35% longer (at most 0.09 ms on the M4).
+
+Loops of a constant count of 65 or more were not always done by vectors: where
+there were 2 to 64 pieces, _slp_widen took the loop over the pieces instead of
+those of a piece.
 
 ### 256 or 512 bits
 

@@ -401,7 +401,7 @@ _cut_random(slp_compiler_t c, gr_ctx_t ctx, int w, slp_arena_ptr a, flint_rand_t
     slp_code_t f;
     slong where, j;
     int64_t n;
-    int k, wide, compiled, limb = _slp_ctx_limb(ctx);
+    int k, v, wide, compiled, limb = _slp_ctx_limb(ctx);
 
     slp_init(p, ctx);
     for (k = 0; k < 3; k++)
@@ -449,7 +449,9 @@ _cut_random(slp_compiler_t c, gr_ctx_t ctx, int w, slp_arena_ptr a, flint_rand_t
         flint_throw(FLINT_TEST_FAIL, "random program not valid, at %wd\n", where);
 
     _slp_arena_reset(a);
-    if (_slp_cut(q[0], p, w, a) != 1)
+    v = (n_randint(state, 3) == 0) ? 0 : 1 << n_randint(state, FLINT_BIT_COUNT((ulong) w) - 1);
+    v = (v < 2) ? 0 : v;
+    if (_slp_cut(q[0], p, w, v, a) != 1)
         flint_throw(FLINT_TEST_FAIL, "random program not cut\n");
     slp_simplify(q[1], q[0]);
     slp_dce(q[1], q[1]);
@@ -565,7 +567,7 @@ _cut_expect(gr_ctx_t ctx, slp_arena_ptr a)
 
             _slp_arena_reset(a);
             _slp_reset(q[2], ctx);
-            _slp_cut(q[2], q[1], w, a);
+            _slp_cut(q[2], q[1], w, 0, a);
             for (ix = 0, k = 0; ix < q[2]->nr_ins; ix++)
                 if (q[2]->ins[ix].op == SLP_OP_LOOP_BEGIN)
                 {
@@ -585,9 +587,9 @@ _cut_expect(gr_ctx_t ctx, slp_arena_ptr a)
     }
 }
 
-/* The pieces of a sum are only come to if there are any; but not so within a
- * loop that passes the sum on (whose lanes are kept throughout), nor if the loop
- * is known to run W times.  All are right for any count. */
+/* The pieces of a sum are only come to if there are any, unless the loop is known
+ * to run W times.  All are right for any count, also within a loop that passes
+ * the sum on. */
 static void
 _cut_check(slp_compiler_t c, gr_ctx_t ctx, slp_arena_ptr a)
 {
@@ -633,10 +635,10 @@ _cut_check(slp_compiler_t c, gr_ctx_t ctx, slp_arena_ptr a)
             flint_throw(FLINT_TEST_FAIL, "sum %d not valid\n", kind);
 
         _slp_arena_reset(a);
-        if (_slp_cut(q, p, w, a) != 1 || slp_verify(NULL, q) != SLP_SUCCESS)
+        if (_slp_cut(q, p, w, (w > 4) ? 4 : 0, a) != 1 || slp_verify(NULL, q) != SLP_SUCCESS)
             flint_throw(FLINT_TEST_FAIL, "sum %d, pieces of %d: not cut\n", kind, w);
         ifs = _cut_count(q, SLP_OP_IF);
-        if (ifs != (kind == 0))
+        if (ifs != ((kind == 2) ? 0 : 1 + (w > 4)))
             flint_throw(FLINT_TEST_FAIL, "sum %d, pieces of %d: %wd ifs\n", kind, w, ifs);
 
         slp_code_init(f);
@@ -978,7 +980,7 @@ TEST_FUNCTION_START(slp_cut, state)
     gr_ctx_t ctx;
     slp_arena_struct a;
     slong iter;
-    int what, w, j, k;
+    int what, w, v, j, k;
 
     gr_ctx_init_limb(ctx);
     _slp_arena_init(&a);
@@ -986,6 +988,7 @@ TEST_FUNCTION_START(slp_cut, state)
 
     for (what = 0; what < NOT_NR; what++)
     for (w = 2; w <= 64; w *= 2)
+    for (v = 0; v < w; v = (v == 0) ? 2 : 2 * v)
     {
         slp_t p, q[3];
         slong nr, wide, where, loops;
@@ -997,7 +1000,7 @@ TEST_FUNCTION_START(slp_cut, state)
         for (k = 0; k < 3; k++)
             slp_init(q[k], ctx);
         _slp_arena_reset(&a);
-        nr = _slp_cut(q[0], p, w, &a);
+        nr = _slp_cut(q[0], p, w, v, &a);
         if (nr != (what < CUT_NR) + (what == CUT_TWO) || (nr == 0 && q[0]->nr_ins != 0))
             TEST_FUNCTION_FAIL("program %d, pieces of %d: %wd cut\n", what, w, nr);
 
@@ -1014,10 +1017,13 @@ TEST_FUNCTION_START(slp_cut, state)
                 TEST_FUNCTION_FAIL("program %d, pieces of %d: %wd widened\n", what, w, wide);
             }
 
-            /* a loop of loops, and the rest if there may be any */
+            /* loops of loops, those of v and the rest only if there may be
+               any */
             loops = _cut_count(q[0], SLP_OP_LOOP_BEGIN);
-            if ((what == CUT_PLAIN && loops != 3) || (what == CUT_MULT && loops != ((w <= 4) ? 2 : 3))
-                    || (what == CUT_CONST && loops != ((w == 2) ? 2 : 3)))
+            k = (v != 0) ? v : w;
+            if ((what == CUT_PLAIN && loops != 3 + 2 * (v != 0))
+                    || (what == CUT_MULT && loops != 2 + 2 * (v != 0 && w > 4) + (k > 4))
+                    || (what == CUT_CONST && loops != 2 + 2 * (v != 0 && 70 % w >= v) + (70 % k != 0)))
                 TEST_FUNCTION_FAIL("program %d, pieces of %d: %wd loops\n", what, w, loops);
 
             /* (vectors of the pieces, not of the loop over these) */
