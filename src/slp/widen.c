@@ -14,8 +14,8 @@
 #include "slp.h"
 
 /* Widening: a loop that runs a constant number W of times, whose iterations
- * are independent (SLP_INS_INDEPENDENT) and which carries nothing, is
- * replaced by its body, run once with iteration l in lane l.  By the mark,
+ * are independent (SLP_INS_INDEPENDENT) and which carries nothing but sums (see
+ * sums.c), is replaced by its body, run once with iteration l in lane l.  By the mark,
  * the loads and stores of different iterations may be done in any order.
  *
  * In iteration l, a value of the body is
@@ -68,6 +68,14 @@
  * taken away.  An ASSUME that is not uniform, or in an arm that lanes not
  * going there run too, is dropped.
  *
+ * A sum s that the loop carries is kept in W lanes, of which each adds up the
+ * terms of its iterations.  Where a loop around only passes s on from one run of
+ * the loop to the next, as those made by _slp_cut do, it carries the lanes, and
+ * so on for the loops around that one.  Before the outermost of these, the lanes
+ * are set to what changes nothing (0, or 1 for a product), and after it, they
+ * and what s was before it are added up; or, for MIN, MAX, AND and OR, they are
+ * all set to that, which may be used more than once.
+ *
  * Nothing made here is shared: the same BROADCAST may be made many times,
  * and inside of loops, for simplify to merge and move out. */
 
@@ -115,6 +123,17 @@ typedef struct
     slp_val * res;          /* result of an if of p -> its vector of the then
                                arm, passed on by such an if, or SLP_NONE */
     slp_val * yield;        /* room for what these pass on */
+
+    uint32_t * nr_use;      /* of the values of p, how often they are used */
+    slong * up;             /* LOOP_BEGIN -> that it is right in, or -1 */
+    uint8_t * width;        /* LOOP_BEGIN -> the W it is widened by, or 0; */
+    uint8_t * adds;         /* and what o->added is to be for it */
+    uint8_t * drop;         /* LOOP_BEGIN -> whether it is no longer
+                               independent */
+    /* of a value carried that is a sum kept in lanes: its op, or 0, how many
+       lanes, and whether this is the outermost loop that does so */
+    uint8_t * sum, * sum_width, * sum_top;
+    int reg;                /* the lanes of a register */
 }
 slp_widen_struct;
 
@@ -426,11 +445,12 @@ _analyse(slp_widen_struct * o, slong begin, slp_arena_ptr a)
     slp_ins_srcptr loop = p->ins + begin;
     const uint32_t * ls = _slots(p, loop);
     slong end = o->match[begin], ix, k;
+    uint8_t * op = o->sum + loop->out0 + 1;
     int64_t w;
     int changed;
 
-    if (!(loop->flags & SLP_INS_INDEPENDENT) || loop->nr_in != 1
-            || !_const(p, ls[0], &w) || w < 2 || w > MAX_WIDTH)
+    if (!(loop->flags & SLP_INS_INDEPENDENT) || !_const(p, ls[0], &w) || w < 2 || w > MAX_WIDTH
+            || !_slp_sums(op, p, begin, end, a))
         return 0;
 
     for (ix = begin; ix <= end; ix++)
@@ -451,6 +471,8 @@ _analyse(slp_widen_struct * o, slong begin, slp_arena_ptr a)
         }
     }
     _set(o, loop->out0, LINEAR, 1);
+    for (k = 1; k < loop->nr_out; k++)
+        _set(o, loop->out0 + k, VARYING, 0);
 
     /* (a kind only changes from uniform to linear, and to varying, but for
        those that become uniform again by a difference of steps, which are
@@ -569,6 +591,38 @@ _guards(slp_widen_struct * o, slong begin, slong end)
                         o->guard[lo] = 0;
                 }
         }
+    }
+}
+
+/* Has the sum that value k carried by the loop at ix is, one to be widened, kept
+ * in lanes by the loops around it that only pass it on. */
+static void
+_lift(slp_widen_struct * o, slong ix, slong k)
+{
+    slp_srcptr p = o->p;
+    slp_val c = p->ins[ix].out0 + 1 + k;
+    int w = o->width[ix];
+
+    for ( ; ; )
+    {
+        slp_val v = _slots(p, p->ins + ix)[1 + k], r = p->ins[o->match[ix]].out0 + k;
+        slong up = o->up[ix], j;
+
+        o->sum_width[c] = w;
+        o->sum_top[c] = 1;
+        if (up < 0)
+            return;
+        j = (slong) v - p->ins[up].out0 - 1;
+        if (j < 0 || j >= p->ins[up].nr_in - 1 || o->nr_use[v] != 1 || o->nr_use[r] != 1
+                || _slots(p, p->ins + o->match[up])[j] != r)
+            return;
+
+        o->sum_top[c] = 0;
+        o->sum[v] = o->sum[c];
+        o->kind[v] = o->kind[r] = VARYING;
+        c = v;
+        k = j;
+        ix = up;
     }
 }
 
@@ -794,6 +848,104 @@ _zeros(slp_widen_struct * o, int type)
     return slp_broadcast(q, c, o->w);
 }
 
+/* x op y, for the op of a sum. */
+static slp_val
+_regroup(slp_ptr q, int op, slp_val x, slp_val y)
+{
+    slp_fit_length(q, 1, 1, 0);
+    switch (op)
+    {
+        case SLP_OP_ADD: return slp_add(q, x, y);
+        case SLP_OP_MUL: return slp_mul(q, x, y);
+        case SLP_OP_MIN: return slp_min(q, x, y);
+        case SLP_OP_MAX: return slp_max(q, x, y);
+        case SLP_OP_AND: return slp_and(q, x, y);
+        case SLP_OP_OR: return slp_or(q, x, y);
+        default: return slp_xor(q, x, y);
+    }
+}
+
+/* Whether x op x = x. */
+static int
+_idempotent(int op)
+{
+    return op != SLP_OP_ADD && op != SLP_OP_MUL && op != SLP_OP_XOR;
+}
+
+/* What the lanes of the sum that c of p carries are before its loop, where it
+ * is v. */
+static slp_val
+_sum_begin(slp_widen_struct * o, slp_val c, slp_val v)
+{
+    slp_ptr q = o->q;
+    slp_val r;
+
+    if (_idempotent(o->sum[c]))
+        r = _map(o, v);
+    else if (o->p->vals[c].type == SLP_CARRY)
+        r = slp_const_carry(q, 0);
+    else
+    {
+        gr_ptr z = gr_heap_init(q->ctx);
+
+        GR_MUST_SUCCEED((o->sum[c] == SLP_OP_MUL) ? gr_one(z, q->ctx) : gr_zero(z, q->ctx));
+        r = slp_const_main(q, z);
+        gr_heap_clear(z, q->ctx);
+    }
+    slp_fit_length(q, 1, 1, 0);
+    return slp_broadcast(q, r, o->sum_width[c]);
+}
+
+/* That sum, of the lanes x after the loop. */
+static slp_val
+_sum_end(slp_widen_struct * o, slp_val c, slp_val v, slp_val x)
+{
+    slp_ptr q = o->q;
+    int op = o->sum[c], w = o->sum_width[c], j, h;
+    slp_val t[MAX_WIDTH], y;
+    uint8_t ix[2][MAX_WIDTH];
+
+    if (o->p->vals[c].type == SLP_CARRY && op != SLP_OP_XOR)
+    {
+        slp_fit_length(q, 3, 3, 0);
+        return (op == SLP_OP_OR) ? slp_any(q, x) : slp_not(q, slp_any(q, slp_not(q, x)));
+    }
+
+    /* halves, down to a register, */
+    for (; w > o->reg && o->reg > 1 && w % 2 == 0; w /= 2)
+    {
+        for (j = 0; j < w / 2; j++)
+        {
+            ix[0][j] = (uint8_t) j;
+            ix[1][j] = (uint8_t) (j + w / 2);
+        }
+        slp_fit_length(q, 2, 2, 0);
+        y = slp_perm(q, x, ix[0], w / 2);
+        x = _regroup(q, op, y, slp_perm(q, x, ix[1], w / 2));
+    }
+
+    /* then in it, or lane by lane */
+    if (w == o->reg && (w & (w - 1)) == 0)
+    {
+        for (h = w / 2; h != 0; h /= 2)
+        {
+            for (j = 0; j < w; j++)
+                ix[0][j] = (uint8_t) (j ^ h);
+            slp_fit_length(q, 1, 1, 0);
+            x = _regroup(q, op, x, slp_perm(q, x, ix[0], w));
+        }
+        w = 1;
+    }
+    slp_fit_length(q, w, w, 0);
+    for (j = 0; j < w; j++)
+        t[j] = slp_extract(q, x, j);
+    for (; w > 1; w = (w + 1) / 2)
+        for (j = 0; j < w / 2; j++)
+            t[j] = _regroup(q, op, t[j], t[w - 1 - j]);
+
+    return _idempotent(op) ? t[0] : _regroup(q, op, _map(o, v), t[0]);
+}
+
 /* The arm after lo, an IF or ELSE of p, that ends the if at fi. */
 typedef struct
 {
@@ -996,7 +1148,7 @@ _instruction(slp_widen_struct * o, slong ix)
     slp_op_t op = (slp_op_t) ins->op;
     uint32_t * t = o->tmp, * u;
     slp_ins_ptr out;
-    slp_val r;
+    slp_val r, c;
 
     if (op == SLP_OP_ASSUME && (o->arms != 0 || o->kind[s[0]] != UNIFORM))
         return;
@@ -1059,7 +1211,10 @@ _instruction(slp_widen_struct * o, slong ix)
         if (k == 1 && (slp_op_info[op].flags & SLP_OP_SHIFT) && o->kind[s[1]] == UNIFORM)
             to = SLP_NONE;
 
-        t[k] = (to != SLP_NONE && o->kind[to] == VARYING) ? _vector(o, s[k]) : _map(o, s[k]);
+        if (op == SLP_OP_LOOP_BEGIN && k != 0 && o->sum_top[to])
+            t[k] = _sum_begin(o, to, s[k]);
+        else
+            t[k] = (to != SLP_NONE && o->kind[to] == VARYING) ? _vector(o, s[k]) : _map(o, s[k]);
     }
     for (k = nr_in; k < nr; k++)
         t[k] = s[k];
@@ -1076,6 +1231,8 @@ _instruction(slp_widen_struct * o, slong ix)
     /* (SLP_INS_EXISTS speaks of a loop that may be gone) */
     out->flags = (op == SLP_OP_LOAD || op == SLP_OP_STORE
             || (op == SLP_OP_LOOP_BEGIN && o->added)) ? 0 : ins->flags;
+    if (op == SLP_OP_LOOP_BEGIN && o->drop[ix])
+        out->flags &= (uint8_t) ~SLP_INS_INDEPENDENT;
     out->nr_in = nr_in;
     out->nr_out = ins->nr_out;
     out->out0 = (ins->nr_out == 0) ? SLP_NONE : (uint32_t) q->nr_vals;
@@ -1094,10 +1251,55 @@ _instruction(slp_widen_struct * o, slong ix)
         q->vals[r].lanes = (o->kind[v] == VARYING) ? o->w : p->vals[v].lanes;
         q->vals[r].aux = (uint32_t) q->nr_ins;
         o->map[v] = r;
+
+        /* (the lanes of a sum, of a loop around those widened) */
+        c = (op == SLP_OP_LOOP_BEGIN) ? v : (op == SLP_OP_LOOP_END) ? s[nr_in] + 1 + k : SLP_NONE;
+        if (c != SLP_NONE && o->sum_width[c] != 0)
+            q->vals[r].lanes = o->sum_width[c];
     }
 
     o->imap[ix] = (uint32_t) q->nr_ins;
     q->nr_ins++;
+
+    if (op == SLP_OP_LOOP_END)
+        for (k = 0; k < nr_in; k++)
+        {
+            c = s[nr_in] + 1 + k;
+            if (o->sum_top[c])
+                o->map[ins->out0 + k] = _sum_end(o, c, _slots(p, p->ins + p->vals[s[nr_in]].aux)[1 + k], o->map[ins->out0 + k]);
+        }
+}
+
+/* Begins or ends the body of the loop at ix, which is widened. */
+static void
+_body_begin(slp_widen_struct * o, slong ix)
+{
+    slp_ins_srcptr ins = o->p->ins + ix;
+    const uint32_t * s = _slots(o->p, ins);
+    slong k;
+
+    o->w = o->width[ix];
+    o->added = o->adds[ix];
+    o->map[ins->out0] = slp_const_z64(o->q, 0);
+    for (k = 1; k < ins->nr_in; k++)
+        o->map[ins->out0 + k] = o->sum_top[ins->out0 + k] ? _sum_begin(o, ins->out0 + k, s[k]) : _map(o, s[k]);
+}
+
+static void
+_body_end(slp_widen_struct * o, slong ix)
+{
+    slp_srcptr p = o->p;
+    slp_ins_srcptr begin = p->ins + ix, end = p->ins + o->match[ix];
+    const uint32_t * s = _slots(p, begin), * t = _slots(p, end);
+    slong k;
+
+    for (k = 0; k < end->nr_in; k++)
+    {
+        slp_val c = begin->out0 + 1 + k, x = _vector(o, t[k]);
+
+        o->map[end->out0 + k] = o->sum_top[c] ? _sum_end(o, c, s[1 + k], x) : x;
+    }
+    o->added = 0;
 }
 
 /* The signature of p, unchanged. */
@@ -1135,16 +1337,22 @@ _signature(slp_widen_struct * o)
     }
 }
 
-/* Sets o->match and o->other. */
+/* Sets o->match, o->other, o->up and o->nr_use. */
 static void
 _match(slp_widen_struct * o, slp_arena_ptr a)
 {
     slp_srcptr p = o->p;
     slong * stack = _slp_arena_alloc(a, FLINT_MAX(p->nr_ins, 1) * sizeof(slong));
-    slong ix, depth = 0;
+    slong ix, k, depth = 0;
 
     for (ix = 0; ix < p->nr_ins; ix++)
     {
+        const uint32_t * s = _slots(p, p->ins + ix);
+
+        for (k = 0; k < p->ins[ix].nr_in; k++)
+            if (s[k] != SLP_NONE)
+                o->nr_use[s[k]]++;
+        o->up[ix] = (depth != 0 && p->ins[stack[depth - 1]].op == SLP_OP_LOOP_BEGIN) ? stack[depth - 1] : -1;
         o->match[ix] = o->other[ix] = -1;
 
         switch (p->ins[ix].op)
@@ -1171,10 +1379,10 @@ _match(slp_widen_struct * o, slp_arena_ptr a)
 }
 
 slong
-_slp_widen(slp_t q, const slp_t p, const uint8_t * guard, slp_arena_ptr a)
+_slp_widen(slp_t q, const slp_t p, const uint8_t * guard, int reg, slp_arena_ptr a)
 {
     slp_widen_struct o;
-    slong ix, begin = -1, end = -1, nr = 0, nr_vals = FLINT_MAX(p->nr_vals, 1), nr_ins = FLINT_MAX(p->nr_ins, 1), width = 4;
+    slong ix, j, k, begin = -1, nr = 0, nr_vals = FLINT_MAX(p->nr_vals, 1), nr_ins = FLINT_MAX(p->nr_ins, 1), width = 4;
 
     /* (q is left empty if nothing is widened) */
     for (ix = 0; ix < p->nr_ins; ix++)
@@ -1209,6 +1417,19 @@ _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, slp_arena_ptr a)
     for (ix = 0; ix < p->nr_ins; ix++)
         if ((p->ins[ix].op == SLP_OP_LOAD || p->ins[ix].op == SLP_OP_STORE) && (p->ins[ix].flags & SLP_INS_EXISTS))
             o.exists[ix] = 1;
+
+    o.reg = reg;
+    o.nr_use = _slp_arena_alloc(a, nr_vals * sizeof(uint32_t));
+    memset(o.nr_use, 0, nr_vals * sizeof(uint32_t));
+    o.up = _slp_arena_alloc(a, nr_ins * sizeof(slong));
+    o.width = _slp_arena_alloc(a, 3 * nr_ins);
+    memset(o.width, 0, 3 * nr_ins);
+    o.adds = o.width + nr_ins;
+    o.drop = o.adds + nr_ins;
+    o.sum = _slp_arena_alloc(a, 3 * nr_vals);
+    memset(o.sum, 0, 3 * nr_vals);
+    o.sum_width = o.sum + nr_vals;
+    o.sum_top = o.sum_width + nr_vals;
     _match(&o, a);
 
     for (ix = 0; ix < p->nr_ins; ix++)
@@ -1223,55 +1444,54 @@ _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, slp_arena_ptr a)
     memset(o.res, 0xff, nr_vals * sizeof(slp_val));
     o.yield = _slp_arena_alloc(a, (width + nr_ins) * sizeof(slp_val));
 
+    /* the outermost loops that can be, and none inside of these */
     for (ix = 0; ix < p->nr_ins; ix++)
     {
-        slp_ins_srcptr ins = p->ins + ix;
+        slong end = o.match[ix];
 
-        /* the outermost loop that can be, and none inside of it */
-        if (ins->op == SLP_OP_LOOP_BEGIN && begin < 0)
+        if (p->ins[ix].op != SLP_OP_LOOP_BEGIN)
+            continue;
+
+        o.width[ix] = _analyse(&o, ix, a);
+        if (o.width[ix] == 0)
         {
-            int w = _analyse(&o, ix, a);
-            slong j;
-
-            if (w != 0)
-            {
-                if (nr++ == 0)
-                {
-                    int added = o.added;
-
-                    /* what comes before the first */
-                    _signature(&o);
-                    o.added = 0;
-                    for (j = 0; j < ix; j++)
-                        _instruction(&o, j);
-                    o.added = added;
-                }
-                if (o.added)
-                    for (j = 0; j < ix; j++)
-                        if (p->ins[j].op == SLP_OP_LOOP_BEGIN && o.match[j] > ix)
-                            q->ins[o.imap[j]].flags &= (uint8_t) ~SLP_INS_INDEPENDENT;
-                begin = ix;
-                end = o.match[ix];
-                _guards(&o, begin, end);
-                o.w = w;
-                o.map[ins->out0] = slp_const_z64(q, 0);
-                continue;
-            }
-
             /* (the kinds it has set are of no use) */
-            memset(o.kind, UNIFORM, nr_vals);
-            memset(o.away, 0, nr_ins);
-            o.added = 0;
-        }
-
-        if (ix == end)
-        {
-            begin = end = -1;
-            o.added = 0;
+            for (j = ix; j <= end; j++)
+            {
+                o.away[j] = 0;
+                for (k = 0; k < p->ins[j].nr_out; k++)
+                    o.kind[p->ins[j].out0 + k] = UNIFORM;
+            }
             continue;
         }
 
-        if (nr != 0)
+        nr++;
+        _guards(&o, ix, end);
+        for (k = 0; k < p->ins[ix].nr_in - 1; k++)
+            _lift(&o, ix, k);
+        o.adds[ix] = o.added;
+        for (j = 0; j < ix && o.added; j++)
+            o.drop[j] = (o.drop[j] || (p->ins[j].op == SLP_OP_LOOP_BEGIN && o.match[j] > ix));
+        ix = end;
+    }
+    if (nr == 0)
+        return 0;
+
+    o.added = 0;
+    _signature(&o);
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        if (o.width[ix] != 0)
+        {
+            begin = ix;
+            _body_begin(&o, ix);
+        }
+        else if (begin >= 0 && ix == o.match[begin])
+        {
+            _body_end(&o, begin);
+            begin = -1;
+        }
+        else
             _instruction(&o, ix);
     }
 

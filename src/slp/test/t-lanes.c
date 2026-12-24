@@ -878,7 +878,7 @@ _lanes_counts(void)
         x = slp_mul_2exp(p, x, l.index);
         slp_store(p, r, l.index, 0, x);
         slp_loop_end(p, l, NULL, NULL);
-        if (_slp_widen(q, p, NULL, &ar) != 1 || slp_verify(NULL, q) != SLP_SUCCESS
+        if (_slp_widen(q, p, NULL, 1, &ar) != 1 || slp_verify(NULL, q) != SLP_SUCCESS
                 || _lanes_shifts(q, 1) != 1 || _lanes_shifts(q, 4) != 2)
         {
             slp_print(q);

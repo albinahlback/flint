@@ -357,7 +357,7 @@ _widened(double * cost, slp_compiler_t c, const slp_backend_struct * B, const sl
     if (guard == NULL)
         return 0;
     _slp_reset(&c->tmp, ctx);
-    if (_slp_widen(&c->tmp, p, guard, &c->arena) == 0)
+    if (_slp_widen(&c->tmp, p, guard, lanes[SLP_OP_BROADCAST], &c->arena) == 0)
         return 0;
     _check(&c->tmp, "_slp_widen");
 

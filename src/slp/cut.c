@@ -15,7 +15,7 @@
 #include "jit.h"
 
 /* Cutting: a loop of n iterations that are independent (SLP_INS_INDEPENDENT)
- * and which carries nothing is cut into pieces of W = 2^k of them, for
+ * and which carries nothing but sums (see sums.c) is cut into pieces of W = 2^k of them, for
  * _slp_widen to make vectors of, and a rest:
  *
  *     m = n >> k
@@ -26,7 +26,8 @@
  *
  * where the rest is left out if W divides mult.  It comes last, so that the
  * pieces start where the arrays do, which may be aligned.  All of these are
- * again independent.  If n is a constant, so are m and the count of the rest,
+ * again independent, and pass on what the loop carried from one to the next.
+ * If n is a constant, so are m and the count of the rest,
  * and a loop that would not run is left out.
  *
  * Where the loop is expected to run n times (slp_loop_expect, or else as cost.c
@@ -61,6 +62,8 @@ typedef struct
     uint32_t * tmp;         /* room for the operands of an instruction */
     slong * end;            /* LOOP_BEGIN to be cut -> its LOOP_END, or 0 */
     uint8_t * kind;         /* of the values of p */
+    uint8_t * op;           /* room for the ops of sums, */
+    slp_val * next;         /* and for what a loop carries */
 }
 slp_cut_struct;
 
@@ -94,6 +97,8 @@ _consecutive(slp_cut_struct * o, slong begin, slong end)
     int res = 0;
 
     kind[p->ins[begin].out0] = STEP;
+    for (k = 1; k < p->ins[begin].nr_out; k++)
+        kind[p->ins[begin].out0 + k] = OTHER;
 
     for (ix = begin + 1; ix < end; ix++)
     {
@@ -183,7 +188,7 @@ _find(slp_cut_struct * o, slp_arena_ptr a)
 
         begin = stack[--depth];
         ins = p->ins + begin;
-        if ((ins->flags & SLP_INS_INDEPENDENT) && ins->nr_in == 1)
+        if ((ins->flags & SLP_INS_INDEPENDENT) && _slp_sums(o->op, p, begin, ix, a))
         {
             if (!_const(p, _slots(p, ins)[0], &n))
                 n = MAX_WIDTH + 1;
@@ -285,24 +290,30 @@ _copy(slp_cut_struct * o, slong ix)
 }
 
 /* Appends a loop of n iterations of the body of the loop at ix, from its
- * iteration base on, which is expected to run x times (or 0: not said). */
+ * iteration base on, which is expected to run x times (or 0: not said).  s are
+ * the values that it carries before it, and then those after it. */
 static void
-_piece(slp_cut_struct * o, slong ix, slp_val base, slp_val n, int32_t min, int32_t mult, double x)
+_piece(slp_cut_struct * o, slong ix, slp_val base, slp_val n, int32_t min, int32_t mult, double x, slp_val * s)
 {
     slp_ptr q = o->q;
+    slp_ins_srcptr end = o->p->ins + o->end[ix];
+    slong nr = end->nr_in, k;
     slp_loop l;
-    slong k;
 
-    slp_fit_length(q, 2, 2, 0);
-    l = slp_loop_begin(q, n, min, mult, 0, NULL);
+    slp_fit_length(q, 2, 2 + nr, 3 + nr);
+    l = slp_loop_begin(q, n, min, mult, nr, s);
+    for (k = 0; k < nr; k++)
+        o->map[o->p->ins[ix].out0 + 1 + k] = slp_loop_carried(l, k);
     slp_loop_independent(q, l);
     if (x != 0)
         slp_loop_expect(q, l, x);
     o->map[o->p->ins[ix].out0] = slp_add(q, slp_loop_index(l), base);
     for (k = ix + 1; k < o->end[ix]; k++)
         _copy(o, k);
-    slp_fit_length(q, 1, 0, 0);
-    slp_loop_end(q, l, NULL, NULL);
+    for (k = 0; k < nr; k++)
+        s[k] = _map(o, _slots(o->p, end)[k]);
+    slp_fit_length(q, 1, nr, 1 + nr);
+    slp_loop_end(q, l, s, s);
 }
 
 /* Appends the loop at ix, cut into pieces of w. */
@@ -312,13 +323,17 @@ _cut(slp_cut_struct * o, slong ix, int w)
     slp_srcptr p = o->p;
     slp_ptr q = o->q;
     const uint32_t * s = _slots(p, p->ins + ix);
-    int32_t min = (int32_t) s[1], mult = (int32_t) s[2];
+    slong nr = p->ins[ix].nr_in - 1, j;
+    int32_t min = (int32_t) s[1 + nr], mult = (int32_t) s[2 + nr];
     int sh = FLINT_BIT_COUNT((ulong) w) - 1, whole = (mult % w == 0), cn;
     slp_val n = _map(o, s[0]), k = slp_const_z64(q, sh), vw = slp_const_z64(q, w), m, b, rest;
     slp_loop l;
     int64_t c = 0;
     double x = _slp_loop_expected(p->ins + ix), y;
+    slp_val * t = o->next;
 
+    for (j = 0; j < nr; j++)
+        t[j] = _map(o, s[1 + j]);
     cn = _const(p, s[0], &c);
     if (x == 0)
         x = SLP_TRIPS;
@@ -326,15 +341,19 @@ _cut(slp_cut_struct * o, slong ix, int w)
     slp_fit_length(q, 3, 3, 0);
     m = cn ? slp_const_z64(q, c >> sh) : slp_div_2exp(q, n, k);
 
-    slp_fit_length(q, 2, 2, 0);
-    l = slp_loop_begin(q, m, min >> sh, whole ? mult >> sh : 1, 0, NULL);
+    slp_fit_length(q, 2, 2 + nr, 3 + nr);
+    l = slp_loop_begin(q, m, min >> sh, whole ? mult >> sh : 1, nr, t);
     slp_loop_independent(q, l);
     if (!cn)
         slp_loop_expect(q, l, (x - y) / w);
     b = slp_mul_2exp(q, slp_loop_index(l), k);
-    _piece(o, ix, b, vw, w, w, 0);
-    slp_fit_length(q, 1, 0, 0);
-    slp_loop_end(q, l, NULL, NULL);
+    for (j = 0; j < nr; j++)
+        t[j] = slp_loop_carried(l, j);
+    _piece(o, ix, b, vw, w, w, 0, t);
+    slp_fit_length(q, 1, nr, 1 + nr);
+    slp_loop_end(q, l, t, t);
+    for (j = 0; j < nr; j++)
+        o->map[p->ins[o->end[ix]].out0 + j] = t[j];
 
     if (whole || (cn && (c & (w - 1)) == 0))
         return;
@@ -353,7 +372,9 @@ _cut(slp_cut_struct * o, slong ix, int w)
         b = slp_mul_2exp(q, m, k);
     }
     /* (what divides n and w divides the rest) */
-    _piece(o, ix, b, rest, 0, mult & -mult, cn ? 0 : y);
+    _piece(o, ix, b, rest, 0, mult & -mult, cn ? 0 : y, t);
+    for (j = 0; j < nr; j++)
+        o->map[p->ins[o->end[ix]].out0 + j] = t[j];
 }
 
 /* The signature of p, unchanged. */
@@ -411,6 +432,9 @@ _slp_cut(slp_t q, const slp_t p, int w, slp_arena_ptr a)
     o.kind = _slp_arena_alloc(a, nr_vals);
     memset(o.kind, SAME, nr_vals);
     o.end = _slp_arena_alloc(a, p->nr_ins * sizeof(slong));
+    for (ix = 0; ix < p->nr_ins; ix++)
+        width = FLINT_MAX(width, p->ins[ix].nr_in);
+    o.op = _slp_arena_alloc(a, width);
     nr = _find(&o, a);
     if (nr == 0)
         return 0;
@@ -418,9 +442,8 @@ _slp_cut(slp_t q, const slp_t p, int w, slp_arena_ptr a)
     o.map = _slp_arena_alloc(a, nr_vals * sizeof(slp_val));
     memset(o.map, 0xff, nr_vals * sizeof(slp_val));
     o.imap = _slp_arena_alloc(a, p->nr_ins * sizeof(uint32_t));
-    for (ix = 0; ix < p->nr_ins; ix++)
-        width = FLINT_MAX(width, p->ins[ix].nr_in);
     o.tmp = _slp_arena_alloc(a, width * sizeof(uint32_t));
+    o.next = _slp_arena_alloc(a, width * sizeof(slp_val));
 
     _signature(&o);
 

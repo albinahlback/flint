@@ -295,7 +295,8 @@ typedef const slp_ins_struct * slp_ins_srcptr;
 /* On a LOOP_BEGIN: no iteration of the loop accesses an element of an array
  * that another iteration (of the same run of the loop) writes, so that as
  * far as memory goes, iterations may be computed side by side.  It says
- * nothing of the carried values.  It is undefined behaviour if this does
+ * nothing of the carried values: those that are sums (see _slp_sums) may be
+ * added up in another order all the same.  It is undefined behaviour if this does
  * not hold.  Passes may read it instead of proving it, and may drop it. Not
  * for a loop with SEAMs. */
 #define SLP_INS_INDEPENDENT     128
@@ -1154,8 +1155,14 @@ slong _slp_exists(uint8_t * r, const slp_t p, slp_arena_ptr a);
  * computed in the same way. */
 int _slp_same(slp_srcptr p, slp_val x, slp_val y);
 
+/* Whether each value carried by the loop from the LOOP_BEGIN begin of p to the
+ * LOOP_END end is a sum, one that is only updated by an op that may be regrouped
+ * (see sums.c), which op[k] is then set to: ADD, MUL, MIN, MAX, AND, OR or XOR.
+ * So it is if the loop carries nothing.  Scratch memory comes from a. */
+int _slp_sums(uint8_t * op, const slp_t p, slong begin, slong end, slp_arena_ptr a);
+
 /* Sets q to p with its loops whose iterations are said to be independent and
- * which carry nothing, but for those that _slp_widen takes as they are, cut into
+ * which carry nothing but sums (see _slp_sums), but for those that _slp_widen takes as they are, cut into
  * loops of w = 2, 4, ..., 64 iterations, that it does take, and a rest (see
  * cut.c), and returns how many were; if none, q is left empty.  Of nested loops
  * only the innermost that can be is, and only if it loads or stores consecutive
@@ -1163,7 +1170,7 @@ int _slp_same(slp_srcptr p, slp_val x, slp_val y);
 slong _slp_cut(slp_t q, const slp_t p, int w, slp_arena_ptr a);
 
 /* Sets q to p with its loops of a constant count from 2 to 64, whose
- * iterations are said to be independent and which carry nothing, replaced
+ * iterations are said to be independent and which carry nothing but sums, replaced
  * by their bodies on values of as many lanes, where all lanes take the same
  * way through it, but for ifs that SELs can take the place of (see widen.c),
  * and returns how many were; if none, q is left empty.  Elements that a lane
@@ -1173,9 +1180,12 @@ slong _slp_cut(slp_t q, const slp_t p, int w, slp_arena_ptr a);
  * instructions of p, or NULL for all 0, is not 0 at the IF (for the then
  * arm) or ELSE that it is after: it is then how often one does, as the
  * flags of an IF have it.  This is to be done after slp_simplify, and
- * followed by it, which merges what is made more than once.  Scratch memory
- * comes from a.  q must be empty and not p. */
-slong _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, slp_arena_ptr a);
+ * followed by it, which merges what is made more than once.  Sums are kept in
+ * lanes, also by the loops around that only pass them on, and then added up
+ * by PERMs of at most reg lanes, as a register of the target holds, or by
+ * EXTRACTs if reg is 1.  Scratch memory comes from a.  q must be empty and
+ * not p. */
+slong _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, int reg, slp_arena_ptr a);
 
 /* Sets q to p with each value of several lanes split into values that a
  * register holds (see split.c): for op, lanes[op] is the number of lanes
@@ -1947,7 +1957,8 @@ SLP_INLINE slp_val slp_loop_index(slp_loop l) { return l.index; }
 
 /* Says that the iterations of l are independent (see SLP_INS_INDEPENDENT),
  * after slp_loop_begin.  slp_compile may then compute several at once in vectors,
- * if l carries nothing, where it takes that to be faster: for a count that is not
+ * if l carries nothing but sums, products and the like (see sums.c), where it
+ * takes that to be faster: for a count that is not
  * a constant, for the one that slp_loop_expect says, as a loop that runs less
  * often than a vector has lanes is slower so. */
 SLP_INLINE void slp_loop_independent(slp_t p, slp_loop l)

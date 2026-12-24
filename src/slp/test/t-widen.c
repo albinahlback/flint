@@ -63,12 +63,15 @@ enum
     W_OUTER,            /* for j < n, marked: W_PLAIN's loop, with
                            if (z[i] < 64 (1 - j)) r[i] = a[i] */
     W_WITHIN,           /* the same with the loops the other way around */
+    W_SUMS,             /* sums by each op, of a[i], a[i] < n, ..., s_k = r[k]
+                           before and r[32 + k] after the loop, */
+    W_LIFTED,           /* the same with loops for j < 2, j < n around it */
     W_NR,
 
     /* and these are not */
     N_UNMARKED = W_NR,
     N_COUNT,            /* n times */
-    N_CARRIED,          /* s = s + a[i] */
+    N_CARRIED,          /* s = 2 s + a[i] */
     N_IF,               /* a condition that varies, of loads and stores, */
     N_LOAD,             /* of a load, */
     N_DIV,              /* of a quotient, */
@@ -83,15 +86,18 @@ enum
     N_NR
 };
 
+#define W_NR_SUMS 12
+
 static void
 _widen_program(slp_t p, int what, int w, gr_ctx_t ctx)
 {
     slp_arr r, a, z, y;
-    slp_val n, len, c, zero, one, i, x, t, u, v[4], init[3], one_n = SLP_NONE;
-    slp_loop l, m;
+    slp_val n, len, c, zero, one, i, x, t, u, v[4], init[3], one_n = SLP_NONE, sum[W_NR_SUMS];
+    slp_loop l, m, out[2];
     slp_do h;
     slp_cond f;
     ulong o = 0;
+    int k, sums = (what == W_SUMS || what == W_LIFTED) ? W_NR_SUMS : 0;
 
     slp_init(p, ctx);
     r = slp_inplace(p, SLP_MAIN);
@@ -122,13 +128,56 @@ _widen_program(slp_t p, int what, int w, gr_ctx_t ctx)
         m = slp_loop_begin(p, n, 0, 1, 0, NULL);
         slp_loop_independent(p, m);
     }
-    l = slp_loop_begin(p, (what == N_COUNT) ? n : c, 0, 1, (what == N_CARRIED), init);
+    if (sums)
+    {
+        slp_fit_length(p, 200, 200, 200);
+        for (k = 0; k < sums; k++)
+        {
+            sum[k] = slp_load(p, r, zero, k);
+            if (k >= 9)
+                sum[k] = slp_lt(p, sum[k], slp_load(p, r, zero, k + 9));
+        }
+        for (k = 0; k < 2 && what == W_LIFTED; k++)
+        {
+            out[k] = slp_loop_begin(p, k ? n : v[0], 0, 1, sums, sum);
+            for (o = 0; o < (ulong) sums; o++)
+                sum[o] = slp_loop_carried(out[k], o);
+        }
+        l = slp_loop_begin(p, c, 0, 1, sums, sum);
+    }
+    else
+        l = slp_loop_begin(p, (what == N_COUNT) ? n : c, 0, 1, (what == N_CARRIED), init);
     if (what != N_UNMARKED)
         slp_loop_independent(p, l);
     i = slp_loop_index(l);
 
     switch (what)
     {
+        case W_SUMS:
+        case W_LIFTED:
+            x = slp_load(p, a, i, 0);
+            t = slp_load(p, a, i, 8);
+            u = slp_lt(p, x, t);
+            for (k = 0; k < sums; k++)
+                sum[k] = slp_loop_carried(l, k);
+            sum[0] = slp_add(p, x, sum[0]);
+            sum[1] = slp_sub(p, slp_fma(p, x, t, sum[1]), t);
+            sum[2] = slp_mul(p, sum[2], slp_mul(p, x, t));
+            sum[3] = slp_min(p, sum[3], x);
+            sum[4] = slp_max(p, sum[4], x);
+            sum[5] = slp_and(p, sum[5], x);
+            sum[6] = slp_or(p, sum[6], x);
+            sum[7] = slp_xor(p, sum[7], x);
+            /* (how many) */
+            o = 1;
+            f = slp_if(p, u, 1);
+            v[2] = slp_add(p, sum[8], slp_const_main(p, &o));
+            slp_else(p, f, v + 2);
+            slp_fi(p, f, sum + 8, sum + 8);
+            sum[9] = slp_and(p, sum[9], u);
+            sum[10] = slp_or(p, u, sum[10]);
+            sum[11] = slp_xor(p, sum[11], u);
+            break;
         case W_PLAIN:
         case W_ONE:
         case W_TWO:
@@ -405,14 +454,19 @@ _widen_program(slp_t p, int what, int w, gr_ctx_t ctx)
             slp_loop_end(p, m, NULL, NULL);
             break;
         case N_CARRIED:
-            v[0] = slp_add(p, slp_loop_carried(l, 0), slp_load(p, a, i, 0));
+            v[0] = slp_loop_carried(l, 0);
+            v[0] = slp_add(p, slp_add(p, v[0], slp_load(p, a, i, 0)), v[0]);
             break;
         case N_STORE:
             slp_store(p, r, n, 0, slp_load(p, a, i, 0));
             break;
     }
 
-    slp_loop_end(p, l, v, v);
+    slp_loop_end(p, l, sums ? sum : v, sums ? sum : v);
+    for (k = 1; k >= 0 && what == W_LIFTED; k--)
+        slp_loop_end(p, out[k], sum, sum);
+    for (k = 0; k < sums; k++)
+        slp_store(p, r, zero, 32 + k, (k < 9) ? sum[k] : slp_sel(p, sum[k], sum[0], init[0]));
     if (what == W_OUTER)
         slp_loop_end(p, m, NULL, NULL);
     if (what == N_CARRIED)
@@ -579,7 +633,7 @@ _widen_random(slp_compiler_t c, gr_ctx_t ctx, slp_arena_ptr a, flint_rand_t stat
     guard = _slp_arena_alloc(a, p->nr_ins);
     for (j = 0; j < p->nr_ins; j++)
         guard[j] = n_randint(state, 3) != 0;
-    res = (_slp_widen(q[0], p, n_randint(state, 4) ? guard : NULL, a) != 0);
+    res = (_slp_widen(q[0], p, n_randint(state, 4) ? guard : NULL, 1 << n_randint(state, 4), a) != 0);
     nr_any += _widen_count(q[0], SLP_OP_ANY);
     if (res)
     {
@@ -670,7 +724,7 @@ TEST_FUNCTION_START(slp_widen, state)
         /* (and with every arm only run if a lane takes it) */
         guard = _slp_arena_alloc(&a, p->nr_ins);
         memset(guard, 1, p->nr_ins);
-        nr = _slp_widen(q[0], p, all ? guard : NULL, &a);
+        nr = _slp_widen(q[0], p, all ? guard : NULL, 1 << n_randint(state, 4), &a);
         if (nr != (what < W_NR) + (what == W_TWO) || (nr == 0 && q[0]->nr_ins != 0))
             TEST_FUNCTION_FAIL("program %d, %d lanes: %wd widened\n", what, widths[k], nr);
 
@@ -731,6 +785,12 @@ TEST_FUNCTION_START(slp_widen, state)
 
             /* vectors are loaded and stored whole, and what is uniform is
                not made a vector before it has to be */
+            /* (the loops around a sum carry its lanes) */
+            for (j = 0; j < q[0]->nr_ins; j++)
+                if (what == W_LIFTED && q[0]->ins[j].op == SLP_OP_LOOP_BEGIN)
+                    for (iter = 1; iter <= W_NR_SUMS; iter++)
+                        if (q[0]->vals[q[0]->ins[j].out0 + iter].lanes != widths[k])
+                            TEST_FUNCTION_FAIL("sum %wd not carried in lanes\n", iter - 1);
             if (what == W_PLAIN && (q[1]->nr_ins != 4 || _widen_count(q[1], SLP_OP_LOAD) != 2))
                 TEST_FUNCTION_FAIL("plain: %wd instructions\n", q[1]->nr_ins);
             if (what == W_UNIFORM && (_widen_count(q[1], SLP_OP_LOAD) != 2

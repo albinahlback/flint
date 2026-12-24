@@ -1310,6 +1310,7 @@ _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach,
     _arm_struct * arm, * top;
     slong ix, jx, end = 0, first = 0, depth = 0, nr_ins = FLINT_MAX(p->nr_ins, 1);
     slong * begin;
+    uint8_t op[256];
     int w = 0;
 
     memset(guard, 0, nr_ins);
@@ -1337,7 +1338,7 @@ _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach,
         double c, x;
 
         if (ix >= end && ins->op == SLP_OP_LOOP_BEGIN && (ins->flags & SLP_INS_INDEPENDENT)
-                && ins->nr_in == 1 && p->vals[_slots(p, ins)[0]].kind == SLP_VAL_CONST)
+                && p->vals[_slots(p, ins)[0]].kind == SLP_VAL_CONST && _slp_sums(op, p, ix, o.match[ix], a))
         {
             uint64_t n = p->cst64[p->vals[_slots(p, ins)[0]].aux];
 

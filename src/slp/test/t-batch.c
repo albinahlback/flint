@@ -331,7 +331,7 @@ TEST_FUNCTION_START(slp_batch, state)
                 k = ((from == 0) ? q : (from == 1) ? &c->work : z)->nr_ins;
                 guard = _slp_arena_alloc(&c->arena, FLINT_MAX(k, 1));
                 memset(guard, n_randint(state, 2), FLINT_MAX(k, 1));
-                if (_slp_widen(y, (from == 0) ? q : (from == 1) ? &c->work : z, guard, &c->arena) != 0)
+                if (_slp_widen(y, (from == 0) ? q : (from == 1) ? &c->work : z, guard, 1 << n_randint(state, 4), &c->arena) != 0)
                 {
                     nr_wide++;
                     for (k = 0; k < 2; k++)

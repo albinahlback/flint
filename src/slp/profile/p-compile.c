@@ -210,7 +210,7 @@ _batches(flint_rand_t state, slp_compiler_t c)
                 _slp_arena_reset(&a);
                 _slp_dce(b[k], &c->work, &a);
                 _slp_arena_reset(&a);
-                if (_slp_widen(q, b[k], NULL, &a) != 0)
+                if (_slp_widen(q, b[k], NULL, 4, &a) != 0)
                 {
                     slp_compiler_optimize(c, q);
                     nr_wide++;
@@ -239,7 +239,7 @@ _batches(flint_rand_t state, slp_compiler_t c)
             TIME(tguards, guard = _slp_arena_alloc(&a, b[k]->nr_ins + 1);
                     _slp_guards(guard, b[k], B->machine(&t), lanes, &a); h += guard[0]);
             TIME(tcut, h += _slp_cut(q, m[k], 8, &a));
-            TIME(twiden, h += _slp_widen(q, b[k], NULL, &a));
+            TIME(twiden, h += _slp_widen(q, b[k], NULL, 4, &a));
             TIME(tsplit, h += _slp_split(q, w[k], lanes, &a));
             TIME(tcost, h += _slp_cost(v[k], B->machine(&t), &a));
             TIME(tplan, h += slp_plan(plan[k], c, p[k], &opts));

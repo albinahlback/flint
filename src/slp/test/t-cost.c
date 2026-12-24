@@ -703,7 +703,7 @@ _cost_guards(slp_compiler_t c, const slp_target_struct * t)
 
                     slp_init(q, ctx);
                     slp_init(s, ctx);
-                    if (_slp_widen(q, p, k ? guard : NULL, &c->arena) != 1
+                    if (_slp_widen(q, p, k ? guard : NULL, lanes[SLP_OP_BROADCAST], &c->arena) != 1
                             || _slp_split(s, q, lanes, &c->arena) != SLP_SUCCESS)
                         flint_throw(FLINT_TEST_FAIL, "guards: not widened\n");
                     x[k] = _slp_cost(s, B->machine(t), &c->arena);
