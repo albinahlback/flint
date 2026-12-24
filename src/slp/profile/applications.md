@@ -1293,6 +1293,26 @@ the 64 are as good as 0.  For n >= 100 all are within 3%.  Of a jump alone to a 
 ops, on Zen 4 it takes a cycle more once they reach into one more line of 64 bytes, so
 that what counts seems to be how much of the target is in its first line.
 
+Short branches (2 bytes for 5 or 6, where the label is near) were tried and dropped:
+the times of the 9 loops change by -0.3% (Zen 4), -0.2% (Xeon) and 0.8% (Zen 4 with 512
+bits), within what moving code does.  The code gets 6% shorter on Zen 4 (720 to 677
+bytes with the boxed entry), but 1% on the Xeon (700 to 693), and not at all for
+scalars: the nops to the next multiple of 64 take up most of what is saved.
+
+Nops only where the target does not fit in what is left of its line (up to its first
+branch or label, or its first 48 bytes if that is longer) give back part of the gain.
+Against nops always, with short branches, for the same n <= 31 in all calls (standard
+errors in parentheses; 2026-12-25), and bytes of code without the boxed entry:
+
+| | never | first 48 bytes fit | all fits | always |
+|---|---|---|---|---|
+| Zen 4, 256 | 3.2% (0.6), 500 | 1.1% (0.3), 538 | 1.2% (0.3), 544 | 0, 615 |
+| Zen 4, scalar | 3.6% (1.0), 290 | 0.2% (0.3), 311 | 0.3% (0.3), 330 | 0, 353 |
+| Xeon, 512 | 4.9% (2.0), 485 | 2.6% (1.3), 525 | 2.1% (1.4), 553 | 0, 600 |
+| Xeon, scalar | 6.6% (2.3), 289 | 2.5% (0.4), 311 | 2.7% (0.5), 329 | 0, 352 |
+
+So the nops are always put in.
+
 ### Quirks of single instructions
 
 What a processor does unlike others with one instruction is a flag of its model
