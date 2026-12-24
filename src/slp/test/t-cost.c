@@ -1097,17 +1097,25 @@ TEST_FUNCTION_START(slp_cost, state)
                 TEST_FUNCTION_FAIL("%d lanes without AVX2\n", plan->lanes);
             slp_plan_clear(plan);
 
-            /* twice the iterations take about twice as long */
+            /* twice the iterations take about twice as long (of a sum, if it is
+               long: the end of a short one is done during the next call) */
             slp_init(q, ctx);
-            _cost_program(q, kind, (kind == 0) ? 256 : 64);
+            if (kind == 0)
+            {
+                slp_clear(p);
+                slp_init(p, ctx);
+                _cost_program(p, kind, 2048);
+            }
+            _cost_program(q, kind, (kind == 0) ? 4096 : 64);
             _slp_arena_reset(&c->arena);
             x1 = _slp_cost(p, mach, &c->arena);
             _slp_arena_reset(&c->arena);
             x2 = _slp_cost(q, mach, &c->arena);
             if (!(x1 > 0) || (kind != 4 && !(x2 > 1.6 * x1 && x2 < 2.1 * x1)) || (kind == 4 && x1 != x2))
                 TEST_FUNCTION_FAIL("program %d: %f, then %f\n", kind, x1, x2);
-            /* of a sum, at least the adds one after the other */
-            if (kind == 0 && x1 < 128 * 2)
+            /* of a sum, about the adds one after the other, of two cycles or
+               more */
+            if (kind == 0 && x1 < 2048 * 2 * 0.8)
                 TEST_FUNCTION_FAIL("sum: %f\n", x1);
             /* and of ifs, their branches */
             if (kind == 5 && x1 < 32 * mach->branch)

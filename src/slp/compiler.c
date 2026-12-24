@@ -396,7 +396,8 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     }
 
     /* the loops of a constant count that can be widened as they are, then those
-       of n iterations too, by one to four registers of lanes */
+       of n iterations too, by one to four registers of lanes (eight were as
+       often worse than better, sums too) */
     FLINT_SWAP(slp_struct, c->base, c->work);
     for (w = 0; w <= 4 * v; w = (w == 0) ? v : 2 * w)
         if (_widened(&x, c, B, t, wide, w, fp) && (!any || MORE * x < cost))

@@ -1163,9 +1163,9 @@ int _slp_same(slp_srcptr p, slp_val x, slp_val y);
 int _slp_sums(uint8_t * op, const slp_t p, slong begin, slong end, slp_arena_ptr a);
 
 /* Sets q to p with its loops whose iterations are said to be independent and
- * which carry nothing but sums (see _slp_sums), but for those that _slp_widen takes as they are, cut into
- * loops of w = 2, 4, ..., 64 iterations, that it does take, and a rest (see
- * cut.c), and returns how many were; if none, q is left empty.  Of nested loops
+ * which carry nothing but sums (see _slp_sums), but for those that _slp_widen
+ * takes as they are, cut into loops of w = 2, 4, ..., 64 iterations, that it
+ * does take, and a rest (see cut.c), and returns how many were; if none, q is left empty.  Of nested loops
  * only the innermost that can be is, and only if it loads or stores consecutive
  * elements.  Scratch memory comes from a.  q must be empty and not p. */
 slong _slp_cut(slp_t q, const slp_t p, int w, slp_arena_ptr a);

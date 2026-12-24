@@ -27,7 +27,10 @@
  *    the body, as far as iterations overlap in the window of instructions that
  *    the machine looks at, or that of those on words (see _overlap);
  *
- * and an iteration is taken to need the most of these.  What comes after a loop
+ * and an iteration is taken to need the most of these.  So is a call of the
+ * whole program, as if it were called again and again: what it leaves to be done
+ * at its end, as adding up the lanes of a sum, is mostly done while the machine
+ * is at what comes after it.  What comes after a loop
  * does not wait for it to end, but only for its results if it needs them, and
  * till its last iteration is issued.  Loops of a count
  * not known are taken to run SLP_TRIPS times, or as often as said
@@ -936,6 +939,17 @@ _overlap(double r)
     return FLINT_MAX((c - r) / c, 1 / (c + 1));
 }
 
+/* That share for what s is of. */
+static double
+_share(const slp_machine_struct * mach, const slp_cost_sum_struct * s)
+{
+    double t = _overlap(mach->window / FLINT_MAX(s->nr, 1));
+
+    if (mach->words != 0)
+        t = FLINT_MAX(t, _overlap(mach->words / FLINT_MAX(s->words, 1)));
+    return t;
+}
+
 /* When the last of the operands s of instruction ix is there. */
 static double
 _latest(const slp_cost_struct * o, slong ix, const uint32_t * s, slong nr)
@@ -1085,9 +1099,7 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     _moves(o, s, ix);
     body = x[0].end - start;
     step = FLINT_MAX(step, _cycles(o, x));
-    step = FLINT_MAX(step, body * _overlap(o->mach->window / x[0].nr));
-    if (o->mach->words != 0)
-        step = FLINT_MAX(step, body * _overlap(o->mach->words / x[0].words));
+    step = FLINT_MAX(step, body * _share(o->mach, x));
 
     _add(s, x, trips);
     end = start;
@@ -1238,7 +1250,7 @@ _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
 
     memset(&s, 0, sizeof(s));
     _range(&o, 0, p->nr_ins, 0, &s);
-    return FLINT_MAX(s.end, _cycles(&o, &s));
+    return FLINT_MAX(_cycles(&o, &s), s.end * _share(mach, &s));
 }
 
 /* Adds to s what ins of the body of a loop, begun by instruction begin, takes

@@ -585,6 +585,89 @@ _cut_expect(gr_ctx_t ctx, slp_arena_ptr a)
     }
 }
 
+/* The pieces of a sum are only come to if there are any; but not so within a
+ * loop that passes the sum on (whose lanes are kept throughout), nor if the loop
+ * is known to run W times.  All are right for any count. */
+static void
+_cut_check(slp_compiler_t c, gr_ctx_t ctx, slp_arena_ptr a)
+{
+    int kind, w;
+
+    for (kind = 0; kind < 3; kind++)
+    for (w = 4; w <= 16; w *= 2)
+    {
+        slp_t p, q;
+        slp_code_t f;
+        slp_arr r, x;
+        slp_val n, len, zero, s, t;
+        slp_loop l, m;
+        ulong y[LEN], b[LEN], sum;
+        int64_t i, j;
+        slong ifs;
+
+        slp_init(p, ctx);
+        slp_init(q, ctx);
+        r = slp_inplace(p, SLP_MAIN);
+        x = slp_input(p, SLP_MAIN);
+        n = slp_scalar(p, SLP_Z64);
+        zero = slp_const_z64(p, 0);
+        len = slp_const_z64(p, LEN);
+        slp_arr_len(p, r, len);
+        slp_arr_len(p, x, len);
+        slp_fit_length(p, 20, 20, 20);
+        s = slp_load(p, r, zero, 0);
+        if (kind == 1)
+        {
+            m = slp_loop_begin(p, slp_const_z64(p, 100), 0, 1, 1, &s);
+            slp_loop_independent(p, m);
+            s = slp_loop_carried(m, 0);
+        }
+        l = slp_loop_begin(p, n, (kind == 2) ? 16 : 0, 1, 1, &s);
+        slp_loop_independent(p, l);
+        t = slp_add(p, slp_loop_carried(l, 0), slp_load(p, x, slp_loop_index(l), 0));
+        slp_loop_end(p, l, &t, &s);
+        if (kind == 1)
+            slp_loop_end(p, m, &s, &s);
+        slp_store(p, r, zero, 0, s);
+        if (slp_verify(NULL, p) != SLP_SUCCESS)
+            flint_throw(FLINT_TEST_FAIL, "sum %d not valid\n", kind);
+
+        _slp_arena_reset(a);
+        if (_slp_cut(q, p, w, a) != 1 || slp_verify(NULL, q) != SLP_SUCCESS)
+            flint_throw(FLINT_TEST_FAIL, "sum %d, pieces of %d: not cut\n", kind, w);
+        ifs = _cut_count(q, SLP_OP_IF);
+        if (ifs != (kind == 0))
+            flint_throw(FLINT_TEST_FAIL, "sum %d, pieces of %d: %wd ifs\n", kind, w, ifs);
+
+        slp_code_init(f);
+        if (slp_compile(f, c, p, NULL) == SLP_SUCCESS)
+            for (i = (kind == 2) ? 16 : 0; i <= MOST; i++)
+            {
+                void * args[3];
+
+                for (j = 0, sum = 0; j < LEN; j++)
+                {
+                    b[j] = UWORD(0x9e3779b97f4a7c15) * (ulong) (j + 1);
+                    sum += (j < i) ? b[j] : 0;
+                }
+                sum = 5 + ((kind == 1) ? 100 * sum : sum);
+                args[0] = y;
+                args[1] = b;
+                args[2] = &i;
+                y[0] = 5;
+                if (slp_run(NULL, p, args, SLP_RUN_DEBUG) != GR_SUCCESS || y[0] != sum)
+                    flint_throw(FLINT_TEST_FAIL, "sum %d of %wd: wrong when run\n", kind, (slong) i);
+                y[0] = 5;
+                ((_cut_boxed_fn) f->boxed)(NULL, args);
+                if (y[0] != sum)
+                    flint_throw(FLINT_TEST_FAIL, "sum %d of %wd: wrong when compiled\n", kind, (slong) i);
+            }
+        slp_code_clear(f);
+        slp_clear(p);
+        slp_clear(q);
+    }
+}
+
 /* slp_compile, for r[i] = a[i] r[i] + a[i] over the ring of ctx, of elements of
  * size bytes: with vectors by default (if the host has them), without if few
  * iterations are expected, and right for any count. */
@@ -993,6 +1076,7 @@ TEST_FUNCTION_START(slp_cut, state)
         slong nr = 0, nr_iter = 1000 * flint_test_multiplier();
 
         slp_compiler_init(c);
+        _cut_check(c, ctx, &a);
         GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
         for (iter = 0; iter < nr_iter; iter++)
             nr += _cut_random(c, (iter % 2) ? ctx : dbl, 2 << n_randint(state, 4), &a, state);

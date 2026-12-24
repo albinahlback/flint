@@ -250,9 +250,9 @@ Found by the kernels in p-bench, in code the compiler can already make
   as far as the out-of-order window reaches.  dhorner takes 9.2 cycles
   an element on M4 against its scalar bound of 7.5 (Zen 4: 22.2 against
   7.5), comphorn 47 against 37.5 (Zen 4: 93 against 52.5).
-- **several accumulators for a relaxed reduction**: under SLP_FP_REASSOC
-  a sum carried by a loop stays one chain; ddot_r takes 1.7 cycles an
-  element on M4 against 0.37 for clang.
+- **several accumulators for a relaxed reduction**: done, by vectors, for
+  loops marked independent (see "Sums across lanes" below), which ddot_r is
+  not: it takes 1.7 cycles an element on M4 against 0.37 for clang.
 - **delayed reduction recognised**: knowing the ranges of values (how far
   above p a sum or a Montgomery product may be), reductions that the
   next ops tolerate can be left out: sums of products in F_p^2 and F_p^12
@@ -271,7 +271,7 @@ Found by the kernels in p-bench, in code the compiler can already make
   edge, and the order of products on Zen 4 (see "nmod kernels in
   p-bench").
 - **one-limb sums in several registers**, added at the end (zdot21_m, see
-  "Programs over Z/nZ in p-bench").
+  "Programs over Z/nZ in p-bench"): done only by vectors, of 32-bit limbs.
 - **constants of straight-line code made once**: a constant used several
   times outside loops is still made at each use (the twiddles of the
   FFT codelets; the inverses and moduli of mat_nmod and fq_mul, 176 movk
@@ -381,9 +381,14 @@ model above:
   independent is cut into pieces of W and a rest (2026-12-24, see "Loops of one
   instance" below).  The rest is done one by one.  Isomorphic straight-line ops are not packed either (left out on purpose for
   now): FFT codelets, dmat.
-- **reductions across lanes**: a widened loop may carry nothing, so sums, dot
-  products and maxima of one instance are not vectorised (nor split into
-  several accumulators, see above).
+- **sums across lanes** (done 2026-12-24, see below): not of Z64, nor through do
+  loops or SELs, nor Horner's rule.
+- **the rest of a loop** cut into pieces: up to W - 1 iterations one by one,
+  the most that is lost now for n from 16 to 100.  By a second loop of fewer
+  lanes, or masks (AVX-512).
+- **moves in sums of two limbs on x86**: the code of a scalar dot product has
+  four moves an iteration that adding in place would not need (1.9 cycles an
+  iteration on Zen 4, where the chain takes 1).
 - **the mark of independence proved**, instead of only trusted
   (slp_loop_independent; slp_run checks it when debugging), at least in
   simple cases.
@@ -1092,6 +1097,39 @@ For this cost.c learnt that what follows a loop does not wait for it to end (it
 had put 48 cycles too much on the pieces and the rest); and for the M4, that
 only about 170 instructions on words are in flight, and that moving on the pointers
 takes units from products.
+
+### Sums across lanes
+
+Loops of one instance that carry sums (sums.c) keep them in the lanes, and add
+these up after the last piece (2026-12-24).  Cycles at n = 1000, scalars and
+the W chosen for that n; those of floats with SLP_FP_REASSOC, but max:
+
+| | M4 | after | Zen 4 | after | Xeon | after |
+|---|---|---|---|---|---|---|
+| nmod32 dot | 1041 | 679 | 1910 | 569 | 1628 | 431 |
+| nmod32 sum | 1026 | 462 | 1194 | 365 | 1287 | 250 |
+| uint32 xor | 896 | 101 | 898 | 131 | 965 | 86 |
+| float dot | 2501 | 202 | 3503 | 197 | 3722 | 169 |
+| double dot | 2515 | 390 | 3518 | 376 | 3724 | 215 |
+| double sum | 1735 | 260 | 2633 | 222 | 1842 | 153 |
+| double max | 1633 | 217 | 5409 | 537 | 8954 | 502 |
+
+For this,
+
+- cost.c takes a call to overlap with the next as the iterations of a loop do.
+  Before, it waited for the adding up (60 to 80 cycles for nmod32), of which
+  little is seen from outside, and kept short sums on scalars;
+- if n < W, the pieces are jumped over with what is before and after them.
+
+The time by the W chosen over that by the best W, on average over 14 loops of
+one instance (9 of them sums) and n = 1, 3, 7, 16, 31, 64, 100, 300 and 1000:
+
+| | M4 | after | Zen 4 | after | Xeon | after |
+|---|---|---|---|---|---|---|
+| n said by slp_loop_expect | 1.11 | 1.10 | 1.12 | 1.09 | 1.11 | 1.10 |
+| nothing said (64 taken) | 1.21 | 1.19 | 1.23 | 1.12 | 1.37 | 1.21 |
+
+W up to 8V changes these by at most 0.01, either way, so 4V stays the most.
 
 ### 256 or 512 bits
 
