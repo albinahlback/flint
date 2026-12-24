@@ -299,6 +299,25 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
                 return SLP_ERR_TYPE;
             return SLP_SUCCESS;
 
+        case SLP_OP_LOAD_IF:
+            TRY(_check_arr(p, s[2], 0));
+            if (t[0] != SLP_Z64 || t[1] != SLP_CARRY)
+                return SLP_ERR_TYPE;
+            res[0] = p->arrs[s[2]].type;
+            return SLP_SUCCESS;
+
+        case SLP_OP_STORE_IF:
+            TRY(_check_arr(p, s[3], 1));
+            if (t[1] != SLP_Z64 || t[2] != SLP_CARRY || t[0] != p->arrs[s[3]].type)
+                return SLP_ERR_TYPE;
+            return SLP_SUCCESS;
+
+        case SLP_OP_BITS:
+            if (t[0] != SLP_Z64)
+                return SLP_ERR_TYPE;
+            res[0] = SLP_CARRY;
+            return SLP_SUCCESS;
+
         case SLP_OP_LOOP_BEGIN:
             if (t[0] != SLP_Z64)
                 return SLP_ERR_TYPE;
@@ -690,6 +709,18 @@ _verify_lanes(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_STORE:
             ok = LANES(s[1]) == 1;
+            break;
+
+        case SLP_OP_LOAD_IF:
+            ok = LANES(s[0]) == 1 && (LANES(s[1]) == 1 || LANES(s[1]) == LANES(r));
+            break;
+
+        case SLP_OP_STORE_IF:
+            ok = LANES(s[1]) == 1 && (LANES(s[2]) == 1 || LANES(s[2]) == LANES(s[0]));
+            break;
+
+        case SLP_OP_BITS:
+            ok = LANES(s[0]) == 1 && LANES(r) <= 64;
             break;
 
         case SLP_OP_BROADCAST:

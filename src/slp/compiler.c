@@ -224,6 +224,18 @@ _has_independent(const slp_t p)
     return 0;
 }
 
+/* Whether p has ops that _slp_split takes away on scalars too. */
+static int
+_has_conditional(const slp_t p)
+{
+    slong ix;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_LOAD_IF || p->ins[ix].op == SLP_OP_STORE_IF || p->ins[ix].op == SLP_OP_BITS)
+            return 1;
+    return 0;
+}
+
 /* Splits the values of several lanes of c->work, if there are any, into
  * those that registers of the target t hold (see _slp_split). */
 static int
@@ -233,7 +245,7 @@ _split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
     uint8_t lanes[SLP_OP_COUNT];
     int status;
 
-    if (!_has_lanes(&c->work))
+    if (!_has_lanes(&c->work) && !_has_conditional(&c->work))
         return SLP_SUCCESS;
 
     _lanes(lanes, B, t, ctx);

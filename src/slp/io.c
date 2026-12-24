@@ -582,19 +582,31 @@ _write_ins(gr_stream_t out, slp_srcptr p, int width,
     switch (ins->op)
     {
         case SLP_OP_LOAD:
-            status |= _write_outs(out, p, width, ins);
-            status |= gr_stream_write(out, "load ");
-            status |= _write_arr(out, p, s[1]);
-            status |= _write_index(out, p, width, s[0], s[2]);
-            break;
-
+        case SLP_OP_LOAD_IF:
         case SLP_OP_STORE:
-            status |= gr_stream_write(out, "store ");
-            status |= _write_arr(out, p, s[2]);
-            status |= _write_index(out, p, width, s[1], s[3]);
-            status |= gr_stream_write(out, ", ");
-            status |= _write_val(out, p, width, s[0]);
+        case SLP_OP_STORE_IF:
+        {
+            int i = _slp_op_index((slp_op_t) ins->op);
+
+            if (i == 0)
+                status |= _write_outs(out, p, width, ins);
+            status |= gr_stream_write(out, info->name);
+            status |= gr_stream_write(out, " ");
+            status |= _write_arr(out, p, s[ins->nr_in]);
+            status |= _write_index(out, p, width, s[i], s[ins->nr_in + 1]);
+            if (i == 1)
+            {
+                status |= gr_stream_write(out, ", ");
+                status |= _write_val(out, p, width, s[0]);
+            }
+            /* the condition */
+            if (ins->nr_in == i + 2)
+            {
+                status |= gr_stream_write(out, " if ");
+                status |= _write_val(out, p, width, s[i + 1]);
+            }
             break;
+        }
 
         case SLP_OP_INSERT:
         case SLP_OP_EXTRACT:

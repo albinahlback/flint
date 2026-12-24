@@ -82,6 +82,8 @@ _op_ok(slp_op_t op, int t, int ring, int field, int limb)
     slp_op_info_srcptr info = slp_op_info + op;
 
     /* (values of one lane only) */
+    if (op == SLP_OP_BITS)
+        return t == SLP_Z64;
     if (op < SLP_OP_MOVE || op >= SLP_OP_BROADCAST)
         return 0;
 
@@ -159,6 +161,9 @@ slp_randtest_opts_init(slp_randtest_opts_ptr o, gr_ctx_t ctx, int preset)
     o->w_op[SLP_OP_SEL] = 5;
     o->w_op[SLP_OP_LOAD] = 20;
     o->w_op[SLP_OP_STORE] = 20;
+    o->w_op[SLP_OP_LOAD_IF] = 2;
+    o->w_op[SLP_OP_STORE_IF] = 2;
+    o->w_op[SLP_OP_BITS] = 2;
 
     if (preset == SLP_RAND_LOOP || preset == SLP_RAND_NEST || preset == SLP_RAND_MIXED)
     {
@@ -904,6 +909,11 @@ _gen_z64(slp_gen * g, slp_op_t op)
             _res(g, slp_max(p, a, b), FLINT_MAX(g->lo[a], g->lo[b]), FLINT_MAX(g->hi[a], g->hi[b]));
             break;
 
+        case SLP_OP_BITS:
+            _room(g);
+            _res(g, slp_bits(p, a, 1), 0, 1);
+            break;
+
         case SLP_OP_EQ:
         case SLP_OP_NE:
         case SLP_OP_LT:
@@ -1446,32 +1456,38 @@ _rand_arr(slp_gen * g, int store)
     return SLP_NONE;
 }
 
+/* A LOAD, or if cond a LOAD_IF. */
 static void
-_gen_load(slp_gen * g)
+_gen_load(slp_gen * g, int cond)
 {
     slp_arr arr = _rand_arr(g, 0);
     slp_randtest_arg_srcptr a;
-    slp_val i;
+    slp_val i, c, r;
     int32_t off;
 
     if (arr == SLP_NONE)
         return;
 
     a = g->spec->args + g->p->arrs[arr].arg;
+    c = cond ? _pick(g, SLP_CARRY) : SLP_NONE;
     i = _index(g, arr, &off);
     _room(g);
-    if (g->p->arrs[arr].type == SLP_Z64)
-        _res(g, slp_load(g->p, arr, i, off), a->lo, a->hi);
+    r = cond ? slp_load_if(g->p, arr, i, off, c, 1) : slp_load(g->p, arr, i, off);
+    if (g->p->arrs[arr].type != SLP_Z64)
+        _res(g, r, 0, a->hi);
+    else if (cond)
+        _res(g, r, FLINT_MIN(a->lo, 0), FLINT_MAX(a->hi, 0));
     else
-        _res(g, slp_load(g->p, arr, i, off), 0, a->hi);
+        _res(g, r, a->lo, a->hi);
 }
 
+/* A STORE, or if cond a STORE_IF. */
 static void
-_gen_store(slp_gen * g)
+_gen_store(slp_gen * g, int cond)
 {
     slp_arr arr = _rand_arr(g, 1);
     slp_randtest_arg_srcptr a;
-    slp_val i, v;
+    slp_val i, v, c;
     int32_t off;
     int t;
 
@@ -1489,9 +1505,11 @@ _gen_store(slp_gen * g)
         else v = _main_fit(g, v, a->hi);
     }
 
+    c = cond ? _pick(g, SLP_CARRY) : SLP_NONE;
     i = _index(g, arr, &off);
     _room(g);
-    slp_store(g->p, arr, i, off, v);
+    if (cond) slp_store_if(g->p, arr, i, off, c, v);
+    else slp_store(g->p, arr, i, off, v);
 }
 
 /* Arguments *****************************************************************/
@@ -1667,8 +1685,8 @@ _cand_init(slp_gen * g)
     }
 
     g->nr_cand = nr;
-    g->w_load = (_rand_arr(g, 0) != SLP_NONE) ? w[SLP_OP_LOAD] : 0;
-    g->w_store = (_rand_arr(g, 1) != SLP_NONE) ? w[SLP_OP_STORE] : 0;
+    g->w_load = (_rand_arr(g, 0) != SLP_NONE) ? w[SLP_OP_LOAD] + w[SLP_OP_LOAD_IF] : 0;
+    g->w_store = (_rand_arr(g, 1) != SLP_NONE) ? w[SLP_OP_STORE] + w[SLP_OP_STORE_IF] : 0;
 }
 
 /* Loops *********************************************************************/
@@ -2226,14 +2244,14 @@ _gen_step(slp_gen * g, slong end)
 
     if (r < g->w_load)
     {
-        _gen_load(g);
+        _gen_load(g, _n_randint(g->state, g->w_load) < g->o->w_op[SLP_OP_LOAD_IF]);
         return 0;
     }
     r -= g->w_load;
 
     if (r < g->w_store)
     {
-        _gen_store(g);
+        _gen_store(g, _n_randint(g->state, g->w_store) < g->o->w_op[SLP_OP_STORE_IF]);
         return 0;
     }
     r -= g->w_store;

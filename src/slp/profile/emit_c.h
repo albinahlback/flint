@@ -531,6 +531,24 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
                         (int) (int32_t) s[3], (unsigned) s[0]);
                 break;
 
+            /* (scalars, as all here) */
+            case SLP_OP_LOAD_IF:
+                _c_indent(out, depth);
+                fprintf(out, "v%u = v%u ? A%u[v%u + %d] : 0;\n", (unsigned) r, (unsigned) s[1],
+                        (unsigned) s[2], (unsigned) s[0], (int) (int32_t) s[3]);
+                break;
+
+            case SLP_OP_STORE_IF:
+                _c_indent(out, depth);
+                fprintf(out, "if (v%u) A%u[v%u + %d] = v%u;\n", (unsigned) s[2], (unsigned) s[3],
+                        (unsigned) s[1], (int) (int32_t) s[4], (unsigned) s[0]);
+                break;
+
+            case SLP_OP_BITS:
+                _c_indent(out, depth);
+                fprintf(out, "v%u = v%u & 1;\n", (unsigned) r, (unsigned) s[0]);
+                break;
+
             case SLP_OP_ASSUME:
                 _c_indent(out, depth);
                 fprintf(out, "if (!v%u) __builtin_unreachable();\n", (unsigned) s[0]);

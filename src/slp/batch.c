@@ -170,10 +170,11 @@ _access(slp_batch_struct * o, slong ix)
     slp_srcptr p = o->p;
     slp_ins_srcptr ins = p->ins + ix;
     slp_ptr q = o->q;
-    int load = (ins->op == SLP_OP_LOAD);
-    slp_val i = ins->in[load ? 0 : 1], addr;
-    slp_arr arr = ins->in[load ? 1 : 2], qarr = (slp_arr) q->args[p->arrs[arr].arg].idx;
-    int64_t off = (int32_t) ins->in[load ? 2 : 3], w = o->plan->lanes;
+    const uint32_t * s = _slots(p, ins);
+    int at = _slp_op_index((slp_op_t) ins->op), cond = (ins->nr_in == at + 2);
+    slp_val i = s[at], addr, v, c;
+    slp_arr arr = s[ins->nr_in], qarr = (slp_arr) q->args[p->arrs[arr].arg].idx;
+    int64_t off = (int32_t) s[ins->nr_in + 1], w = o->plan->lanes;
 
     addr = o->base[p->arrs[arr].len];
     if (p->vals[i].kind == SLP_VAL_CONST
@@ -191,26 +192,23 @@ _access(slp_batch_struct * o, slong ix)
     off *= w;
     if (off < INT32_MIN || off > INT32_MAX)
     {
-        slp_val c = slp_const_z64(q, off);
-
+        c = slp_const_z64(q, off);
         slp_fit_length(q, 1, 1, 0);
         addr = slp_add(q, addr, c);
         off = 0;
     }
 
-    if (load)
-    {
-        slp_fit_length(q, 1, 1, 0);
-        o->map[ins->out0] = slp_load(q, qarr, addr, (int32_t) off);
-    }
+    v = (at == 1) ? _map(o, s[0]) : SLP_NONE;
+    c = cond ? _map(o, s[at + 1]) : SLP_NONE;
+    slp_fit_length(q, 1, 1, 5);
+    if (at == 0)
+        o->map[ins->out0] = cond ? slp_load_if(q, qarr, addr, (int32_t) off, c, 1)
+                                 : slp_load(q, qarr, addr, (int32_t) off);
+    else if (cond)
+        slp_store_if(q, qarr, addr, (int32_t) off, c, v);
     else
-    {
-        slp_val v = _map(o, ins->in[0]);
-
-        slp_fit_length(q, 1, 0, 0);
         slp_store(q, qarr, addr, (int32_t) off, v);
-    }
-    q->ins[q->nr_ins - 1].flags = o->exists[ix] ? SLP_INS_EXISTS : 0;
+    q->ins[q->nr_ins - 1].flags = (!cond && o->exists[ix]) ? SLP_INS_EXISTS : 0;
 }
 
 /* Copies instruction ix of p. */
@@ -238,8 +236,8 @@ _copy(slp_batch_struct * o, slong ix)
         t[ins->nr_in] = o->map[s[ins->nr_in]];
     else if (ins->op == SLP_OP_DO_END || ins->op == SLP_OP_ELSE || ins->op == SLP_OP_FI)
         t[ins->nr_in] = o->ins[s[ins->nr_in]];
-    else if (ins->op == SLP_OP_LOAD)
-        t[1] = q->args[p->arrs[s[1]].arg].idx;
+    else if (_slp_op_index((slp_op_t) ins->op) == 0)
+        t[ins->nr_in] = q->args[p->arrs[s[ins->nr_in]].arg].idx;
 
     slp_fit_length(q, 1, ins->nr_out, (nr > 4) ? nr : 0);
     out = q->ins + q->nr_ins;
@@ -363,8 +361,7 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
     {
         slp_ins_srcptr ins = p->ins + ix;
 
-        if ((ins->op == SLP_OP_LOAD && _varies(&o, ins->in[1]))
-                || (ins->op == SLP_OP_STORE && _varies(&o, ins->in[2])))
+        if (_slp_op_index((slp_op_t) ins->op) >= 0 && _varies(&o, _slots(p, ins)[ins->nr_in]))
             _access(&o, ix);
         else
             _copy(&o, ix);

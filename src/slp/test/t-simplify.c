@@ -888,6 +888,78 @@ TEST_FUNCTION_START(slp_simplify, state)
         gr_ctx_clear(limb);
     }
 
+    /* a LOAD_IF moves out of a loop as a LOAD does: from a, if the loop runs at
+       least once (min m), but not from b, which a STORE_IF writes
+
+           for i in 0..n (min m):
+               b[k] = b[k] + a[k] if c, each load 0 if not c */
+    {
+        gr_ctx_t limb;
+        int m;
+
+        gr_ctx_init_limb(limb);
+
+        for (m = 0; m <= 1; m++)
+        {
+            slp_t p, q;
+            slp_arr a, b;
+            slp_val n, k, c, x, y;
+            slp_loop l;
+
+            slp_init(p, limb);
+            slp_init(q, limb);
+            a = slp_input(p, SLP_MAIN);
+            b = slp_inplace(p, SLP_MAIN);
+            n = slp_scalar(p, SLP_Z64);
+            k = slp_scalar(p, SLP_Z64);
+            c = slp_scalar(p, SLP_CARRY);
+            slp_arr_len(p, a, slp_const_z64(p, 8));
+            slp_arr_len(p, b, slp_const_z64(p, 8));
+            slp_fit_length(p, 10, 10, 10);
+            l = slp_loop_begin(p, n, m, 1, 0, NULL);
+            x = slp_load_if(p, b, k, 0, c, 1);
+            y = slp_load_if(p, a, k, 0, c, 1);
+            slp_store_if(p, b, k, 0, c, slp_add(p, x, y));
+            slp_loop_end(p, l, NULL, NULL);
+
+            _simplify_p = p;
+            _simplify_q = q;
+            slp_simplify(q, p);
+
+            /* (that from a comes first if it is moved) */
+            if (_simplify_depth(q, SLP_OP_LOAD_IF, 0) != !m || _simplify_depth(q, SLP_OP_LOAD_IF, 1) != 1
+                    || _simplify_depth(q, SLP_OP_STORE_IF, 0) != 1)
+                TEST_FUNCTION_FAIL("licm of load_if (min %d)\n", m);
+
+            for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
+            {
+                ulong av[8], bp[8], bq[8];
+                int64_t nv = m + n_randint(state, 5), kv;
+                int cv = n_randint(state, 2), j;
+                void * ap[5] = { av, bp, &nv, &kv, &cv };
+                void * aq[5] = { av, bq, &nv, &kv, &cv };
+
+                /* (outside of the arrays, if nothing is accessed) */
+                kv = cv ? (int64_t) n_randint(state, 8) : (int64_t) n_randint(state, 1000) - 500;
+                for (j = 0; j < 8; j++)
+                {
+                    av[j] = n_randtest(state);
+                    bp[j] = bq[j] = n_randtest(state);
+                }
+                if (slp_run(NULL, p, ap, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || slp_run(NULL, q, aq, SLP_RUN_DEBUG) != GR_SUCCESS
+                        || memcmp(bp, bq, sizeof(bp)) != 0)
+                    TEST_FUNCTION_FAIL("licm of load_if (min %d): not equivalent\n", m);
+            }
+
+            _simplify_p = _simplify_q = NULL;
+            slp_clear(p);
+            slp_clear(q);
+        }
+
+        gr_ctx_clear(limb);
+    }
+
     /* an exact instruction is merged with an exact one, not with one that
        may be relaxed */
     {

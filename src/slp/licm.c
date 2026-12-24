@@ -120,6 +120,7 @@ _slp_safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int fl
         case SLP_OP_EXTRACT:
         case SLP_OP_ANY:
         case SLP_OP_PERM:
+        case SLP_OP_BITS:
             return 1;
         case SLP_OP_ROTL:
         case SLP_OP_ROTR:
@@ -258,10 +259,12 @@ _slp_licm(slp_licm_ptr h, const slp_t p, slp_arena_ptr a)
                 aux[_begin(p, ins)] = ix;
                 break;
             case SLP_OP_LOAD:
-                aux[ix] = last[s[1]];
+            case SLP_OP_LOAD_IF:
+                aux[ix] = last[s[ins->nr_in]];
                 break;
             case SLP_OP_STORE:
-                last[s[2]] = ix;
+            case SLP_OP_STORE_IF:
+                last[s[ins->nr_in]] = ix;
                 break;
             default:
                 break;
@@ -329,7 +332,8 @@ _slp_licm(slp_licm_ptr h, const slp_t p, slp_arena_ptr a)
                 break;
 
             case SLP_OP_STORE:
-                last[s[2]] = ix;
+            case SLP_OP_STORE_IF:
+                last[s[ins->nr_in]] = ix;
                 break;
 
             case SLP_OP_ELSE:
@@ -349,8 +353,8 @@ _slp_licm(slp_licm_ptr h, const slp_t p, slp_arena_ptr a)
                     to = t;
                     if (!_slp_safe(p, ins, s, limb, flt))
                         to = FLINT_MAX(to, blk[d].guard);
-                    if (ins->op == SLP_OP_LOAD)
-                        to = FLINT_MAX(to, _deepest(blk, d, last[s[1]], aux[ix]));
+                    if (_slp_op_index((slp_op_t) ins->op) == 0)
+                        to = FLINT_MAX(to, _deepest(blk, d, last[s[ins->nr_in]], aux[ix]));
 
                     /* just before the outermost loop it leaves, if any */
                     to = (blk[to].nr_loop < blk[d].nr_loop) ? loop[blk[to].nr_loop] - 1 : d;

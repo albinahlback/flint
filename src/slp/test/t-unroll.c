@@ -62,7 +62,8 @@ _ut_nr_exact(const slp_t p)
     slong k, n = 0;
 
     for (k = 0; k < p->nr_ins; k++)
-        n += (p->ins[k].flags == SLP_INS_EXACT);
+        /* (of a loop or an if, the flags are a number) */
+        n += (p->ins[k].op >= SLP_OP_MOVE && p->ins[k].flags == SLP_INS_EXACT);
 
     return n;
 }

@@ -137,10 +137,10 @@ _consecutive(slp_cut_struct * o, slong begin, slong end)
                 r = OTHER;
                 break;
             case SLP_OP_LOAD:
-                res |= (kind[s[0]] == STEP);
-                break;
             case SLP_OP_STORE:
-                res |= (kind[s[1]] == STEP);
+            case SLP_OP_LOAD_IF:
+            case SLP_OP_STORE_IF:
+                res |= (kind[s[_slp_op_index((slp_op_t) ins->op)]] == STEP);
                 break;
             case SLP_OP_MOVE:
                 r = kind[s[0]];

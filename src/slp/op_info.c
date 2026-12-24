@@ -42,6 +42,8 @@ const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
 
     [SLP_OP_LOAD]          = {"load",          2, 1, 1, Z | M,     F},
     [SLP_OP_STORE]         = {"store",         2, 2, 0, Z | M,     F},
+    [SLP_OP_LOAD_IF]       = {"load_if",       2, 2, 1, Z | M,     F},
+    [SLP_OP_STORE_IF]      = {"store_if",      2, 3, 0, Z | M,     F},
     [SLP_OP_ASSUME]        = {"assume",        0, 1, 0, C,         0},
 
     [SLP_OP_MOVE]          = {"move",          0, 1, 1, Z | C | M, F},
@@ -96,6 +98,7 @@ const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
     [SLP_OP_EXTRACT]       = {"extract",       1, 1, 1, Z | C | M, F},
     [SLP_OP_ANY]           = {"any",           0, 1, 1, C,         0},
     [SLP_OP_PERM]          = {"perm",          1, 1, 1, Z | C | M, F},
+    [SLP_OP_BITS]          = {"bits",          0, 1, 1, Z,         0},
 };
 
 int

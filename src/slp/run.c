@@ -326,7 +326,7 @@ _list_cls(const slp_runner * R, const uint32_t * src, slong len, slong lo, slong
  *      DO_END:      jump = its DO_BEGIN, aux = the first carried value
  *      IF:          jump = its ELSE, or its FI if there is none
  *      ELSE:        jump = its FI, aux = the first result
- *      LOAD, STORE: aux = the array
+ *      LOAD, STORE, LOAD_IF, STORE_IF: aux = the array
  *      CODE_LANES:  jump = the class the op has on scalars
  *
  * The stack has room for nr_ins entries. */
@@ -420,8 +420,10 @@ _decode(slp_runner * R, int64_t * stack)
                 break;
             case SLP_OP_LOAD:
             case SLP_OP_STORE:
+            case SLP_OP_LOAD_IF:
+            case SLP_OP_STORE_IF:
             {
-                slp_arr arr = s[(op == SLP_OP_LOAD) ? 1 : 2];
+                slp_arr arr = s[ins->nr_in];
 
                 d->aux = arr;
                 cls = _cls(R, (slp_type_t) p->arrs[arr].type);
@@ -441,10 +443,11 @@ _decode(slp_runner * R, int64_t * stack)
 
         d->code = CODE(cls, op);
 
-        if (R->lanes > 1 && (op >= SLP_OP_BROADCAST
+        if (op == SLP_OP_LOAD_IF || op == SLP_OP_STORE_IF || op == SLP_OP_BITS
+                || (R->lanes > 1 && (op >= SLP_OP_BROADCAST
                 || (op >= SLP_OP_MOVE && p->vals[ins->out0].lanes > 1)
                 || (op == SLP_OP_LOAD && p->vals[ins->out0].lanes > 1)
-                || (op == SLP_OP_STORE && p->vals[s[0]].lanes > 1)))
+                || (op == SLP_OP_STORE && p->vals[s[0]].lanes > 1))))
         {
             d->code = CODE_LANES;
             d->jump = cls;
@@ -1184,7 +1187,8 @@ _run_lanes(slp_runner * R, slong ix, int debug)
     const slp_dins_struct * d = R->dins + ix;
     const uint32_t * s = d->s;
     slp_op_t op = (slp_op_t) d->op;
-    slp_val r = d->r, v = (op == SLP_OP_STORE) ? s[0] : r;
+    int at = _slp_op_index(op);
+    slp_val r = d->r, v = (at == 1) ? s[0] : r;
     slong lanes = p->vals[v].lanes, l, k;
     int word = _is_word(R, v), status = GR_SUCCESS;
 
@@ -1198,15 +1202,26 @@ _run_lanes(slp_runner * R, slong ix, int debug)
     {
         case SLP_OP_LOAD:
         case SLP_OP_STORE:
+        case SLP_OP_LOAD_IF:
+        case SLP_OP_STORE_IF:
         {
-            int store = (op == SLP_OP_STORE);
+            int store = at, cond = (op == SLP_OP_LOAD_IF || op == SLP_OP_STORE_IF);
+            slp_val c = cond ? s[at + 1] : SLP_NONE;
+            int32_t off = (int32_t) s[d->nr_in + 1];
             slong sz = (p->vals[v].type == SLP_Z64) ? 8 : _slp_arg_size(R->p, R->p->arrs[d->aux].arg);
 
             for (l = 0; l < lanes; l++)
             {
                 gr_ptr x;
 
-                k = _entry(R, ix, d->aux, s[store], (int64_t) (int32_t) s[2 + store] + l, store, debug);
+                if (cond && !W((p->vals[c].lanes == 1) ? c : LANE(c, l)))
+                {
+                    if (!store && word) W(LANE(v, l)) = 0;
+                    else if (!store) status |= gr_zero(M(LANE(v, l)), R->ctx);
+                    continue;
+                }
+
+                k = _entry(R, ix, d->aux, s[at], (int64_t) off + l, store, debug);
                 x = GR_ENTRY(R->base[d->aux], k, sz);
 
                 CHECK(!word || !store || _fits(W(LANE(v, l)), sz), "stored value too wide");
@@ -1236,6 +1251,15 @@ _run_lanes(slp_runner * R, slong ix, int debug)
             for (l = 0; l < lanes; l++)
                 SET(LANE(r, l), LANE(s[0], (slong) p->perm[s[1] + l]));
             break;
+
+        case SLP_OP_BITS:
+        {
+            uint64_t n = W(s[0]);
+
+            for (l = 0; l < lanes; l++)
+                W(LANE(r, l)) = (n >> l) & 1;
+            break;
+        }
 
         case SLP_OP_ANY:
         {

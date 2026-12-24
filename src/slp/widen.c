@@ -466,7 +466,8 @@ _analyse(slp_widen_struct * o, slong begin, slp_arena_ptr a)
         slp_ins_srcptr ins = p->ins + ix;
         const uint32_t * s = _slots(p, ins);
 
-        if (ins->op == SLP_OP_SEAM || ins->op >= SLP_OP_BROADCAST)
+        if (ins->op == SLP_OP_SEAM || ins->op == SLP_OP_LOAD_IF || ins->op == SLP_OP_STORE_IF
+                || ins->op >= SLP_OP_BROADCAST)
             return 0;
         for (k = 0; k < ins->nr_in; k++)
             if (p->vals[s[k]].lanes > 1)

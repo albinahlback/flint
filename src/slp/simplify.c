@@ -567,8 +567,8 @@ _const_after(const slp_simplify_struct * o, slp_val a, slp_val b)
     return a > b;
 }
 
-/* (sets of ops are bit masks) */
-STATIC_ASSERT(SLP_OP_COUNT <= 64);
+/* (sets of ops are bit masks; they are of those that act on each lane) */
+STATIC_ASSERT(SLP_OP_BROADCAST <= 64);
 
 #define BIT(op) (UINT64_C(1) << (op))
 
@@ -833,7 +833,7 @@ _height(const slp_simplify_struct * o, slong nr_in, const uint32_t * t)
 /* Appends op with flags fl and nr_in operands t of q, for ins of p (whose
  * immediates follow its operands s), and maps its outputs, which get lanes
  * lanes.  If op is not
- * that of ins, it has no immediates. */
+ * that of ins, it has no immediates, or the same. */
 static void
 _emit(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong lanes, slong nr_in,
       slp_ins_srcptr ins, const uint32_t * s, const uint32_t * t)
@@ -844,7 +844,7 @@ _emit(slp_simplify_struct * o, slp_op_t op, unsigned fl, slong lanes, slong nr_i
     slp_ins_ptr out;
     uint32_t * u;
 
-    FLINT_ASSERT(op == ins->op || nr_imm == 0);
+    FLINT_ASSERT(op == ins->op || nr_imm == 0 || _slp_op_index(op) >= 0);
 
     out = q->ins + q->nr_ins;
     out->op = op;
@@ -1276,6 +1276,48 @@ _instruction_any(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s
         _merge(o, SLP_OP_ANY, fl, 1, 1, ins, s, t, 1);
 }
 
+/* As _instruction below, for ins a LOAD_IF or STORE_IF. */
+static void
+_instruction_if(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s, uint32_t * t)
+{
+    slp_op_t op = (slp_op_t) ins->op;
+    int load = (op == SLP_OP_LOAD_IF), k = ins->nr_in - 1;
+    slong lanes = load ? o->p->vals[ins->out0].lanes : 1;
+    slp_val c = _scalar(o, t[k]), v;
+
+    /* (the same condition for all lanes is always made a scalar) */
+    if (c != SLP_NONE)
+        t[k] = c;
+
+    if (c != SLP_NONE && _is(o, c, 1))
+        _emit(o, load ? SLP_OP_LOAD : SLP_OP_STORE, 0, lanes, k, ins, s, t);
+    else if (c != SLP_NONE && _is(o, c, 0) && !load)
+        return;
+    else if (c != SLP_NONE && _is(o, c, 0)
+            && (v = _const_small(o, o->p->vals[ins->out0].type, 0)) != SLP_NONE)
+        o->map[ins->out0] = _broadcast(o, v, lanes);
+    else
+        _emit(o, op, 0, lanes, k + 1, ins, s, t);
+}
+
+/* As _instruction below, for ins a BITS; t has room for one more. */
+static void
+_instruction_bits(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s,
+                  unsigned fl, uint32_t * t)
+{
+    slong lanes = o->p->vals[ins->out0].lanes;
+    uint64_t all = (lanes == 64) ? UINT64_MAX : (UINT64_C(1) << lanes) - 1, w;
+
+    if (_word_const(o, t[0], &w) && ((w & all) == 0 || (w & all) == all))
+    {
+        o->map[ins->out0] = _broadcast(o, _const_word(o, SLP_CARRY, (w & all) != 0), lanes);
+        return;
+    }
+
+    t[1] = lanes;
+    _merge(o, SLP_OP_BITS, fl, lanes, 1, ins, s, t, 2);
+}
+
 /* As _instruction below, for ins with outputs, other than those that move
  * values between lanes, a LOAD or a RETURN, on operands t of q in canonical
  * form, of which those in the mask c are constants.  Its outputs are made
@@ -1355,6 +1397,18 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     if (op == SLP_OP_LOAD || op == SLP_OP_STORE || op == SLP_OP_RETURN)
     {
         _emit(o, op, fl, lanes, nr_in, ins, s, t);
+        return;
+    }
+
+    if (op == SLP_OP_LOAD_IF || op == SLP_OP_STORE_IF)
+    {
+        _instruction_if(o, ins, s, t);
+        return;
+    }
+
+    if (op == SLP_OP_BITS)
+    {
+        _instruction_bits(o, ins, s, fl, t);
         return;
     }
 

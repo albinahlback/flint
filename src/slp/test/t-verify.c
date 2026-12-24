@@ -774,6 +774,64 @@ TEST_FUNCTION_START(slp_verify, state)
         }
     }
 
+    /* BITS: of a scalar Z64, to at most 64 CARRYs */
+    {
+        int k;
+
+        for (k = 0; k < 6; k++)
+        {
+            slp_t p;
+            slp_val n, r;
+
+            slp_init(p, zz);
+            slp_fit_length(p, 5, 5, 0);
+            n = slp_scalar(p, (k == 1) ? SLP_CARRY : SLP_Z64);
+            r = slp_bits(p, n, (k == 2) ? 65 : (k == 4) ? 1 : (k == 5) ? 64 : 4);
+            slp_return(p, n);
+            if (k == 3) p->vals[r].type = SLP_Z64;
+            if (_check_verify(p, (k == 0 || k >= 4) ? SLP_SUCCESS : (k == 2) ? SLP_ERR_LANES : SLP_ERR_TYPE,
+                              (k == 0 || k >= 4) ? -1 : 0, "bits"))
+                TEST_FUNCTION_FAIL("case %d\n", k);
+            slp_clear(p);
+        }
+    }
+
+    /* LOAD_IF and STORE_IF: a CARRY for each lane or for all, and arrays as of
+       LOAD and STORE */
+    {
+        static const int want[] = { SLP_SUCCESS, SLP_SUCCESS, SLP_ERR_TYPE, SLP_ERR_LANES, SLP_ERR_LANES,
+            SLP_ERR_ARRAY, SLP_ERR_TYPE, SLP_ERR_FORMAT };
+        int k, store;
+
+        for (k = 0; k < 8; k++)
+        for (store = 0; store < 2; store++)
+        {
+            slp_t p;
+            slp_arr a;
+            slp_val n, len, i, c, v, cy;
+
+            slp_init(p, zz);
+            /* (an array that may not be accessed so) */
+            a = ((k == 5) != store) ? slp_output(p, SLP_Z64) : slp_input(p, SLP_Z64);
+            n = slp_scalar(p, SLP_Z64);
+            cy = slp_scalar(p, SLP_CARRY);
+            len = slp_const_z64(p, 4);
+            slp_arr_len(p, a, len);
+            slp_fit_length(p, 8, 8, 5);
+            v = slp_broadcast(p, n, 4);                             /* 0 */
+            c = slp_bits(p, n, (k == 3) ? 2 : 4);                   /* 1 */
+            i = (k == 4) ? v : (k == 6) ? cy : n;
+            c = (k == 1) ? cy : (k == 2) ? v : c;
+            if (store) slp_store_if(p, a, i, 0, c, v);              /* 2 */
+            else slp_load_if(p, a, i, 0, c, 4);
+            if (k == 7) p->ins[2].flags = SLP_INS_EXACT;
+            slp_return(p, n);
+            if (_check_verify(p, want[k], (k < 2) ? -1 : 2, store ? "store_if" : "load_if"))
+                TEST_FUNCTION_FAIL("case %d, %d\n", k, store);
+            slp_clear(p);
+        }
+    }
+
     /* independent iterations: a flag of LOOP_BEGIN alone, and not of a loop
        with SEAMs */
     {

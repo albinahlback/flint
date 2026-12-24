@@ -168,6 +168,7 @@ _structure(slp_dce_struct * d, uint32_t * stack, slong * depth)
 
             /* (an ASSUME too: it carries a fact, and is dropped by isel) */
             case SLP_OP_STORE:
+            case SLP_OP_STORE_IF:
             case SLP_OP_ASSUME:
             case SLP_OP_RETURN:
                 d->keep[ix] = 2;

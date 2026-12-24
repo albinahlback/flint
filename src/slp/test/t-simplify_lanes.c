@@ -354,6 +354,10 @@ enum
                        a target may have no other */
     S_PERM_SPLAT,   /* of a BROADCAST: that */
     S_PERM_READ,    /* a lane of one: one of x */
+    S_BITS_ALL,     /* load_if and store_if by bits(15): LOAD and STORE */
+    S_BITS_NONE,    /* by bits(16): 0, and no STORE_IF */
+    S_BITS_TWICE,   /* bits(n) twice, of 4 lanes, and once of 2: two BITS */
+    S_IF_SPLAT,     /* load_if by broadcast(n == 0): by the scalar */
     S_NR
 };
 
@@ -369,7 +373,9 @@ _sl_test_case(int what, slp_arena_ptr ar)
         { SLP_OP_INSERT, 1, 4, 2 }, { SLP_OP_ANY, 0, 1, 4 }, { SLP_OP_ANY, 1, 1, 5 },
         { SLP_OP_ADD, 0, 4, 2 },
         { SLP_OP_PERM, 0, 4, 0 }, { SLP_OP_PERM, 1, 4, 1 }, { SLP_OP_PERM, 2, 4, 2 }, { SLP_OP_BROADCAST, 1, 4, 1 },
-        { SLP_OP_EXTRACT, 1, 1, 1 } };
+        { SLP_OP_EXTRACT, 1, 1, 1 },
+        { SLP_OP_LOAD, 3, 4, 0 }, { SLP_OP_BROADCAST, 1, 4, 1 }, { SLP_OP_BITS, 1, 4, 5 },
+        { SLP_OP_LOAD_IF, 1, 4, 2 } };
     static const uint8_t by1[4] = { 1, 2, 3, 0 }, by2[4] = { 2, 3, 0, 1 }, by3[4] = { 3, 0, 1, 2 },
         next[4] = { 1, 0, 3, 2 };
     gr_ctx_t ctx;
@@ -391,7 +397,7 @@ _sl_test_case(int what, slp_arena_ptr ar)
     slp_arr_len(p, a, slp_const_z64(p, 8));
     slp_arr_len(p, b, slp_const_z64(p, 8));
     i = slp_const_z64(p, 0);
-    slp_fit_length(p, 50, 50, 0);
+    slp_fit_length(p, 50, 50, 15);
     x = slp_load_lanes(p, a, i, 0, 4);
     y = slp_load_lanes(p, a, i, 4, 4);
     u = slp_broadcast(p, s, 4);
@@ -462,6 +468,22 @@ _sl_test_case(int what, slp_arena_ptr ar)
         case S_PERM_READ:
             slp_store(p, r, i, 4, slp_extract(p, slp_perm(p, x, by1, 4), 2));
             break;
+        case S_BITS_ALL:
+        case S_BITS_NONE:
+            u = slp_bits(p, slp_const_z64(p, (what == S_BITS_ALL) ? 15 : 16), 4);
+            slp_store_if(p, r, i, 4, u, y);
+            if (what == S_BITS_ALL)
+                slp_store(p, r, i, 4, x);
+            x = slp_load_if(p, a, i, 2, u, 4);
+            break;
+        case S_BITS_TWICE:
+            for (k = 0; k < 2; k++)
+                slp_store_if(p, r, i, 4, slp_bits(p, n, 4), y);
+            slp_store_if(p, r, i, 6, slp_bits(p, n, 2), slp_load_lanes(p, a, i, 0, 2));
+            break;
+        case S_IF_SPLAT:
+            x = slp_load_if(p, a, i, 2, slp_broadcast(p, slp_eq(p, n, i), 4), 4);
+            break;
     }
     slp_store(p, r, i, 0, x);
 
@@ -480,7 +502,9 @@ _sl_test_case(int what, slp_arena_ptr ar)
         /* (n is known to be 0) */
         if (what == S_KNOWN && ins->op == SLP_OP_STORE)
             nr += (q->vals[ins->in[0]].kind == SLP_VAL_ARG || q->vals[ins->in[1]].kind == SLP_VAL_ARG);
-        nr += (ins->op == want[what].op && q->vals[ins->out0].lanes == want[what].lanes);
+        if (what == S_IF_SPLAT && ins->op == SLP_OP_LOAD_IF && q->vals[ins->in[1]].lanes != 1)
+            SL_FAIL("a condition for all lanes is not a scalar\n");
+        nr += (ins->op == want[what].op && ins->nr_out != 0 && q->vals[ins->out0].lanes == want[what].lanes);
     }
     if (nr != want[what].nr || all != want[what].all)
     {

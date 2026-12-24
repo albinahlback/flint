@@ -52,7 +52,8 @@ TEST_FUNCTION_START(slp_op_info, state)
         if ((info->flags & SLP_OP_FLOAT_ONLY) && !(info->flags & SLP_OP_FLOAT))
             TEST_FUNCTION_FAIL("%s is only for floats but not for them\n", info->name);
 
-        if (!var_in && info->nr_in + info->nr_imm > 4)
+        /* (a STORE_IF is in ext, which passes must have room for) */
+        if (!var_in && info->nr_in + info->nr_imm > 4 && op != SLP_OP_STORE_IF)
             TEST_FUNCTION_FAIL("%s does not fit in a record\n", info->name);
     }
 

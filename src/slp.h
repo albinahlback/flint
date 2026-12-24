@@ -118,8 +118,8 @@ slp_type_t;
  *
  * A value has one lane (a scalar) or more, each holding an element of its
  * type.  Arguments and constants are scalars, and so are the conditions of
- * IF, DO_END and ASSUME, trip counts, the indices of loops, of LOAD and of
- * STORE, and what is returned.  Ops from MOVE on, but for the last five,
+ * IF, DO_END and ASSUME, trip counts, the indices of loops, of loads and of
+ * stores, and what is returned.  Ops from MOVE on, but for the last six,
  * act on each lane by itself: all their operands have the same number of
  * lanes, which their results get (SEL then selects by lane).  But the count
  * of a shift or rotation (the ops flagged SLP_OP_SHIFT) may also be a scalar,
@@ -131,7 +131,13 @@ slp_type_t;
  * lanes.  PERM moves lanes: its result has 2 to 64, of the type of its
  * operand, which may have another number of lanes; lane l is a copy of the
  * lane of the operand that byte l of its permutation says (so not each needs
- * to be used, or only once).
+ * to be used, or only once).  BITS makes CARRYs, 1 to 64, of the bits of a
+ * scalar Z64: with n = 2^k - 1 those that are 1 in the first k lanes only.
+ *
+ * LOAD_IF and STORE_IF are LOAD and STORE under a condition c, which has as
+ * many lanes as the value, or is a scalar, for all of them.  In a lane where c
+ * is 0, a LOAD_IF gives 0 and a STORE_IF stores nothing, and the element is not
+ * accessed: the array need not have it.
  *
  * Limbs are MAIN values over the limb ring: Z/2^w Z of width w = 64
  * (gr_ctx_init_limb) or 8, 16 or 32 (gr_ctx_init_uint), all called the
@@ -184,6 +190,8 @@ typedef enum
 
     SLP_OP_LOAD,            /* in: i            imm: arr, off */
     SLP_OP_STORE,           /* in: v, i         imm: arr, off */
+    SLP_OP_LOAD_IF,         /* in: i, c         imm: arr, off */
+    SLP_OP_STORE_IF,        /* in: v, i, c      imm: arr, off */
     SLP_OP_ASSUME,          /* in: c */
 
     SLP_OP_MOVE,            /* (x) -> x */
@@ -241,6 +249,7 @@ typedef enum
     SLP_OP_ANY,             /* (CARRY v) -> 1 if any lane of v is 1, else 0 */
     SLP_OP_PERM,            /* (v)              imm: offset in perm
                              * -> lane l is lane perm[offset + l] of v */
+    SLP_OP_BITS,            /* (Z64 n) -> lane l is bit l of n, as CARRY */
 
     SLP_OP_COUNT
 }
@@ -765,6 +774,15 @@ typedef const slp_op_info_struct * slp_op_info_srcptr;
 FLINT_DLL extern const slp_op_info_struct slp_op_info[SLP_OP_COUNT];
 
 SLP_INLINE slong slp_op_nr_imm(slp_op_t op) { return slp_op_info[op].nr_imm; }
+
+/* The operand of a LOAD, STORE, LOAD_IF or STORE_IF that is the index, or -1 for
+ * other ops.  (The array and the offset are the immediates.) */
+SLP_INLINE int _slp_op_index(slp_op_t op)
+{
+    if (op == SLP_OP_LOAD || op == SLP_OP_LOAD_IF)
+        return 0;
+    return (op == SLP_OP_STORE || op == SLP_OP_STORE_IF) ? 1 : -1;
+}
 
 SLP_INLINE slong slp_ins_nr_slots(slp_ins_srcptr ins)
 {
@@ -1799,6 +1817,29 @@ SLP_INLINE slp_val slp_any(slp_t p, slp_val v)
     return r;
 }
 
+/* The CARRYs of 1 <= lanes <= 64 lanes that are the lowest bits of the Z64 n. */
+SLP_INLINE slp_val slp_bits(slp_t p, slp_val n, int lanes)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slp_val r = p->nr_vals;
+
+    ins->op = SLP_OP_BITS;
+    ins->flags = 0;
+    ins->nr_in = 1;
+    ins->nr_out = 1;
+    ins->out0 = r;
+    ins->in[0] = n;
+
+    p->vals[r].type = SLP_CARRY;
+    p->vals[r].kind = SLP_VAL_INS;
+    p->vals[r].lanes = lanes;
+    p->vals[r].aux = p->nr_ins;
+
+    p->nr_ins++;
+    p->nr_vals++;
+    return r;
+}
+
 /* The elements i + off, ..., i + off + lanes - 1 of arr, one in each
  * lane. */
 SLP_INLINE slp_val slp_load_lanes(slp_t p, slp_arr arr, slp_val i, int32_t off, int lanes)
@@ -1844,6 +1885,54 @@ SLP_INLINE void slp_store(slp_t p, slp_arr arr, slp_val i, int32_t off, slp_val 
     ins->in[1] = i;
     ins->in[2] = arr;
     ins->in[3] = off;
+
+    p->nr_ins++;
+}
+
+/* As slp_load_lanes where c, of so many lanes or one, is 1, and 0 elsewhere. */
+SLP_INLINE slp_val slp_load_if(slp_t p, slp_arr arr, slp_val i, int32_t off, slp_val c, int lanes)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    slp_val r = p->nr_vals;
+
+    ins->op = SLP_OP_LOAD_IF;
+    ins->flags = 0;
+    ins->nr_in = 2;
+    ins->nr_out = 1;
+    ins->out0 = r;
+    ins->in[0] = i;
+    ins->in[1] = c;
+    ins->in[2] = arr;
+    ins->in[3] = off;
+
+    p->vals[r].type = p->arrs[arr].type;
+    p->vals[r].kind = SLP_VAL_INS;
+    p->vals[r].lanes = lanes;
+    p->vals[r].aux = p->nr_ins;
+
+    p->nr_ins++;
+    p->nr_vals++;
+    return r;
+}
+
+/* As slp_store where c, of as many lanes as v or one, is 1.  (Takes 5 words of
+ * ext, for which there must be room.) */
+SLP_INLINE void slp_store_if(slp_t p, slp_arr arr, slp_val i, int32_t off, slp_val c, slp_val v)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    uint32_t * s;
+
+    ins->op = SLP_OP_STORE_IF;
+    ins->flags = 0;
+    ins->nr_in = 3;
+    ins->nr_out = 0;
+    ins->out0 = SLP_NONE;
+    s = _slp_ins_alloc_slots(p, ins, 5);
+    s[0] = v;
+    s[1] = i;
+    s[2] = c;
+    s[3] = arr;
+    s[4] = off;
 
     p->nr_ins++;
 }
