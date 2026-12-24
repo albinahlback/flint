@@ -374,7 +374,10 @@ _cut(slp_cut_struct * o, slong ix, int w)
 
     slp_fit_length(q, 2, 2 + nr, 3 + nr);
     l = slp_loop_begin(q, m, min >> sh, whole ? mult >> sh : 1, nr, t);
-    slp_loop_independent(q, l);
+    /* (of a count that _slp_widen takes, it would take this loop, not that of
+       a piece) */
+    if (!cn || (c >> sh) < 2 || (c >> sh) > MAX_WIDTH)
+        slp_loop_independent(q, l);
     if (!cn)
         slp_loop_expect(q, l, check ? FLINT_MAX((x - y) / w, 1) : (x - y) / w);
     b = slp_mul_2exp(q, slp_loop_index(l), k);

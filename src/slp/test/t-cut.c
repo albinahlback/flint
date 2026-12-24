@@ -1020,6 +1020,13 @@ TEST_FUNCTION_START(slp_cut, state)
                     || (what == CUT_CONST && loops != ((w == 2) ? 2 : 3)))
                 TEST_FUNCTION_FAIL("program %d, pieces of %d: %wd loops\n", what, w, loops);
 
+            /* (vectors of the pieces, not of the loop over these) */
+            for (j = 0, k = 1; what == CUT_CONST && j < q[2]->nr_ins; j++)
+                if (q[2]->ins[j].op == SLP_OP_LOAD)
+                    k = FLINT_MAX(k, q[2]->vals[q[2]->ins[j].out0].lanes);
+            if (what == CUT_CONST && k != w)
+                TEST_FUNCTION_FAIL("a constant count, pieces of %d: vectors of %d\n", w, k);
+
             for (n = 0; n <= MOST; n += (what == CUT_MULT) ? 4 : 1)
             {
                 ulong r[4][LEN], a0[LEN];
