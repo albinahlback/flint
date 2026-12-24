@@ -541,7 +541,8 @@ void slp_target_print(const slp_target_t t);
                                    an infinity */
 #define SLP_FP_NO_SIGNED_ZEROS 2 /* -0 and +0 may be taken for each other */
 #define SLP_FP_REASSOC      4   /* reassociate and distribute ADD, SUB and
-                                   MUL as if they were exact */
+                                   MUL as if they were exact, and add up the
+                                   products of FMAs in another order */
 #define SLP_FP_RECIP        8   /* x / y as x * (1 / y) */
 #define SLP_FP_CONTRACT     16  /* a * b + c as one FMA */
 

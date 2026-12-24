@@ -19,6 +19,9 @@
  *
  *  - ADD, together with SUB of a term and FMA with s as what is added to; MUL;
  *    MIN; MAX; AND; OR; and XOR, of limbs, and the first two over Z/nZ;
+ *  - ADD (SUB, FMA) and MUL of floats if each of them has SLP_INS_REASSOC, and
+ *    MIN and MAX of floats in any case: which operands these leave, and in what
+ *    order, makes no difference, with NaN and -0 < +0 as they have them;
  *  - AND, OR and XOR of CARRYs.
  *
  * The next value may be made in the arms of ifs, each of which updates s or
@@ -46,6 +49,11 @@ static slp_op_t
 _op(const slp_sums_struct * o, slp_ins_srcptr ins, const uint32_t * s, int * k)
 {
     int type = o->p->vals[ins->out0].type;
+
+    /* (CARRYs, of an op that is none on floats, have no flags) */
+    if (type == SLP_MAIN && _slp_ctx_float(o->p->ctx) && ins->op != SLP_OP_MIN && ins->op != SLP_OP_MAX
+            && !(ins->flags & SLP_INS_REASSOC))
+        return 0;
 
     *k = (ins->nr_in == 2 && o->of[s[0]] == 0);
     if (ins->nr_in == 2 && o->of[s[0]] != 0 && o->of[s[1]] != 0)
@@ -120,7 +128,7 @@ _slp_sums(uint8_t * op, const slp_t p, slong begin, slong end, slp_arena_ptr a)
 
     if (nr == 0)
         return 1;
-    if (!_slp_ctx_limb(p->ctx) && !_slp_ctx_nmod(p->ctx))
+    if (!_slp_ctx_limb(p->ctx) && !_slp_ctx_nmod(p->ctx) && !_slp_ctx_float(p->ctx))
         return 0;
     for (k = 0; k < nr; k++)
         if (p->vals[loop->out0 + 1 + k].type == SLP_Z64)

@@ -72,9 +72,9 @@
  * terms of its iterations.  Where a loop around only passes s on from one run of
  * the loop to the next, as those made by _slp_cut do, it carries the lanes, and
  * so on for the loops around that one.  Before the outermost of these, the lanes
- * are set to what changes nothing (0, or 1 for a product), and after it, they
- * and what s was before it are added up; or, for MIN, MAX, AND and OR, they are
- * all set to that, which may be used more than once.
+ * are set to what changes nothing (0, -0 for floats, or 1 for a product), and
+ * after it, they and what s was before it are added up; or, for MIN, MAX, AND
+ * and OR, they are all set to that, which may be used more than once.
  *
  * Nothing made here is shared: the same BROADCAST may be made many times,
  * and inside of loops, for simplify to merge and move out. */
@@ -889,6 +889,9 @@ _sum_begin(slp_widen_struct * o, slp_val c, slp_val v)
         gr_ptr z = gr_heap_init(q->ctx);
 
         GR_MUST_SUCCEED((o->sum[c] == SLP_OP_MUL) ? gr_one(z, q->ctx) : gr_zero(z, q->ctx));
+        /* (-0 + x is x for all floats x, -0 included) */
+        if (o->sum[c] == SLP_OP_ADD && _slp_ctx_float(q->ctx))
+            GR_MUST_SUCCEED(gr_neg(z, z, q->ctx));
         r = slp_const_main(q, z);
         gr_heap_clear(z, q->ctx);
     }

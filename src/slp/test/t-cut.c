@@ -9,6 +9,7 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <math.h>
 #include <string.h>
 #include "test_helpers.h"
 #include "ulong_extras.h"
@@ -292,6 +293,9 @@ _cut_update(cut_gen * g, int k, slp_val x)
         case 8: s = slp_or(p, s, x); break;
         default: s = slp_xor(p, x, s);
     }
+    /* (of small integers in doubles, so exact in any order) */
+    if (_slp_ctx_float(p->ctx))
+        p->ins[p->nr_ins - 1].flags |= SLP_INS_REASSOC;
     g->s[k] = s;
 }
 
@@ -416,11 +420,13 @@ _cut_random(slp_compiler_t c, gr_ctx_t ctx, int w, slp_arena_ptr a, flint_rand_t
     slp_arr_len(p, g.a, len);
     slp_fit_length(p, 20, 20, 20);
     /* (sums, all of them updated at least once) */
-    g.nr_s = limb ? n_randint(state, NR_SUMS + 1) : 0;
+    g.nr_s = n_randint(state, NR_SUMS + 1);
     memset(g.s, 0, sizeof(g.s));
     for (k = 0; k < g.nr_s; k++)
     {
-        g.op[k] = n_randint(state, 10);
+        g.op[k] = n_randint(state, limb ? 10 : 6);
+        if (!limb && g.op[k] == 4)
+            g.op[k] = 6;
         g.s[k] = slp_load(p, g.a, g.zero, LEN - 1 - k);
     }
     l = slp_loop_begin(p, g.n, 0, 1, g.nr_s, g.s);
@@ -745,16 +751,18 @@ _cut_arms(slp_compiler_t c, ulong m, flint_rand_t state)
     gr_ctx_clear(ctx);
 }
 
-/* Sums over the ring of ctx (limbs, or Z/nZ), of elements of size bytes, by
+/* Sums over the ring of ctx (limbs, Z/nZ, or floats), of elements of size bytes, by
  * slp_compile: kind 0: s + a[i] b[i]; 1: s - a[i] b[i] + a[i]; 2: s a[i]; and of
  * limbs, 3: the least and the most of a[i], with 0; 4: the xor of a[i] and the
  * and of b[i].  With vectors if the host has them, if they are said to be worth
- * it, and right for any count. */
+ * it, and right for any count.  The sums and products of floats, which are exact
+ * here, are only on vectors if fp allows it. */
 static void
-_cut_sums(slp_compiler_t c, gr_ctx_t ctx, slong size, int kind, flint_rand_t state)
+_cut_sums(slp_compiler_t c, gr_ctx_t ctx, slong size, int kind, uint32_t fp, flint_rand_t state)
 {
     unsigned char a[2][8 * LEN], r[2][8 * 4];
-    int nr = (kind < 3) ? 1 : (kind == 3) ? 3 : 2, k, wide = 0;
+    int flt = _slp_ctx_float(ctx), nr = (kind < 3) ? 1 : (kind == 3) ? 3 - (flt && !fp) : 2, k, wide = 0;
+    slp_opts_struct opts;
     ulong m = (_slp_ctx_nmod(ctx) != 0) ? NMOD_CTX(ctx).n : 0;
     slp_t p;
     slp_code_t f;
@@ -784,7 +792,7 @@ _cut_sums(slp_compiler_t c, gr_ctx_t ctx, slong size, int kind, flint_rand_t sta
         s[k] = slp_loop_carried(l, k);
     u = slp_load(p, x[0], l.index, 0);
     v = slp_load(p, x[1], l.index, 0);
-    if (kind == 0 || kind == 3)
+    if (kind == 0 || nr == 3)
         s[nr - 1] = slp_fma(p, u, v, s[nr - 1]);
     if (kind == 1)
         s[0] = slp_add(p, slp_sub(p, s[0], slp_mul(p, u, v)), u);
@@ -805,14 +813,16 @@ _cut_sums(slp_compiler_t c, gr_ctx_t ctx, slong size, int kind, flint_rand_t sta
         slp_store(p, y, zero, k, s[k]);
     GR_MUST_SUCCEED(slp_verify(NULL, p));
 
-    slp_compiler_optimize(c, p);
-    GR_MUST_SUCCEED(_slp_compiler_widen(c, &c->host, 0));
+    memset(&opts, 0, sizeof(opts));
+    opts.fp = fp;
+    _slp_compiler_optimize(c, p, fp);
+    GR_MUST_SUCCEED(_slp_compiler_widen(c, &c->host, fp));
     for (i = 0; i < c->work.nr_vals; i++)
         wide |= (c->work.vals[i].lanes > 1);
-    if (size == 4 && c->host.arch == SLP_ARCH_ARM64 && !wide)
-        flint_throw(FLINT_TEST_FAIL, "sum %d mod %wu: no vectors\n", kind, m);
+    if ((size == 4 || flt) && c->host.arch == SLP_ARCH_ARM64 && wide != (!flt || fp || kind == 3))
+        flint_throw(FLINT_TEST_FAIL, "sum %d mod %wu, floats of %d bits: vectors %d\n", kind, m, flt, wide);
 
-    GR_MUST_SUCCEED(slp_compile(f, c, p, NULL));
+    GR_MUST_SUCCEED(slp_compile(f, c, p, &opts));
     for (n = 0; n <= LEN; n++)
     {
         for (k = 0; k < 2; k++)
@@ -826,7 +836,22 @@ _cut_sums(slp_compiler_t c, gr_ctx_t ctx, slong size, int kind, flint_rand_t sta
                     t = n_randint(state, 3) ? t % m : m - 1;
                 if (kind == 4 && k == 1)
                     t |= n_randlimb(state) | n_randlimb(state);
-                if (size == 4) ((uint32_t *) z)[i % LEN] = (uint32_t) t;
+                if (flt)
+                {
+                    /* (with -0; and the factors of a product powers of 2) */
+                    double d = (double) (t % 20) - 10;
+
+                    if (kind == 2 && i < LEN)
+                        d = ldexp((t & 4) ? 1.0 : -1.0, (int) (t % 3) - 1);
+                    if (d == 0 && (t & 1024))
+                        d = -d;
+                    /* (now and then, where they stay what they are) */
+                    if (kind == 3 && nr == 2 && n % 4 == 0 && t % 64 == 0)
+                        d = (t & 1024) ? NAN : (t & 2048) ? INFINITY : -INFINITY;
+                    if (flt == 64) ((double *) z)[i % LEN] = d;
+                    else ((float *) z)[i % LEN] = (float) d;
+                }
+                else if (size == 4) ((uint32_t *) z)[i % LEN] = (uint32_t) t;
                 else ((uint64_t *) z)[i % LEN] = t;
             }
         memcpy(r[1], r[0], sizeof(r[0]));
@@ -843,7 +868,19 @@ _cut_sums(slp_compiler_t c, gr_ctx_t ctx, slong size, int kind, flint_rand_t sta
             else if (slp_run(NULL, p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
                 flint_throw(FLINT_TEST_FAIL, "sum %d mod %wu: status\n", kind, m);
         }
-        if (memcmp(r[0], r[1], size * nr) != 0)
+        for (k = 0; k < nr; k++)
+        {
+            const unsigned char * u0 = r[0] + size * k, * u1 = r[1] + size * k;
+
+            /* (any NaN is as good) */
+            if (flt == 64 && isnan(*(const double *) u0) && isnan(*(const double *) u1))
+                continue;
+            if (flt == 32 && isnan(*(const float *) u0) && isnan(*(const float *) u1))
+                continue;
+            if (memcmp(u0, u1, size) != 0)
+                break;
+        }
+        if (k < nr)
             flint_throw(FLINT_TEST_FAIL, "sum %d mod %wu, n = %wd\n", kind, m, (slong) n);
     }
 
@@ -985,18 +1022,27 @@ TEST_FUNCTION_START(slp_cut, state)
                     gr_ctx_t u32;
 
                     gr_ctx_init_uint(u32, 32);
-                    _cut_sums(c, u32, 4, j, state);
-                    _cut_sums(c, ctx, 8, j, state);
+                    _cut_sums(c, u32, 4, j, 0, state);
+                    _cut_sums(c, ctx, 8, j, 0, state);
+                    for (k = 0; k < 2 && j < 4; k++)
+                    {
+                        gr_ctx_t flt;
+
+                        gr_ctx_init_ffloat(flt);
+                        _cut_sums(c, flt, 4, j, k ? SLP_FP_REASSOC : 0, state);
+                        _cut_sums(c, dbl, 8, j, k ? SLP_FP_REASSOC | SLP_FP_CONTRACT : 0, state);
+                        gr_ctx_clear(flt);
+                    }
                     gr_ctx_clear(u32);
                 }
                 for (k = 0; k < (int) (sizeof(mods) / sizeof(mods[0])); k++)
                     for (j = 0; j < 3; j++)
                     {
                         GR_MUST_SUCCEED(gr_ctx_init_nmod32(ring[0], (unsigned int) mods[k]));
-                        _cut_sums(c, ring[0], 4, j, state);
+                        _cut_sums(c, ring[0], 4, j, 0, state);
                         gr_ctx_clear(ring[0]);
                         gr_ctx_init_nmod(ring[0], mods[k]);
-                        _cut_sums(c, ring[0], 8, j, state);
+                        _cut_sums(c, ring[0], 8, j, 0, state);
                         gr_ctx_clear(ring[0]);
                     }
             }
