@@ -823,6 +823,9 @@ _deferral(const slp_unroll_struct * o, slong ix, slong end, slong j, slong kept,
 {
     slong n;
 
+    /* (carries of vectors are never in the flags) */
+    if (o->p->vals[o->p->ins[ix].out0 + 1 + j].lanes != 1)
+        return 0;
     if (_defer(o->p, ix, end, j, dix, eix))
         return 1;
     if (o->carries < 2)

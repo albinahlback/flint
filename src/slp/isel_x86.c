@@ -3947,7 +3947,8 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
     {
         slp_ins_srcptr ins = p->ins + ix;
 
-        if (ins->op == SLP_OP_ADC || ins->op == SLP_OP_SBB)
+        /* (of vectors they are masks, in vector registers) */
+        if ((ins->op == SLP_OP_ADC || ins->op == SLP_OP_SBB) && p->vals[ins->out0].lanes == 1)
             o.cin[ins->in[2]] |= (ins->op == SLP_OP_ADC) ? 1 : 2;
     }
 

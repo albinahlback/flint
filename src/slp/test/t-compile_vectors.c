@@ -883,6 +883,70 @@ _vec_count(const slp_compiler_t c, unsigned op)
     return n;
 }
 
+/* Carries of vectors passed around a loop of n iterations: kind 0: (s, c) = x +
+ * s + c; 1: the same by SBB; 2: a sum of two limbs, s = (s0, s1) + x, by an ADC
+ * of 0 and the carry; with the lanes of c stored after it. */
+static void
+_vec_carry(slp_compiler_t c, int kind, int64_t n, flint_rand_t state)
+{
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a;
+    slp_val i, count, x, zero, one, co, v[3];
+    slp_loop l;
+    ulong t;
+    uint32_t z[80];
+    int w = _vec_lanes(1), k;
+    void * args[2] = { z, &n };
+    size_t size[1] = { sizeof(z) };
+
+    gr_ctx_init_uint(ctx, 32);
+    for (k = 0; k < 80; k++)
+        z[k] = n_randint(state, 3) ? (uint32_t) n_randlimb(state) : (uint32_t) -(int32_t) n_randint(state, 3);
+
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    count = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, a, slp_const_z64(p, 80));
+    i = slp_const_z64(p, 0);
+    z[0] = 0;
+    zero = slp_const_main(p, z);
+    z[0] = 1;
+    one = slp_const_main(p, z);
+    t = n_randlimb(state);
+    z[0] = (uint32_t) t;
+    slp_fit_length(p, 30, 30, 10);
+    zero = slp_broadcast(p, zero, w);
+    one = slp_broadcast(p, one, w);
+    x = slp_load_lanes(p, a, i, 0, w);
+    v[0] = slp_load_lanes(p, a, i, w, w);
+    v[1] = slp_load_lanes(p, a, i, 2 * w, w);
+    co = slp_lt(p, v[0], v[1]);
+    if (kind != 2)
+        v[1] = co;
+    l = slp_loop_begin(p, count, 0, 1, 2, v);
+    v[0] = slp_loop_carried(l, 0);
+    v[1] = slp_loop_carried(l, 1);
+    if (kind == 0)
+        slp_adc(p, v, v + 1, x, v[0], v[1]);
+    else if (kind == 1)
+        slp_sbb(p, v, v + 1, x, v[0], v[1]);
+    else
+    {
+        slp_adc(p, v, &co, v[0], x, slp_broadcast(p, slp_const_carry(p, 0), w));
+        slp_adc(p, v + 1, &co, v[1], zero, co);
+    }
+    slp_loop_end(p, l, v, v);
+    if (kind != 2)
+        v[1] = slp_sel(p, v[1], one, zero);
+    slp_store(p, a, i, 0, v[0]);
+    slp_store(p, a, i, w, v[1]);
+    _vec_check(c, p, args, size, 1, "carries of a loop");
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
 /* Every rotation and exchange of the lanes of a register, of floats and of limbs
  * of 32 bits, is one instruction; but the rotations of 8 lanes by an odd number
  * without AVX-512, which are two. */
@@ -1265,6 +1329,8 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
         }
 
         _vec_perms(c, tgt >= 2);
+        for (iter = 0; iter < 90; iter++)
+            _vec_carry(c, iter % 3, iter / 3 % 10, state);
 
         /* limbs, in as many lanes as a register has and not */
         {
