@@ -15,6 +15,7 @@
 #include "dfloat.h"
 #include "gr.h"
 #include "slp.h"
+#include "../jit.h"
 
 /* the most iterations, 3 of the largest W tested, and the length of arrays */
 #define MOST 48
@@ -395,6 +396,79 @@ _cut_random(slp_compiler_t c, gr_ctx_t ctx, int w, slp_arena_ptr a, flint_rand_t
     return wide;
 }
 
+/* What slp_loop_expect says is kept, with the mark, by itself and by the passes,
+ * and passed on to the pieces and the rest. */
+static void
+_cut_expect(gr_ctx_t ctx, slp_arena_ptr a)
+{
+    static const double n[] = { 0, 0.3, 0.5, 1, 1.5, 3, 7.5, 16, 17, 64, 100, 1000.5, 20000, 1e300 };
+    slp_t p, q[3];
+    slong i, ix;
+    int k, w, whole;
+
+    for (i = 0; i < (slong) (sizeof(n) / sizeof(n[0])); i++)
+    for (whole = 0; whole < 2; whole++)
+    {
+        double y, z = FLINT_MIN(FLINT_MAX(n[i], 9 / 32.0), 15360);
+        slp_arr r, x;
+        slp_val len;
+        slp_loop l;
+
+        slp_init(p, ctx);
+        for (k = 0; k < 3; k++)
+            slp_init(q[k], ctx);
+        slp_fit_length(p, 10, 10, 0);
+        r = slp_output(p, SLP_MAIN);
+        x = slp_input(p, SLP_MAIN);
+        len = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, r, len);
+        slp_arr_len(p, x, len);
+        l = slp_loop_begin(p, len, 0, whole ? 64 : 1, 0, NULL);
+        if (_slp_loop_expected(p->ins) != 0)
+            flint_throw(FLINT_TEST_FAIL, "expected before anything is said\n");
+        slp_loop_expect(p, l, 5);
+        slp_loop_independent(p, l);
+        slp_loop_expect(p, l, n[i]);
+        slp_store(p, r, l.index, 0, slp_load(p, x, l.index, 0));
+        slp_loop_end(p, l, NULL, NULL);
+
+        y = _slp_loop_expected(p->ins);
+        if (!(p->ins[0].flags & SLP_INS_INDEPENDENT) || slp_verify(NULL, p) != SLP_SUCCESS
+                || !(y >= z * 0.93 && y <= z * 1.07) || (n[i] >= 1 && n[i] <= 16 && y != n[i]))
+            flint_throw(FLINT_TEST_FAIL, "expected %f, kept as %f\n", n[i], y);
+
+        slp_simplify(q[0], p);
+        slp_dce(q[1], q[0]);
+        if (q[0]->ins[0].flags != p->ins[0].flags || q[1]->ins[0].flags != p->ins[0].flags)
+            flint_throw(FLINT_TEST_FAIL, "expected %f: not kept\n", n[i]);
+
+        /* the iterations of the pieces and the rest are as many */
+        for (w = 2; w <= 64; w *= 2)
+        {
+            double pieces = 0, rest = 0;
+
+            _slp_arena_reset(a);
+            _slp_reset(q[2], ctx);
+            _slp_cut(q[2], q[1], w, a);
+            for (ix = 0, k = 0; ix < q[2]->nr_ins; ix++)
+                if (q[2]->ins[ix].op == SLP_OP_LOOP_BEGIN)
+                {
+                    if (k == 0) pieces = _slp_loop_expected(q[2]->ins + ix);
+                    if (k == 2) rest = _slp_loop_expected(q[2]->ins + ix);
+                    k++;
+                }
+            z = w * pieces + rest;
+            if (k != 3 - whole || !(rest <= 1.07 * ((y < w) ? FLINT_MIN(y, w - 1) : (w - 1) / 2.0)) || !(z >= 0.9 * y)
+                    || !(z <= 1.1 * y + 0.3 * w) || (!whole && !(rest > 0)))
+                flint_throw(FLINT_TEST_FAIL, "expected %f: %f pieces of %d and %f\n", y, pieces, w, rest);
+        }
+
+        slp_clear(p);
+        for (k = 0; k < 3; k++)
+            slp_clear(q[k]);
+    }
+}
+
 TEST_FUNCTION_START(slp_cut, state)
 {
     gr_ctx_t ctx;
@@ -404,6 +478,7 @@ TEST_FUNCTION_START(slp_cut, state)
 
     gr_ctx_init_limb(ctx);
     _slp_arena_init(&a);
+    _cut_expect(ctx, &a);
 
     for (what = 0; what < NOT_NR; what++)
     for (w = 2; w <= 64; w *= 2)

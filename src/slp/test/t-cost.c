@@ -440,11 +440,55 @@ _cost_inner_loops(slp_compiler_t c, const slp_machine_struct * mach)
     gr_ctx_clear(ctx);
 }
 
+/* A loop that runs as often as said costs what one of that constant count does,
+ * and one of which nothing is said as if of 64. */
+static void
+_cost_expect(slp_compiler_t c, const slp_machine_struct * mach)
+{
+    static const int count[] = { 1, 7, 64, 1024 };
+    gr_ctx_t ctx;
+    int i, k;
+
+    gr_ctx_init_limb(ctx);
+    for (i = 0; i < 4; i++)
+    {
+        double x[3];
+
+        for (k = 0; k < 3; k++)
+        {
+            slp_t p;
+            slp_arr a;
+            slp_val n;
+            slp_loop l;
+
+            slp_init(p, ctx);
+            slp_fit_length(p, 10, 10, 0);
+            a = slp_inplace(p, SLP_MAIN);
+            n = slp_scalar(p, SLP_Z64);
+            slp_arr_len(p, a, n);
+            /* (what is said of a constant count is not used) */
+            l = slp_loop_begin(p, (k == 0) ? slp_const_z64(p, count[i]) : n, 1, 1, 0, NULL);
+            if (k == 1 || (k == 0 && i == 0))
+                slp_loop_expect(p, l, (k == 1) ? count[i] : 100);
+            n = slp_load(p, a, l.index, 0);
+            slp_store(p, a, l.index, 0, slp_mul(p, n, n));
+            slp_loop_end(p, l, NULL, NULL);
+            _slp_arena_reset(&c->arena);
+            x[k] = _slp_cost(p, mach, &c->arena);
+            slp_clear(p);
+        }
+        if (x[0] != x[1] || (x[2] == x[0]) != (count[i] == 64))
+            flint_throw(FLINT_TEST_FAIL, "%d iterations: %f, said %f, not said %f\n", count[i], x[0], x[1], x[2]);
+    }
+    gr_ctx_clear(ctx);
+}
+
 /* A batch of dot products of unknown length over Z/nZ on elements of 32 bits,
  * of w instances at once on the M4: whether it is done by vectors, which 4 lanes
- * fill, or if not, on limbs of 64 bits. */
+ * fill, or if not, on limbs of 64 bits.  For 4 lanes, short ones are done by
+ * vectors, and long ones, if said to be, by scalars. */
 static void
-_cost_dots(slp_compiler_t c, int w)
+_cost_dots(slp_compiler_t c, int w, double expect)
 {
     static const ulong mod[2] = { 998244353, 65521 };
     slp_target_struct t;
@@ -482,6 +526,8 @@ _cost_dots(slp_compiler_t c, int w)
         slp_arr_len(p, b, n);
         s = slp_const_main(p, &zero);
         l = slp_loop_begin(p, n, 1, 1, 1, &s);
+        if (expect != 0)
+            slp_loop_expect(p, l, expect);
         s = slp_load(p, a, l.index, 0);
         s = slp_fma(p, s, slp_load(p, b, l.index, 0), slp_loop_carried(l, 0));
         slp_loop_end(p, l, &s, &s);
@@ -502,9 +548,9 @@ _cost_dots(slp_compiler_t c, int w)
             flint_throw(FLINT_TEST_FAIL, "dots: not widened\n");
         for (v = 0; v < c->work.nr_vals; v++)
             vec |= (c->work.vals[v].lanes > 1);
-        if (vec != (w >= 4) || _slp_ctx_limb(c->work.ctx) != (vec ? 32 : 64))
-            flint_throw(FLINT_TEST_FAIL, "dots of %d lanes modulo %wu: vectors %d, limbs of %d bits\n",
-                    w, mod[i], vec, _slp_ctx_limb(c->work.ctx));
+        if (vec != (w >= 4 && expect < 1000) || _slp_ctx_limb(c->work.ctx) != (vec ? 32 : 64))
+            flint_throw(FLINT_TEST_FAIL, "dots of %d lanes modulo %wu, expecting %f: vectors %d, limbs of %d bits\n",
+                    w, mod[i], expect, vec, _slp_ctx_limb(c->work.ctx));
 
         _slp_reset(&c->work, c->limb);
         _slp_reset(&c->tmp, c->limb);
@@ -979,6 +1025,7 @@ TEST_FUNCTION_START(slp_cost, state)
                 _cost_guards(c, &t);
                 _cost_missed(c, mach);
                 _cost_inner_loops(c, mach);
+                _cost_expect(c, mach);
             }
 
             if (ring) gr_ctx_init_ffloat(ctx);
@@ -1101,7 +1148,13 @@ TEST_FUNCTION_START(slp_cost, state)
 
     if (FLINT_BITS == 64)
         for (iter = 1; iter <= 8; iter *= 2)
-            _cost_dots(c, (int) iter);
+            _cost_dots(c, (int) iter, 0);
+    if (FLINT_BITS == 64)
+    {
+        _cost_dots(c, 4, 16);
+        _cost_dots(c, 4, 48);
+        _cost_dots(c, 4, 1000);
+    }
 
     /* two files of registers */
     _cost_addresses(c);

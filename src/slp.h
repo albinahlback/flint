@@ -248,7 +248,8 @@ slp_op_t;
  * are stored contiguously in the program's ext array, starting at
  * ext[in[0]].  flags are 0 but for ops from MOVE on, which may have
  * SLP_INS_EXACT or relaxations (SLP_INS_RELAX), LOOP_BEGIN, which may
- * have SLP_INS_INDEPENDENT, LOAD and STORE, which may have
+ * have SLP_INS_INDEPENDENT, and whose other bits are a number, how often it
+ * is expected to run (see slp_loop_expect), LOAD and STORE, which may have
  * SLP_INS_EXISTS, and IF, whose flags are a number, how often it is taken
  * (see slp_if_prob). */
 typedef struct
@@ -292,7 +293,7 @@ typedef const slp_ins_struct * slp_ins_srcptr;
  * nothing of the carried values.  It is undefined behaviour if this does
  * not hold.  Passes may read it instead of proving it, and may drop it. Not
  * for a loop with SEAMs. */
-#define SLP_INS_INDEPENDENT     64
+#define SLP_INS_INDEPENDENT     128
 
 /* On a LOAD or STORE: whenever the body of the innermost loop around it runs
  * (or p, if there is none), the array has the element, and its index can be
@@ -1917,6 +1918,40 @@ SLP_INLINE slp_val slp_loop_index(slp_loop l) { return l.index; }
 SLP_INLINE void slp_loop_independent(slp_t p, slp_loop l)
 {
     p->ins[p->vals[l.index].aux].flags |= SLP_INS_INDEPENDENT;
+}
+
+/* Says that l runs about n times (on average, if it is come to more than
+ * once), after slp_loop_begin.  It is only used to choose between ways of doing
+ * the same, such as how many iterations to compute at once in vectors, so that
+ * code is no less right if it is wrong.  If nothing is said, and the count is
+ * no constant, 64 is assumed.
+ *
+ * It is kept as (8 + m) 2^(e - 5), for e from 0 to 15 and m from 0 to 7, in the
+ * lower bits of the flags of the LOOP_BEGIN as 8 e + m, which is 0 if nothing is
+ * known.  So integers up to 16 are exact, larger ones are to 1/16 at worst, and
+ * those from 15360 on are the same. */
+SLP_INLINE void
+slp_loop_expect(slp_t p, slp_loop l, double n)
+{
+    slp_ins_ptr ins = p->ins + p->vals[l.index].aux;
+    double x = 32 * n;
+    int e;
+
+    if (!(x >= 9))
+        x = 9;
+    for (e = 0; e < 15 && x >= 15.5; e++)
+        x /= 2;
+    x = FLINT_MIN(x, 15);
+    ins->flags = (uint8_t) ((ins->flags & SLP_INS_INDEPENDENT) | (8 * e + (int) (x + 0.5) - 8));
+}
+
+/* What slp_loop_expect said of the LOOP_BEGIN ins, as kept, or 0. */
+SLP_INLINE double
+_slp_loop_expected(slp_ins_srcptr ins)
+{
+    int k = ins->flags & (SLP_INS_INDEPENDENT - 1);
+
+    return (k == 0) ? 0 : (8 + k % 8) * (double) (1 << (k / 8)) / 32;
 }
 
 SLP_INLINE slp_val slp_loop_carried(slp_loop l, slong k) { return l.index + 1 + k; }

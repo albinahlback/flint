@@ -89,6 +89,7 @@ TEST_FUNCTION_START(slp_write, state)
         slp_arr_len(p, x, m);
         v = slp_load_lanes(p, x, m, 0, 4);
         l = slp_loop_begin(p, m, 0, 1, 1, &v);
+        slp_loop_expect(p, l, 3.5);
         w = slp_add(p, slp_loop_carried(l, 0), v);
         slp_loop_end(p, l, &w, &w);
         v = slp_insert(p, w, 2, slp_extract(p, w, 3));
@@ -104,7 +105,7 @@ TEST_FUNCTION_START(slp_write, state)
         if (_check_str(p,
             "fn (@0: inplace main[%0], %0: z64)\n"
             "    %1<4> = load @0[%0 + 0]\n"
-            "    %5<4> = for %2 in 0..%0 (min 0, mult 1) propagate (%3<4> = %1)\n"
+            "    %5<4> = for %2 in 0..%0 (min 0, mult 1, expect 3.5) propagate (%3<4> = %1)\n"
             "    {\n"
             "        %4<4> = add %3, %1\n"
             "        next %4\n"

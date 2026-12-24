@@ -406,8 +406,7 @@ _rebuild(slp_dce_out_struct * o, const slp_dce_struct * d, slp_arena_ptr ar,
                 slp_fit_length(q, 1, 1 + nr, 3 + nr);
                 blk[top].loop = slp_loop_begin(q, c, (int32_t) s[ins->nr_in],
                                               (int32_t) s[ins->nr_in + 1], nr, a);
-                if (ins->flags & SLP_INS_INDEPENDENT)
-                    slp_loop_independent(q, blk[top].loop);
+                q->ins[q->nr_ins - 1].flags = ins->flags;
                 o->map[ins->out0] = slp_loop_index(blk[top].loop);
                 for (j = 0; j < nr; j++)
                     o->map[ins->out0 + 1 + kept[j]] = slp_loop_carried(blk[top].loop, j);

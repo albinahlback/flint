@@ -12,7 +12,7 @@
 #include <string.h>
 #include "ulong_extras.h"
 #include "gr.h"
-#include "slp.h"
+#include "jit.h"
 
 /* Cutting: a loop of n iterations that are independent (SLP_INS_INDEPENDENT)
  * and which carries nothing is cut into pieces of W = 2^k of them, for
@@ -28,6 +28,11 @@
  * pieces start where the arrays do, which may be aligned.  All of these are
  * again independent.  If n is a constant, so are m and the count of the rest,
  * and a loop that would not run is left out.
+ *
+ * Where the loop is expected to run n times (slp_loop_expect, or else as cost.c
+ * takes it), the rest is expected to run (W - 1) / 2 times, as if all rests were
+ * as likely, or, if n < W, n times (W - 1 at most), and the pieces make the
+ * others.
  *
  * It is done where vectors may come of it:
  *
@@ -279,9 +284,9 @@ _copy(slp_cut_struct * o, slong ix)
 }
 
 /* Appends a loop of n iterations of the body of the loop at ix, from its
- * iteration base on. */
+ * iteration base on, which is expected to run x times (or 0: not said). */
 static void
-_piece(slp_cut_struct * o, slong ix, slp_val base, slp_val n, int32_t min, int32_t mult)
+_piece(slp_cut_struct * o, slong ix, slp_val base, slp_val n, int32_t min, int32_t mult, double x)
 {
     slp_ptr q = o->q;
     slp_loop l;
@@ -290,6 +295,8 @@ _piece(slp_cut_struct * o, slong ix, slp_val base, slp_val n, int32_t min, int32
     slp_fit_length(q, 2, 2, 0);
     l = slp_loop_begin(q, n, min, mult, 0, NULL);
     slp_loop_independent(q, l);
+    if (x != 0)
+        slp_loop_expect(q, l, x);
     o->map[o->p->ins[ix].out0] = slp_add(q, slp_loop_index(l), base);
     for (k = ix + 1; k < o->end[ix]; k++)
         _copy(o, k);
@@ -309,16 +316,22 @@ _cut(slp_cut_struct * o, slong ix, int w)
     slp_val n = _map(o, s[0]), k = slp_const_z64(q, sh), vw = slp_const_z64(q, w), m, b, rest;
     slp_loop l;
     int64_t c = 0;
+    double x = _slp_loop_expected(p->ins + ix), y;
 
     cn = _const(p, s[0], &c);
+    if (x == 0)
+        x = SLP_TRIPS;
+    y = whole ? 0 : (x < w) ? FLINT_MIN(x, w - 1) : (w - 1) / 2.0;
     slp_fit_length(q, 3, 3, 0);
     m = cn ? slp_const_z64(q, c >> sh) : slp_div_2exp(q, n, k);
 
     slp_fit_length(q, 2, 2, 0);
     l = slp_loop_begin(q, m, min >> sh, whole ? mult >> sh : 1, 0, NULL);
     slp_loop_independent(q, l);
+    if (!cn)
+        slp_loop_expect(q, l, (x - y) / w);
     b = slp_mul_2exp(q, slp_loop_index(l), k);
-    _piece(o, ix, b, vw, w, w);
+    _piece(o, ix, b, vw, w, w, 0);
     slp_fit_length(q, 1, 0, 0);
     slp_loop_end(q, l, NULL, NULL);
 
@@ -339,7 +352,7 @@ _cut(slp_cut_struct * o, slong ix, int w)
         b = slp_mul_2exp(q, m, k);
     }
     /* (what divides n and w divides the rest) */
-    _piece(o, ix, b, rest, 0, mult & -mult);
+    _piece(o, ix, b, rest, 0, mult & -mult, cn ? 0 : y);
 }
 
 /* The signature of p, unchanged. */

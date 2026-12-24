@@ -995,7 +995,7 @@ seen were (2026-12-24):
 - that a machine goes back to the beginning of a loop once a cycle at most,
   also where the inner loops of several iterations overlap (an inner loop of 64
   whose body takes no longer: 1.05 to 1.34 cycles an iteration);
-- that the end of an inner loop is mispredicted from some count on: about 50 on
+- that the end of an inner loop is mispredicted from some count on: about 40 on
   the M4, 350 on Zen 4, 150 on Golden Cove, for 20 to 40 cycles.  (Loops of
   unknown length are taken to be of 64, so that only the M4 pays this for them);
 - that MIN and MAX of words are a compare and a select, of 2 cycles, not 1.
@@ -1008,8 +1008,10 @@ The dot product modulo 998244353 of 64 terms on the M4, cycles an instance:
 | 2 | 53.3 | 89.5 | 88.7 |
 | 4 | 54.3 (scalars) | 75.7 (vectors) | 91 (scalars), 66.9 (vectors) |
 
-From about 200 terms on scalars are faster for W = 4, which a program can not
-tell (a loop of unknown length is taken to be of 64).  (The times of p-bench are
+From about 180 terms on scalars are faster for W = 4, which a program can say
+by slp_loop_expect (a loop of unknown length is else taken to be of 64).  The
+choice then changes at about 90, so that between these it is up to 30 percent
+slower than the other.  (The times of p-bench are
 for 32 terms, the estimates for 64: they are not to be compared but for the
 order.)  The W that slp_plan chooses are as before on all three machines.
 

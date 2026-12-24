@@ -690,6 +690,9 @@ int _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a);
  * SLP_SUCCESS or SLP_ERR_UNSUPPORTED. */
 int _slp_regalloc(slp_mir_ptr m, slp_arena_ptr a);
 
+/* How often a loop is taken to run if nothing is known of it. */
+#define SLP_TRIPS 64
+
 /* An estimate of the cycles that p takes on the machine mach (see cost.c),
  * for comparing programs.  p must have no SEAMs, and values of no more lanes
  * than a register has.  Scratch memory comes from a. */

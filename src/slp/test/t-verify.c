@@ -768,11 +768,12 @@ TEST_FUNCTION_START(slp_verify, state)
             slp_loop_end(p, l, NULL, NULL);
             if (p->ins[0].flags != SLP_INS_INDEPENDENT)
                 TEST_FUNCTION_FAIL("not marked\n");
-            if (k == 1) p->ins[0].flags |= SLP_INS_EXACT;
+            /* (any other flags are a count) */
+            if (k == 1) p->ins[0].flags |= SLP_INS_INDEPENDENT - 1;
             if (k == 2) p->ins[1].flags = SLP_INS_INDEPENDENT;
             if (k == 3) p->ins[2].flags = SLP_INS_INDEPENDENT;
-            if (_check_verify(p, (k == 0) ? SLP_SUCCESS : (k == 4) ? SLP_ERR_LOOP : SLP_ERR_FORMAT,
-                              (k == 0) ? -1 : (k == 4) ? 1 : k - 1, "independent"))
+            if (_check_verify(p, (k <= 1) ? SLP_SUCCESS : (k == 4) ? SLP_ERR_LOOP : SLP_ERR_FORMAT,
+                              (k <= 1) ? -1 : (k == 4) ? 1 : k - 1, "independent"))
                 TEST_FUNCTION_FAIL("case %d\n", k);
             slp_clear(p);
         }

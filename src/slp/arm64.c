@@ -368,7 +368,8 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
  * vectors take the same.  One unit both loads and stores.  The window is that
  * of the floating-point schedulers rather than all there may be in flight,
  * and an if costs what one on random data was measured to, at least.  The end
- * of an inner loop was mispredicted from 50 to 60 iterations on.  (Used
+ * of an inner loop was mispredicted from 40 iterations on, at first now and
+ * then, and always from about 60.  (Used
  * for all of arm64, until there are tables of others, or measurements at run
  * time.) */
 #define M4_INT     0x00ff
@@ -462,7 +463,7 @@ static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct m4 = {
-        10, 31, 28, 2, { 24, 40 }, 48, 300,
+        10, 31, 28, 2, { 24, 40 }, 40, 300,
         { { 1, 1, 1, M4_INT }, { 1, 1, 2, M4_FP }, { 1, 1, 2, M4_FP } },
         _m4_cost, _m4_vcost
     };

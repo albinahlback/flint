@@ -28,8 +28,9 @@
  *    the machine looks at (see _overlap);
  *
  * and an iteration is taken to need the most of these.  Loops of a count
- * not known are taken to run TRIPS times, and of the arms of an if, each
- * half the time, or as often as said (slp_if_prob); the branch is then taken
+ * not known are taken to run SLP_TRIPS times, or as often as said
+ * (slp_loop_expect), and of the arms of an if, each half the time, or as often
+ * as said (slp_if_prob); the branch is then taken
  * to be mispredicted whenever the arm is run that is run less often.  If
  * nothing is said, this is taken to be a quarter of the time, the average over
  * all probabilities.  An if whose condition stays the same throughout the
@@ -53,8 +54,6 @@
 #include <string.h>
 #include "gr.h"
 #include "jit.h"
-
-#define TRIPS 64
 
 /* Loops in more loops than this are gone over once, not twice. */
 #define MAX_TWICE 4
@@ -975,12 +974,14 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     slong nr = top->nr_in - !is_do, k;
     slp_val c = top->out0 + !is_do;
     slp_cost_sum_struct x[2];
-    double trips = TRIPS, start = s->end, step = 1, body, prev;
+    double trips = SLP_TRIPS, start = s->end, step = 1, body, prev;
     int pass, nr_pass = (depth < MAX_TWICE && nr != 0) ? 2 : 1;
     slong around = o->loop;
 
     if (!is_do && p->vals[in[0]].kind == SLP_VAL_CONST)
         trips = (double) (int64_t) p->cst64[p->vals[in[0]].aux];
+    else if (!is_do && _slp_loop_expected(top) != 0)
+        trips = _slp_loop_expected(top);
     if (trips <= 0)
         trips = 0;
 

@@ -1248,7 +1248,7 @@ _slp_widen(slp_t q, const slp_t p, const uint8_t * guard, slp_arena_ptr a)
                 if (o.added)
                     for (j = 0; j < ix; j++)
                         if (p->ins[j].op == SLP_OP_LOOP_BEGIN && o.match[j] > ix)
-                            q->ins[o.imap[j]].flags = 0;
+                            q->ins[o.imap[j]].flags &= (uint8_t) ~SLP_INS_INDEPENDENT;
                 begin = ix;
                 end = o.match[ix];
                 _guards(&o, begin, end);

@@ -371,6 +371,13 @@ _write_loop_begin(gr_stream_t out, slp_srcptr p, int width,
     status |= _write_fmt_i64(out, (int32_t) s[2 + nr_prop]);
     if (ins->flags & SLP_INS_INDEPENDENT)
         status |= gr_stream_write(out, ", independent");
+    if (_slp_loop_expected(ins) != 0)
+    {
+        char buf[32];
+
+        snprintf(buf, sizeof(buf), ", expect %g", _slp_loop_expected(ins));
+        status |= gr_stream_write(out, buf);
+    }
     status |= gr_stream_write(out, ")");
 
     if (nr_prop > 0)

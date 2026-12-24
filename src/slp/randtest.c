@@ -1945,6 +1945,8 @@ _gen_loop(slp_gen * g, slong end)
 
     slp_fit_length(p, 1, 1 + nr_c, 3 + nr_c);
     l = slp_loop_begin(p, n, min, mult, nr_c, init);
+    if (_chance(g, 300))
+        slp_loop_expect(p, l, _n_randint(state, 200) / 4.0);
     g->used[n] = 1;
     for (k = 0; k < nr_c; k++)
         g->used[init[k]] = 1;
