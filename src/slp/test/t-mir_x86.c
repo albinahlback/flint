@@ -1001,7 +1001,10 @@ TEST_FUNCTION_START(slp_mir_x86, state)
         n += x86_rr(want + n, X86_MOV, X86_RBX, X86_RDI);
         n += x86_jmp(want + n, 0);
         _x86_put32(want + n - 4, (uint32_t) (j0 - n));
-        _x86_put32(want + j1 - 4, (uint32_t) (n - j1));            /* L1 */
+        /* L1, that only jumps reach, at a multiple of 64 of the buffer, where
+           there are 2 bytes before */
+        n += x86_nops(want + n, 62 - n);
+        _x86_put32(want + j1 - 4, (uint32_t) (n - j1));
         n += x86_rr(want + n, X86_MOV, X86_RDI, X86_RDX);
         n += x86_rr(want + n, X86_MOV, X86_R12, X86_RAX);
         n += x86_xchg(want + n, X86_RAX, X86_RDX);

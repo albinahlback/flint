@@ -2027,6 +2027,50 @@ _x86_breaks(unsigned op, int vec, slp_model_t model)
     return res;
 }
 
+/* Labels that only jumps reach are at multiples of 64 bytes, after nops; others
+ * are where they fall:  t = 7; L2: jmp L1; L0: ret t; L1: jmp L0. */
+static int
+_x86_aligns(void)
+{
+    slp_mir_struct m;
+    slp_buf_struct b = { NULL, 0, 0 };
+    slp_arena_struct a;
+    uint32_t t, l[3];
+    int k, ok;
+
+    _slp_mir_init(&m);
+    _slp_arena_init(&a);
+    _slp_mir_reset(&m, SLP_ARCH_X86_64);
+    t = _slp_mir_vreg(&m, SLP_RC_GPR);
+    m.vreg[t].reg = X86_RAX;
+    for (k = 0; k < 3; k++)
+        l[k] = _slp_mir_label(&m);
+    _slp_mir_add(&m, X86M_MOVI, 1, 0, (const uint32_t []) { t })->imm = 7;
+    _slp_mir_add(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = l[2];
+    _slp_mir_add(&m, X86M_JMP, 0, 0, NULL)->aux = l[1];
+    _slp_mir_add(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = l[0];
+    _slp_mir_add(&m, SLP_MIR_RET, 0, 1, (const uint32_t []) { t });
+    _slp_mir_add(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = l[1];
+    _slp_mir_add(&m, X86M_JMP, 0, 0, NULL)->aux = l[0];
+    _slp_x86_emit(&b, &m, &a);
+
+    /* mov eax, 7; jmp + 118; ...; ret; ...; jmp - 69 */
+    ok = (b.len == 133 && b.data[0] == 0xb8 && b.data[5] == 0xe9 && b.data[6] == 118 && b.data[64] == 0xc3
+            && b.data[128] == 0xe9 && b.data[129] == (uint8_t) -69 && b.data[132] == 0xff);
+    /* (one instruction after the other, all of them known) */
+    for (k = 0; ok && k < (int) b.len;)
+    {
+        char s[96];
+
+        k += (int) _slp_x86_disasm(s, sizeof(s), b.data + k, b.len - k);
+        ok = (strncmp(s, ".byte", 5) != 0);
+    }
+    _slp_arena_clear(&a);
+    flint_free(b.data);
+    _slp_mir_clear(&m);
+    return ok;
+}
+
 TEST_FUNCTION_START(slp_x86, state)
 {
     uint8_t out[X86_MAX_LEN * NR_GOLDEN];
@@ -2047,6 +2091,9 @@ TEST_FUNCTION_START(slp_x86, state)
                 || _x86_breaks(X86M_VMASKK, 32, models[i]) != (models[i] != SLP_MODEL_ZEN4))
             TEST_FUNCTION_FAIL("false dependencies, model %d\n", (int) models[i]);
     }
+
+    if (!_x86_aligns())
+        TEST_FUNCTION_FAIL("labels after jumps not aligned\n");
 
     for (i = 0; i < (slong) NR_GOLDEN; i++)
         if (len[i] != _x86_golden[i].len

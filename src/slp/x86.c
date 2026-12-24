@@ -1450,6 +1450,23 @@ _calm(const slp_mir_struct * m, slp_arena_ptr a)
     return calm;
 }
 
+/* What is reached by jumps alone starts at a multiple of this many bytes from the
+ * start of the code, which is that of a page (_slp_code_set), and so of a line of
+ * the caches: the nops before it are never run.  Not so for the tops of loops, or
+ * labels that what is before runs into, where they are run and gain nothing (see
+ * "Alignment" in applications.md). */
+#define JOIN_ALIGN 64
+
+/* Whether the instruction ix of m is a label that nothing runs into. */
+static int
+_only_jumped_to(const slp_mir_struct * m, slong ix)
+{
+    unsigned op = (ix > 0) ? m->ins[ix - 1].op : SLP_MIR_LABEL;
+
+    return m->ins[ix].op == SLP_MIR_LABEL
+        && (op == SLP_MIR_RET || (op >= SLP_MIR_TARGET && _slp_mop_info(m, op)->fmt == F_JMP));
+}
+
 void
 _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
 {
@@ -1566,6 +1583,9 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                     _pad_stubs(b, label, stride_l, stride_u, stride_at, fix_at, nr_fix);
                     stride_u = 0;
                 }
+                /* (the stubs are where the jump to them expects them) */
+                else if (stride_u == 0 && _only_jumped_to(m, ix) && b->len % JOIN_ALIGN != 0)
+                    b->len += x86_nops(AT(b), JOIN_ALIGN - (unsigned) (b->len % JOIN_ALIGN));
                 label[x->aux] = b->len;
                 continue;
             case SLP_MIR_SPILL:

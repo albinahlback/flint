@@ -1243,6 +1243,56 @@ code, and a nop for the 6 bytes saved, nothing is slower and the sum of doubles 
 278 cycles before, 266 after for n = 1000.  So that cycle is due to where the code after
 it is placed.  The cost model still counts the two as two.
 
+### Alignment
+
+The code of a kernel starts where a page does (_slp_code_set), so that what is where
+is known when it is made.  By how many bytes the code is moved, or what is in it
+before, changes the times by several percent, for single kernels and n by 10 to 40%.
+Of what can be aligned with nops, for 9 loops (as in the table of "The rest of a
+loop"), scalar and as chosen, for n = 1, 7, 15, 31, 100, 1000 and four ranges of n at
+random, the geometric mean of the times against those with nothing aligned
+(2026-12-24):
+
+| | Zen 4, 256 | scalar | Xeon, 512 | scalar |
+|---|---|---|---|---|
+| tops of loops, to 32 | -0.3% | -0.5% | -0.4% | -0.7% |
+| tops of loops, to 64 | +1.4% | -1.4% | +0.1% | -2.8% |
+| what only jumps reach, to 32 | -0.1% | -0.9% | -3.3% | -0.7% |
+| what only jumps reach, to 64 | -1.2% | -1.6% | -3.2% | -3.6% |
+| both, to 64 | -0.4% | -1.4% | -3.5% | -3.5% |
+
+(All labels, to 64: scalar code took 11% longer on Zen 4, 20% on the Xeon, by the nops
+run on the way.)  So what only jumps reach, as the exit of a loop after the jump over
+it, is at a multiple of 64 (JOIN_ALIGN in x86.c): its nops are never run.  Most is
+gained for few iterations, on the Xeon 4 to 7% for n < 32.  Timed again, before and
+after in turn: -3.6% on Zen 4, -3.7% on the Xeon, as chosen, -2.5% and -3.5% for scalars
+(-0.5% and -2.0% on Zen 4 with 512 bits).  The nmod32 add on the Xeon for n = 1 took 12.0
+cycles, now 8.2; the sum of doubles for n = 15 11.5, now 9.0.  Single times still get
+worse, on the Xeon the nmod32 sum for n from 1 to 15 at random by 15%, and the sum of
+doubles for n = 100 by 17%; the worst seen in the first timings was +41%, on Zen 4 with
+512 bits, for n from 1 to 15 at random.
+On 63 kernels and sizes of p-bench, most with one loop and n from 16 on, the mean did
+not change (by 0.3% at most), nor did any get worse by more than 2% or so.  The code
+of the 9 loops gets 100 bytes longer (of 500), and 45 (of 300) for scalars.  Not tried
+on arm64.
+
+Is less than 64 enough?  With all that only jumps reach at one offset from a multiple
+of 64, against offset 0, for the same n <= 31 in all calls (9 loops, each with the
+entry at 4 offsets; standard errors of 1 to 4%, and 0 against itself differs by up to
+1.3%; 2026-12-25):
+
+| | 8 | 16 | 24 | 32 | 40 | 48 | 56 | not aligned |
+|---|---|---|---|---|---|---|---|---|
+| Zen 4, 256 | -0.1% | 1.3% | 3.2% | 4.3% | 4.1% | 4.3% | 4.1% | 2.4% |
+| Zen 4, scalar | -1.0% | 1.6% | 3.1% | 4.0% | 3.8% | 3.2% | 3.4% | 1.8% |
+| Xeon, 512 | 0.6% | 4.9% | 1.6% | 3.6% | 6.0% | 9.1% | 6.7% | 7.2% |
+| Xeon, scalar | 0.7% | 4.2% | 8.7% | 8.3% | 7.3% | 6.5% | 5.6% | 6.5% |
+
+So it is not: a multiple of 32 is at offset 32 half of the time.  The first 8 bytes of
+the 64 are as good as 0.  For n >= 100 all are within 3%.  Of a jump alone to a few
+ops, on Zen 4 it takes a cycle more once they reach into one more line of 64 bytes, so
+that what counts seems to be how much of the target is in its first line.
+
 ### Quirks of single instructions
 
 What a processor does unlike others with one instruction is a flag of its model
