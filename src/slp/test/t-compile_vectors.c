@@ -883,6 +883,9 @@ _vec_count(const slp_compiler_t c, unsigned op)
     return n;
 }
 
+/* The ops under a mask (vmerge) in the code of _vec_conds. */
+static slong _vec_nr_merged;
+
 /* The entries of the arrays of _vec_conds, and what is there after them, which
  * must stay as it is. */
 #define CONDS_LEN 200
@@ -966,8 +969,23 @@ _vec_conds(slp_compiler_t c, int kind, flint_rand_t state)
         slp_arr r = n_randint(state, 2) ? a : b;
         slp_val u = v[n_randint(state, nr)], w = v[n_randint(state, nr)], g = f[n_randint(state, nf)];
 
-        switch (n_randint(state, 7))
+        switch (n_randint(state, 9))
         {
+            /* (what is one op under a mask) */
+            case 7:
+            case 8:
+                g = slp_bits(p, q, wl);
+                e = v[n_randint(state, nr)];
+                switch (n_randint(state, 5))
+                {
+                    case 0: e = slp_add(p, u, e); break;
+                    case 1: e = slp_sub(p, u, e); break;
+                    case 2: e = slp_mul(p, u, e); break;
+                    case 3: e = slp_max(p, u, e); break;
+                    default: e = slp_fma(p, u, e, w);
+                }
+                v[nr++] = slp_sel(p, g, e, w);
+                break;
             case 0: f[nf++] = slp_lt(p, u, w); break;
             case 1: f[nf++] = slp_not(p, g); other = 1; break;
             case 2: f[nf++] = slp_bits(p, (loop && !direct) ? slp_xor(p, q, slp_loop_index(l)) : q, wl); break;
@@ -1016,6 +1034,7 @@ _vec_conds(slp_compiler_t c, int kind, flint_rand_t state)
             _slp_mir_print(&c->mir);
             flint_throw(FLINT_ERROR, "vectors: conditions: %wd masked stores\n", nk);
         }
+        _vec_nr_merged += _vec_count(c, X86M_VMERGE);
     }
 
     slp_clear(p);
@@ -1470,8 +1489,12 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
                 _vec_memory(c, single, state);
         }
 
+        _vec_nr_merged = 0;
         for (iter = 0; iter < 1000 * mult; iter++)
             _vec_conds(c, iter % 3, state);
+        if ((_vec_nr_merged != 0) != (_vec_target.arch == SLP_ARCH_X86_64
+                    && (_vec_target.features & SLP_X86_EVEX) != 0))
+            TEST_FUNCTION_FAIL("conditions: %wd ops under a mask, target %d\n", _vec_nr_merged, tgt);
 
         _vec_perms(c, tgt >= 2);
         for (iter = 0; iter < 90; iter++)

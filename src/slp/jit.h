@@ -1083,6 +1083,9 @@ typedef enum
                                                (AVX-512) */
     X86M_VMOVK,                             /* fd; fd, fa, rc: the same of the lanes
                                                of the vector fa */
+    X86M_VMERGE,                            /* fd; fd, fa, fb, rc, aux: ... of what the
+                                               op aux gives, fa op fb, or fd + fa fb
+                                               for vfmadd (and its likes) */
     X86M_VONES,                             /* fd: all ones */
     X86M_VBLENDV,                           /* fd; fm, fa, fb: the lanes of fa where
                                                the mask fm is set, else of fb (AVX2) */

@@ -594,6 +594,123 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         }
     }
 
+    /* s' = s; t = a op b (or s'' = s; t = s'' + a b), what comes between, then d =
+       t in the lanes of c, else s': made one op under a mask, or not */
+    {
+        static const struct
+        {
+            unsigned op;
+            int single, what, merged;
+        }
+        s[] = {
+            { X86M_VADDSD,   0, 0, 1 },
+            { X86M_VPMINUD,  1, 0, 1 },
+            { X86M_VXORPD,   1, 0, 1 },
+            { X86M_VFMADD,   1, 0, 1 },
+            { X86M_VFNMSUB,  0, 0, 1 },
+            /* no such op, or its lanes are of 64 bits */
+            { X86M_VMOVSHDUP, 1, 0, 0 },
+            { X86M_VPMULUDQ, 1, 0, 0 },
+            { X86M_VPADDQ,   1, 0, 0 },
+            /* 1: t also returned; 2: b written between; 3: a label between; 4: lanes of
+               another size; 5: fewer lanes; 6: t fixed to a register */
+            { X86M_VADDSD,   0, 1, 0 },
+            { X86M_VADDSD,   0, 2, 0 },
+            { X86M_VADDSD,   0, 3, 0 },
+            { X86M_VADDSD,   0, 4, 0 },
+            { X86M_VADDSD,   0, 5, 0 },
+            { X86M_VADDSD,   0, 6, 0 },
+            { X86M_VFMADD,   1, 1, 0 },
+            { X86M_VFMADD,   1, 2, 0 },
+            { X86M_VFMADD,   1, 3, 0 },
+            /* 7: added to another than s; 8: s written between its copies; 9: d is s,
+               with no copy; 10: the same, and s written in between */
+            { X86M_VFMADD,   1, 7, 0 },
+            { X86M_VFMADD,   1, 8, 0 },
+            { X86M_VFMADD,   1, 9, 1 },
+            { X86M_VFMADD,   1, 10, 0 },
+            { X86M_VPADDD,   1, 9, 1 },
+        };
+        slong i, ix;
+
+        for (i = 0; i < (slong) (sizeof(s) / sizeof(s[0])); i++)
+        {
+            uint32_t v[4], q, t, e, d, b;
+            slong nr_op = 0, nr_merge = 0, nr_mov = 0, k;
+            int fma = (s[i].op == X86M_VFMADD || s[i].op == X86M_VFNMSUB), one = (s[i].op == X86M_VMOVSHDUP), ok;
+            slp_mins_ptr z;
+
+            _slp_mir_reset(&m, SLP_ARCH_X86_64);
+            b = _slp_mir_vreg(&m, SLP_RC_GPR);
+            _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { b })->imm = 0;
+            /* s, a, b and another */
+            for (k = 0; k < 4; k++)
+            {
+                v[k] = _slp_mir_vreg(&m, SLP_RC_FPR);
+                z = _slp_mir_add(&m, X86M_VLOAD, 1, 1, (const uint32_t []) { v[k], b });
+                z->imm = 64 * k;
+                z->vec = 64;
+                z->single = s[i].single;
+            }
+            q = _slp_mir_vreg(&m, SLP_RC_FPR);
+            e = _slp_mir_vreg(&m, SLP_RC_FPR);
+            t = _slp_mir_vreg(&m, SLP_RC_FPR);
+            d = _slp_mir_vreg(&m, SLP_RC_FPR);
+            if (s[i].what == 6)
+                m.vreg[t].reg = SLP_FPR0 + 3;
+            if (fma)
+            {
+                _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { e, v[(s[i].what == 7) ? 3 : 0] })->vec = 64;
+                z = _slp_mir_add(&m, s[i].op, 1, 3, (const uint32_t []) { t, e, v[1], v[2] });
+            }
+            else
+                z = _slp_mir_add(&m, s[i].op, 1, one ? 1 : 2, (const uint32_t []) { t, v[1], v[2] });
+            z->vec = (s[i].what == 5) ? 32 : 64;
+            z->single = s[i].single ^ (s[i].what == 4);
+            if (s[i].what == 2 || s[i].what == 8 || s[i].what == 10)
+            {
+                z = _slp_mir_add(&m, X86M_VLOAD, 1, 1, (const uint32_t []) { v[(s[i].what == 2) ? 2 : 0], b });
+                z->vec = 64;
+                z->single = s[i].single;
+            }
+            if (s[i].what == 3)
+                _slp_mir_add(&m, SLP_MIR_LABEL, 0, 0, NULL)->aux = _slp_mir_label(&m);
+            if (s[i].what >= 9)
+                d = q = v[0];
+            else
+                _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { q, v[0] })->vec = 64;
+            z = _slp_mir_add(&m, X86M_VMOVK, 1, 3, (const uint32_t []) { d, q, t, b });
+            z->vec = 64;
+            z->single = s[i].single;
+            _slp_mir_add(&m, SLP_MIR_RET, 0, (s[i].what == 1) ? 2 : 1, (const uint32_t []) { d, t });
+
+            _slp_arena_reset(&a);
+            _slp_x86_fold(&m, &a);
+            ok = 1;
+            for (ix = 0; ix < m.nr_ins; ix++)
+            {
+                const uint32_t * o = m.opnd + m.ins[ix].opnd;
+
+                nr_op += (m.ins[ix].op == s[i].op);
+                nr_mov += (m.ins[ix].op == X86M_VMOVK);
+                if (m.ins[ix].op == X86M_VMERGE)
+                {
+                    nr_merge++;
+                    ok = (m.ins[ix].aux == s[i].op && m.ins[ix].vec == 64 && m.ins[ix].single == s[i].single
+                            && o[0] == d && o[1] == q && o[2] == v[1] && o[3] == v[2] && o[4] == b);
+                }
+                /* (the copy of s for t is gone) */
+                if (s[i].merged && m.ins[ix].op == SLP_MIR_COPY && o[0] == e)
+                    ok = 0;
+            }
+            if (!ok || nr_merge != s[i].merged || nr_op != !s[i].merged || nr_mov != !s[i].merged)
+            {
+                _slp_mir_print(&m);
+                TEST_FUNCTION_FAIL("an op under a mask, case %wd\n", i);
+            }
+        }
+    }
+
     /* t = b + 5 (or b - 5, b + 2000), then shifts of it: of 32 bits on models
        where a shift else waits, if only shifts read it, and its low 32 bits */
     {

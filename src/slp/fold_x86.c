@@ -45,6 +45,13 @@
  * copy is (moving down as above): so the limb of a row goes into rdx with
  * no copy, and the range of rdx grows by nothing.
  *
+ * Of vectors (AVX-512): t = op a, b; d = the lanes of t set in the bits c, else
+ * those of s (vmovk) becomes one op under a mask, d = a op b in the lanes of c, else
+ * s (vmerge), if nothing else reads t, the lanes of op are those of the mask, and a
+ * and b are not written in between.  The same for t = s + a b and its likes, with
+ * the same s, whose copy for t goes too.  This takes a cycle less in a sum, and an
+ * instruction or two.
+ *
  * Last, the zeros z = movi 0 that need a register (all but those used
  * once as the last register use of an op with an immediate form, which
  * _slp_x86_peep folds, and those of a test) are made one where their block
@@ -445,6 +452,121 @@ _compact(slp_mir_ptr m, const char * dead)
     m->nr_ins = k;
 }
 
+/* Whether op, of vectors, gives fa op fb (1) or fd + fa fb or the like (2) in
+ * each lane, of the size of those of a mask for x->single; else 0. */
+static int
+_by_lanes(unsigned op)
+{
+    switch (op)
+    {
+        case X86M_VADDSD: case X86M_VSUBSD: case X86M_VMULSD: case X86M_VDIVSD:
+        case X86M_VMINSD: case X86M_VMAXSD:
+        case X86M_VANDPD: case X86M_VORPD: case X86M_VXORPD:
+        case X86M_VPADDD: case X86M_VPSUBD: case X86M_VPMULLD:
+        case X86M_VPMINUD: case X86M_VPMAXUD:
+            return 1;
+        case X86M_VFMADD: case X86M_VFMSUB: case X86M_VFNMADD: case X86M_VFNMSUB:
+            return 2;
+        default:
+            return 0;
+    }
+}
+
+/* Whether v is written by one of the instructions of m from lo to hi - 1. */
+static int
+_written(const slp_mir_struct * m, uint32_t v, slong lo, slong hi)
+{
+    slong j;
+
+    for (; lo < hi; lo++)
+        for (j = 0; j < m->ins[lo].nr_def; j++)
+            if (m->opnd[m->ins[lo].opnd + j] == v)
+                return 1;
+    return 0;
+}
+
+/* The copy that defines v, of one register alone and in the block of ix (from
+ * top), or -1. */
+static slong
+_copied_at(const slp_mir_struct * m, uint32_t v, const slong * nr_def, const slong * def, slong top, slong ix)
+{
+    slong u = def[v];
+
+    if (nr_def[v] != 1 || u < top || u >= ix || m->ins[u].op != SLP_MIR_COPY || m->ins[u].nr_def != 1)
+        return -1;
+    return u;
+}
+
+/* Ops whose value only a vmovk reads made one with it (see above).  Returns
+ * whether there are any; those that go are marked in dead. */
+static int
+_merge(slp_mir_ptr m, const slong * nr_use, const slong * nr_def, const slong * def, char * dead)
+{
+    slong ix, top = 0;
+    int any = 0;
+
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix, * y;
+        uint32_t w[5], t;
+        const uint32_t * o, * r;
+        slong u, c0 = -1, c1;
+        slp_mins_struct z;
+        int kind;
+
+        if (x->op == SLP_MIR_LABEL || (x->op >= SLP_MIR_TARGET && (_slp_mop_info(m, x->op)->flags & SLP_MOP_BRANCH)))
+            top = ix + 1;
+        if (x->op != X86M_VMOVK)
+            continue;
+
+        /* o: d; s, t, c */
+        o = m->opnd + x->opnd;
+        t = o[2];
+        u = def[t];
+        if (nr_use[t] != 1 || nr_def[t] != 1 || m->vreg[t].reg != SLP_NOREG || u < top || u >= ix)
+            continue;
+        y = m->ins + u;
+        kind = _by_lanes(y->op);
+        if (kind == 0 || y->vec != x->vec || y->single != x->single)
+            continue;
+
+        /* r: t; a, b or t; s, a, b */
+        r = m->opnd + y->opnd + (kind == 2);
+        if (_written(m, r[1], u, ix) || _written(m, r[2], u, ix))
+            continue;
+        if (kind == 2)
+        {
+            uint32_t v;
+
+            c0 = _copied_at(m, r[0], nr_def, def, top, u);
+            if (c0 < 0 || nr_use[r[0]] != 1)
+                continue;
+            v = m->opnd[m->ins[c0].opnd + 1];
+            /* (the other is a copy of s, or s itself, if d is s, as what a loop
+               passes on) */
+            c1 = (o[1] == v) ? ix : _copied_at(m, o[1], nr_def, def, top, ix);
+            if (c1 < 0 || (c1 != ix && m->opnd[m->ins[c1].opnd + 1] != v)
+                    || _written(m, v, FLINT_MIN(c0, c1), FLINT_MAX(c0, c1)))
+                continue;
+        }
+
+        z = *x;
+        z.aux = y->op;
+        w[0] = o[0]; w[1] = o[1]; w[2] = r[1]; w[3] = r[2]; w[4] = o[3];
+        /* (appended for its operands, then moved to ix) */
+        z.opnd = _slp_mir_add(m, X86M_VMERGE, 1, 4, w)->opnd;
+        m->nr_ins--;
+        z.op = X86M_VMERGE;
+        z.nr_use = 4;
+        m->ins[ix] = z;
+        dead[u] = 1;
+        if (c0 >= 0)
+            dead[c0] = 1;
+        any = 1;
+    }
+    return any;
+}
+
 /* The zeros z = movi 0 of m (of a vreg defined only there, not fixed to a
  * register) that need a register, all but those used once as the last
  * register use of an op with an immediate form or used by a test, made one
@@ -588,6 +710,8 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
         dead[ix] = 1;
         any = 1;
     }
+
+    any |= _merge(m, nr_use, nr_def, def, dead);
 
     if (any)
         _compact(m, dead);

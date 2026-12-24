@@ -93,6 +93,8 @@ enum
     F_VHIGH,                    /* fd; fa, imm: op fd, fa, imm, fd in rm */
     F_VLANE,                    /* fd; fa, imm: op fd, fa, imm */
     F_VBCASTK,                  /* fd; fd, fa, rc: kmovw k1, rc; op fd {k1}, fa */
+    F_VMERGE,                   /* fd; fd, fa, fb, rc: kmovw k1, rc; op fd {k1},
+                                   fa, fb */
     F_VONES,                    /* fd: vpcmpeqd fd, fd, fd */
     F_VBLENDV,                  /* fd; fm, fa, fb: op fd, fb, fa, fm */
     F_VTERN,                    /* fd; fd, fa, fb: op fd, fa, fb, 0xca */
@@ -259,6 +261,7 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vblend", X86_VBLENDPD, F_VCMP, 1, 2, 0 },
     { "vbcastk", X86_VBROADCASTSD, F_VBCASTK, 1, 3, TI },
     { "vmovk",  X86_VMOVSD_XM, F_VBCASTK, 1, 3, TI },
+    { "vmerge", 0, F_VMERGE, 1, 4, TI },
     { "vones",  X86_VPCMPEQD, F_VONES, 1, 0, 0 },
     { "vblendv", X86_VBLENDVPD, F_VBLENDV, 1, 3, 0 },
     { "vbsl",   X86_VPTERNLOGD, F_VTERN, 1, 3, TI },
@@ -1509,7 +1512,8 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
     {
         slp_mins_srcptr x = m->ins + ix;
         const slp_mop_info_struct * info;
-        uint32_t op;
+        uint32_t op, base;
+        unsigned mop;
         unsigned sc;
         uint8_t * s;
 
@@ -1626,6 +1630,8 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
 
         FLINT_ASSERT(info->fmt == F_MOVI || x->imm == IMM32);
         s = AT(b);
+        mop = (x->op == X86M_VMERGE) ? (unsigned) x->aux : x->op;
+        base = _slp_mop_info(m, mop)->base;
 
         /* (an op on floats, and the scale of their index, from those of
            doubles; of a width, at its operand size, or a load of it
@@ -1633,13 +1639,13 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         if (x->op == X86M_VZERO || x->op == X86M_VLOW || x->op == X86M_VONES
                 || x->op == X86M_VPTEST || x->op == X86M_VTESTK || x->op == X86M_VMASKK || x->op == X86M_VBITSK)
             op = info->base;
-        else if (x->op >= X86M_VPADDD && x->op < X86M_END)
+        else if (mop >= X86M_VPADDD && mop < X86M_END)
         {
             FLINT_ASSERT(x->vec != 0);
-            op = (x->vec == 64) ? x86_zmm(info->base) : info->base;
+            op = (x->vec == 64) ? x86_zmm(base) : base;
         }
         else if (x->vec != 0)
-            op = _packed(info->base, x->single, x->vec == 64);
+            op = _packed(base, x->single, x->vec == 64);
         else
             op = x->single ? x86_single(info->base) : info->base;
         sc = x->single ? 2 : 3;
@@ -1852,6 +1858,11 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_VBCASTK:
                 _kmov(&e, U(2));
                 b->len += x86_evex(AT(b), op, D(0), 0, U(1), 1);
+                break;
+            case F_VMERGE:
+                FLINT_ASSERT(x->vec != 0);
+                _kmov(&e, U(3));
+                b->len += x86_evex(AT(b), op, D(0), U(1), U(2), 1);
                 break;
             case F_VONES: _ones(&e, D(0), x->vec); break;
             case F_VBLENDV:

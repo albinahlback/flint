@@ -703,8 +703,9 @@ _xm(_dis * d, char * buf, size_t n, int f)
 /* An op on vectors of 256 bits, or 512 (zmm), after its ModRM: of a VEX prefix,
  * or EVEX (evex), with the mask k (" {k1}", " {k1} {z}", or empty); returns 0 if
  * it is not one.  f: of floats.  Only the moves, the arithmetic ops, vsqrtpd and
- * the FMAs read or write memory, and only vaddpd, the broadcasts and the moves
- * are under a mask, of which loads, and nothing else, set the other lanes to 0. */
+ * the FMAs read or write memory, and only the arithmetic ops, those on bits, the
+ * FMAs, those on limbs but for shifts, the broadcasts and the moves are under a
+ * mask, of which loads, and nothing else, set the other lanes to 0. */
 static int
 _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned pp, unsigned w, unsigned op,
         unsigned reg, unsigned vvvv, unsigned rm, const char * k)
@@ -737,7 +738,7 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
     }
 
     /* limbs of 32 bits */
-    if (pp == 1 && !w && !mem && k[0] == 0)
+    if (pp == 1 && !w && !mem && strchr(k, 'z') == NULL)
     {
         const char * name = NULL;
 
@@ -747,13 +748,15 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
         else if (map == 2)
             name = (op == 0x40) ? "vpmulld" : (op == 0x3b) ? "vpminud" : (op == 0x3f) ? "vpmaxud"
                  : (evex && op == 0x15) ? "vprolvd" : (evex && op == 0x14) ? "vprorvd" : NULL;
+        if (k[0] != 0 && ((map == 1 && (op == 0xf2 || op == 0xd2)) || (map == 2 && (op == 0x15 || op == 0x14))))
+            return 0;
         if (name != NULL)
         {
-            _out(s, n, "%s %s, %s, %s", name, r[reg], r[vvvv],
+            _out(s, n, "%s %s%s, %s, %s", name, r[reg], k, r[vvvv],
                  (map == 1 && (op == 0xf2 || op == 0xd2)) ? _xmm[rm] : r[rm]);
             return 1;
         }
-        if (map == 1 && evex && op == 0x72 && reg == 1)
+        if (map == 1 && evex && op == 0x72 && reg == 1 && k[0] == 0)
         {
             imm = _byte(d);
             if (imm >= 32)
@@ -761,7 +764,7 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
             _out(s, n, "vprold %s, %s, %u", r[vvvv], r[rm], imm);
             return 1;
         }
-        if (map == 3 && evex && op == 0x1e && reg < 8)
+        if (map == 3 && evex && op == 0x1e && reg < 8 && k[0] == 0)
         {
             imm = _byte(d);
             if (imm > 2 && imm != 4)
@@ -822,7 +825,9 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
     if (mov && !mem && (op != 0x10 || k[0] == 0 || strchr(k, 'z') != NULL || vvvv != 0))
         return 0;
     if (k[0] != 0 && !mov
-            && (mem || strchr(k, 'z') != NULL || !((arith && op == 0x58) || (map == 2 && (op == 0x18 || op == 0x19)))))
+            && (mem || strchr(k, 'z') != NULL
+                || !(arith || fma || (map == 1 && (op == 0x54 || op == 0x56 || op == 0x57))
+                    || (map == 2 && (op == 0x18 || op == 0x19)))))
         return 0;
     if (k[0] != 0 && mov && mem && (op == 0x10) != (strchr(k, 'z') != NULL))
         return 0;
@@ -834,10 +839,10 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
     if (arith)
         _out(s, n, "%s%s %s%s, %s, %s", _arith_name[op - 0x58], sx, r[reg], k, r[vvvv], b);
     else if (fma)
-        _out(s, n, "%s%s %s, %s, %s", _fma_name[(op >> 1) & 3], sx, r[reg], r[vvvv], b);
+        _out(s, n, "%s%s %s%s, %s, %s", _fma_name[(op >> 1) & 3], sx, r[reg], k, r[vvvv], b);
     else if (map == 1 && pp <= 1 && (op == 0x54 || op == 0x56 || op == 0x57))
-        _out(s, n, "%s%s %s, %s, %s", (op == 0x54) ? "vand" : (op == 0x56) ? "vor" : "vxor", sx,
-             r[reg], r[vvvv], b);
+        _out(s, n, "%s%s %s%s, %s, %s", (op == 0x54) ? "vand" : (op == 0x56) ? "vor" : "vxor", sx,
+             r[reg], k, r[vvvv], b);
     else if (map == 1 && pp == 1 && !evex && op == 0x76)
         _out(s, n, "vpcmpeqd %s, %s, %s", r[reg], r[vvvv], b);
     else if (map == 1 && pp == 1 && (op == 0x72 || op == 0x73) && (reg == 6 || reg == 2 || (reg == 4 && f)))

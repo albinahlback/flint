@@ -1221,6 +1221,28 @@ What is left: where most values are in memory the estimates
 are too low, by 2 and more.  slp_plan takes up to twice as long as before for
 these kernels (0.1 to 0.8 ms on M4).
 
+### An op and its SEL in one
+
+A SEL by bits of what an op gives, which nothing else reads, is one op under a mask
+(vmerge, _merge in fold_x86.c): vfmadd231ps z1 {k1}, z3, z4 for a copy, the FMA and a
+masked move.  Not so for ops on lanes of 64 bits under a mask for lanes of 32
+(vpmuludq, vpaddq), for the max of doubles, which is several ops, and with AVX2,
+which has no such masks.  Latencies in a chain, in cycles, for ymm (zmm is alike):
+
+| | op, masked move (Zen 4) | one op | op, masked move (Golden Cove) | one op |
+|---|---|---|---|---|
+| vaddpd | 4 | 3 | 4 | 3 |
+| vmulpd | 4 | 3 | 6.4 | 4 |
+| vfmadd231pd | 5 | 4 | 6.4 | 4 |
+| vxorps, vpaddd, vpminud | 2 | 1 | 2 | 1 |
+
+A loop does this once, in its rest, so that little is gained: 0 to 0.5 cycles a call
+on Zen 4 (medians of 7 rounds, old and new code in turn).  On the Xeon uint32 xor and
+the sum of doubles took 1 cycle more for n < 32; but with the same op put in the old
+code, and a nop for the 6 bytes saved, nothing is slower and the sum of doubles takes
+278 cycles before, 266 after for n = 1000.  So that cycle is due to where the code after
+it is placed.  The cost model still counts the two as two.
+
 ### Quirks of single instructions
 
 What a processor does unlike others with one instruction is a flag of its model
