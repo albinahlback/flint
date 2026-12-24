@@ -1157,6 +1157,15 @@ Loops of a constant count of 65 or more were not always done by vectors: where
 there were 2 to 64 pieces, _slp_widen took the loop over the pieces instead of
 those of a piece.
 
+With AVX-512, LOAD_IF, STORE_IF and BITS of the lanes of a register are masked
+moves and moves to a mask register, so what pieces of V leave can be one more
+piece, under a condition; cut.c and widen.c do not do that yet.  By hand, on 16
+floats and n = 15, a dot product then takes 8 cycles in place of 22 on Zen 4 (7
+in place of 23 on the Xeon), and a sum of two arrays 7 in place of 21 (6, 30).
+A masked load or store takes a cycle of the unit that moves words to mask
+registers, and else what one of all lanes does.  Elsewhere they are split into
+ifs.
+
 ### 256 or 512 bits
 
 With vector_bits = 0, slp_plan estimates both on Zen 4, and takes 512 bits

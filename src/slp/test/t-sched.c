@@ -37,17 +37,18 @@ TEST_FUNCTION_START(slp_sched, state)
     slp_mir_struct m;
     slp_arena_struct a;
     slp_dag_struct D;
-    uint32_t b0, b1, x, t0, t1, t2, y, z, r, h, l, r2, zz, w1, w2;
+    uint32_t b0, b1, x, t0, t1, t2, y, z, r, h, l, r2, zz, w1, w2, f, f1, f2;
     slp_mins_ptr u;
     slong top, k;
     /* edges that must be there, and some that must not (-1 ends) */
     static const slong want[][2] = {
         { 0, 2 }, { 1, 4 }, { 2, 4 }, { 0, 5 }, { 1, 5 }, { 2, 5 }, { 3, 5 }, { 4, 5 },
         { 3, 6 }, { 1, 6 }, { 5, 6 }, { 0, 7 }, { 0, 8 }, { 7, 8 }, { 9, 10 }, { 10, 11 },
+        { 3, 14 }, { 5, 14 }, { 14, 15 }, { 14, 16 }, { 14, 17 }, { 16, 17 },
         { -1, -1 } };
     static const slong not[][2] = {
         { 0, 1 }, { 1, 2 }, { 2, 3 }, { 0, 3 }, { 0, 4 }, { 3, 4 }, { 2, 6 }, { 0, 6 },
-        { 12, 13 }, { -1, -1 } };
+        { 12, 13 }, { 3, 15 }, { 15, 16 }, { 15, 17 }, { -1, -1 } };
 
     _slp_mir_init(&m);
     _slp_arena_init(&a);
@@ -68,6 +69,9 @@ TEST_FUNCTION_START(slp_sched, state)
     zz = _slp_mir_vreg(&m, SLP_RC_GPR);
     w1 = _slp_mir_vreg(&m, SLP_RC_GPR);
     w2 = _slp_mir_vreg(&m, SLP_RC_GPR);
+    f = _slp_mir_vreg(&m, SLP_RC_FPR);
+    f1 = _slp_mir_vreg(&m, SLP_RC_FPR);
+    f2 = _slp_mir_vreg(&m, SLP_RC_FPR);
     m.vreg[r].reg = X86_RDX;
     m.vreg[r2].reg = X86_RDX;
     m.vreg[zz].reg = X86_RBX;
@@ -76,6 +80,7 @@ TEST_FUNCTION_START(slp_sched, state)
     _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { b0 })->imm = 0;
     _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { b1 })->imm = 1;
     _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { x })->imm = 2;
+    _slp_mir_add(&m, SLP_MIR_ARG, 1, 0, (const uint32_t []) { f })->imm = SLP_FPR0;
     top = m.nr_ins;
 
     /* 0: t0 = [b0] of array 0 */
@@ -116,6 +121,26 @@ TEST_FUNCTION_START(slp_sched, state)
     /* 12: w1 = zz; 13: w2 = zz, of the zero register: in either order */
     _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { w1, zz });
     _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { w2, zz });
+    /* vectors under the mask x, of array 1.  14: [b1 + 8 x + 64] = f: after
+       every access of it (3), and before those that follow */
+    u = _slp_mir_add(&m, X86M_VSTOREXK, 0, 4, (const uint32_t []) { f, b1, x, x });
+    u->imm = 64;
+    u->aux = 2;
+    u->vec = 32;
+    /* 15: f1 = [b1 + 256]; 16: [b1 + 1024] = f (others than 15) */
+    u = _slp_mir_add(&m, X86M_VLOADK, 1, 2, (const uint32_t []) { f1, b1, x });
+    u->imm = 256;
+    u->aux = 2;
+    u->vec = 32;
+    u = _slp_mir_add(&m, X86M_VSTOREK, 0, 3, (const uint32_t []) { f, b1, x });
+    u->imm = 1024;
+    u->aux = 2;
+    u->vec = 32;
+    /* 17: f2 = [b1 + 8 x] (after the stores) */
+    u = _slp_mir_add(&m, X86M_VLOADXK, 1, 3, (const uint32_t []) { f2, b1, x, x });
+    u->imm = 0;
+    u->aux = 2;
+    u->vec = 32;
 
     if (!_slp_dag(&D, &m, top, m.nr_ins - top, &a) || D.nr != m.nr_ins - top)
         TEST_FUNCTION_FAIL("not a straight run\n");

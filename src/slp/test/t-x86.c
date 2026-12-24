@@ -606,6 +606,15 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 7, { 0x62, 0xe3, 0xed, 0x48, 0x03, 0xcb, 0x07 }, "valignq zmm17, zmm2, zmm3, 7" },
     { 6, { 0xc4, 0xe3, 0x6d, 0x0f, 0xcb, 0x04 }, "vpalignr ymm1, ymm2, ymm3, 4" },
     { 6, { 0xc4, 0x43, 0x1d, 0x0f, 0xcb, 0x0c }, "vpalignr ymm9, ymm12, ymm11, 12" },
+    /* moves under a mask */
+    { 6, { 0x62, 0xf1, 0x7c, 0xa9, 0x10, 0x1f }, "vmovups ymm3 {k1} {z}, ymmword ptr [rdi]" },
+    { 8, { 0x62, 0xe1, 0xfd, 0xa9, 0x10, 0x64, 0xc8, 0x02 }, "vmovupd ymm20 {k1} {z}, ymmword ptr [rax + 8*rcx + 64]" },
+    { 8, { 0x62, 0xb1, 0x7c, 0xc9, 0x10, 0x5c, 0x8f, 0xfe }, "vmovups zmm3 {k1} {z}, zmmword ptr [rdi + 4*r9 - 128]" },
+    { 11, { 0x62, 0x41, 0xfd, 0xc9, 0x10, 0xbc, 0x24, 0x08, 0x00, 0x00, 0x00 }, "vmovupd zmm31 {k1} {z}, zmmword ptr [r12 + 8]" },
+    { 7, { 0x62, 0xf1, 0x7c, 0x29, 0x11, 0x5e, 0x01 }, "vmovups ymmword ptr [rsi + 32] {k1}, ymm3" },
+    { 7, { 0x62, 0xa1, 0xfd, 0x29, 0x11, 0x0c, 0xde }, "vmovupd ymmword ptr [rsi + 8*r11] {k1}, ymm17" },
+    { 8, { 0x62, 0x51, 0x7c, 0x49, 0x11, 0x4c, 0x95, 0x00 }, "vmovups zmmword ptr [r13 + 4*rdx] {k1}, zmm9" },
+    { 8, { 0x62, 0xf1, 0xfd, 0x49, 0x11, 0x54, 0x24, 0x08 }, "vmovupd zmmword ptr [rsp + 512] {k1}, zmm2" },
 };
 
 static void
@@ -1766,6 +1775,22 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_vx_i8(s, X86_VPALIGNR, 1, 2, 3, 4);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx_i8(s, X86_VPALIGNR, 9, 12, 11, 12);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex_mk(s, x86_packed(X86_VMOVSD_XM, 1), 3, x86_addr(X86_RDI, X86_NOREG, 0, 0), 1, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex_mk(s, x86_packed(X86_VMOVSD_XM, 0), 20, x86_addr(X86_RAX, X86_RCX, 3, 64), 1, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex_mk(s, x86_zmm(x86_packed(X86_VMOVSD_XM, 1)), 3, x86_addr(X86_RDI, X86_R9, 2, -128), 1, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex_mk(s, x86_zmm(x86_packed(X86_VMOVSD_XM, 0)), 31, x86_addr(X86_R12, X86_NOREG, 0, 8), 1, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex_mk(s, x86_packed(X86_VMOVSD_MX, 1), 3, x86_addr(X86_RSI, X86_NOREG, 0, 32), 1, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex_mk(s, x86_packed(X86_VMOVSD_MX, 0), 17, x86_addr(X86_RSI, X86_R11, 3, 0), 1, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex_mk(s, x86_zmm(x86_packed(X86_VMOVSD_MX, 1)), 9, x86_addr(X86_R13, X86_RDX, 2, 0), 1, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex_mk(s, x86_zmm(x86_packed(X86_VMOVSD_MX, 0)), 2, x86_addr(X86_RSP, X86_NOREG, 0, 512), 1, 0);
 }
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))
@@ -1878,6 +1903,12 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 7, { 0x62, 0xf1, 0x75, 0x28, 0x72, 0xca, 0x20 } },    /* vprold by 32 */
     { 7, { 0x62, 0xf1, 0x75, 0x28, 0x72, 0xc2, 0x07 } },    /* vprord */
     { 6, { 0x62, 0xf2, 0xed, 0x28, 0x15, 0xcb } },    /* vprolvq */
+    { 6, { 0x62, 0xf1, 0x7c, 0x29, 0x10, 0x1f } },    /* vmovups ymm3 {k1}, [rdi], not zeroing */
+    { 6, { 0x62, 0xf1, 0x7c, 0xa9, 0x11, 0x1f } },    /* (a store, zeroing) */
+    { 6, { 0x62, 0xf1, 0x7c, 0xa8, 0x10, 0x1f } },    /* (zeroing without a mask) */
+    { 6, { 0x62, 0xf1, 0x7c, 0x89, 0x10, 0x1f } },    /* vmovups xmm3 {k1} {z}, [rdi] */
+    { 6, { 0x62, 0xf1, 0x7c, 0xa9, 0x10, 0xda } },    /* ... of registers */
+    { 6, { 0x62, 0xf1, 0xed, 0xa9, 0x58, 0xd9 } },    /* vaddpd ymm3 {k1} {z}, ymm2, ymm1 */
     /* (near the forms of narrow limbs) */
     { 3, { 0x66, 0x89, 0xd8 } },                    /* mov ax, bx */
     { 2, { 0x88, 0xd8 } },                          /* mov al, bl */

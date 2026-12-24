@@ -257,7 +257,7 @@ _ready(slp_col_struct * o)
             if (s[k] != SLP_NONE)
                 t = FLINT_MAX(t, o->rt[s[k]]);
         for (k = 0; k < ins->nr_out; k++)
-            o->rt[ins->out0 + k] = t + ((op == SLP_OP_LOAD) ? 4
+            o->rt[ins->out0 + k] = t + ((op == SLP_OP_LOAD || op == SLP_OP_LOAD_IF) ? 4
                 : (op == SLP_OP_MULFULL) ? 3 + k
                 : (op == SLP_OP_MUL || op == SLP_OP_MULLO) ? 3
                 : (op == SLP_OP_MULHI) ? 4 : 1);

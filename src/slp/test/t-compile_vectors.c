@@ -883,6 +883,147 @@ _vec_count(const slp_compiler_t c, unsigned op)
     return n;
 }
 
+/* The entries of the arrays of _vec_conds, and what is there after them, which
+ * must stay as it is. */
+#define CONDS_LEN 200
+#define CONDS_PAST 40
+
+/* Loads and stores of the lanes of vectors that are set in a mask, on doubles
+ * (kind 0), floats (1) or limbs of 32 bits (2): made of the bits of a word, or
+ * by compares, or both; in a loop, by a pointer, or its index alone (it may then
+ * be unrolled), or not, or once; with other uses of the mask or not; and at the
+ * ends of the arrays, where the lanes that are not set would be outside. */
+static void
+_vec_conds(slp_compiler_t c, int kind, flint_rand_t state)
+{
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a, b;
+    slp_val first, len, zero, q, nt, at, v[40], f[20], e;
+    slp_loop l;
+    int wl = _vec_lanes(kind != 0), loop = n_randint(state, 4) != 0, s = n_randint(state, 3), other = 0;
+    int known = (n_randint(state, 4) == 0), direct = loop && n_randint(state, 4) == 0;
+    size_t size[2];
+    void * x, * y, * args[5];
+    int64_t f0 = 20 + n_randint(state, 4), m, qs = (int64_t) n_randlimb(state);
+    slong k, nr = 0, nf = 0, body = 1 + n_randint(state, 12);
+
+    if (direct)
+        body = 1 + n_randint(state, 4);
+    size[0] = size[1] = (CONDS_LEN + CONDS_PAST) * (kind ? 4 : 8);
+    x = flint_malloc(size[0]);
+    y = flint_malloc(size[1]);
+    if (kind == 2)
+    {
+        gr_ctx_init_uint(ctx, 32);
+        for (k = 0; k < CONDS_LEN + CONDS_PAST; k++)
+        {
+            ((uint32_t *) x)[k] = (uint32_t) n_randlimb(state);
+            ((uint32_t *) y)[k] = (uint32_t) n_randlimb(state);
+        }
+    }
+    else
+    {
+        _vec_ring(ctx, kind);
+        _vec_rand(x, CONDS_LEN + CONDS_PAST, kind, state);
+        _vec_rand(y, CONDS_LEN + CONDS_PAST, kind, state);
+    }
+
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    b = slp_inplace(p, SLP_MAIN);
+    first = slp_scalar(p, SLP_Z64);
+    nt = slp_scalar(p, SLP_Z64);
+    q = slp_scalar(p, SLP_Z64);
+    len = slp_const_z64(p, CONDS_LEN);
+    slp_arr_len(p, a, len);
+    slp_arr_len(p, b, len);
+    if (known)
+        q = slp_const_z64(p, qs);
+    zero = slp_const_z64(p, 0);
+    slp_const_z64(p, 1);
+    slp_fit_length(p, 200, 200, 200);
+    v[nr++] = slp_load_lanes(p, a, first, 0, wl);
+    v[nr++] = slp_load_lanes(p, b, first, 1, wl);
+    f[nf++] = slp_bits(p, q, wl);
+
+    if (loop)
+        l = slp_loop_begin(p, nt, 0, 1, 0, NULL);
+    at = first;
+    if (direct)
+        at = slp_loop_index(l);
+    else if (loop && s != 0)
+    {
+        at = slp_loop_index(l);
+        if (s == 2)
+            at = slp_mul_2exp(p, at, slp_const_z64(p, 1));
+        slp_fit_length(p, 200, 200, 200);
+        at = slp_add(p, first, at);
+    }
+    for (k = 0; k < body; k++)
+    {
+        int32_t off = (int32_t) n_randint(state, 12) - (direct ? 0 : 6);
+        slp_arr r = n_randint(state, 2) ? a : b;
+        slp_val u = v[n_randint(state, nr)], w = v[n_randint(state, nr)], g = f[n_randint(state, nf)];
+
+        switch (n_randint(state, 7))
+        {
+            case 0: f[nf++] = slp_lt(p, u, w); break;
+            case 1: f[nf++] = slp_not(p, g); other = 1; break;
+            case 2: f[nf++] = slp_bits(p, (loop && !direct) ? slp_xor(p, q, slp_loop_index(l)) : q, wl); break;
+            case 3: v[nr++] = slp_sel(p, g, u, w); other = 1; break;
+            case 4: slp_store_if(p, r, at, off, g, u); break;
+            case 5: v[nr++] = slp_load_if(p, r, at, off, g, wl); break;
+            default: v[nr++] = slp_add(p, slp_load_if(p, r, at, off, g, wl), u);
+        }
+    }
+    slp_store_if(p, a, at, 0, f[nf - 1], v[nr - 1]);
+    if (loop)
+        slp_loop_end(p, l, NULL, NULL);
+
+    /* the last r entries, and the first */
+    for (k = 0; k < 2; k++)
+    {
+        int r = n_randint(state, wl);
+        slp_val z = slp_const_z64(p, k ? (int64_t) ((UWORD(1) << wl) - (UWORD(1) << r)) : ((int64_t) 1 << r) - 1);
+
+        slp_fit_length(p, 20, 20, 40);
+        e = slp_bits(p, slp_and(p, q, z), wl);
+        z = slp_load_if(p, a, k ? zero : len, -r, e, wl);
+        slp_store_if(p, b, k ? zero : len, -r, e, slp_add(p, z, v[0]));
+    }
+    if (slp_verify(NULL, p) != SLP_SUCCESS)
+        flint_throw(FLINT_ERROR, "vectors: conditions: not valid\n");
+
+    args[0] = x;
+    args[1] = y;
+    args[2] = &f0;
+    args[3] = &m;
+    args[4] = &qs;
+    for (m = 0; m < 5; m++)
+        _vec_check(c, p, args, size, 2, "conditions");
+
+    /* (by mask registers with AVX-512, and never by moving the bits of a word to
+       a vector and back; masks that are known may go away) */
+    if (_vec_target.arch == SLP_ARCH_X86_64 && !known)
+    {
+        slong nk = _vec_count(c, X86M_VSTOREK) + _vec_count(c, X86M_VSTOREXK);
+
+        if ((nk != 0) != ((_vec_target.features & SLP_X86_EVEX) != 0) || (!other && _vec_count(c, X86M_VMASKK) != 0))
+        {
+            slp_print(p);
+            _slp_mir_print(&c->mir);
+            flint_throw(FLINT_ERROR, "vectors: conditions: %wd masked stores\n", nk);
+        }
+    }
+
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+    flint_free(x);
+    flint_free(y);
+}
+
 /* Carries of vectors passed around a loop of n iterations: kind 0: (s, c) = x +
  * s + c; 1: the same by SBB; 2: a sum of two limbs, s = (s0, s1) + x, by an ADC
  * of 0 and the carry; with the lanes of c stored after it. */
@@ -1327,6 +1468,9 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             for (iter = 0; iter < 500 * mult; iter++)
                 _vec_memory(c, single, state);
         }
+
+        for (iter = 0; iter < 1000 * mult; iter++)
+            _vec_conds(c, iter % 3, state);
 
         _vec_perms(c, tgt >= 2);
         for (iter = 0; iter < 90; iter++)

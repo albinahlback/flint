@@ -1040,6 +1040,12 @@ typedef enum
     X86M_VLOADX,                            /* fd; rb, ri, imm */
     X86M_VSTORE,                            /* ; fs, rb, imm */
     X86M_VSTOREX,                           /* ; fs, rb, ri, imm */
+    /* of vectors, by k1 (AVX-512): the lanes l with bit l of rc set; a load gives
+       0 in the others */
+    X86M_VLOADK,                            /* fd; rb, rc, imm */
+    X86M_VLOADXK,                           /* fd; rb, ri, rc, imm */
+    X86M_VSTOREK,                           /* ; fs, rb, rc, imm */
+    X86M_VSTOREXK,                          /* ; fs, rb, ri, rc, imm */
     /* with AVX-512 (SLP_X86_EVEX), using k1 */
     X86M_VSCALEFSD,                         /* fd; fa, fb: fa 2^floor(fb) */
     X86M_VCMPK,                             /* rd; fa, fb: 1 if predicate imm
@@ -1069,6 +1075,11 @@ typedef enum
     X86M_VTESTK,                            /* f; fa, imm: ZF if no lane of fa is
                                                not 0, or with imm = 1 if none is 0,
                                                by k1 (AVX-512) */
+    X86M_VMASKK,                            /* fd; rc: all ones in the lanes l with bit
+                                               l of rc set, else 0, by k1 (AVX-512) */
+    X86M_VBITSK,                            /* rd; fa, imm: bit l set if lane l of fa is
+                                               not 0, or with imm = 1 if it is 0, by k1
+                                               (AVX-512) */
     /* of vectors of limbs of 32 bits, all with vec */
     X86M_VPADDD, X86M_VPSUBD, X86M_VPMULLD, /* fd; fa, fb */
     X86M_VPMINUD, X86M_VPMAXUD,             /* (unsigned) */

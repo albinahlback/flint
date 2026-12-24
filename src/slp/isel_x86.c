@@ -202,6 +202,9 @@ typedef struct
     uint32_t rdx_reg;
     uint32_t * nr_mul;          /* value of p -> its uses by mulx still to come */
     uint32_t * nr_use;          /* value of p -> its uses */
+    uint32_t * nr_cond;         /* ... as the condition of a LOAD_IF or STORE_IF */
+    uint32_t * bits;            /* value of p made by a BITS -> the register of
+                                   its bits, others -> SLP_NONE */
     slp_val * twin;             /* value of p -> the other half of its
                                    product (see _twins), or SLP_NONE */
     uint8_t * start;            /* instruction of p -> how its chain of
@@ -2435,6 +2438,15 @@ _mask(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             }
             break;
 
+        case SLP_OP_BITS:
+            o->bits[r] = a = _get(o, s[0]);
+            /* (made a mask in a vector only where that is used) */
+            if (o->nr_cond[r] != 0 && o->nr_cond[r] == o->nr_use[r])
+                return SLP_SUCCESS;
+            d = _fpr(o);
+            _op(o, X86M_VMASKK, 1, 1, OPS(d, a));
+            break;
+
         default:
             return SLP_ERR_UNSUPPORTED;
     }
@@ -2442,6 +2454,23 @@ _mask(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     o->map[r] = d;
     o->inv[r] = inv;
     return SLP_SUCCESS;
+}
+
+/* A register with bit l set if lane l of the mask v of p is, for a mask
+ * register (its other bits may be anything). */
+static uint32_t
+_mask_bits(x86_isel_struct * o, slp_val v)
+{
+    uint32_t d = o->bits[v];
+
+    if (d == SLP_NONE)
+    {
+        d = _gpr(o);
+        o->vec = o->bytes;
+        _op(o, X86M_VBITSK, 1, 1, OPS(d, o->map[v]))->imm = o->inv[v];
+        o->vec = 0;
+    }
+    return d;
 }
 
 /* a, limbs of 32 bits, shifted by the scalar count n of p, or rotated: by a
@@ -3095,7 +3124,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     if (op <= SLP_OP_FI)
         o->odd = SLP_NOREG;
 
-    if (op > SLP_OP_FI && op != SLP_OP_LOAD && op != SLP_OP_STORE
+    if (op > SLP_OP_FI && _slp_op_index(op) < 0
             && ((r != SLP_NONE && p->vals[r].lanes > 1) || op == SLP_OP_EXTRACT || op == SLP_OP_ANY))
         return _vector(o, ins, s);
     if (o->fl && type == SLP_MAIN && _float_op(op))
@@ -3432,14 +3461,25 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
         case SLP_OP_LOAD:
         case SLP_OP_STORE:
+        case SLP_OP_LOAD_IF:
+        case SLP_OP_STORE_IF:
         {
-            int load = (op == SLP_OP_LOAD);
-            slp_val i = s[load ? 0 : 1];
-            int64_t off = (int32_t) s[load ? 2 : 3], disp;
-            uint32_t base = o->base[s[load ? 1 : 2]], k = SLP_NONE;
-            const slp_ptr_struct * e = _slp_isel_ptr_of(o->pt, o->nr_pt, s[load ? 1 : 2], i);
-            int sz = _slp_elem_size(p, s[load ? 1 : 2]);
+            int load = (ins->nr_out != 0), masked = (op == SLP_OP_LOAD_IF || op == SLP_OP_STORE_IF);
+            uint32_t arr = s[ins->nr_in];
+            slp_val i = s[_slp_op_index(op)];
+            int64_t off = (int32_t) s[ins->nr_in + 1], disp;
+            uint32_t base = o->base[arr], k = SLP_NONE, c = SLP_NONE;
+            const slp_ptr_struct * e = _slp_isel_ptr_of(o->pt, o->nr_pt, arr, i);
+            int sz = _slp_elem_size(p, arr);
             slp_mins_ptr x;
+
+            /* (_slp_split leaves only vectors under masks, with AVX-512) */
+            if (masked)
+            {
+                if (!o->evex || p->vals[load ? r : s[0]].lanes <= 1 || p->vals[s[ins->nr_in - 1]].lanes <= 1)
+                    return SLP_ERR_UNSUPPORTED;
+                c = _mask_bits(o, s[ins->nr_in - 1]);
+            }
 
             /* [ptr + disp], [base + disp], or [base + sz k + disp], of
                elements of sz bytes */
@@ -3465,7 +3505,20 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
             /* (a float by vmovsd or vmovss, but a constant as its bits;
                those of a float by a 32-bit mov) */
-            if (load)
+            if (masked)
+            {
+                if (load)
+                    d = _new(o, r);
+                else
+                    d = _get(o, s[0]);
+                if (k == SLP_NONE)
+                    x = _op(o, load ? X86M_VLOADK : X86M_VSTOREK, load, 3 - load, OPS(d, base, c));
+                else
+                    x = _op(o, load ? X86M_VLOADXK : X86M_VSTOREXK, load, 4 - load, OPS(d, base, k, c));
+                if (load)
+                    o->map[r] = d;
+            }
+            else if (load)
             {
                 int isf = _isf(o, r) || p->vals[r].lanes > 1;
 
@@ -3491,7 +3544,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                     x = _op(o, isf ? X86M_VSTOREX : X86M_STOREX, 0, 3, OPS(a, base, k));
             }
             x->imm = disp;
-            x->aux = 1 + s[load ? 1 : 2];
+            x->aux = 1 + arr;
             if (p->vals[load ? r : s[0]].lanes > 1)
                 x->vec = o->bytes;
             if (o->fl || p->vals[load ? r : s[0]].lanes > 1)
@@ -3900,8 +3953,13 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
     o.rdx_val = SLP_NONE;
     o.nr_mul = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
     o.nr_use = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
+    o.nr_cond = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
+    o.bits = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
     for (k = 0; k < p->nr_vals; k++)
-        o.nr_mul[k] = o.nr_use[k] = 0;
+    {
+        o.nr_mul[k] = o.nr_use[k] = o.nr_cond[k] = 0;
+        o.bits[k] = SLP_NONE;
+    }
     for (ix = 0; ix < p->nr_ins; ix++)
     {
         slp_ins_srcptr ins = p->ins + ix;
@@ -3910,6 +3968,8 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
         for (k = 0; k < ins->nr_in; k++)
             if (s[k] != SLP_NONE && s[k] < (uint32_t) p->nr_vals)
                 o.nr_use[s[k]]++;
+        if (ins->op == SLP_OP_LOAD_IF || ins->op == SLP_OP_STORE_IF)
+            o.nr_cond[s[ins->nr_in - 1]]++;
 
         if (ins->op == SLP_OP_MULFULL || ins->op == SLP_OP_MULHI)
         {

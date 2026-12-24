@@ -242,12 +242,11 @@ _copy_ins(slp_unroll_struct * o, slong ix, slp_val index, slp_val i, int32_t del
             u[nr_in] = o->imap[s[nr_in]];
             break;
         case SLP_OP_LOAD:
-            if (s[0] == index && index != SLP_NONE)
-                u[2] = (uint32_t) ((int32_t) s[2] + delta);
-            break;
         case SLP_OP_STORE:
-            if (s[1] == index && index != SLP_NONE)
-                u[3] = (uint32_t) ((int32_t) s[3] + delta);
+        case SLP_OP_LOAD_IF:
+        case SLP_OP_STORE_IF:
+            if (s[_slp_op_index(ins->op)] == index && index != SLP_NONE)
+                u[nr_in + 1] = (uint32_t) ((int32_t) s[nr_in + 1] + delta);
             break;
         default:
             break;
@@ -314,7 +313,7 @@ _factor(const slp_unroll_struct * o, slong ix, slong * end)
         slp_ins_srcptr ins = p->ins + e;
         const uint32_t * s = _slots(p, ins);
         unsigned op = ins->op;
-        int i = (op == SLP_OP_LOAD) ? 0 : (op == SLP_OP_STORE) ? 1 : -1;
+        int i = _slp_op_index(op);
 
         for (k = 0; k < ins->nr_in; k++)
             if (s[k] == index && k != i)
@@ -871,7 +870,7 @@ _entered(const slp_unroll_struct * o, slong ix, slong end)
     {
         slp_ins_srcptr ins = p->ins + x;
         const uint32_t * s = _slots(p, ins);
-        int i = (ins->op == SLP_OP_LOAD) ? 1 : (ins->op == SLP_OP_STORE) ? 2 : -1;
+        int i = (_slp_op_index(ins->op) < 0) ? -1 : ins->nr_in;
 
         if (o->skip[x])
             continue;

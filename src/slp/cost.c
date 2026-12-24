@@ -192,7 +192,7 @@ _on_words(const slp_cost_struct * o, slp_ins_srcptr ins)
 {
     slp_val v = _ins_val(o, ins);
 
-    return ins->op != SLP_OP_LOAD && ins->op != SLP_OP_STORE && !_in_freg(o->p, v) && o->p->vals[v].lanes == 1;
+    return _slp_op_index(ins->op) < 0 && !_in_freg(o->p, v) && o->p->vals[v].lanes == 1;
 }
 
 /* Has instruction ix take nr of the c->nr instructions of the op of cost c, and
@@ -663,7 +663,7 @@ _files(const slp_cost_struct * o, uint8_t * file)
     {
         slp_ins_srcptr ins = p->ins + ix;
         const uint32_t * s = _slots(p, ins);
-        int addr = (ins->op == SLP_OP_LOAD) ? 0 : (ins->op == SLP_OP_STORE) ? 1 : -1;
+        int addr = _slp_op_index(ins->op);
 
         /* (the trip count of a loop too is counted down with the pointers) */
         if (ins->op == SLP_OP_LOOP_BEGIN)
@@ -1004,18 +1004,19 @@ _pointers(const slp_cost_struct * o, slong ix)
     {
         slp_ins_srcptr ins = p->ins + jx;
         slp_val_info_srcptr v;
-        int store = (ins->op == SLP_OP_STORE);
+        const uint32_t * s = _slots(p, ins);
+        int i = _slp_op_index(ins->op);
 
         if (ins->op == SLP_OP_LOOP_BEGIN || ins->op == SLP_OP_DO_BEGIN)
             jx = o->match[jx];
-        if (!store && ins->op != SLP_OP_LOAD)
+        if (i < 0)
             continue;
-        v = p->vals + ins->in[store];
+        v = p->vals + s[i];
         if (v->kind != SLP_VAL_INS || (slong) v->aux < ix)
             continue;
-        for (k = 0; k < nr && arr[k] != ins->in[1 + store]; k++) ;
+        for (k = 0; k < nr && arr[k] != s[ins->nr_in]; k++) ;
         if (k == nr && nr < 32)
-            arr[nr++] = ins->in[1 + store];
+            arr[nr++] = s[ins->nr_in];
     }
     return nr;
 }

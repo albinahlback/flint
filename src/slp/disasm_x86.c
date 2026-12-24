@@ -701,9 +701,10 @@ _xm(_dis * d, char * buf, size_t n, int f)
 }
 
 /* An op on vectors of 256 bits, or 512 (zmm), after its ModRM: of a VEX prefix,
- * or EVEX (evex), with the mask k (" {k1}", or empty); returns 0 if it is not one.
- * f: of floats.  Only the moves, the arithmetic ops, vsqrtpd and the FMAs read
- * or write memory, and only vaddpd and the broadcasts are under a mask. */
+ * or EVEX (evex), with the mask k (" {k1}", " {k1} {z}", or empty); returns 0 if
+ * it is not one.  f: of floats.  Only the moves, the arithmetic ops, vsqrtpd and
+ * the FMAs read or write memory, and only vaddpd, the broadcasts and the moves
+ * are under a mask, of which loads, and nothing else, set the other lanes to 0. */
 static int
 _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned pp, unsigned w, unsigned op,
         unsigned reg, unsigned vvvv, unsigned rm, const char * k)
@@ -817,7 +818,10 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
     mov = (map == 1 && pp <= 1 && (op == 0x10 || op == 0x11));
     if (mem && !arith && !fma && !mov && !(map == 1 && pp <= 1 && op == 0x51))
         return 0;
-    if (k[0] != 0 && (mem || !((arith && op == 0x58) || (map == 2 && (op == 0x18 || op == 0x19)))))
+    if (k[0] != 0 && !(mov && mem)
+            && (mem || strchr(k, 'z') != NULL || !((arith && op == 0x58) || (map == 2 && (op == 0x18 || op == 0x19)))))
+        return 0;
+    if (k[0] != 0 && mov && (op == 0x10) != (strchr(k, 'z') != NULL))
         return 0;
     if (mem)
         snprintf(b, sizeof(b), "%s ptr %s", zmm ? "zmmword" : "ymmword", d->mem);
@@ -877,9 +881,9 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
         return 0;
     /* (with vvvv 0) */
     else if (mov && mem && op == 0x10)
-        _out(s, n, "vmovu%s %s, %s", sx, r[reg], b);
+        _out(s, n, "vmovu%s %s%s, %s", sx, r[reg], k, b);
     else if (mov && mem)
-        _out(s, n, "vmovu%s %s, %s", sx, b, r[reg]);
+        _out(s, n, "vmovu%s %s%s, %s", sx, b, k, r[reg]);
     else if (map == 1 && pp <= 1 && op == 0x51)
         _out(s, n, "vsqrt%s %s, %s", sx, r[reg], b);
     else if (map == 1 && pp == 0 && (op == 0x28 || (op == 0x29 && !evex)))
@@ -1056,9 +1060,12 @@ _evex(_dis * d, char * s, size_t n)
     unsigned rx = (~p0 >> 7) & 1, xx = (~p0 >> 6) & 1, bx = (~p0 >> 5) & 1, r4 = (~p0 >> 4) & 1;
     unsigned vvvv = ((~p1 >> 3) & 15) | ((~p2 >> 3) & 1) << 4, reg, rm;
     int mem, arith, sc, f;
-    char b[80], k[8];
+    char b[80], k[12];
 
-    if (!d->ok || (p0 & 12) || map == 0 || !(p1 & 4) || (p2 & 0x90) || (p2 & 0x60) == 0x60)
+    /* (zeroing only of vectors, under a mask) */
+    if ((p2 & 0x80) && ((p2 & 0x60) == 0 || aaa == 0))
+        return 0;
+    if (!d->ok || (p0 & 12) || map == 0 || !(p1 & 4) || (p2 & 0x10) || (p2 & 0x60) == 0x60)
         return 0;
 
     /* sc: of the scalar ops of map 1, F2 sd with W 1 or F3 ss with W 0 (f) */
@@ -1073,7 +1080,7 @@ _evex(_dis * d, char * s, size_t n)
     rm = mem ? 0 : (d->rm | xx << 4);
     k[0] = 0;
     if (aaa != 0)
-        snprintf(k, sizeof(k), " {k%u}", aaa);
+        snprintf(k, sizeof(k), " {k%u}%s", aaa, (p2 & 0x80) ? " {z}" : "");
     if (p2 & 0x60)
         return _vec_op(d, s, n, 1, (p2 & 0x40) != 0, map, pp, w, op, reg, vvvv, rm, k);
 

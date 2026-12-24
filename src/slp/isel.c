@@ -386,7 +386,7 @@ _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
         slp_ins_srcptr ins = p->ins + j;
         const uint32_t * s = _slots(p, ins);
         unsigned op = ins->op;
-        int i = (op == SLP_OP_LOAD) ? 0 : (op == SLP_OP_STORE) ? 1 : -1;
+        int i = _slp_op_index(op);
 
         if (op == SLP_OP_MUL_2EXP && S->role[s[0]] == 1 && _const(p, s[1], &w) && w < 8)
         {
@@ -412,8 +412,8 @@ _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
         }
 
         for (x = 0; x < ins->nr_in && ok; x++)
-            if (S->role[s[x]] != 0 && (x != i || (int32_t) s[i + 2] < lo
-                                       || (int32_t) s[i + 2] > hi))
+            if (S->role[s[x]] != 0 && (x != i || (int32_t) s[ins->nr_in + 1] < lo
+                                       || (int32_t) s[ins->nr_in + 1] > hi))
                 ok = 0;
     }
 
@@ -426,7 +426,7 @@ _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
             slp_ins_srcptr ins = p->ins + j;
             const uint32_t * s = _slots(p, ins);
             unsigned op = ins->op;
-            int i = (op == SLP_OP_LOAD) ? 0 : (op == SLP_OP_STORE) ? 1 : -1;
+            int i = _slp_op_index(op);
             slp_ptr_struct * e;
 
             if ((op == SLP_OP_MUL_2EXP || op == SLP_OP_ADD) && S->role[ins->out0] != 0)
@@ -434,12 +434,12 @@ _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
                 S->skip[j] = 1;
                 continue;
             }
-            if (i < 0 || S->role[s[i]] == 0 || _slp_isel_ptr_of(*pt, *nr_pt, s[i + 1], s[i]) != NULL)
+            if (i < 0 || S->role[s[i]] == 0 || _slp_isel_ptr_of(*pt, *nr_pt, s[ins->nr_in], s[i]) != NULL)
                 continue;
 
             e = *pt + (*nr_pt)++;
             e->addr = s[i];
-            e->arr = s[i + 1];
+            e->arr = s[ins->nr_in];
             e->step = S->astep[s[i]] * _slp_elem_size(p, e->arr);
             e->x = S->ax[s[i]];
             e->reg = SLP_NONE;

@@ -55,7 +55,8 @@ typedef struct
     uint8_t fl;                 /* 1: on (or of) floats; 2: on limbs of 32 bits,
                                    timed only as vectors; 0: neither */
     uint8_t vec;                /* 0: always of scalars; 1: of scalars or
-                                   vectors; 2: only if there are vectors */
+                                   vectors; 2: only if there are vectors; 3: only
+                                   if the target has it on vectors */
 }
 _op_struct;
 
@@ -73,12 +74,14 @@ static const _op_struct _ops[] = {
     { SLP_OP_LOAD, 1, 1 }, { SLP_OP_STORE, 1, 1 },
     { SLP_OP_BROADCAST, 1, 2 }, { SLP_OP_EXTRACT, 1, 2 }, { SLP_OP_INSERT, 1, 2 }, { SLP_OP_PERM, 1, 2 },
     { SLP_OP_MIN, 1, 1 }, { SLP_OP_MAX, 1, 1 }, { SLP_OP_MUL_2EXP, 1, 1 },
+    { SLP_OP_BITS, 1, 3 }, { SLP_OP_LOAD_IF, 1, 3 }, { SLP_OP_STORE_IF, 1, 3 },
     { SLP_OP_ADD, 2, 1 }, { SLP_OP_MUL, 2, 1 }, { SLP_OP_MUL_2EXP, 2, 1 },
     { SLP_OP_ROTL, 2, 1 }, { SLP_OP_MIN, 2, 1 }, { SLP_OP_XOR, 2, 1 },
     { SLP_OP_SEL, 2, 1 }, { SLP_OP_EQ, 2, 1 }, { SLP_OP_LT, 2, 1 },
     { SLP_OP_NEG, 2, 1 }, { SLP_OP_NOT, 2, 1 }, { SLP_OP_FMA, 2, 1 },
     { SLP_OP_BROADCAST, 2, 2 }, { SLP_OP_EXTRACT, 2, 2 }, { SLP_OP_INSERT, 2, 2 }, { SLP_OP_PERM, 2, 2 },
     { SLP_OP_LOAD, 2, 1 }, { SLP_OP_STORE, 2, 1 },
+    { SLP_OP_BITS, 2, 3 }, { SLP_OP_LOAD_IF, 2, 3 }, { SLP_OP_STORE_IF, 2, 3 },
     { SLP_OP_MULHI, 2, 1 }, { SLP_OP_MULFULL, 2, 1 },
     { SLP_OP_ADC, 2, 1 }
 };
@@ -162,6 +165,7 @@ typedef struct
     slp_val f[3];               /* conditions, on words, scalars and values
                                    (the first two made in the loop, once, as
                                    they may be flags) */
+    slp_val bits;               /* a condition by a BITS, if on vectors */
     slp_val three;
     slp_val acc[MAX_ACC];       /* values that the loop passes on, and those that
                                    there are for an op that is to be on one */
@@ -194,15 +198,21 @@ _now(void)
 #endif
 }
 
+/* Whether the target has op on vectors. */
+static int
+_on_vectors(const loop_struct * o, int op)
+{
+    int fl = _slp_ctx_float(o->ctx), limb = (fl == 0) ? 32 : 0;
+
+    return _slp_backend(o->t->arch)->lanes(o->t, fl, limb, (slp_op_t) op) > 1;
+}
+
 /* The lanes of the values that d is on: one where the target does not have it
  * on vectors. */
 static int
 _width(const loop_struct * o, const _op_struct * d)
 {
-    int fl = _slp_ctx_float(o->ctx), limb = (fl == 0) ? 32 : 0;
-
-    if (d->vec == 0 || (d->vec == 1 && d->op != SLP_OP_LOAD && d->op != SLP_OP_STORE
-                && _slp_backend(o->t->arch)->lanes(o->t, fl, limb, (slp_op_t) d->op) == 1))
+    if (d->vec == 0 || (d->vec == 1 && d->op != SLP_OP_LOAD && d->op != SLP_OP_STORE && !_on_vectors(o, d->op)))
         return 1;
     return o->w;
 }
@@ -236,7 +246,7 @@ _put(loop_struct * o, slp_t p, const _op_struct * d)
     slp_val f = !d->fl ? o->f[0] : (w > 1) ? o->f[2] : o->f[1];
     /* (one after the other, as in most programs: a machine may do more of
        those at once.  No pass makes pairs of them here.) */
-    int32_t at = (int32_t) (w * (o->at[d->op == SLP_OP_STORE]++ % 32));
+    int32_t at = (int32_t) (w * (o->at[d->op == SLP_OP_STORE || d->op == SLP_OP_STORE_IF]++ % 32));
     slp_val * u = o->acc, lo, hi;
 
     if (_updates(d))
@@ -268,6 +278,9 @@ _put(loop_struct * o, slp_t p, const _op_struct * d)
         case SLP_OP_LT: slp_lt(p, x[0], x[1]); break;
         case SLP_OP_LOAD: slp_load_lanes(p, d->fl ? o->a : o->z, o->i, at, w); break;
         case SLP_OP_STORE: slp_store(p, d->fl ? o->b : o->z, o->i, at + (d->fl ? 0 : 600), x[0]); break;
+        case SLP_OP_BITS: slp_bits(p, o->k[0], w); break;
+        case SLP_OP_LOAD_IF: slp_load_if(p, o->a, o->i, at, o->bits, w); break;
+        case SLP_OP_STORE_IF: slp_store_if(p, o->b, o->i, at, o->bits, x[0]); break;
         case SLP_OP_SET_Z64: slp_set_z64(p, o->k[0]); break;
         case SLP_OP_GET_Z64: slp_get_z64(p, o->s[0]); break;
         case SLP_OP_SET_BITS: slp_set_bits(p, o->k[0]); break;
@@ -313,12 +326,18 @@ _link(loop_struct * o, slp_t p, const _op_struct * d, slp_val v)
         case SLP_OP_EQ: return slp_sel(p, slp_eq(p, v, x[1]), x[0], x[2]);
         case SLP_OP_SEL: return slp_sel(p, f, v, x[1]);
         case SLP_OP_LT: return slp_sel(p, slp_lt(p, v, x[1]), x[0], x[2]);
+        case SLP_OP_BITS:
+            v = slp_sel(p, slp_bits(p, v, w), x[0], x[1]);
+            v = slp_extract(p, v, (d->fl == 2) ? w - 1 : 0);
+            return (d->fl == 2) ? slp_get_z64(p, v) : slp_get_bits(p, v);
         case SLP_OP_LOAD:
+        case SLP_OP_LOAD_IF:
             /* (each word loaded is where the next is, in an order that the
                processor should not guess) */
             if (!d->fl)
                 return slp_load(p, o->z, v, 0);
-            v = slp_load_lanes(p, o->a, v, 512, w);
+            v = (d->op == SLP_OP_LOAD) ? slp_load_lanes(p, o->a, v, 512, w)
+                : slp_load_if(p, o->a, v, 512, o->bits, w);
             if (w > 1)
                 v = slp_extract(p, v, (d->fl == 2) ? w - 1 : 0);
             return (d->fl == 2) ? slp_get_z64(p, v) : slp_get_bits(p, v);
@@ -388,13 +407,17 @@ _make(loop_struct * o, slp_code_t f, const _op_struct * const * d, const int * n
     o->three = slp_const_z64(p, 3);
     o->at[0] = o->at[1] = 0;
     o->next = o->nr_acc = 0;
-    slp_fit_length(p, 100 + 6 * MAX_BODY, 100 + 6 * MAX_BODY, 40);
+    /* (a STORE_IF has 5 operands there) */
+    slp_fit_length(p, 100 + 6 * MAX_BODY, 100 + 6 * MAX_BODY, 40 + 5 * MAX_BODY);
     for (k = 0; k < 3; k++)
     {
         o->k[k] = slp_load(p, o->z, o->i, (int32_t) (512 + k));
         o->s[k] = slp_load(p, o->a, o->i, (int32_t) (256 + 16 * k));
         o->x[k] = (o->w > 1) ? slp_load_lanes(p, o->a, o->i, (int32_t) (256 + 16 * k), o->w) : o->s[k];
     }
+    /* (which only those that are on a condition use, at no cost to others) */
+    if (o->w > 1 && _on_vectors(o, SLP_OP_BITS))
+        o->bits = slp_bits(p, o->k[0], o->w);
     if (o->w > 1)
         /* (not by <, which is a mask that is negated on x86-64: an ADC then
            has to turn it back) */
@@ -402,7 +425,7 @@ _make(loop_struct * o, slp_code_t f, const _op_struct * const * d, const int * n
 
     if (chain)
     {
-        int idx = (d[0]->op == SLP_OP_LOAD);
+        int idx = (d[0]->op == SLP_OP_LOAD || d[0]->op == SLP_OP_LOAD_IF || d[0]->op == SLP_OP_BITS);
 
         u = (idx || (!d[0]->fl && d[0]->op != SLP_OP_GET_Z64 && d[0]->op != SLP_OP_GET_BITS))
             ? o->k[idx ? 2 : 0] : (_width(o, d[0]) > 1) ? o->x[2] : o->s[2];
@@ -834,7 +857,7 @@ _alone(found_struct * r, double * most, loop_struct * o, int k)
 
     d[0] = d[1] = _ops + k;
     r[k].ok = 0;
-    if (_ops[k].vec == 2 && o->w == 1)
+    if ((_ops[k].vec >= 2 && o->w == 1) || (_ops[k].vec == 3 && !_on_vectors(o, _ops[k].op)))
         return SLP_SUCCESS;
     j = _mix(&t, &nr, most, o, d, n);
     if (j != SLP_SUCCESS)
@@ -844,7 +867,7 @@ _alone(found_struct * r, double * most, loop_struct * o, int k)
     r[k].time = t / n[0];
 
     r[k].latency = 1;
-    if (_ops[k].op == SLP_OP_STORE)
+    if (_ops[k].op == SLP_OP_STORE || _ops[k].op == SLP_OP_STORE_IF)
         return SLP_SUCCESS;
     j = _chain(&t, o, d);
     r[k].latency = t / CHAIN;
@@ -872,7 +895,9 @@ _latency(found_struct * r, int k)
         case SLP_OP_SQRT: t -= _known(r, SLP_OP_MUL, 1); break;
         case SLP_OP_EQ:
         case SLP_OP_LT: t -= _known(r, SLP_OP_SEL, fl); break;
-        case SLP_OP_LOAD:
+        case SLP_OP_BITS: t -= _known(r, SLP_OP_SEL, fl);
+            /* fall through */
+        case SLP_OP_LOAD: case SLP_OP_LOAD_IF:
             t -= (fl == 2) ? _known(r, SLP_OP_EXTRACT, 2) : fl ? _known(r, SLP_OP_GET_BITS, 0) : 0;
             break;
         /* (there and back) */

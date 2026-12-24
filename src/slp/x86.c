@@ -78,6 +78,10 @@ enum
     F_VLOADX,                   /* fd; rb, ri, imm */
     F_VSTORE,                   /* ; fs, rb, imm */
     F_VSTOREX,                  /* ; fs, rb, ri, imm */
+    F_VLOADK,                   /* fd; rb, rc, imm: kmovw k1, rc; op fd {k1} {z} */
+    F_VLOADXK,                  /* fd; rb, ri, rc, imm */
+    F_VSTOREK,                  /* ; fs, rb, rc, imm: kmovw k1, rc; op {k1}, fs */
+    F_VSTOREXK,                 /* ; fs, rb, ri, rc, imm */
     F_VCMPK,                    /* rd; fa, fb, imm: vcmpsd k1, fa, fb, imm;
                                    kmovw rd, k1 */
     F_VSELK,                    /* fd; fd, fa, rc: kmovw k1, rc; vmovsd fd
@@ -97,8 +101,10 @@ enum
     F_VPCMP,                    /* fd; fa, fb, imm: vpcmpeqd fd, fa, fb; or for zmm
                                    registers, or any from 16 on, vpcmpud k1, fa, fb,
                                    imm; vpmovm2d fd, k1 */
-    F_VTESTK                    /* f; fa, imm: vptestmq k1, fa, fa, or with imm = 1
+    F_VTESTK,                   /* f; fa, imm: vptestmq k1, fa, fa, or with imm = 1
                                    vptestnmq; kortestw k1, k1 */
+    F_VMASKK,                   /* fd; rc: kmovw k1, rc; op fd, k1 */
+    F_VBITSK                    /* rd; fa, imm: as F_VTESTK, but kmovw rd, k1 */
 };
 
 #define LD SLP_MOP_LOAD
@@ -238,6 +244,10 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vloadx", X86_VMOVSD_XM, F_VLOADX, 1, 2, LD | SLP_MOP_INDEXED },
     { "vstore", X86_VMOVSD_MX, F_VSTORE, 0, 2, ST },
     { "vstorex", X86_VMOVSD_MX, F_VSTOREX, 0, 3, ST | SLP_MOP_INDEXED },
+    { "vloadk", X86_VMOVSD_XM, F_VLOADK, 1, 2, LD },
+    { "vloadxk", X86_VMOVSD_XM, F_VLOADXK, 1, 3, LD | SLP_MOP_INDEXED },
+    { "vstorek", X86_VMOVSD_MX, F_VSTOREK, 0, 3, ST },
+    { "vstorexk", X86_VMOVSD_MX, F_VSTOREXK, 0, 4, ST | SLP_MOP_INDEXED },
     { "vscalefsd", X86_VSCALEFSD, F_VRRR, 1, 2, 0 },
     { "vcmpk",  X86_VCMPSD_K, F_VCMPK, 1, 2, 0 },
     { "vselk",  X86_VMOVSD_RR, F_VSELK, 1, 3, TI },
@@ -253,6 +263,8 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vbsl",   X86_VPTERNLOGD, F_VTERN, 1, 3, TI },
     { "vptest", X86_VPTEST, F_VPTEST, 1, 2, FL },
     { "vtestk", X86_VPTESTMQ, F_VTESTK, 1, 1, FL },
+    { "vmaskk", X86_VPMOVM2Q, F_VMASKK, 1, 1, 0 },
+    { "vbitsk", X86_VPTESTMQ, F_VBITSK, 1, 1, 0 },
     { "vpaddd", X86_VPADDD, F_VRRR, 1, 2, 0 },
     { "vpsubd", X86_VPSUBD, F_VRRR, 1, 2, 0 },
     { "vpmulld", X86_VPMULLD, F_VRRR, 1, 2, 0 },
@@ -484,6 +496,9 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
             case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
             case SLP_OP_PERM:
                 return _slp_x86_vec(t) / 4;
+            /* (by mask registers) */
+            case SLP_OP_BITS: case SLP_OP_LOAD_IF: case SLP_OP_STORE_IF:
+                return ((t->features & SLP_X86_EVEX) == SLP_X86_EVEX) ? _slp_x86_vec(t) / 4 : 1;
             default:
                 return 1;
         }
@@ -500,6 +515,8 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
         case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
         case SLP_OP_PERM:
             return 8 * _slp_x86_vec(t) / fl;
+        case SLP_OP_BITS: case SLP_OP_LOAD_IF: case SLP_OP_STORE_IF:
+            return ((t->features & SLP_X86_EVEX) == SLP_X86_EVEX) ? 8 * _slp_x86_vec(t) / fl : 1;
         default:
             return 1;
     }
@@ -647,6 +664,10 @@ static const slp_op_cost_struct _zen4_evex_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_BROADCAST] = { { 2, 1, 4, Z4_IN } },
     [SLP_OP_EXTRACT] = { { 3, 1, 5, Z4_OUT } },
     [SLP_OP_PERM] = { { 1, 1, 4, Z4_SHUF } },
+    /* (each with a move to a mask register) */
+    [SLP_OP_BITS] = { { 2, 1, 6, Z4_IN }, { 2, 1, 6, Z4_IN }, { 2, 1, 6, Z4_IN } },
+    [SLP_OP_LOAD_IF] = { { 2, 1, 8, Z4_IN }, { 2, 1, 8, Z4_IN }, { 2, 1, 8, Z4_IN } },
+    [SLP_OP_STORE_IF] = { { 2, 1, 1, Z4_VSTORE }, { 2, 1, 1, Z4_VSTORE }, { 2, 1, 1, Z4_VSTORE } },
 };
 
 /* Vectors of 512 bits, in two halves, by the same units one after the other. */
@@ -692,6 +713,10 @@ static const slp_op_cost_struct _zen4_zmm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_MULFULL] = { { 8, 15, 8, Z4_FP } },
     [SLP_OP_ROTL] = { { 1, 2, 2, Z4_SHUF } },
     [SLP_OP_ROTR] = { { 1, 2, 2, Z4_SHUF } },
+    /* (each with a move to a mask register) */
+    [SLP_OP_BITS] = { { 2, 1, 6, Z4_IN }, { 2, 1, 6, Z4_IN }, { 2, 1, 6, Z4_IN } },
+    [SLP_OP_LOAD_IF] = { { 2, 2, 9, Z4_VLOAD }, { 2, 2, 9, Z4_VLOAD }, { 2, 2, 9, Z4_VLOAD } },
+    [SLP_OP_STORE_IF] = { { 2, 2, 1, Z4_VSTORE }, { 2, 2, 1, Z4_VSTORE }, { 2, 2, 1, Z4_VSTORE } },
 };
 
 /* Of Golden Cove and Raptor Cove, as servers have them (measured on a Xeon
@@ -795,6 +820,10 @@ static const slp_op_cost_struct _gc_ymm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_EXTRACT] = { { 3, 2, 5, GC_P5 } },
     [SLP_OP_PERM] = { { 1, 1, 3, GC_P5 } },
     [SLP_OP_INSERT] = { { 4, 3, 5, GC_P5 } },
+    /* (each with a move to a mask register, which takes the longest) */
+    [SLP_OP_BITS] = { { 2, 1, 3, GC_P5 }, { 2, 1, 3, GC_P5 }, { 2, 1, 3, GC_P5 } },
+    [SLP_OP_LOAD_IF] = { { 2, 1, 8, GC_P5 }, { 2, 1, 8, GC_P5 }, { 2, 1, 8, GC_P5 } },
+    [SLP_OP_STORE_IF] = { { 2, 1, 1, GC_P5 }, { 2, 1, 1, GC_P5 }, { 2, 1, 1, GC_P5 } },
 };
 
 static const slp_op_cost_struct _gc_zmm_cost[SLP_OP_COUNT][3] = {
@@ -838,6 +867,10 @@ static const slp_op_cost_struct _gc_zmm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_EXTRACT] = { { 3, 2, 5, GC_P5 } },
     [SLP_OP_PERM] = { { 1, 1, 3, GC_P5 } },
     [SLP_OP_INSERT] = { { 4, 3, 5, GC_P5 } },
+    /* (each with a move to a mask register, which takes the longest) */
+    [SLP_OP_BITS] = { { 2, 1, 3, GC_P5 }, { 2, 1, 3, GC_P5 }, { 2, 1, 3, GC_P5 } },
+    [SLP_OP_LOAD_IF] = { { 2, 1, 8, GC_P5 }, { 2, 1, 8, GC_P5 }, { 2, 1, 8, GC_P5 } },
+    [SLP_OP_STORE_IF] = { { 2, 1, 1, GC_P5 }, { 2, 1, 1, GC_P5 }, { 2, 1, 1, GC_P5 } },
 };
 
 /* (the window and what an if costs that is predicted were not measured) */
@@ -1558,7 +1591,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
            doubles; of a width, at its operand size, or a load of it
            zero-extended, and the scale of its index) */
         if (x->op == X86M_VZERO || x->op == X86M_VLOW || x->op == X86M_VONES
-                || x->op == X86M_VPTEST || x->op == X86M_VTESTK)
+                || x->op == X86M_VPTEST || x->op == X86M_VTESTK || x->op == X86M_VMASKK || x->op == X86M_VBITSK)
             op = info->base;
         else if (x->op >= X86M_VPADDD && x->op < X86M_END)
         {
@@ -1738,6 +1771,20 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case F_VSTOREX:
                 b->len += x86_vx_m(s, op, U(0), 0, x86_addr(U(1), U(2), sc, IMM32));
                 break;
+            case F_VLOADK:
+            case F_VLOADXK:
+                FLINT_ASSERT(x->vec != 0);
+                k = (info->fmt == F_VLOADXK);
+                b->len += x86_vex(s, X86_KMOVW_KR, 1, 0, U(1 + k));
+                b->len += x86_evex_mk(AT(b), op, D(0), x86_addr(U(0), k ? U(1) : X86_NOREG, k ? sc : 0, IMM32), 1, 1);
+                break;
+            case F_VSTOREK:
+            case F_VSTOREXK:
+                FLINT_ASSERT(x->vec != 0);
+                k = (info->fmt == F_VSTOREXK);
+                b->len += x86_vex(s, X86_KMOVW_KR, 1, 0, U(2 + k));
+                b->len += x86_evex_mk(AT(b), op, U(0), x86_addr(U(1), k ? U(2) : X86_NOREG, k ? sc : 0, IMM32), 1, 0);
+                break;
             case F_VCMPK:
                 /* (vcmpsd into k1 clears its other bits) */
                 b->len += x86_vx_i8(s, op, 1, U(0), U(1), (unsigned) x->imm);
@@ -1778,14 +1825,25 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 FLINT_ASSERT(x->vec == 32 && (U(0) | U(1)) < 16);
                 b->len += x86_vex(s, op, U(0), 0, U(1));
                 break;
+            case F_VMASKK:
+                FLINT_ASSERT(x->vec != 0);
+                if (x->single)
+                    op = x86_sized(op, 32);
+                b->len += x86_vex(s, X86_KMOVW_KR, 1, 0, U(0));
+                b->len += x86_evex(AT(b), (x->vec == 64) ? x86_zmm(op) : op, D(0), 0, 1, 0);
+                break;
             case F_VTESTK:
+            case F_VBITSK:
                 FLINT_ASSERT(x->vec != 0);
                 if (x->imm)
                     op = X86_VPTESTNMQ;
                 if (x->single)
                     op = x86_sized(op, 32);
                 b->len += x86_evex(s, (x->vec == 64) ? x86_zmm(op) : op, 1, U(0), U(0), 0);
-                b->len += x86_vex(AT(b), X86_KORTESTW, 1, 0, 1);
+                if (info->fmt == F_VBITSK)
+                    b->len += x86_vex(AT(b), X86_KMOVW_RK, D(0), 0, 1);
+                else
+                    b->len += x86_vex(AT(b), X86_KORTESTW, 1, 0, 1);
                 break;
             case F_JMP:
             case F_JCC:

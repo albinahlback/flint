@@ -802,6 +802,19 @@ x86_evex_m(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, x86_mem m)
                                               : (op & X86_SINGLE) ? 4 : 8);
 }
 
+/* EVEX op reg, [m] of vectors, only of the lanes set in the mask register k: a
+ * store leaves the other lanes in memory as they are, a load (zero = 1) sets
+ * them to 0.  Lanes that are not set are not accessed, and never fault. */
+static inline unsigned
+x86_evex_mk(uint8_t * s, uint32_t op, unsigned reg, x86_mem m, unsigned k, int zero)
+{
+    unsigned n = x86_evex_m(s, op, reg, 0, m);
+
+    FLINT_ASSERT((op & (X86_L256 | X86_L512)) && k > 0 && k < 8);
+    s[3] |= (uint8_t) ((zero != 0) << 7 | k);
+    return n;
+}
+
 /* op reg, vvvv, rm of doubles: by VEX if it has one and all are below 16
  * (as LLVM makes it), else by EVEX. */
 static inline unsigned
