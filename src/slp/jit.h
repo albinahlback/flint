@@ -202,6 +202,15 @@ typedef struct
 }
 slp_op_cost_struct;
 
+/* The ops between vectors of limbs of 32 bits and narrower elements in memory:
+ * 0 to 3, or -1 if op is no load or store. */
+static inline int
+_slp_narrow_op(slp_op_t op)
+{
+    return (op == SLP_OP_LOAD) ? 0 : (op == SLP_OP_STORE) ? 1
+        : (op == SLP_OP_LOAD_IF) ? 2 : (op == SLP_OP_STORE_IF) ? 3 : -1;
+}
+
 /* A machine, as far as _slp_cost knows it. */
 typedef struct
 {
@@ -235,6 +244,10 @@ typedef struct
     /* The cost of a MIN or MAX of floats that are no NaNs, and where the sign of 0
        does not matter, on scalars (0) and vectors (1), or nr = 0: as of others. */
     slp_op_cost_struct minmax[2];
+    /* The cost of a load or store (see _slp_narrow_op) of a vector of limbs of 32
+       bits whose elements in memory are of 16 bits (0) or 8 (1), or where nr is 0,
+       or this is NULL: as of elements of 32. */
+    const slp_op_cost_struct (* narrow)[2];
 }
 slp_machine_struct;
 
@@ -730,7 +743,8 @@ void _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach
  * or copied without setting mach.cost again); time and latency are what
  * cost was rounded from: the cycles between two results of an op, and those
  * until a result is there.  Vectors of limbs of 32 bits are apart from words,
- * in limb, and the last column of time and latency. */
+ * in limb, and the last column of time and latency; and their loads and stores of
+ * narrower elements, as in slp_machine_struct, in narrow. */
 typedef struct
 {
     slp_machine_struct mach;
@@ -738,6 +752,9 @@ typedef struct
     slp_op_cost_struct limb[SLP_OP_COUNT];
     double time[SLP_OP_COUNT][4];
     double latency[SLP_OP_COUNT][4];
+    slp_op_cost_struct narrow[4][2];
+    double narrow_time[4][2];
+    double narrow_latency[4][2];
     double ghz;                 /* the clock, roughly */
     int lanes;                  /* of the doubles measured */
     int steady;                 /* whether all was timed at full speed; if not,
@@ -758,7 +775,7 @@ slp_measure_struct;
 int _slp_measure(slp_measure_struct * m, slp_compiler_t c, const slp_target_struct * t, int vectors, int rests);
 
 /* What a compiler has measured of its host, by each of the nr sizes of vectors
- * that it has: cost and vcost are the tables of mach. */
+ * that it has: cost, vcost and narrow are the tables of mach. */
 typedef struct slp_costs_struct
 {
     int nr;
@@ -767,6 +784,7 @@ typedef struct slp_costs_struct
     slp_machine_struct mach[2];
     slp_op_cost_struct cost[2][SLP_OP_COUNT][3];
     slp_op_cost_struct vcost[2][SLP_OP_COUNT][3];
+    slp_op_cost_struct narrow[2][4][2];
 }
 slp_costs_struct;
 

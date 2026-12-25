@@ -471,13 +471,20 @@ static const slp_op_cost_struct _m4_vcost[SLP_OP_COUNT][3] = {
     [SLP_OP_ANY] = { { 4, 2, 8, M4_FMOV } },
 };
 
+/* Of vectors of limbs from and to elements of 16 bits, and of 8: with one ushll
+ * or xtn, and with two. */
+static const slp_op_cost_struct _m4_narrow[4][2] = {
+    { { 2, 1, 6, M4_FP }, { 3, 2, 7, M4_FP } },
+    { { 2, 1, 1, M4_STORE }, { 3, 2, 1, M4_FP } }
+};
+
 static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct m4 = {
         10, 31, 28, 2, { 24, 40 }, 2, 40, 300, 170, 1,
         { { 1, 1, 1, M4_INT }, { 1, 1, 2, M4_FP }, { 1, 1, 2, M4_FP } },
-        _m4_cost, _m4_vcost
+        _m4_cost, _m4_vcost, 0, 0, { { 0 }, { 0 } }, _m4_narrow
     };
 
     (void) t;

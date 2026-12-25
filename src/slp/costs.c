@@ -36,6 +36,7 @@ _set_machine(slp_costs_struct * s, int k, const slp_target_struct * t)
     m->issue = (uint8_t) s->issue[k];
     m->cost = (const slp_op_cost_struct (*)[3]) s->cost[k];
     m->vcost = (const slp_op_cost_struct (*)[3]) s->vcost[k];
+    m->narrow = (const slp_op_cost_struct (*)[2]) s->narrow[k];
     /* (of an op that is not there: as an addition) */
     for (i = 0; i < 3; i++)
         m->rest[i] = s->cost[k][SLP_OP_ADD][i];
@@ -113,6 +114,7 @@ _slp_compiler_measure(slp_compiler_t c, int rests)
                 s->vcost[k][op][i] = m[1].cost[op][i];
             }
         }
+        memcpy(s->narrow[k], m[1].narrow, sizeof(m[1].narrow));
         /* (what is done on masks is not measured) */
         for (j = 0; j < (int) sizeof(masks); j++)
             for (i = 1; i < 3; i++)
@@ -176,13 +178,15 @@ _slp_compiler_two_widths(const slp_compiler_t c, const slp_target_struct * t)
 /* A line for the processor, one for each size of vectors, each followed by
  * those for its costs that are given, and a last one:
  *
- *     slp-costs 2 PROCESSOR FEATURES
+ *     slp-costs 3 PROCESSOR FEATURES
  *     vectors BITS ISSUE
  *     OP VECTOR COLUMN NR USE LATENCY UNITS
  *     end
  *
- * Ops are by name, as their numbers may change.  (Version 1 had no vectors of
- * limbs.) */
+ * Ops are by name, as their numbers may change.  VECTOR is 0 or 1, or 2 for the
+ * loads and stores of vectors of limbs from and to elements of 16 bits (COLUMN 0)
+ * or 8 (1).  (Version 1 had no vectors of limbs, and is refused; version 2 had not
+ * these, which are then taken to cost what those of 32 bits do.) */
 
 int
 slp_compiler_fprint_costs(FILE * fp, const slp_compiler_t c)
@@ -194,7 +198,7 @@ slp_compiler_fprint_costs(FILE * fp, const slp_compiler_t c)
     if (s == NULL || !_slp_cpu_id(cpu))
         return SLP_ERR_UNSUPPORTED;
 
-    flint_fprintf(fp, "slp-costs 2 %s %wx\n", cpu, (ulong) c->host.features);
+    flint_fprintf(fp, "slp-costs 3 %s %wx\n", cpu, (ulong) c->host.features);
     for (k = 0; k < s->nr; k++)
     {
         flint_fprintf(fp, "vectors %d %d\n", s->bits[k], s->issue[k]);
@@ -208,6 +212,15 @@ slp_compiler_fprint_costs(FILE * fp, const slp_compiler_t c)
                         flint_fprintf(fp, "%s %d %d %d %d %d %wx\n", slp_op_info[op].name, v, i,
                                 e->nr, e->use, e->latency, (ulong) e->units);
                 }
+        for (op = 0; op < SLP_OP_COUNT; op++)
+            for (i = 0; i < 2 && _slp_narrow_op((slp_op_t) op) >= 0; i++)
+            {
+                const slp_op_cost_struct * e = s->narrow[k][_slp_narrow_op((slp_op_t) op)] + i;
+
+                if (e->nr != 0)
+                    flint_fprintf(fp, "%s 2 %d %d %d %d %wx\n", slp_op_info[op].name, i,
+                            e->nr, e->use, e->latency, (ulong) e->units);
+            }
     }
     flint_fprintf(fp, "end\n");
     return ferror(fp) ? SLP_ERR_FORMAT : SLP_SUCCESS;
@@ -245,7 +258,7 @@ slp_compiler_fread_costs(slp_compiler_t c, FILE * fp)
     /* (features fit in 32 bits, the least a long has) */
     if (!_line(line, sizeof(line), fp) || sscanf(line, "slp-costs %d %63s %lx", &version, name, &f) != 3)
         return SLP_ERR_FORMAT;
-    if (version != 2 || strcmp(name, cpu) != 0 || f != (unsigned long) c->host.features)
+    if ((version != 2 && version != 3) || strcmp(name, cpu) != 0 || f != (unsigned long) c->host.features)
         return SLP_ERR_UNSUPPORTED;
 
     s = flint_calloc(1, sizeof(slp_costs_struct));
@@ -271,12 +284,14 @@ slp_compiler_fread_costs(slp_compiler_t c, FILE * fp)
             if (k < 0 || sscanf(line, "%63s %d %d %d %d %d %lx", name, x, x + 1, x + 2, x + 3, x + 4, &u) != 7)
                 break;
             for (op = 0; op < SLP_OP_COUNT && strcmp(slp_op_info[op].name, name) != 0; op++) ;
-            if (op == SLP_OP_COUNT || x[0] < 0 || x[0] > 1 || x[1] < 0 || x[1] > 2)
+            if (op == SLP_OP_COUNT || x[0] < 0 || x[0] > version - 1 || x[1] < 0 || x[1] > 2
+                    || (x[0] == 2 && (x[1] > 1 || _slp_narrow_op((slp_op_t) op) < 0)))
                 break;
             for (i = 2; i < 5 && x[i] >= 1 && x[i] <= 255; i++) ;
             if (i < 5 || u == 0 || u > UINT32_MAX)
                 break;
-            e = (x[0] ? s->vcost : s->cost)[k][op] + x[1];
+            e = (x[0] == 2) ? s->narrow[k][_slp_narrow_op((slp_op_t) op)] + x[1]
+                : (x[0] ? s->vcost : s->cost)[k][op] + x[1];
             e->nr = (uint8_t) x[2];
             e->use = (uint8_t) x[3];
             e->latency = (uint8_t) x[4];

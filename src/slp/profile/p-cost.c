@@ -119,6 +119,19 @@ main(int argc, char ** argv)
         }
         flint_printf(" */\n");
     }
+    for (op = 0; op < 4; op++)
+    {
+        static const char * names[] = { "load", "store", "load_if", "store_if" };
+
+        if (m.narrow[op][0].nr == 0)
+            continue;
+        flint_printf("    /* narrow, %s */ { ", names[op]);
+        _print_cost(m.narrow[op]);
+        flint_printf(", ");
+        _print_cost(m.narrow[op] + 1);
+        flint_printf(" },  /* %.2f:%.1f %.2f:%.1f */\n", m.narrow_time[op][0], m.narrow_latency[op][0],
+                m.narrow_time[op][1], m.narrow_latency[op][1]);
+    }
 
     slp_compiler_clear(c);
     flint_cleanup_master();

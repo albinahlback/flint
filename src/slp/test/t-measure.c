@@ -55,6 +55,7 @@ static void
 _costs_files(flint_rand_t state)
 {
     static char s[40000], u[40000];
+    char * line;
     slp_compiler_t c, d;
     slp_target_struct t;
     const slp_costs_struct * old;
@@ -87,6 +88,7 @@ _costs_files(flint_rand_t state)
         if (strcmp(s, u) != 0 || d->costs->nr != c->costs->nr
                 || memcmp(d->costs->cost, c->costs->cost, sizeof(c->costs->cost)) != 0
                 || memcmp(d->costs->vcost, c->costs->vcost, sizeof(c->costs->vcost)) != 0
+                || memcmp(d->costs->narrow, c->costs->narrow, sizeof(c->costs->narrow)) != 0
                 || memcmp(d->costs->mach[0].rest, c->costs->mach[0].rest, sizeof(c->costs->mach[0].rest)) != 0
                 || d->costs->mach[0].window != c->costs->mach[0].window)
             flint_throw(FLINT_ERROR, "costs: read otherwise than written\n%s\n%s\n", s, u);
@@ -98,7 +100,7 @@ _costs_files(flint_rand_t state)
             if (_costs_read(d, s, n_randint(state, len)) == SLP_SUCCESS)
                 flint_throw(FLINT_ERROR, "costs: read a part of a file\n");
         strcpy(u, s);
-        k = strlen("slp-costs 2 ");
+        k = strlen("slp-costs 3 ");
         u[k] = (u[k] == 'X') ? 'Y' : 'X';
         if (_costs_read(d, u, len) != SLP_ERR_UNSUPPORTED)
             flint_throw(FLINT_ERROR, "costs: read those of another processor\n");
@@ -106,9 +108,30 @@ _costs_files(flint_rand_t state)
         u[k - 2] = '1';
         if (_costs_read(d, u, len) != SLP_ERR_UNSUPPORTED)
             flint_throw(FLINT_ERROR, "costs: read another version\n");
-        for (iter = 0; iter < 5; iter++)
+        /* version 2, without the lines of narrow elements, which it may not have */
+        strcpy(u, s);
+        u[k - 2] = '2';
+        if (_costs_read(d, u, len) != SLP_ERR_FORMAT)
+            flint_throw(FLINT_ERROR, "costs: read narrow elements in version 2\n");
+        for (line = u; *line != '\0'; )
         {
-            static const char * bad[] = { "nothing 0 0 1 1 1 1\n", "add 2 0 1 1 1 1\n", "add 0 3 1 1 1 1\n",
+            char * next = strchr(line, '\n') + 1;
+
+            if (strstr(line, " 2 ") != NULL && strstr(line, " 2 ") == strchr(line, ' ')
+                    && strncmp(line, "slp-costs", 9) != 0)
+                memmove(line, next, strlen(next) + 1);
+            else
+                line = next;
+        }
+        if (_costs_read(d, u, strlen(u)) != SLP_SUCCESS || d->costs->narrow[0][0][0].nr != 0
+                || memcmp(d->costs->vcost, c->costs->vcost, sizeof(c->costs->vcost)) != 0)
+            flint_throw(FLINT_ERROR, "costs: version 2 not read\n%s\n", u);
+        if (_costs_read(d, s, len) != SLP_SUCCESS)
+            flint_throw(FLINT_ERROR, "costs: not read again\n");
+        old = d->costs;
+        for (iter = 0; iter < 7; iter++)
+        {
+            static const char * bad[] = { "load 2 2 1 1 1 1\n", "load 3 0 1 1 1 1\n", "nothing 0 0 1 1 1 1\n", "add 2 0 1 1 1 1\n", "add 0 3 1 1 1 1\n",
                 "add 0 0 256 1 1 1\n", "add 0 0 1 1 1 0\n" };
 
             strcpy(u, s);
@@ -262,6 +285,17 @@ TEST_FUNCTION_START(slp_measure, state)
                 TEST_FUNCTION_FAIL("vectors = %d: %s of limbs: { %d, %d, %d, %wx }\n", vectors,
                         slp_op_info[op].name, e->nr, e->use, e->latency, (ulong) e->units);
         }
+        /* and their loads and stores of narrower elements */
+        for (op = 0; op < SLP_OP_COUNT; op++)
+            for (k = 0; k < 2 && _slp_narrow_op((slp_op_t) op) >= 0; k++)
+            {
+                const slp_op_cost_struct * e = m.narrow[_slp_narrow_op((slp_op_t) op)] + k;
+
+                if ((e->nr != 0) != (m.limb[op].nr != 0) || (e->nr != 0 && (e->use == 0 || e->latency == 0
+                                || e->units == 0 || !(m.narrow_time[_slp_narrow_op((slp_op_t) op)][k] > 0))))
+                    TEST_FUNCTION_FAIL("vectors = %d: %s of %d bits: { %d, %d, %d, %wx }\n", vectors,
+                            slp_op_info[op].name, k ? 8 : 16, e->nr, e->use, e->latency, (ulong) e->units);
+            }
     }
 
     slp_compiler_clear(c);

@@ -151,6 +151,22 @@ _slots(slp_srcptr p, slp_ins_srcptr ins)
     return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
 }
 
+/* As _flagged_cost, of op in place of that of ins, which loads or stores the
+ * same elements if it does. */
+static const slp_op_cost_struct *
+_cost_as(const slp_cost_struct * o, slp_op_t op, slp_ins_srcptr ins, int fl, int vec)
+{
+    int k = _slp_narrow_op(op), sz;
+
+    if (vec && fl == 0 && k >= 0 && o->mach->narrow != NULL)
+    {
+        sz = _slp_elem_size(o->p, _slots(o->p, ins)[ins->nr_in]);
+        if (sz < 4 && o->mach->narrow[k][sz == 1].nr != 0)
+            return o->mach->narrow[k] + (sz == 1);
+    }
+    return _flagged_cost(o, op, ins->flags, fl, vec);
+}
+
 /* Whether v of p is in a floating-point or vector register: a float, or any
  * value of several lanes. */
 static int
@@ -196,7 +212,7 @@ _ins_cost(const slp_cost_struct * o, slp_ins_srcptr ins)
 
     if (o->own != NULL && o->own[ins - o->p->ins] != NULL)
         return o->own[ins - o->p->ins];
-    return _flagged_cost(o, (slp_op_t) ins->op, ins->flags, _in_freg(o->p, v) ? o->fl : 0, o->p->vals[v].lanes > 1);
+    return _cost_as(o, (slp_op_t) ins->op, ins, _in_freg(o->p, v) ? o->fl : 0, o->p->vals[v].lanes > 1);
 }
 
 /* Whether ins computes with words, and does not load or store. */
@@ -543,13 +559,15 @@ _units(slp_cost_struct * o, int vec)
         {
             _add_set(o, _ins_cost(o, o->p->ins + ix)->units);
             if (vec)
-                _add_set(o, _flagged_cost(o, (slp_op_t) o->p->ins[ix].op, o->p->ins[ix].flags, o->fl, 1)->units);
+                _add_set(o, _cost_as(o, (slp_op_t) o->p->ins[ix].op, o->p->ins + ix, o->fl, 1)->units);
+            if (vec && o->p->ins[ix].op == SLP_OP_STORE)
+                _add_set(o, _cost_as(o, SLP_OP_STORE_IF, o->p->ins + ix, o->fl, 1)->units);
+            /* (and what was there) */
+            if (vec && o->p->ins[ix].op == SLP_OP_STORE)
+                _add_set(o, _cost_as(o, SLP_OP_LOAD, o->p->ins + ix, o->fl, 1)->units);
         }
     if (vec)
-    {
         _add_set(o, _op_cost(o->mach, SLP_OP_SEL, o->fl, 1)->units);
-        _add_set(o, _op_cost(o->mach, SLP_OP_STORE_IF, o->fl, 1)->units);
-    }
 
     for (i = 0; i < o->nr_set; i++)
         o->group[i].units = o->set[i];
@@ -1410,15 +1428,16 @@ _add_wide(slp_cost_struct * o, slp_cost_sum_struct * s, slp_ins_srcptr ins, slon
         n = 1;
     }
     else
-        c = _flagged_cost(o, op, ins->flags, o->fl, l > 1);
+        c = _cost_as(o, op, ins, o->fl, l > 1);
     s->nr += n * c->nr;
     _use(o, s, c, n);
 
     /* (what was there is loaded, for the lanes that do not store) */
     if (op == SLP_OP_STORE)
     {
-        s->nr += n * o->load[l > 1]->nr;
-        _use(o, s, o->load[l > 1], n);
+        c = _cost_as(o, SLP_OP_LOAD, ins, o->fl, l > 1);
+        s->nr += n * c->nr;
+        _use(o, s, c, n);
         c = _op_cost(o->mach, SLP_OP_SEL, o->fl, l > 1);
         s->nr += n * c->nr;
         _use(o, s, c, n);

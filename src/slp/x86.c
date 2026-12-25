@@ -889,6 +889,45 @@ static const slp_op_cost_struct _gc_zmm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_STORE_IF] = { { 2, 1, 1, GC_P5 }, { 2, 1, 1, GC_P5 }, { 2, 1, 1, GC_P5 } },
 };
 
+/* Loads, stores, and these by a mask, of vectors of limbs from and to elements of
+ * 16 bits, and of 8 (the latencies longer than those of whole vectors by as much
+ * as was measured): shuffles, and without AVX-512, stores by two or three of them. */
+static const slp_op_cost_struct _zen4_narrow[4][2] = {
+    { { 1, 1, 9, Z4_SHUF }, { 1, 1, 9, Z4_SHUF } },
+    { { 3, 2, 1, Z4_SHUF }, { 4, 4, 1, Z4_SHUF } }
+};
+
+static const slp_op_cost_struct _zen4_evex_narrow[4][2] = {
+    { { 1, 1, 9, Z4_SHUF }, { 1, 1, 9, Z4_SHUF } },
+    { { 1, 1, 1, Z4_VSTORE }, { 1, 1, 1, Z4_VSTORE } },
+    /* (each with a move to a mask register) */
+    { { 2, 1, 9, Z4_IN }, { 2, 1, 9, Z4_IN } },
+    { { 2, 1, 1, Z4_VSTORE }, { 2, 1, 1, Z4_VSTORE } }
+};
+
+/* (the stores take half as long as those of whole vectors) */
+static const slp_op_cost_struct _zen4_zmm_narrow[4][2] = {
+    { { 1, 2, 11, Z4_SHUF }, { 1, 2, 11, Z4_SHUF } },
+    { { 1, 2, 1, Z4_SHUF }, { 1, 2, 1, Z4_SHUF } },
+    { { 2, 2, 11, Z4_SHUF }, { 2, 2, 11, Z4_SHUF } },
+    { { 2, 2, 1, Z4_SHUF }, { 2, 2, 1, Z4_SHUF } }
+};
+
+/* (the moves to mask registers are by the same port) */
+static const slp_op_cost_struct _gc_narrow[4][2] = {
+    { { 1, 1, 9, GC_P5 }, { 1, 1, 9, GC_P5 } },
+    { { 1, 1, 1, GC_P5 }, { 1, 1, 1, GC_P5 } },
+    { { 2, 2, 9, GC_P5 }, { 2, 2, 9, GC_P5 } },
+    { { 2, 2, 1, GC_P5 }, { 2, 2, 1, GC_P5 } }
+};
+
+static const slp_op_cost_struct _gc_zmm_narrow[4][2] = {
+    { { 1, 1, 9, GC_P5 }, { 1, 1, 9, GC_P5 } },
+    { { 1, 2, 1, GC_P5 }, { 1, 2, 1, GC_P5 } },
+    { { 2, 2, 9, GC_P5 }, { 2, 2, 9, GC_P5 } },
+    { { 2, 3, 1, GC_P5 }, { 2, 3, 1, GC_P5 } }
+};
+
 /* (the window and what an if costs that is predicted were not measured) */
 #define ZEN4_REST { { 1, 1, 1, Z4_INT }, { 1, 1, 3, Z4_FADD }, { 1, 1, 3, Z4_FADD } }
 #define GC_REST { { 1, 1, 1, GC_INT }, { 1, 1, 2, GC_FADD }, { 1, 1, 2, GC_FADD } }
@@ -901,15 +940,16 @@ static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct zen4 = { 6, 14, 14, 2, { 33, 40 }, 8, 320, 200, 0, 0,
-        ZEN4_REST, _zen4_cost, _zen4_ymm_cost, 1, 0, { ZEN4_MIN, ZEN4_MIN } };
+        ZEN4_REST, _zen4_cost, _zen4_ymm_cost, 1, 0, { ZEN4_MIN, ZEN4_MIN }, _zen4_narrow };
     static const slp_machine_struct zen4_evex = { 6, 30, 14, 2, { 33, 40 }, 8, 320, 200, 0, 0,
-        ZEN4_REST, _zen4_cost, _zen4_evex_cost, 1, 1, { ZEN4_MIN, ZEN4_MIN } };
+        ZEN4_REST, _zen4_cost, _zen4_evex_cost, 1, 1, { ZEN4_MIN, ZEN4_MIN }, _zen4_evex_narrow };
     static const slp_machine_struct zen4_zmm = { 6, 30, 14, 2, { 33, 40 }, 8, 320, 200, 0, 0,
-        ZEN4_REST, _zen4_cost, _zen4_zmm_cost, 1, 1, { ZEN4_MIN, { 1, 2, 2, Z4_FADD } } };
+        ZEN4_REST, _zen4_cost, _zen4_zmm_cost, 1, 1, { ZEN4_MIN, { 1, 2, 2, Z4_FADD } },
+        _zen4_zmm_narrow };
     static const slp_machine_struct gc = { 6, 30, 14, 2, { 27, 40 }, 7, 128, 300, 0, 0,
-        GC_REST, _gc_cost, _gc_ymm_cost, 1, 1, { GC_MIN, GC_MIN } };
+        GC_REST, _gc_cost, _gc_ymm_cost, 1, 1, { GC_MIN, GC_MIN }, _gc_narrow };
     static const slp_machine_struct gc_zmm = { 6, 30, 14, 2, { 27, 40 }, 7, 128, 300, 0, 0,
-        GC_REST, _gc_cost, _gc_zmm_cost, 1, 1, { GC_MIN, { 1, 1, 4, GC_ZFP } } };
+        GC_REST, _gc_cost, _gc_zmm_cost, 1, 1, { GC_MIN, { 1, 1, 4, GC_ZFP } }, _gc_zmm_narrow };
     int zmm = (_slp_x86_vec(t) == 64);
 
     if (t == NULL || (t->features & SLP_X86_EVEX) != SLP_X86_EVEX)

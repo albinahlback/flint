@@ -1148,6 +1148,83 @@ _cost_seldom(slp_compiler_t c, const slp_machine_struct * mach)
     gr_ctx_clear(ctx);
 }
 
+/* Loads and stores of vectors of limbs of 32 bits from and to elements of word bits:
+ * by the table for those where it has them, else as of elements of 32. */
+static void
+_cost_narrow(slp_compiler_t c)
+{
+    static const int words[3] = { 32, 16, 8 };
+    slp_op_cost_struct cost[SLP_OP_COUNT][3], narrow[4][2];
+    slp_machine_struct m;
+    int k, j, i, w, table;
+
+    memset(cost, 0, sizeof(cost));
+    memset(narrow, 0, sizeof(narrow));
+    memset(&m, 0, sizeof(m));
+    m.issue = 255;
+    m.nr_regs = m.nr_fregs = 32;
+    m.window = 1000000;
+    m.cost = (const slp_op_cost_struct (*)[3]) cost;
+    for (k = 0; k < 3; k++)
+    {
+        m.rest[k].nr = m.rest[k].use = 1;
+        m.rest[k].units = 0xfffffffe;
+    }
+    /* (all others next to nothing) */
+    for (k = 0; k < SLP_OP_COUNT; k++)
+        if (_slp_narrow_op((slp_op_t) k) >= 0)
+        {
+            cost[k][0].nr = cost[k][0].units = 1;
+            cost[k][0].use = 100;
+            for (j = 0; j < 2; j++)
+            {
+                narrow[_slp_narrow_op((slp_op_t) k)][j] = cost[k][0];
+                narrow[_slp_narrow_op((slp_op_t) k)][j].use = (uint8_t) (120 + 10 * j + 30 * _slp_narrow_op((slp_op_t) k));
+            }
+        }
+    /* (a STORE_IF of bytes is not given) */
+    narrow[3][1].nr = 0;
+
+    for (table = 0; table < 2; table++)
+        for (w = 0; w < 3; w++)
+            for (k = 0; k < 5; k++)
+            {
+                gr_ctx_t ctx;
+                slp_t p;
+                slp_arr a;
+                slp_val i0, n, f, v;
+                double t, expect = 0;
+                int lanes = (k == 4) ? 1 : 4, op[2];
+
+                gr_ctx_init_uint(ctx, 32);
+                slp_init(p, ctx);
+                a = slp_inplace(p, SLP_MAIN);
+                p->args[0].word = (uint8_t) ((w == 0) ? 0 : words[w]);
+                n = slp_scalar(p, SLP_Z64);
+                slp_arr_len(p, a, slp_const_z64(p, 100));
+                i0 = slp_const_z64(p, 0);
+                slp_fit_length(p, 10, 10, 10);
+                f = slp_bits(p, n, 4);
+                op[0] = (k & 1) && k < 4 ? 2 : 0;
+                op[1] = (k & 2) ? 3 : 1;
+                v = op[0] ? slp_load_if(p, a, i0, 0, f, lanes) : slp_load_lanes(p, a, i0, 0, lanes);
+                if (op[1] == 3) slp_store_if(p, a, i0, 8, f, v);
+                else slp_store(p, a, i0, 8, v);
+
+                /* (not those of one lane) */
+                for (i = 0; i < 2; i++)
+                    expect += (table && w > 0 && lanes > 1 && narrow[op[i]][w - 1].nr != 0) ? narrow[op[i]][w - 1].use : 100;
+                m.narrow = table ? (const slp_op_cost_struct (*)[2]) narrow : NULL;
+                _slp_arena_reset(&c->arena);
+                t = _slp_cost(p, &m, &c->arena);
+                if (!(t > expect - 5 && t < expect + 5))
+                    flint_throw(FLINT_ERROR, "elements of %d bits, %d lanes: ops %d and %d take %f, expected %f\n",
+                            words[w], lanes, op[0], op[1], t, expect);
+                slp_clear(p);
+                gr_ctx_clear(ctx);
+            }
+}
+
 TEST_FUNCTION_START(slp_cost, state)
 {
     slp_compiler_t c;
@@ -1162,6 +1239,7 @@ TEST_FUNCTION_START(slp_cost, state)
         _cost_pairs(c, SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_BMI2 | (kind ? SLP_X86_EVEX : 0),
                 (kind == 2) ? 512 : 256);
     _cost_512(c);
+    _cost_narrow(c);
     _cost_widths(c);
     memset(&t, 0, sizeof(t));
     opts.target = &t;

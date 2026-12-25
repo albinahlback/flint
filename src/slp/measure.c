@@ -57,6 +57,8 @@ typedef struct
     uint8_t vec;                /* 0: always of scalars; 1: of scalars or
                                    vectors; 2: only if there are vectors; 3: only
                                    if the target has it on vectors */
+    uint8_t word;               /* the bits of the elements in memory of a load or
+                                   store of limbs, or 0 if 32 */
 }
 _op_struct;
 
@@ -83,7 +85,12 @@ static const _op_struct _ops[] = {
     { SLP_OP_LOAD, 2, 1 }, { SLP_OP_STORE, 2, 1 },
     { SLP_OP_BITS, 2, 3 }, { SLP_OP_LOAD_IF, 2, 3 }, { SLP_OP_STORE_IF, 2, 3 },
     { SLP_OP_MULHI, 2, 1 }, { SLP_OP_MULFULL, 2, 1 },
-    { SLP_OP_ADC, 2, 1 }
+    { SLP_OP_ADC, 2, 1 },
+    /* (after those of 32 bits, which _find is to find) */
+    { SLP_OP_LOAD, 2, 1, 16 }, { SLP_OP_STORE, 2, 1, 16 },
+    { SLP_OP_LOAD, 2, 1, 8 }, { SLP_OP_STORE, 2, 1, 8 },
+    { SLP_OP_LOAD_IF, 2, 3, 16 }, { SLP_OP_STORE_IF, 2, 3, 16 },
+    { SLP_OP_LOAD_IF, 2, 3, 8 }, { SLP_OP_STORE_IF, 2, 3, 8 }
 };
 
 /* the most units taken to do the same op, more than any machine has, as the
@@ -143,13 +150,18 @@ _in_ring(const _op_struct * d, int fl)
 /* The loads in a cycle of them. */
 #define CYCLE 128
 
+/* Where that of narrower elements begins, and the bits that these are shifted
+ * by, as they are too small for an index. */
+#define NARROW_AT 2048
+#define NARROW_SHIFT 4
+
 typedef struct
 {
     slp_compiler_ptr c;
     const slp_target_struct * t;
     gr_ctx_struct * ctx;
     int w;                      /* lanes of the values */
-    char * mem;                 /* three arrays of MEM bytes */
+    char * mem;                 /* five arrays of MEM bytes */
     slp_code_t clock;           /* CHAIN additions, one after the other, */
     int64_t nr_clock;           /* and the iterations it is timed for */
     slp_code_t mixed;           /* a mix of ops on floats */
@@ -160,13 +172,14 @@ typedef struct
 
     /* in the program being made */
     slp_arr a, b, z;            /* floats loaded, floats stored, words */
+    slp_arr narrow[2];          /* elements of 16 bits, and of 8, for limbs */
     slp_val i;                  /* the index 0 */
     slp_val x[3], s[3], k[3];   /* values, scalars and words, not known */
     slp_val f[3];               /* conditions, on words, scalars and values
                                    (the first two made in the loop, once, as
                                    they may be flags) */
     slp_val bits;               /* a condition by a BITS, if on vectors */
-    slp_val three;
+    slp_val three, shift;
     slp_val acc[MAX_ACC];       /* values that the loop passes on, and those that
                                    there are for an op that is to be on one */
     int nr_acc, next;
@@ -248,6 +261,9 @@ _put(loop_struct * o, slp_t p, const _op_struct * d)
        those at once.  No pass makes pairs of them here.) */
     int32_t at = (int32_t) (w * (o->at[d->op == SLP_OP_STORE || d->op == SLP_OP_STORE_IF]++ % 32));
     slp_val * u = o->acc, lo, hi;
+    slp_arr in = d->word ? o->narrow[d->word == 8] : d->fl ? o->a : o->z;
+    slp_arr out = d->word ? o->narrow[d->word == 8] : d->fl ? o->b : o->z;
+    int32_t to = at + ((d->fl && !d->word) ? 0 : 600);
 
     if (_updates(d))
         u += o->next++ % o->nr_acc;
@@ -276,11 +292,11 @@ _put(loop_struct * o, slp_t p, const _op_struct * d)
         case SLP_OP_EQ: slp_eq(p, x[0], x[1]); break;
         case SLP_OP_SEL: slp_sel(p, f, x[0], x[1]); break;
         case SLP_OP_LT: slp_lt(p, x[0], x[1]); break;
-        case SLP_OP_LOAD: slp_load_lanes(p, d->fl ? o->a : o->z, o->i, at, w); break;
-        case SLP_OP_STORE: slp_store(p, d->fl ? o->b : o->z, o->i, at + (d->fl ? 0 : 600), x[0]); break;
+        case SLP_OP_LOAD: slp_load_lanes(p, in, o->i, at, w); break;
+        case SLP_OP_STORE: slp_store(p, out, o->i, to, x[0]); break;
         case SLP_OP_BITS: slp_bits(p, o->k[0], w); break;
-        case SLP_OP_LOAD_IF: slp_load_if(p, o->a, o->i, at, o->bits, w); break;
-        case SLP_OP_STORE_IF: slp_store_if(p, o->b, o->i, at, o->bits, x[0]); break;
+        case SLP_OP_LOAD_IF: slp_load_if(p, in, o->i, at, o->bits, w); break;
+        case SLP_OP_STORE_IF: slp_store_if(p, out, o->i, to, o->bits, x[0]); break;
         case SLP_OP_SET_Z64: slp_set_z64(p, o->k[0]); break;
         case SLP_OP_GET_Z64: slp_get_z64(p, o->s[0]); break;
         case SLP_OP_SET_BITS: slp_set_bits(p, o->k[0]); break;
@@ -336,6 +352,14 @@ _link(loop_struct * o, slp_t p, const _op_struct * d, slp_val v)
                processor should not guess) */
             if (!d->fl)
                 return slp_load(p, o->z, v, 0);
+            if (d->word)
+            {
+                slp_arr in = o->narrow[d->word == 8];
+
+                v = (d->op == SLP_OP_LOAD) ? slp_load_lanes(p, in, v, NARROW_AT, w)
+                    : slp_load_if(p, in, v, NARROW_AT, o->bits, w);
+                return slp_mul_2exp(p, slp_get_z64(p, slp_extract(p, v, w - 1)), o->shift);
+            }
             v = (d->op == SLP_OP_LOAD) ? slp_load_lanes(p, o->a, v, 512, w)
                 : slp_load_if(p, o->a, v, 512, o->bits, w);
             if (w > 1)
@@ -399,12 +423,20 @@ _make(loop_struct * o, slp_code_t f, const _op_struct * const * d, const int * n
     o->b = slp_output(p, SLP_MAIN);
     o->z = slp_inplace(p, SLP_Z64);
     m = slp_scalar(p, SLP_Z64);
+    for (k = 0; k < 2 && _slp_ctx_limb(o->ctx) != 0; k++)
+    {
+        o->narrow[k] = slp_inplace(p, SLP_MAIN);
+        p->args[p->arrs[o->narrow[k]].arg].word = k ? 8 : 16;
+    }
     len = slp_const_z64(p, MEM / ((_slp_ctx_float(o->ctx) == 64) ? 8 : 4));
     slp_arr_len(p, o->a, len);
     slp_arr_len(p, o->b, len);
     slp_arr_len(p, o->z, slp_const_z64(p, MEM / 8));
+    for (k = 0; k < 2 && _slp_ctx_limb(o->ctx) != 0; k++)
+        slp_arr_len(p, o->narrow[k], slp_const_z64(p, MEM / (k ? 1 : 2)));
     o->i = slp_const_z64(p, 0);
     o->three = slp_const_z64(p, 3);
+    o->shift = slp_const_z64(p, NARROW_SHIFT);
     o->at[0] = o->at[1] = 0;
     o->next = o->nr_acc = 0;
     /* (a STORE_IF has 5 operands there) */
@@ -478,13 +510,15 @@ _make(loop_struct * o, slp_code_t f, const _op_struct * const * d, const int * n
 static double
 _seconds(const loop_struct * o, const slp_code_t f, int64_t n)
 {
-    void * args[4];
+    void * args[6];
     double t;
 
     args[0] = o->mem;
     args[1] = o->mem + MEM;
     args[2] = o->mem + 2 * MEM;
     args[3] = &n;
+    args[4] = o->mem + 3 * MEM;
+    args[5] = o->mem + 4 * MEM;
     t = _now();
     ((void (*)(void *, void **)) f->boxed)(NULL, args);
     return _now() - t;
@@ -898,6 +932,8 @@ _latency(found_struct * r, int k)
         case SLP_OP_BITS: t -= _known(r, SLP_OP_SEL, fl);
             /* fall through */
         case SLP_OP_LOAD: case SLP_OP_LOAD_IF:
+            /* (and the shift) */
+            t -= _ops[k].word ? _known(r, SLP_OP_MUL_2EXP, 0) : 0;
             t -= (fl == 2) ? _known(r, SLP_OP_EXTRACT, 2) : fl ? _known(r, SLP_OP_GET_BITS, 0) : 0;
             break;
         /* (there and back) */
@@ -1055,7 +1091,7 @@ _ring(slp_measure_struct * m, loop_struct * o, int fl, const found_struct * firs
 
     /* the arrays: zeros, and values whose products and quotients stay
        near 1 */
-    memset(o->mem, 0, 3 * MEM);
+    memset(o->mem, 0, 5 * MEM);
     for (k = 0; k < 48; k++)
     {
         static const double v[3] = { 1.6180339887498949, 1.0000000000000002, 0.57721566490153286 };
@@ -1083,6 +1119,11 @@ _ring(slp_measure_struct * m, loop_struct * o, int fl, const found_struct * firs
             for (j = 0; j < (fl ? 1 : o->w); j++)
                 ((uint32_t *) o->mem)[512 + o->w * k + j] = (uint32_t) (o->w * next[k]);
         else ((uint64_t *) o->mem)[512 + o->w * k] = (uint64_t) (o->w * next[k]);
+        for (j = 0; j < (1 << NARROW_SHIFT); j++)
+        {
+            ((uint16_t *) (o->mem + 3 * MEM))[NARROW_AT + (k << NARROW_SHIFT) + j] = (uint16_t) next[k];
+            ((uint8_t *) (o->mem + 4 * MEM))[NARROW_AT + (k << NARROW_SHIFT) + j] = (uint8_t) next[k];
+        }
     }
 
     status = _make(o, o->clock, d, n, 1);
@@ -1133,8 +1174,19 @@ _ring(slp_measure_struct * m, loop_struct * o, int fl, const found_struct * firs
                 r[k].units = first[k].units;
                 r[k].use = (int) FLINT_MAX(1, r[k].time * _nr_units(r[k].units) + 0.5);
             }
-            m->time[_ops[k].op][c] = r[k].time;
-            m->latency[_ops[k].op][c] = r[k].latency;
+            if (_ops[k].word)
+            {
+                int i = _slp_narrow_op((slp_op_t) _ops[k].op);
+
+                e = m->narrow[i] + (_ops[k].word == 8);
+                m->narrow_time[i][_ops[k].word == 8] = r[k].time;
+                m->narrow_latency[i][_ops[k].word == 8] = r[k].latency;
+            }
+            else
+            {
+                m->time[_ops[k].op][c] = r[k].time;
+                m->latency[_ops[k].op][c] = r[k].latency;
+            }
             e->nr = (uint8_t) FLINT_MIN(r[k].nr, 255);
             e->use = (uint8_t) FLINT_MIN(r[k].use, 255);
             e->latency = (uint8_t) FLINT_MAX(1, _byte(r[k].latency));
@@ -1175,10 +1227,11 @@ _slp_measure(slp_measure_struct * m, slp_compiler_t c, const slp_target_struct *
     m->lanes = vectors ? B->lanes(t, 64, 0, SLP_OP_BROADCAST) : 1;
     m->mach = *B->machine(t);
     m->mach.vcost = NULL;
+    m->mach.narrow = NULL;
 
     o.c = c;
     o.t = t;
-    mem = flint_malloc(3 * MEM + 64);
+    mem = flint_malloc(5 * MEM + 64);
     o.mem = mem + (64 - (uintptr_t) mem % 64) % 64;
     slp_code_init(o.clock);
     slp_code_init(o.mixed);
