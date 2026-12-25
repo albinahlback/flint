@@ -361,7 +361,10 @@ _guards(slp_compiler_t c, slp_srcptr p, const slp_machine_struct * mach, const u
 #define MORE 0.95
 
 /* But vectors are only taken if this times their time is less than that of
- * scalars: where these are close, the vectors were mostly slower. */
+ * scalars: where these are close, the vectors were mostly slower.  Here the call
+ * counts too: a loop of a few iterations takes a cycle for each on top of it, while
+ * the vectors are done meanwhile.  (Between vectors it would make all the same that
+ * are done by then, and so take the largest W.) */
 #define VECTORS 1.05
 
 /* Sets c->work to c->base with its loops widened, after those of n iterations
@@ -519,8 +522,12 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
         status = _split(c, B, t);
     if (any && status == SLP_SUCCESS)
     {
+        const slp_machine_struct * mach = _slp_compiler_machine(c, t);
+
         _slp_arena_reset(&c->arena);
-        any = (VECTORS * cost < _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena));
+        cost = _slp_call_cost(&c->best, mach, &c->arena);
+        _slp_arena_reset(&c->arena);
+        any = (VECTORS * cost < _slp_call_cost(&c->work, mach, &c->arena));
     }
     if (any)
     {

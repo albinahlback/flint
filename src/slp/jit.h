@@ -212,6 +212,8 @@ typedef struct
     uint8_t miss[2];                    /* cycles lost by a mispredicted if, until
                                            it is known too, on scalars and by
                                            an ANY */
+    uint8_t call;                       /* cycles between two calls of a function
+                                           that does nothing */
     uint16_t exits;                     /* the most iterations of a loop in a loop
                                            whose end is predicted */
     int window;                         /* instructions in flight, */
@@ -230,6 +232,9 @@ typedef struct
                                            them */
     int masks;                          /* whether an op on vectors and a SEL by
                                            BITS of what it gives are one op */
+    /* The cost of a MIN or MAX of floats that are no NaNs, and where the sign of 0
+       does not matter, on scalars (0) and vectors (1), or nr = 0: as of others. */
+    slp_op_cost_struct minmax[2];
 }
 slp_machine_struct;
 
@@ -703,6 +708,10 @@ int _slp_regalloc(slp_mir_ptr m, slp_arena_ptr a);
  * for comparing programs.  p must have no SEAMs, and values of no more lanes
  * than a register has.  Scratch memory comes from a. */
 double _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a);
+
+/* As _slp_cost, with what it takes to call code for p: jumps, that those of its loops
+ * wait for, but not the rest of what it does. */
+double _slp_call_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a);
 
 /* Sets guard[ix], for each IF and ELSE ix of p in a loop that _slp_widen may
  * widen, where it is better on the machine mach to run the arm after it only

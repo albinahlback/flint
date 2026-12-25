@@ -621,6 +621,125 @@ _cost_512(slp_compiler_t c)
     gr_ctx_clear(ctx);
 }
 
+/* A call takes as long as call jumps: on top of those of a loop, but not of what else
+ * it does, if that is less, or if that is what takes the time. */
+static void
+_cost_call(slp_compiler_t c, int trips, int call, int mul, int issue)
+{
+    slp_op_cost_struct cost[SLP_OP_COUNT][3];
+    slp_machine_struct m;
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a;
+    slp_loop l;
+    slp_val x;
+    double y[2];
+    slong k;
+    /* (a load, a mul, a store and the end of the loop) */
+    int body = FLINT_MAX(mul, (issue == 1) ? 4 : 1);
+
+    memset(cost, 0, sizeof(cost));
+    memset(&m, 0, sizeof(m));
+    m.issue = (uint8_t) issue;
+    m.nr_regs = m.nr_fregs = 30;
+    m.window = 1000000;
+    m.call = (uint8_t) call;
+    m.cost = (const slp_op_cost_struct (*)[3]) cost;
+    for (k = 0; k < 3; k++)
+    {
+        m.rest[k].nr = m.rest[k].use = 1;
+        m.rest[k].units = 0xfffffffe;
+        cost[SLP_OP_MUL][k].nr = 1;
+        cost[SLP_OP_MUL][k].use = (uint8_t) mul;
+        cost[SLP_OP_MUL][k].units = 1;
+    }
+
+    gr_ctx_init_limb(ctx);
+    slp_init(p, ctx);
+    slp_fit_length(p, 10, 10, 0);
+    a = slp_inplace(p, SLP_MAIN);
+    slp_arr_len(p, a, slp_const_z64(p, trips));
+    l = slp_loop_begin(p, slp_const_z64(p, trips), 1, 1, 0, NULL);
+    x = slp_load(p, a, l.index, 0);
+    slp_store(p, a, l.index, 0, slp_mul(p, x, x));
+    slp_loop_end(p, l, NULL, NULL);
+
+    _slp_arena_reset(&c->arena);
+    y[0] = _slp_cost(p, &m, &c->arena);
+    _slp_arena_reset(&c->arena);
+    y[1] = _slp_call_cost(p, &m, &c->arena);
+    if (y[0] != body * trips || y[1] != FLINT_MAX(call + trips, body * trips))
+        flint_throw(FLINT_TEST_FAIL, "%d iterations of %d cycles: cost %f, and %f with a call of %d\n",
+                trips, body, y[0], y[1], call);
+    slp_clear(p);
+    gr_ctx_clear(ctx);
+}
+
+/* MINs and MAXs of floats, scalars and vectors, with any flags, on a machine where they
+ * take 100 cycles of a unit, but where no NaNs nor signs of 0 matter 10 on scalars, 20
+ * on vectors, or no less (alone = 0), and all else next to none. */
+static void
+_cost_minmax(slp_compiler_t c, int single, int alone, flint_rand_t state)
+{
+    slp_op_cost_struct cost[SLP_OP_COUNT][3];
+    slp_machine_struct m;
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_val x[2], y[2];
+    double want = 0, got;
+    slong k, n = 1 + n_randint(state, 20);
+
+    memset(cost, 0, sizeof(cost));
+    memset(&m, 0, sizeof(m));
+    m.issue = 255;
+    m.nr_regs = m.nr_fregs = 60;
+    m.window = 1000000;
+    m.cost = (const slp_op_cost_struct (*)[3]) cost;
+    for (k = 0; k < 3; k++)
+    {
+        m.rest[k].nr = m.rest[k].use = 1;
+        m.rest[k].units = 0xfffffffe;
+        cost[SLP_OP_MIN][k].nr = 3;
+        cost[SLP_OP_MIN][k].use = 100;
+        cost[SLP_OP_MIN][k].units = 1;
+        cost[SLP_OP_MAX][k] = cost[SLP_OP_MIN][k];
+    }
+    for (k = 0; k < 2 && alone; k++)
+    {
+        m.minmax[k].nr = 1;
+        m.minmax[k].use = (uint8_t) (10 * (k + 1));
+        m.minmax[k].units = 1;
+    }
+
+    if (single) gr_ctx_init_ffloat(ctx);
+    else GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+    slp_init(p, ctx);
+    slp_fit_length(p, 40, 40, 0);
+    x[0] = slp_scalar(p, SLP_MAIN);
+    y[0] = slp_scalar(p, SLP_MAIN);
+    x[1] = slp_broadcast(p, x[0], 4);
+    y[1] = slp_broadcast(p, y[0], 4);
+    for (k = 0; k < n; k++)
+    {
+        int v = n_randint(state, 2), f = 2 * n_randint(state, 4);
+
+        if (n_randint(state, 2)) slp_min(p, x[v], y[v]);
+        else slp_max(p, x[v], y[v]);
+        p->ins[p->nr_ins - 1].flags = f;
+        want += (alone && f == (SLP_INS_FINITE | SLP_INS_NO_SIGNED_ZEROS)) ? 10 * (v + 1) : 100;
+    }
+
+    _slp_arena_reset(&c->arena);
+    got = _slp_cost(p, &m, &c->arena);
+    if (got != want)
+    {
+        slp_print(p);
+        flint_throw(FLINT_TEST_FAIL, "min and max: cost %f, expected %f\n", got, want);
+    }
+    slp_clear(p);
+    gr_ctx_clear(ctx);
+}
+
 /* The arms to be run only if a lane takes them: those that are long.  One of
  * nr divisions, and an else arm of an add, in floats, for the target t. */
 static void
@@ -1212,6 +1331,11 @@ TEST_FUNCTION_START(slp_cost, state)
         _cost_dots(c, 4, 48);
         _cost_dots(c, 4, 1000);
     }
+
+    for (iter = 0; iter < 200 * flint_test_multiplier(); iter++)
+        _cost_minmax(c, iter % 2, iter % 4 != 0, state);
+    for (iter = 0; iter < 100; iter++)
+        _cost_call(c, 1 + n_randint(state, 40), n_randint(state, 20), 1 + n_randint(state, 3), (iter % 2) ? 1 : 255);
 
     /* two files of registers */
     _cost_addresses(c);

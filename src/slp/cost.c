@@ -135,6 +135,16 @@ _op_cost(const slp_machine_struct * mach, slp_op_t op, int fl, int vec)
     return (mach->cost[op][k].nr != 0) ? mach->cost[op] + k : mach->rest + k;
 }
 
+/* As _op_cost, of an op with flags (SLP_INS_...) on what o is for. */
+static const slp_op_cost_struct *
+_flagged_cost(const slp_cost_struct * o, slp_op_t op, unsigned flags, int fl, int vec)
+{
+    if (fl != 0 && (op == SLP_OP_MIN || op == SLP_OP_MAX) && o->mach->minmax[vec].nr != 0
+            && (flags & (SLP_INS_FINITE | SLP_INS_NO_SIGNED_ZEROS)) == (SLP_INS_FINITE | SLP_INS_NO_SIGNED_ZEROS))
+        return o->mach->minmax + vec;
+    return _op_cost(o->mach, op, fl, vec);
+}
+
 static const uint32_t *
 _slots(slp_srcptr p, slp_ins_srcptr ins)
 {
@@ -186,7 +196,7 @@ _ins_cost(const slp_cost_struct * o, slp_ins_srcptr ins)
 
     if (o->own != NULL && o->own[ins - o->p->ins] != NULL)
         return o->own[ins - o->p->ins];
-    return _op_cost(o->mach, (slp_op_t) ins->op, _in_freg(o->p, v) ? o->fl : 0, o->p->vals[v].lanes > 1);
+    return _flagged_cost(o, (slp_op_t) ins->op, ins->flags, _in_freg(o->p, v) ? o->fl : 0, o->p->vals[v].lanes > 1);
 }
 
 /* Whether ins computes with words, and does not load or store. */
@@ -533,7 +543,7 @@ _units(slp_cost_struct * o, int vec)
         {
             _add_set(o, _ins_cost(o, o->p->ins + ix)->units);
             if (vec)
-                _add_set(o, _op_cost(o->mach, (slp_op_t) o->p->ins[ix].op, o->fl, 1)->units);
+                _add_set(o, _flagged_cost(o, (slp_op_t) o->p->ins[ix].op, o->p->ins[ix].flags, o->fl, 1)->units);
         }
     if (vec)
     {
@@ -1325,8 +1335,8 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
     }
 }
 
-double
-_slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
+static double
+_cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
 {
     slp_cost_struct o;
     slp_cost_sum_struct s;
@@ -1352,7 +1362,21 @@ _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
 
     memset(&s, 0, sizeof(s));
     _range(&o, 0, p->nr_ins, 0, &s);
+    /* (the units go on with what calls before have left meanwhile) */
+    s.jumps += call;
     return FLINT_MAX(_cycles(&o, &s), s.end * _share(mach, &s));
+}
+
+double
+_slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
+{
+    return _cost(p, mach, 0, a);
+}
+
+double
+_slp_call_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
+{
+    return _cost(p, mach, mach->call, a);
 }
 
 /* Adds to s what ins of the body of a loop, begun by instruction begin, takes
@@ -1386,7 +1410,7 @@ _add_wide(slp_cost_struct * o, slp_cost_sum_struct * s, slp_ins_srcptr ins, slon
         n = 1;
     }
     else
-        c = _op_cost(o->mach, op, o->fl, l > 1);
+        c = _flagged_cost(o, op, ins->flags, o->fl, l > 1);
     s->nr += n * c->nr;
     _use(o, s, c, n);
 

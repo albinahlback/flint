@@ -39,6 +39,16 @@ _set_machine(slp_costs_struct * s, int k, const slp_target_struct * t)
     /* (of an op that is not there: as an addition) */
     for (i = 0; i < 3; i++)
         m->rest[i] = s->cost[k][SLP_OP_ADD][i];
+    /* (vminpd is two of the three instructions of a MIN of any doubles, of which it is
+       taken to have the units, as sets measured are not those of the tables) */
+    for (i = 0; i < 2; i++)
+        if (m->minmax[i].nr != 0)
+        {
+            const slp_op_cost_struct * c = i ? &s->vcost[k][SLP_OP_MIN][2] : &s->cost[k][SLP_OP_MIN][2];
+
+            m->minmax[i].use = (uint8_t) FLINT_MAX(1, c->use / 2);
+            m->minmax[i].units = c->units;
+        }
 }
 
 /* The targets that are measured: the host by each size of vectors it has.

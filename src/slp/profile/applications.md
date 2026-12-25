@@ -1264,6 +1264,40 @@ doubles are close calls: the larger W is estimated at 5% more, which MORE in com
 allows.  The estimates are not nearer to the times on the whole: these are 1.4 to 1.7
 times as long, and spread about that as much as before.
 
+### Short loops, and the call
+
+A scalar loop of n iterations that jumps are what limits takes n cycles on top of what a
+call of an empty function takes: 8 + n on Zen 4 (for n = 3 to 24, exactly), 2 + n on the
+M4, and on the Xeon about 7 + n, or 2 + 2 n where the body is more than 6 instructions.
+Vectors for n <= 8 take 9 to 10 cycles on Zen 4 and 8 to 10 on the Xeon in all: their work
+is done while the call is.  So the cost model has a call as that many jumps, on top of
+those of loops but not of the units (_slp_call_cost), to choose between scalars and
+vectors.  Between vectors and for the rests the call is left out: with it all W that are
+done by then are the same, and the largest was taken, up to 20% slower on Zen 4.
+
+MIN and MAX of floats that are no NaNs, where the sign of 0 does not matter, are one
+vminpd, not three or four instructions, and are counted so (minmax of the machine): 2
+cycles in the units of adds on Zen 4, and 4 in those of multiplies on Golden Cove.  This
+alone made what is chosen for six kernels of them slower (by 4% and 8% on the average of
+those that changed, on Zen 4 with 256 and the Xeon with 512 bits), as scalars were taken
+for n <= 5.
+
+Both together, on 16 kernels, each with 15 trip counts expected (2 to 400, or none), n that
+in all calls, within half of it, and 1 to twice it (2026-12-25):
+
+| | changed | mean of those | from scalars |
+|---|---|---|---|
+| Zen 4, 256 | 34 of 240 | -10% | 21, -14% |
+| Zen 4, 512 | 37 of 240 | -15% | 27, -15% |
+| Xeon, 512 | 41 of 240 | -37% | 31, -40% |
+| Xeon, 256 | 42 of 240 | -26% | 22, -38% |
+
+E.g. nmod32 add for n = 5 on the Xeon: 17 cycles before, 8 after, and 29 and 9 if n varies.
+Slower are the max of doubles on the Xeon with 256 bits (n = 6 to 31, by 12 to 32%), and
+axpy for n = 2 to 5 if each call updates the same array: what a masked store has written is
+then loaded by the next call before it is in the cache, which takes 24 to 37 cycles.  With
+an array for each call the vectors take 9 (doubles), as long as scalars or less.
+
 ### Alignment
 
 The code of a kernel starts where a page does (_slp_code_set), so that what is where
