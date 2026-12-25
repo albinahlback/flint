@@ -652,6 +652,10 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 5, { 0xc4, 0x41, 0x19, 0x67, 0xcb }, "vpackuswb xmm9, xmm12, xmm11" },
     { 5, { 0xc5, 0xf8, 0x11, 0x5e, 0x10 }, "vmovups xmmword ptr [rsi + 16], xmm3" },
     { 6, { 0xc4, 0x01, 0x78, 0x11, 0x24, 0x5a }, "vmovups xmmword ptr [r10 + 2*r11], xmm12" },
+    { 7, { 0x62, 0xf2, 0x7d, 0xa9, 0x33, 0x5f, 0x01 }, "vpmovzxwd ymm3 {k1} {z}, xmmword ptr [rdi + 16]" },
+    { 11, { 0x62, 0xe2, 0x7d, 0xc9, 0x31, 0xa4, 0x08, 0x18, 0x00, 0x00, 0x00 }, "vpmovzxbd zmm20 {k1} {z}, xmmword ptr [rax + rcx + 24]" },
+    { 8, { 0x62, 0xa2, 0x7e, 0x29, 0x31, 0x4c, 0x1e, 0x01 }, "vpmovdb qword ptr [rsi + r11 + 8] {k1}, ymm17" },
+    { 8, { 0x62, 0xf2, 0x7e, 0x49, 0x33, 0x54, 0x24, 0x01 }, "vpmovdw ymmword ptr [rsp + 32] {k1}, zmm2" },
 };
 
 static void
@@ -1902,6 +1906,14 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_vx_m(s, X86_VMOVUPS_MX, 3, 0, x86_addr(X86_RSI, X86_NOREG, 0, 16));
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx_m(s, X86_VMOVUPS_MX, 12, 0, x86_addr(X86_R10, X86_R11, 1, 0));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex_mk(s, X86_VPMOVZXWD, 3, x86_addr(X86_RDI, X86_NOREG, 0, 16), 1, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex_mk(s, x86_zmm(X86_VPMOVZXBD), 20, x86_addr(X86_RAX, X86_RCX, 0, 24), 1, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex_mk(s, X86_VPMOVDB, 17, x86_addr(X86_RSI, X86_R11, 0, 8), 1, 0);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex_mk(s, x86_zmm(X86_VPMOVDW), 2, x86_addr(X86_RSP, X86_NOREG, 0, 32), 1, 0);
 }
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))

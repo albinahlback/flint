@@ -3511,11 +3511,8 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             int sz = _slp_elem_size(p, arr);
             slp_mins_ptr x;
 
-            /* (vectors of narrower elements under masks are not supported yet) */
+            /* (a vector of narrower elements) */
             int narrow = (p->vals[load ? r : s[0]].lanes > 1 && sz < 4);
-
-            if (narrow && masked)
-                return SLP_ERR_UNSUPPORTED;
 
             /* (_slp_split leaves only vectors under masks, with AVX-512) */
             if (masked)
@@ -3551,14 +3548,17 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                those of a float by a 32-bit mov) */
             if (masked)
             {
+                unsigned mop = load ? (narrow ? X86M_VLOADWK : X86M_VLOADK)
+                                    : (narrow ? X86M_VSTORENK : X86M_VSTOREK);
+
                 if (load)
                     d = _new(o, r);
                 else
                     d = _get(o, s[0]);
                 if (k == SLP_NONE)
-                    x = _op(o, load ? X86M_VLOADK : X86M_VSTOREK, load, 3 - load, OPS(d, base, c));
+                    x = _op(o, mop, load, 3 - load, OPS(d, base, c));
                 else
-                    x = _op(o, load ? X86M_VLOADXK : X86M_VSTOREXK, load, 4 - load, OPS(d, base, k, c));
+                    x = _op(o, mop + 1, load, 4 - load, OPS(d, base, k, c));
                 if (load)
                     o->map[r] = d;
             }

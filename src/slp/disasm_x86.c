@@ -742,12 +742,12 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
     {
         const char * sz = (op == 0x33) ? (zmm ? "ymmword" : "xmmword") : (zmm ? "xmmword" : "qword");
 
-        if (w || vvvv != 0 || k[0] != 0)
+        if (w || vvvv != 0 || (k[0] != 0 && (pp == 1) != (strchr(k, 'z') != NULL)))
             return 0;
         if (pp == 1)
-            _out(s, n, "vpmovzx%cd %s, %s ptr %s", (op == 0x33) ? 'w' : 'b', r[reg], sz, d->mem);
+            _out(s, n, "vpmovzx%cd %s%s, %s ptr %s", (op == 0x33) ? 'w' : 'b', r[reg], k, sz, d->mem);
         else
-            _out(s, n, "vpmovd%c %s ptr %s, %s", (op == 0x33) ? 'w' : 'b', sz, d->mem, r[reg]);
+            _out(s, n, "vpmovd%c %s ptr %s%s, %s", (op == 0x33) ? 'w' : 'b', sz, d->mem, k, r[reg]);
         return 1;
     }
 

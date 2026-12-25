@@ -1160,6 +1160,8 @@ typedef enum
     X86M_VSTOREN,                           /* ; fs, rb, imm: the low bits of each
                                                (AVX-512) */
     X86M_VSTORENX,                          /* ; fs, rb, ri, imm */
+    X86M_VLOADWK, X86M_VLOADWXK,            /* the same by k1, as X86M_VLOADK, ... */
+    X86M_VSTORENK, X86M_VSTORENXK,
     X86M_VSTOREL,                           /* ; fs, rb, imm: the low bytes of fs, in
                                                which they are already */
     X86M_VSTORELX,                          /* ; fs, rb, ri, imm */
