@@ -178,6 +178,7 @@ TEST_FUNCTION_START(slp_dce, state)
         slp_init(q2, ctx);
         slp_randtest_spec_init(spec);
         slp_randtest(p, spec, state, &o);
+        _slp_randtest_words(p, state);
 
         _dce_p = p;
         _dce_q = q;

@@ -1152,6 +1152,26 @@ _entry(slp_runner * R, slong ix, slp_arr arr, slp_val i, int64_t off, int write,
     return (slong) k;
 }
 
+/* The MAIN element at x, of sz bytes, to and from the value v: elements of Z/nZ may
+ * be of fewer bytes than the ring has. */
+static int
+_load_main(const slp_runner * R, gr_ptr v, gr_srcptr x, slong sz)
+{
+    if (sz == R->sz)
+        return gr_set(v, x, R->ctx);
+    _slp_word_set(v, _slp_word_get(x, sz), R->sz);
+    return GR_SUCCESS;
+}
+
+static int
+_store_main(const slp_runner * R, gr_ptr x, gr_srcptr v, slong sz)
+{
+    if (sz == R->sz)
+        return gr_set(x, v, R->ctx);
+    _slp_word_set(x, _slp_word_get(v, R->sz), sz);
+    return GR_SUCCESS;
+}
+
 /* op, from MOVE to SET_BITS, of class cls, on scalars.  R need not be of a
  * program. */
 static int
@@ -1227,8 +1247,8 @@ _run_lanes(slp_runner * R, slong ix, int debug)
                 CHECK(!word || !store || _fits(W(LANE(v, l)), sz), "stored value too wide");
                 if (word && store) _slp_word_set(x, W(LANE(v, l)), sz);
                 else if (word) W(LANE(v, l)) = _slp_word_get(x, sz);
-                else if (store) status |= gr_set(x, M(LANE(v, l)), R->ctx);
-                else status |= gr_set(M(LANE(v, l)), x, R->ctx);
+                else if (store) status |= _store_main(R, x, M(LANE(v, l)), sz);
+                else status |= _load_main(R, M(LANE(v, l)), x, sz);
             }
             break;
         }
@@ -1579,7 +1599,8 @@ _run(uint64_t * ret, slp_runner * R, int debug)
 
             case CODE(CLS_MAIN, SLP_OP_LOAD):
                 k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], 0, debug);
-                TRY(gr_set(M(r), GR_ENTRY(R->base[s[1]], k, R->sz), R->ctx));
+                sz = _slp_arg_size(R->p, R->p->arrs[d->aux].arg);
+                TRY(_load_main(R, M(r), GR_ENTRY(R->base[s[1]], k, sz), sz));
                 ix++;
                 break;
 
@@ -1608,7 +1629,8 @@ _run(uint64_t * ret, slp_runner * R, int debug)
 
             case CODE(CLS_MAIN, SLP_OP_STORE):
                 k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], 1, debug);
-                TRY(gr_set(GR_ENTRY(R->base[s[2]], k, R->sz), M(s[0]), R->ctx));
+                sz = _slp_arg_size(R->p, R->p->arrs[d->aux].arg);
+                TRY(_store_main(R, GR_ENTRY(R->base[s[2]], k, sz), M(s[0]), sz));
                 ix++;
                 break;
 

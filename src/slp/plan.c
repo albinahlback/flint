@@ -239,6 +239,11 @@ slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     if (B == NULL || B->isel == NULL)
         return SLP_ERR_UNSUPPORTED;
 
+    /* (the layouts do not have them yet) */
+    for (k = 0; k < p->nr_args; k++)
+        if (p->args[k].word != 0)
+            return SLP_ERR_UNSUPPORTED;
+
     /* what the caller asked for */
     for (k = 0; k < p->nr_args; k++)
     {

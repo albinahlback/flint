@@ -9,6 +9,8 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include "nmod.h"
+#include "gr.h"
 #include "slp.h"
 
 slp_val
@@ -77,6 +79,27 @@ void
 slp_arr_times(slp_t p, slp_arr arr, slp_val times)
 {
     p->arrs[arr].times = times;
+}
+
+int
+_slp_word_fits(const slp_t p, int word)
+{
+    int w = _slp_ctx_nmod(p->ctx);
+
+    return (word == 8 || word == 16 || word == 32) && word < w
+        && NMOD_CTX(p->ctx).n - 1 <= (UWORD(1) << word) - 1;
+}
+
+int
+slp_arr_word(slp_t p, slp_arr arr, int word)
+{
+    int w = _slp_ctx_nmod(p->ctx);
+
+    if (w == 0 || arr < 0 || (slong) arr >= p->nr_arrs || p->arrs[arr].type != SLP_MAIN
+            || (word != w && !_slp_word_fits(p, word)))
+        return SLP_ERR_ARG;
+    p->args[p->arrs[arr].arg].word = (uint8_t) ((word == w) ? 0 : word);
+    return SLP_SUCCESS;
 }
 
 void

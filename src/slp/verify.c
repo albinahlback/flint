@@ -98,7 +98,7 @@ _verify_tables(slp_srcptr p)
 
         type = a->is_array ? p->arrs[a->idx].type : p->vals[a->idx].type;
         if (a->word != 0 && (type != SLP_MAIN || (a->word != 8 && a->word != 16 && a->word != 32)
-                || a->word >= _slp_ctx_limb(p->ctx)))
+                || (a->word >= _slp_ctx_limb(p->ctx) && !(a->is_array && _slp_word_fits(p, a->word)))))
             return SLP_ERR_ARG;
     }
 

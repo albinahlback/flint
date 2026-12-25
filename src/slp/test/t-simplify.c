@@ -217,6 +217,7 @@ TEST_FUNCTION_START(slp_simplify, state)
         slp_init(q2, ctx);
         slp_randtest_spec_init(spec);
         slp_randtest(p, spec, state, &o);
+        _slp_randtest_words(p, state);
 
         _simplify_p = p;
         _simplify_q = q;

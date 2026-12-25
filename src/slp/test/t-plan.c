@@ -191,6 +191,44 @@ TEST_FUNCTION_START(slp_plan, state)
         gr_ctx_clear(ctx);
     }
 
+    /* elements of fewer bits than the ring has are not laid out yet, but are
+       printed */
+    {
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_plan_t plan;
+        slp_arr a;
+        slp_val x;
+        char * str;
+        int batch;
+
+        GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, 251));
+        slp_init(p, ctx);
+        slp_init(q, ctx);
+        slp_fit_length(p, 8, 8, 0);
+        a = slp_inplace(p, SLP_MAIN);
+        slp_arr_len(p, a, slp_const_z64(p, 1));
+        x = slp_load(p, a, slp_const_z64(p, 0), 0);
+        slp_store(p, a, slp_const_z64(p, 0), 0, slp_mul(p, x, x));
+        for (batch = 0; batch < 2; batch++)
+        {
+            CHECK(slp_arr_word(p, a, 32) == SLP_SUCCESS);
+            slp_plan_init(plan, p, batch);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_SUCCESS);
+            CHECK(slp_arr_word(p, a, 8) == SLP_SUCCESS);
+            if (batch)
+                CHECK(slp_batch(q, p, plan) == SLP_ERR_UNSUPPORTED);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_UNSUPPORTED);
+            slp_plan_clear(plan);
+        }
+        GR_MUST_SUCCEED(slp_get_str(&str, p));
+        CHECK(strstr(str, " as u8") != NULL);
+        flint_free(str);
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(ctx);
+    }
+
     slp_compiler_clear(c);
     TEST_FUNCTION_END(state);
 }

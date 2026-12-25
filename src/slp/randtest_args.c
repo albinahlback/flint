@@ -253,6 +253,17 @@ _slp_randtest_nmod(gr_ctx_t ctx, flint_rand_t state)
         GR_MUST_SUCCEED(gr_ctx_init_nmod(ctx, n));
 }
 
+void
+_slp_randtest_words(slp_t p, flint_rand_t state)
+{
+    slong k;
+
+    for (k = 0; k < p->nr_arrs; k++)
+        if (n_randint(state, 4) != 0)
+            /* (or not, if it does not fit) */
+            (void) slp_arr_word(p, (slp_arr) k, 8 << n_randint(state, 4));
+}
+
 /* Draws one value of the given type, as described by a. */
 static void
 _draw(void * x, uint8_t type, slp_randtest_arg_srcptr a, flint_rand_t state,
@@ -284,6 +295,7 @@ slp_randtest_args_init(slp_randtest_args_t a, const slp_t p)
     a->len = flint_calloc(FLINT_MAX(p->nr_args, 1), sizeof(slong));
     a->type = flint_malloc(FLINT_MAX(p->nr_args, 1));
     a->is_array = flint_malloc(FLINT_MAX(p->nr_args, 1));
+    a->word = flint_calloc(FLINT_MAX(p->nr_args, 1), 1);
 
     for (k = 0; k < p->nr_args; k++)
     {
@@ -293,7 +305,10 @@ slp_randtest_args_init(slp_randtest_args_t a, const slp_t p)
         a->type[k] = g->is_array ? p->arrs[g->idx].type : p->vals[g->idx].type;
 
         if (g->is_array)
+        {
+            a->word[k] = g->word;
             continue;
+        }
 
         if (a->type[k] == SLP_Z64) a->ptr[k] = flint_calloc(1, sizeof(int64_t));
         else if (a->type[k] == SLP_CARRY) a->ptr[k] = flint_calloc(1, sizeof(int));
@@ -301,10 +316,21 @@ slp_randtest_args_init(slp_randtest_args_t a, const slp_t p)
     }
 }
 
+/* An array of n elements for argument k. */
+static void *
+_init_vec(const slp_randtest_args_struct * a, slong k, slong n)
+{
+    if (a->word[k] != 0)
+        return flint_calloc(FLINT_MAX(n, 1), a->word[k] / 8);
+    if (a->type[k] == SLP_MAIN)
+        return gr_heap_init_vec(n, a->ctx);
+    return flint_malloc(FLINT_MAX(n, 1) * sizeof(int64_t));
+}
+
 static void
 _clear_arg(slp_randtest_args_t a, slong k)
 {
-    if (a->type[k] == SLP_MAIN)
+    if (a->type[k] == SLP_MAIN && a->word[k] == 0)
     {
         if (a->is_array[k]) gr_heap_clear_vec(a->ptr[k], a->len[k], a->ctx);
         else gr_heap_clear(a->ptr[k], a->ctx);
@@ -329,6 +355,7 @@ slp_randtest_args_clear(slp_randtest_args_t a)
     flint_free(a->len);
     flint_free(a->type);
     flint_free(a->is_array);
+    flint_free(a->word);
 }
 
 void
@@ -376,18 +403,18 @@ slp_randtest_args_rand(slp_randtest_args_t a, const slp_t p,
             _clear_arg(a, k);
 
         a->len[k] = n;
-        if (a->type[k] == SLP_MAIN)
-            a->ptr[k] = gr_heap_init_vec(n, ctx);
-        else
-            a->ptr[k] = flint_malloc(FLINT_MAX(n, 1) * sizeof(int64_t));
+        a->ptr[k] = _init_vec(a, k, n);
 
         for (j = 0; j < n; j++)
         {
-            void * x = (a->type[k] == SLP_MAIN)
+            uint64_t t = 0;
+            void * x = (a->word[k] != 0) ? (void *) &t : (a->type[k] == SLP_MAIN)
                 ? GR_ENTRY(a->ptr[k], j, sz)
                 : (void *) ((int64_t *) a->ptr[k] + j);
 
             _draw(x, a->type[k], spec->args + k, state, ctx, spec->edge);
+            if (a->word[k] != 0)
+                _slp_word_set((char *) a->ptr[k] + j * (a->word[k] / 8), _slp_word_get(&t, sz), a->word[k] / 8);
         }
     }
 }
@@ -399,7 +426,7 @@ static void *
 _entry(const slp_randtest_args_struct * a, slong k, slong j)
 {
     if (a->type[k] == SLP_MAIN)
-        return GR_ENTRY(a->ptr[k], j, a->ctx->sizeof_elem);
+        return GR_ENTRY(a->ptr[k], j, a->word[k] ? a->word[k] / 8 : a->ctx->sizeof_elem);
     if (a->type[k] == SLP_Z64)
         return (int64_t *) a->ptr[k] + j;
     return (int *) a->ptr[k] + j;
@@ -414,7 +441,7 @@ _check_signature(const slp_randtest_args_struct * a, const slp_randtest_args_str
         flint_throw(FLINT_ERROR, "slp_randtest_args: different signatures\n");
 
     for (k = 0; k < a->nr_args; k++)
-        if (a->type[k] != b->type[k] || a->is_array[k] != b->is_array[k])
+        if (a->type[k] != b->type[k] || a->is_array[k] != b->is_array[k] || a->word[k] != b->word[k])
             flint_throw(FLINT_ERROR, "slp_randtest_args: different signatures\n");
 }
 
@@ -445,15 +472,14 @@ slp_randtest_args_set(slp_randtest_args_t b, const slp_randtest_args_t a)
                 _clear_arg(b, k);
 
             b->len[k] = n;
-            if (b->type[k] == SLP_MAIN)
-                b->ptr[k] = gr_heap_init_vec(n, b->ctx);
-            else
-                b->ptr[k] = flint_malloc(FLINT_MAX(n, 1) * sizeof(int64_t));
+            b->ptr[k] = _init_vec(b, k, n);
         }
 
         for (j = 0; j < n; j++)
         {
-            if (a->type[k] == SLP_MAIN)
+            if (a->word[k] != 0)
+                memcpy(_entry(b, k, j), _entry(a, k, j), a->word[k] / 8);
+            else if (a->type[k] == SLP_MAIN)
                 GR_MUST_SUCCEED(gr_set(_entry(b, k, j), _entry(a, k, j), a->ctx));
             else if (a->type[k] == SLP_Z64)
                 *(int64_t *) _entry(b, k, j) = *(int64_t *) _entry(a, k, j);
@@ -497,7 +523,9 @@ slp_randtest_args_equal(const slp_randtest_args_t a, const slp_randtest_args_t b
         {
             int eq;
 
-            if (a->type[k] == SLP_MAIN)
+            if (a->word[k] != 0)
+                eq = (memcmp(_entry(a, k, j), _entry(b, k, j), a->word[k] / 8) == 0);
+            else if (a->type[k] == SLP_MAIN)
                 eq = _main_same(_entry(a, k, j), _entry(b, k, j), a->ctx);
             else if (a->type[k] == SLP_Z64)
                 eq = (*(int64_t *) _entry(a, k, j) == *(int64_t *) _entry(b, k, j));
@@ -536,7 +564,9 @@ slp_randtest_args_print(const slp_randtest_args_t a)
             if (j != 0)
                 flint_printf(", ");
 
-            if (a->type[k] == SLP_MAIN)
+            if (a->word[k] != 0)
+                flint_printf("%wu", (ulong) _slp_word_get(_entry(a, k, j), a->word[k] / 8));
+            else if (a->type[k] == SLP_MAIN)
                 GR_MUST_SUCCEED(gr_print(_entry(a, k, j), a->ctx));
             else if (a->type[k] == SLP_Z64)
                 flint_printf("%wd", (slong) *(int64_t *) _entry(a, k, j));

@@ -141,6 +141,7 @@ TEST_FUNCTION_START(slp_compiler, state)
             slp_init(q, ctx);
             slp_randtest_spec_init(spec);
             slp_randtest(p, spec, state, &o);
+        _slp_randtest_words(p, state);
 
             slp_simplify(q, p);
             slp_dce(q, q);

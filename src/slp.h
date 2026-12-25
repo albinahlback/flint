@@ -380,7 +380,12 @@ typedef const slp_arr_info_struct * slp_arr_info_srcptr;
  * than w, and the elements are of so many bits (and a scalar is passed as an
  * integer of these).  Those read are zero-extended, and it is undefined
  * behaviour to store a value not below 2^word.  This is made by
- * _slp_lower_nmod; the builders set word to 0. */
+ * _slp_lower_nmod.
+ *
+ * Over Z/nZ, arrays of MAIN elements may be so too, with word less than the
+ * width of the elements of the ring, and n <= 2^word, so that all fit.
+ * What the program does is the same.  The builders set word to 0; see
+ * slp_arr_word. */
 typedef struct
 {
     uint8_t is_array;
@@ -689,8 +694,11 @@ void _slp_copy_perms(slp_t q, const slp_t p);
 enum { SLP_PERM_ANY, SLP_PERM_SAME, SLP_PERM_ROTATE, SLP_PERM_EXCHANGE };
 int _slp_perm_kind(int * k, const uint8_t * ix, int nr);
 
-/* The size in bytes of a MAIN argument k of p, or of its elements, held in
- * words when run (over the limb ring or a float ring). */
+/* Whether the elements of the ring of p can be in memory in word bits, 8, 16 or 32,
+ * fewer than the ring has. */
+int _slp_word_fits(const slp_t p, int word);
+
+/* The size in bytes of a MAIN argument k of p, or of its elements. */
 SLP_INLINE int _slp_arg_size(const slp_struct * p, slong k)
 {
     return (p->args[k].word != 0) ? p->args[k].word / 8 : (int) p->ctx->sizeof_elem;
@@ -848,6 +856,13 @@ void slp_arr_len(slp_t p, slp_arr arr, slp_val len);
 /* Makes the number of elements of arr len * times, for a Z64 value times
  * that is an argument or a constant, as len must be (or 1, for SLP_NONE). */
 void slp_arr_times(slp_t p, slp_arr arr, slp_val times);
+
+/* Says that the elements of arr, of type MAIN over Z/nZ, are in memory as
+ * unsigned integers of word bits, 8, 16, 32 or 64, in [0, n), where n <= 2^word,
+ * and word is at most the width of the elements of the ring (which it is if
+ * nothing is said).  Scalars are always as the ring has them.  Returns
+ * SLP_SUCCESS, or SLP_ERR_ARG, with p as it was, if arr or word is not such. */
+int slp_arr_word(slp_t p, slp_arr arr, int word);
 
 /* Constants *****************************************************************/
 
@@ -1338,8 +1353,8 @@ void slp_plan_fix_native(slp_plan_t plan, slong k);
  *     argument (0 lanes, of other words, shared with more than one lane, or
  *     shared though written);
  *   - SLP_ERR_UNSUPPORTED if there is no JIT for the target, the ring is
- *     not one of words, a length varies, layouts fixed have different
- *     lanes, or one has digits;
+ *     not one of words, an array has a word (see slp_arr_word), a length
+ *     varies, layouts fixed have different lanes, or one has digits;
  *
  * and then the layouts are unspecified, but what was asked for is kept. */
 int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts);
@@ -1357,7 +1372,7 @@ int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr o
  * (without the inner loop if W = 1), and these loops are said to have
  * independent iterations.  Returns SLP_SUCCESS, SLP_ERR_ARG if
  * plan is not one for a batch of p, or SLP_ERR_UNSUPPORTED if p has a RETURN
- * other than as its last instruction, or SEAMs; q is then only good for
+ * other than as its last instruction, or SEAMs, or an array with a word; q is then only good for
  * being cleared or reset. */
 int slp_batch(slp_t q, const slp_t p, const slp_plan_t plan);
 
@@ -1448,6 +1463,7 @@ typedef struct
     slong * len;                /* per argument: length of an array, or 0 */
     uint8_t * type;
     uint8_t * is_array;
+    uint8_t * word;             /* of the elements of an array, as in slp_arg_struct */
     slong nr_args;
     gr_ctx_struct * ctx;
 }
@@ -1510,6 +1526,9 @@ ulong _slp_randtest_modulus(flint_rand_t state);
 /* Initialises ctx to Z/nZ for a random n, a prime at times, with elements of
  * 64 or 32 bits (where the programs over it can be compiled). */
 void _slp_randtest_nmod(gr_ctx_t ctx, flint_rand_t state);
+
+/* Gives arrays of p, if over Z/nZ, random words that they may have. */
+void _slp_randtest_words(slp_t p, flint_rand_t state);
 
 /* Instructions **************************************************************/
 

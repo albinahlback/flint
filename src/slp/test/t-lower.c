@@ -1114,6 +1114,7 @@ TEST_FUNCTION_START(slp_lower, state)
             slp_randtest_spec_init(spec);
             slp_init(p, ctx);
             slp_randtest(p, spec, state, &o);
+            _slp_randtest_words(p, state);
             _lower_compile_all(c, p, spec, state, 4);
 
             if (loop)

@@ -278,6 +278,9 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
 
     if (!plan->batch || w < 1 || plan->nr_args != p->nr_args)
         return SLP_ERR_ARG;
+    for (k = 0; k < p->nr_args; k++)
+        if (p->args[k].word != 0)
+            return SLP_ERR_UNSUPPORTED;
 
     for (ix = 0; ix < nr_ins; ix++)
     {

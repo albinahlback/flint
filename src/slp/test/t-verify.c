@@ -261,6 +261,54 @@ TEST_FUNCTION_START(slp_verify, state)
         TEST_FUNCTION_FAIL("\n");
     slp_clear(p);
 
+    /* elements of Z/nZ of fewer bits in memory, if n <= 2^word: each word for a
+       few n, with elements of 32 bits and of 64 in the ring */
+    {
+        static const ulong mods[] = { 1, 17, 256, 257, 65536, 65537, UWORD(0xffffffff), 0 };
+        int i, e, word;
+
+        for (e = 32; e <= FLINT_BITS; e *= 2)
+            for (i = 0; i < 8; i++)
+                for (word = 0; word <= 128; word += 8)
+                {
+                    /* (the last is 2^32, or 2^32 + 1, only of 64 bits) */
+                    ulong m = (mods[i] != 0) ? mods[i] : (UWORD(1) << (FLINT_BITS / 2)) + (word % 16 != 0);
+                    int fits = (word == e || ((word == 8 || word == 16 || word == 32) && word < e
+                                && (m - 1) >> (word - 1) >> 1 == 0));
+                    gr_ctx_t ctx;
+                    slp_arr a, b;
+
+                    if (mods[i] == 0 && e == 32)
+                        continue;
+                    if (e == 32) GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, (unsigned int) m));
+                    else gr_ctx_init_nmod(ctx, m);
+                    slp_init(p, ctx);
+                    a = slp_input(p, SLP_MAIN);
+                    b = slp_input(p, SLP_Z64);
+                    n = slp_scalar(p, SLP_MAIN);
+                    slp_arr_len(p, a, slp_const_z64(p, 5));
+                    slp_arr_len(p, b, slp_const_z64(p, 5));
+                    if (slp_arr_word(p, a, word) != (fits ? SLP_SUCCESS : SLP_ERR_ARG)
+                            || p->args[0].word != ((fits && word != e) ? word : 0)
+                            || slp_arr_word(p, b, word) != SLP_ERR_ARG
+                            || slp_arr_word(p, 2, word) != SLP_ERR_ARG)
+                        TEST_FUNCTION_FAIL("n = %wu, %d bits, word %d\n", m, e, word);
+                    if (_check_verify(p, SLP_SUCCESS, -1, "words over nmod"))
+                        TEST_FUNCTION_FAIL("\n");
+                    p->args[0].word = (uint8_t) word;
+                    if (_check_verify(p, ((fits && word != e) || word == 0) ? SLP_SUCCESS : SLP_ERR_ARG, -1,
+                                "a word over nmod"))
+                        TEST_FUNCTION_FAIL("n = %wu, %d bits, word %d\n", m, e, word);
+                    /* (scalars are as in the ring) */
+                    p->args[0].word = 0;
+                    p->args[2].word = 8;
+                    if (_check_verify(p, SLP_ERR_ARG, -1, "a word of a scalar over nmod"))
+                        TEST_FUNCTION_FAIL("\n");
+                    slp_clear(p);
+                    gr_ctx_clear(ctx);
+                }
+    }
+
     slp_init(p, zz);
     slp_fit_length(p, 8, 8, 0);
     n = slp_scalar(p, SLP_MAIN);

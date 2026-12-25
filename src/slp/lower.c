@@ -726,7 +726,9 @@ _signature(slp_lower_struct * o)
             o->map[g->idx] = slp_scalar(q, (slp_type_t) p->vals[g->idx].type);
 
         /* (in memory as they were, which may be narrower than the limbs) */
-        if (_slp_ctx_nmod(p->ctx) < o->w
+        if (g->word != 0)
+            q->args[k].word = g->word;
+        else if (_slp_ctx_nmod(p->ctx) < o->w
                 && (g->is_array ? p->arrs[g->idx].type : p->vals[g->idx].type) == SLP_MAIN)
             q->args[k].word = (uint8_t) _slp_ctx_nmod(p->ctx);
     }
