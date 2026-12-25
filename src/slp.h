@@ -606,7 +606,8 @@ slp_word_t;
  * If shared, there is one copy, which all instances read, and W = 1.
  *
  * If radix is 0, an element is one word, as the ring has it (an int64_t for
- * Z64).  Otherwise it is the sum of its words, the digits, times 2^(radix
+ * Z64), or over Z/nZ, an unsigned integer in [0, n) of fewer bits, 8, 16 or
+ * 32, if n is at most 2^word.  Otherwise it is the sum of its words, the digits, times 2^(radix
  * d), where the digits are below 2^digit, and need not be below 2^radix.
  * (Not supported yet.) */
 typedef struct
@@ -641,8 +642,9 @@ size_t slp_layout_size(const slp_layout_t l, slong len, slong m);
 
 /* Sets the array r, of layout l, to that whose element i of instance j is
  * element j * stride + i of x, for i < len and j < m, and its padding to
- * instance m - 1.  If l is shared, only instance 0 is read.  ctx is the ring of the
- * elements, or NULL for Z64.  r and x must not overlap. */
+ * instance m - 1.  If l is shared, only instance 0 is read.  ctx is the ring
+ * of the elements, or NULL for Z64.  The elements of x are as the ring has
+ * them, whatever the word of l.  r and x must not overlap. */
 void slp_pack(void * r, const slp_layout_t l, gr_srcptr x, slong stride, slong len, slong m,
         gr_ctx_struct * ctx);
 
@@ -694,9 +696,9 @@ void _slp_copy_perms(slp_t q, const slp_t p);
 enum { SLP_PERM_ANY, SLP_PERM_SAME, SLP_PERM_ROTATE, SLP_PERM_EXCHANGE };
 int _slp_perm_kind(int * k, const uint8_t * ix, int nr);
 
-/* Whether the elements of the ring of p can be in memory in word bits, 8, 16 or 32,
- * fewer than the ring has. */
-int _slp_word_fits(const slp_t p, int word);
+/* Whether the elements of ctx, Z/nZ, can be in memory in word bits, 8, 16 or
+ * 32, fewer than the ring has; 0 for other rings. */
+int _slp_word_fits(const gr_ctx_t ctx, int word);
 
 /* The size in bytes of a MAIN argument k of p, or of its elements. */
 SLP_INLINE int _slp_arg_size(const slp_struct * p, slong k)
@@ -1305,6 +1307,7 @@ typedef struct
     slp_layout_ptr args;        /* by argument, in the order declared */
     uint8_t * fixed;            /* ... whether the caller chose its layout */
     slong nr_args;
+    int word;                   /* as slp_plan_word was given, or 0 */
     slp_layout_struct ret[2];   /* of the returned values */
     int nr_ret;
     int batch;
@@ -1329,9 +1332,16 @@ void slp_plan_clear(slp_plan_t plan);
  * array that is written cannot be.  Undoes slp_plan_fix. */
 void slp_plan_share(slp_plan_t plan, slong k, int shared);
 
+/* Asks for elements of word bits, 8, 16, 32 or 64, in memory for all MAIN
+ * arrays that are not fixed, those of scalars that vary and of the values
+ * returned by a batch included; or if word is 0, as at first, for elements
+ * as p has them: those of an array as slp_arr_word said, others as in the
+ * ring.  Fewer bits than the ring has are for Z/nZ, if n is at most 2^word,
+ * and are often faster for arrays larger than the caches. */
+void slp_plan_word(slp_plan_t plan, int word);
+
 /* Fixes the layout of argument k to l, shared or not as l is; or to that of
- * the ring, with the instances one after the other, shared or not as it
- * was. */
+ * p, with the instances one after the other, shared or not as it was. */
 void slp_plan_fix(slp_plan_t plan, slong k, const slp_layout_t l);
 void slp_plan_fix_native(slp_plan_t plan, slong k);
 
@@ -1350,11 +1360,12 @@ void slp_plan_fix_native(slp_plan_t plan, slong k);
  * Returns SLP_SUCCESS, or
  *
  *   - SLP_ERR_ARG if plan is not of p, or a layout is not valid for its
- *     argument (0 lanes, of other words, shared with more than one lane, or
- *     shared though written);
+ *     argument (0 lanes, of words it cannot have, shared with more than one
+ *     lane, or shared though written), or the elements cannot have the word
+ *     asked for;
  *   - SLP_ERR_UNSUPPORTED if there is no JIT for the target, the ring is
- *     not one of words, an array has a word (see slp_arr_word), a length
- *     varies, layouts fixed have different lanes, or one has digits;
+ *     not one of words, a length varies, layouts fixed have different
+ *     lanes, or one has digits;
  *
  * and then the layouts are unspecified, but what was asked for is kept. */
 int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts);
@@ -1364,7 +1375,8 @@ int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr o
  * after slp_plan gave SLP_SUCCESS for p, for a batch.  The arguments of q
  * are those of p, with input arrays for scalars that vary, then an output
  * array for each value that p returns, and then m, a Z64 >= 0 that the lanes
- * W of plan divide.  q is
+ * W of plan divide.  The words of the arrays are those of plan, whatever
+ * those of p.  q is
  *
  *     for b in 0..m/W: for l in 0..W: p, with element i of an array that
  *         varies, of len elements, being element (b len + i) W + l
@@ -1372,13 +1384,13 @@ int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr o
  * (without the inner loop if W = 1), and these loops are said to have
  * independent iterations.  Returns SLP_SUCCESS, SLP_ERR_ARG if
  * plan is not one for a batch of p, or SLP_ERR_UNSUPPORTED if p has a RETURN
- * other than as its last instruction, or SEAMs, or an array with a word; q is then only good for
+ * other than as its last instruction, or SEAMs; q is then only good for
  * being cleared or reset. */
 int slp_batch(slp_t q, const slp_t p, const slp_plan_t plan);
 
 /* Compiles p into f as slp_compile does, but as plan, from slp_plan, says:
- * for its target and options, and if it is for a batch, the program of
- * slp_batch. */
+ * for its target and options, with arrays of the words it says, and if it
+ * is for a batch, the program of slp_batch. */
 int slp_compile_plan(slp_code_t f, slp_compiler_t c, const slp_t p, const slp_plan_t plan);
 
 /* Random programs ***********************************************************/

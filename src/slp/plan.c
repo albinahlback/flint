@@ -16,7 +16,7 @@
 /* What fixed says of an argument. */
 #define PLAN_FREE   0
 #define PLAN_FIXED  1       /* to the layout in args */
-#define PLAN_NATIVE 2       /* to that of the ring, with 1 lane */
+#define PLAN_NATIVE 2       /* to that of p, with 1 lane */
 
 static slp_type_t
 _arg_type(const slp_t p, slong k)
@@ -57,6 +57,12 @@ slp_plan_share(slp_plan_t plan, slong k, int shared)
 }
 
 void
+slp_plan_word(slp_plan_t plan, int word)
+{
+    plan->word = word;
+}
+
+void
 slp_plan_fix(slp_plan_t plan, slong k, const slp_layout_t l)
 {
     FLINT_ASSERT(k >= 0 && k < plan->nr_args);
@@ -84,10 +90,57 @@ _native(slp_layout_ptr l, slp_type_t type, const slp_t p, int lanes, int shared)
     return status;
 }
 
+/* Whether argument k of p is an array as compiled: one of p, or a scalar
+ * that varies. */
+static int
+_in_memory(const slp_plan_struct * plan, const slp_t p, slong k)
+{
+    return p->args[k].is_array || (plan->batch && !plan->args[k].shared);
+}
+
+/* Sets the layouts of the arguments that are not fixed, and those of the
+ * values returned by ret (if any are), with plan->lanes. */
+static int
+_set_layouts(slp_plan_struct * plan, const slp_t p, slp_ins_srcptr ret)
+{
+    slong k;
+    int status;
+
+    for (k = 0; k < p->nr_args; k++)
+    {
+        slp_layout_ptr l = plan->args + k;
+
+        if (plan->fixed[k] == PLAN_FIXED)
+            continue;
+        status = _native(l, _arg_type(p, k), p, plan->lanes, l->shared);
+        if (status != SLP_SUCCESS)
+            return status;
+        if (p->args[k].word != 0)
+            l->word = p->args[k].word;
+        if (plan->word != 0 && plan->fixed[k] == PLAN_FREE && _arg_type(p, k) == SLP_MAIN
+                && _in_memory(plan, p, k))
+            l->word = plan->word;
+    }
+
+    for (k = 0; k < plan->nr_ret; k++)
+    {
+        slp_type_t type = (slp_type_t) p->vals[ret->in[k]].type;
+
+        status = _native(plan->ret + k, type, p, plan->lanes, 0);
+        if (status != SLP_SUCCESS)
+            return status;
+        if (plan->word != 0 && plan->batch && type == SLP_MAIN)
+            plan->ret[k].word = plan->word;
+    }
+
+    return SLP_SUCCESS;
+}
+
 /* Checks the layout l that the caller fixed for argument k of p. */
 static int
-_check_fixed(const slp_layout_struct * l, const slp_t p, slong k)
+_check_fixed(const slp_plan_struct * plan, const slp_t p, slong k)
 {
+    const slp_layout_struct * l = plan->args + k;
     slp_layout_t e;
     int status;
 
@@ -99,6 +152,8 @@ _check_fixed(const slp_layout_struct * l, const slp_t p, slong k)
     status = _native(e, _arg_type(p, k), p, l->lanes, l->shared);
     if (status != SLP_SUCCESS)
         return status;
+    if (_arg_type(p, k) == SLP_MAIN && _in_memory(plan, p, k) && _slp_word_fits(p->ctx, l->word))
+        e->word = l->word;
     return slp_layout_equal(l, e) ? SLP_SUCCESS : SLP_ERR_ARG;
 }
 
@@ -239,10 +294,21 @@ slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     if (B == NULL || B->isel == NULL)
         return SLP_ERR_UNSUPPORTED;
 
-    /* (the layouts do not have them yet) */
+    /* (limbs of programs that were lowered may have words that nothing says
+       they fit in) */
     for (k = 0; k < p->nr_args; k++)
-        if (p->args[k].word != 0)
+        if (p->args[k].word != 0 && !_slp_word_fits(p->ctx, p->args[k].word))
             return SLP_ERR_UNSUPPORTED;
+    if (plan->word != 0 && !_slp_word_fits(p->ctx, plan->word))
+    {
+        slp_layout_t e;
+
+        status = slp_layout_native(e, SLP_MAIN, p->ctx, 1);
+        if (status != SLP_SUCCESS)
+            return status;
+        if (plan->word != e->word)
+            return SLP_ERR_ARG;
+    }
 
     /* what the caller asked for */
     for (k = 0; k < p->nr_args; k++)
@@ -254,7 +320,7 @@ slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
             return SLP_ERR_ARG;
         if (plan->fixed[k] == PLAN_FIXED)
         {
-            status = _check_fixed(l, p, k);
+            status = _check_fixed(plan, p, k);
             if (status != SLP_SUCCESS)
                 return status;
         }
@@ -288,22 +354,11 @@ slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
         while (plan->nr_ret < 2 && p->ins[ix].in[plan->nr_ret] != SLP_NONE)
             plan->nr_ret++;
 
+    /* (the words, by which the lanes are chosen, and then the lanes) */
+    plan->lanes = 1;
+    status = _set_layouts(plan, p, p->ins + ix);
+    if (status != SLP_SUCCESS)
+        return status;
     _choose(plan, c, p, lanes);
-
-    for (k = 0; k < p->nr_args; k++)
-        if (plan->fixed[k] != PLAN_FIXED)
-        {
-            status = _native(plan->args + k, _arg_type(p, k), p, plan->lanes, plan->args[k].shared);
-            if (status != SLP_SUCCESS)
-                return status;
-        }
-
-    for (k = 0; k < plan->nr_ret; k++)
-    {
-        status = _native(plan->ret + k, (slp_type_t) p->vals[p->ins[ix].in[k]].type, p, plan->lanes, 0);
-        if (status != SLP_SUCCESS)
-            return status;
-    }
-
-    return SLP_SUCCESS;
+    return _set_layouts(plan, p, p->ins + ix);
 }

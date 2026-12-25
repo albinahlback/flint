@@ -191,42 +191,138 @@ TEST_FUNCTION_START(slp_plan, state)
         gr_ctx_clear(ctx);
     }
 
-    /* elements of fewer bits than the ring has are not laid out yet, but are
-       printed */
+    /* elements of fewer bits than the ring has: (a[1], b[1] in place, s, z) ->
+       b[0] = a[0] s + b[0], returned with z, mod 251 */
     {
         gr_ctx_t ctx;
-        slp_t p, q;
+        slp_t p;
         slp_plan_t plan;
-        slp_arr a;
-        slp_val x;
+        slp_layout_t l;
+        slp_arr a, b;
+        slp_val s, x, z0, z;
         char * str;
-        int batch;
+        int e, batch;
 
-        GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, 251));
-        slp_init(p, ctx);
-        slp_init(q, ctx);
-        slp_fit_length(p, 8, 8, 0);
-        a = slp_inplace(p, SLP_MAIN);
-        slp_arr_len(p, a, slp_const_z64(p, 1));
-        x = slp_load(p, a, slp_const_z64(p, 0), 0);
-        slp_store(p, a, slp_const_z64(p, 0), 0, slp_mul(p, x, x));
-        for (batch = 0; batch < 2; batch++)
+        for (e = 0; e < 4; e++)
         {
-            CHECK(slp_arr_word(p, a, 32) == SLP_SUCCESS);
+            batch = e & 1;
+            if (e < 2)
+                GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, 251));
+            else
+                gr_ctx_init_nmod(ctx, 251);
+            slp_init(p, ctx);
+            slp_fit_length(p, 8, 8, 0);
+            a = slp_input(p, SLP_MAIN);
+            b = slp_inplace(p, SLP_MAIN);
+            s = slp_scalar(p, SLP_MAIN);
+            z = slp_scalar(p, SLP_Z64);
+            z0 = slp_const_z64(p, 0);
+            slp_arr_len(p, a, slp_const_z64(p, 1));
+            slp_arr_len(p, b, slp_const_z64(p, 1));
+            x = slp_fma(p, slp_load(p, a, z0, 0), s, slp_load(p, b, z0, 0));
+            slp_store(p, b, z0, 0, x);
+            slp_return2(p, x, z);
+
+#define WORDS(wa, wb, ws, wr) CHECK(slp_plan(plan, c, p, &opts) == SLP_SUCCESS \
+        && plan->args[0].word == (wa) && plan->args[1].word == (wb) && plan->args[2].word == (ws) \
+        && plan->args[3].word == 64 && plan->ret[0].word == (wr) && plan->ret[1].word == 64)
+#define RING (e < 2 ? 32 : 64)
+
+            /* as p has them */
             slp_plan_init(plan, p, batch);
-            CHECK(slp_plan(plan, c, p, &opts) == SLP_SUCCESS);
+            WORDS(RING, RING, RING, RING);
             CHECK(slp_arr_word(p, a, 8) == SLP_SUCCESS);
+            WORDS(8, RING, RING, RING);
+            GR_MUST_SUCCEED(slp_get_str(&str, p));
+            CHECK(strstr(str, " as u8") != NULL);
+            flint_free(str);
+
+            /* asked for, but for scalars that are passed as they are */
+            slp_plan_word(plan, 16);
+            WORDS(16, 16, batch ? 16 : RING, batch ? 16 : RING);
+            slp_plan_word(plan, RING);
+            WORDS(RING, RING, RING, RING);
+            slp_plan_word(plan, 8);
             if (batch)
-                CHECK(slp_batch(q, p, plan) == SLP_ERR_UNSUPPORTED);
-            CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_UNSUPPORTED);
+            {
+                slp_plan_share(plan, 2, 1);
+                WORDS(8, 8, RING, 8);
+                slp_plan_share(plan, 0, 1);
+                WORDS(8, 8, RING, 8);
+                slp_plan_share(plan, 2, 0);
+                slp_plan_share(plan, 0, 0);
+            }
+
+            /* or as fixed, whatever is asked for */
+            slp_plan_fix_native(plan, 0);
+            slp_plan_fix_native(plan, 1);
+            WORDS(8, RING, batch ? 8 : RING, batch ? 8 : RING);
+            slp_plan_share(plan, 0, 0);
+            slp_plan_share(plan, 1, 0);
+            slp_layout_native(l, SLP_MAIN, ctx, 1);
+            l->word = 16;
+            slp_plan_fix(plan, 0, l);
+            WORDS(16, 8, batch ? 8 : RING, batch ? 8 : RING);
+            slp_plan_word(plan, 0);
+            WORDS(16, RING, RING, RING);
+
+            /* a scalar has another word only where it is an array */
+            slp_plan_fix(plan, 2, l);
+            if (batch)
+                WORDS(16, RING, 16, RING);
+            else
+                CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_ARG);
+            l->shared = batch;
+            slp_plan_fix(plan, 2, l);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_ARG);
+            slp_plan_share(plan, 2, 0);
+            WORDS(16, RING, RING, RING);
+
+            /* no such words, whether asked for or fixed */
+            slp_plan_word(plan, 24);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_ARG);
+            slp_plan_word(plan, 128);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_ARG);
+            slp_plan_word(plan, 0);
+            l->shared = 0;
+            l->word = 24;
+            slp_plan_fix(plan, 0, l);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_ARG);
             slp_plan_clear(plan);
+            slp_clear(p);
+            gr_ctx_clear(ctx);
+
+            /* n does not fit; other rings; limbs with words from lowering */
+            if (e < 2)
+                GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, 257));
+            else
+                gr_ctx_init_uint(ctx, 32);
+            slp_init(p, ctx);
+            a = slp_input(p, SLP_MAIN);
+            slp_arr_len(p, a, slp_const_z64(p, 1));
+            slp_plan_init(plan, p, batch);
+            slp_plan_word(plan, 8);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_ARG);
+            slp_plan_word(plan, 32);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_SUCCESS && plan->args[0].word == 32);
+            slp_plan_word(plan, 0);
+            slp_layout_native(l, SLP_MAIN, ctx, 1);
+            l->word = 8;
+            slp_plan_fix(plan, 0, l);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_ARG);
+            slp_plan_share(plan, 0, 0);
+            if (e >= 2)
+            {
+                p->args[0].word = 8;
+                CHECK(slp_verify(NULL, p) == SLP_SUCCESS);
+                CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_UNSUPPORTED);
+            }
+            slp_plan_clear(plan);
+            slp_clear(p);
+            gr_ctx_clear(ctx);
+#undef WORDS
+#undef RING
         }
-        GR_MUST_SUCCEED(slp_get_str(&str, p));
-        CHECK(strstr(str, " as u8") != NULL);
-        flint_free(str);
-        slp_clear(p);
-        slp_clear(q);
-        gr_ctx_clear(ctx);
     }
 
     slp_compiler_clear(c);

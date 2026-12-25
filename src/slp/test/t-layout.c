@@ -21,7 +21,7 @@
  * byte, with guards around what is written. */
 TEST_FUNCTION_START(slp_layout, state)
 {
-    slong iter;
+    slong iter, nr_narrow = 0;
 
     for (iter = 0; iter < 5000 * flint_test_multiplier(); iter++)
     {
@@ -30,11 +30,12 @@ TEST_FUNCTION_START(slp_layout, state)
         slp_layout_t l, l2;
         slp_type_t type = SLP_MAIN;
         int kind = SLP_WORD_UINT, word = 64, lanes, shared;
-        slong len, m, mm, stride, sz, w, nx, i, j, k, blocks;
+        slong len, m, mm, stride, sz, rsz, w, nx, i, j, k, blocks;
+        ulong n = 0;
         unsigned char * x, * y, * r, * e;
         size_t nr;
 
-        switch (n_randint(state, 7))
+        switch (n_randint(state, 11))
         {
             case 0: gr_ctx_init_limb(ring); break;
             case 1: word = 8;  gr_ctx_init_uint(ring, 8);  break;
@@ -42,7 +43,17 @@ TEST_FUNCTION_START(slp_layout, state)
             case 3: word = 32; gr_ctx_init_uint(ring, 32); break;
             case 4: kind = SLP_WORD_FLOAT; GR_MUST_SUCCEED(gr_ctx_init_dfloat(ring, 1, 0)); break;
             case 5: kind = SLP_WORD_FLOAT; word = 32; gr_ctx_init_ffloat(ring); break;
-            default: gr_ctx_init_limb(ring); type = SLP_Z64; ctx = NULL;
+            case 6: gr_ctx_init_limb(ring); type = SLP_Z64; ctx = NULL; break;
+            /* Z/nZ, whose elements may have fewer bits if n fits */
+            default: n = (UWORD(1) << (8 << n_randint(state, 3)));
+                     n = n_randint(state, 2) ? n : 1 + n_randint(state, n);
+                     if (n_randint(state, 2) && n <= UWORD(0xffffffff))
+                     {
+                         word = 32;
+                         GR_MUST_SUCCEED(gr_ctx_init_nmod32(ring, (unsigned int) n));
+                     }
+                     else
+                         GR_MUST_SUCCEED(gr_ctx_init_nmod(ring, n));
         }
 
         shared = (n_randint(state, 5) == 0);
@@ -51,7 +62,7 @@ TEST_FUNCTION_START(slp_layout, state)
         m = n_randint(state, 50);
         stride = len + n_randint(state, 4);
         mm = shared ? 1 : m;            /* the instances stored */
-        sz = word / 8;
+        rsz = word / 8;
         w = lanes;
 
         if (slp_layout_native(l, type, ctx, lanes) != SLP_SUCCESS)
@@ -59,6 +70,17 @@ TEST_FUNCTION_START(slp_layout, state)
         l->shared = shared;
         if (l->kind != kind || l->word != word || l->lanes != lanes || l->nr_words != 1 || l->radix != 0)
             TEST_FUNCTION_FAIL("native layout wrong (word %d)\n", word);
+        if (n != 0)
+        {
+            int narrow = 8 << n_randint(state, 4);
+
+            if (narrow < word && n - 1 <= (UWORD(1) << narrow) - 1)
+            {
+                l->word = word = narrow;
+                nr_narrow++;
+            }
+        }
+        sz = word / 8;
 
         *l2 = *l;
         if (!slp_layout_equal(l, l2))
@@ -72,13 +94,15 @@ TEST_FUNCTION_START(slp_layout, state)
         if (nr != (size_t) (blocks * w * len * sz))
             TEST_FUNCTION_FAIL("size %wu (len %wd, m %wd, lanes %d)\n", (ulong) nr, len, m, lanes);
 
-        nx = (mm * stride + 1) * sz;
+        nx = (mm * stride + 1) * rsz;
         x = flint_malloc(nx);
         y = flint_malloc(nx);
         r = flint_malloc(nr + 2 * LAYOUT_GUARD);
         e = flint_malloc(nr + 2 * LAYOUT_GUARD);
         for (k = 0; k < nx; k++)
             x[k] = n_randint(state, 256);
+        for (k = 0; k < nx / rsz && n != 0; k++)
+            _slp_word_set(x + k * rsz, n_randint(state, 4) ? n_randlimb(state) % n : n - 1, rsz);
         memset(r, 0xa5, nr + 2 * LAYOUT_GUARD);
         memset(e, 0xa5, nr + 2 * LAYOUT_GUARD);
 
@@ -86,8 +110,8 @@ TEST_FUNCTION_START(slp_layout, state)
            padding */
         for (j = 0; j < blocks * w; j++)
             for (i = 0; i < len; i++)
-                memcpy(e + LAYOUT_GUARD + (((j / w) * len + i) * w + j % w) * sz,
-                        x + (FLINT_MIN(j, mm - 1) * stride + i) * sz, sz);
+                _slp_word_set(e + LAYOUT_GUARD + (((j / w) * len + i) * w + j % w) * sz,
+                        _slp_word_get(x + (FLINT_MIN(j, mm - 1) * stride + i) * rsz, rsz), sz);
 
         slp_pack(r + LAYOUT_GUARD, l, x, stride, len, m, ctx);
         if (memcmp(r, e, nr + 2 * LAYOUT_GUARD) != 0)
@@ -103,7 +127,7 @@ TEST_FUNCTION_START(slp_layout, state)
         slp_unpack(y, stride, r + LAYOUT_GUARD, l, len, m, ctx);
         for (k = 0; k < nx; k++)
         {
-            int in = (k / sz < mm * stride && (k / sz) % stride < len);
+            int in = (k / rsz < mm * stride && (k / rsz) % stride < len);
 
             if (y[k] != (in ? x[k] : 0x3c))
                 TEST_FUNCTION_FAIL("unpack (word %d, lanes %d, shared %d, len %wd, m %wd, stride %wd)\n",
@@ -116,6 +140,9 @@ TEST_FUNCTION_START(slp_layout, state)
         flint_free(e);
         gr_ctx_clear(ring);
     }
+
+    if (nr_narrow < iter / 20)
+        TEST_FUNCTION_FAIL("%wd layouts of fewer bits\n", nr_narrow);
 
     /* elements that are not words */
     {

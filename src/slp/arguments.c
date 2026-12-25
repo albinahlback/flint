@@ -82,12 +82,12 @@ slp_arr_times(slp_t p, slp_arr arr, slp_val times)
 }
 
 int
-_slp_word_fits(const slp_t p, int word)
+_slp_word_fits(const gr_ctx_t ctx, int word)
 {
-    int w = _slp_ctx_nmod(p->ctx);
+    int w = _slp_ctx_nmod(ctx);
 
     return (word == 8 || word == 16 || word == 32) && word < w
-        && NMOD_CTX(p->ctx).n - 1 <= (UWORD(1) << word) - 1;
+        && NMOD_CTX(ctx).n - 1 <= (UWORD(1) << word) - 1;
 }
 
 int
@@ -96,7 +96,7 @@ slp_arr_word(slp_t p, slp_arr arr, int word)
     int w = _slp_ctx_nmod(p->ctx);
 
     if (w == 0 || arr < 0 || (slong) arr >= p->nr_arrs || p->arrs[arr].type != SLP_MAIN
-            || (word != w && !_slp_word_fits(p, word)))
+            || (word != w && !_slp_word_fits(p->ctx, word)))
         return SLP_ERR_ARG;
     p->args[p->arrs[arr].arg].word = (uint8_t) ((word == w) ? 0 : word);
     return SLP_SUCCESS;

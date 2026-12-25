@@ -105,6 +105,15 @@ _varies(const slp_batch_struct * o, slp_arr arr)
     return !o->plan->args[o->p->arrs[arr].arg].shared;
 }
 
+/* Gives the array of argument k of q, if it is of MAIN elements, the word
+ * of l. */
+static void
+_set_word(slp_ptr q, slong k, slp_layout_srcptr l)
+{
+    if (q->arrs[q->args[k].idx].type == SLP_MAIN && l->word != 8 * q->ctx->sizeof_elem)
+        q->args[k].word = l->word;
+}
+
 /* Declares the arguments of q, and returns m. */
 static slp_val
 _signature(slp_batch_struct * o, slp_ins_srcptr ret)
@@ -135,6 +144,8 @@ _signature(slp_batch_struct * o, slp_ins_srcptr ret)
             else
                 slp_input(q, (type == SLP_CARRY) ? SLP_Z64 : type);
         }
+        if (q->args[k].is_array)
+            _set_word(q, k, o->plan->args + k);
     }
 
     for (k = 0; k < o->plan->nr_ret; k++)
@@ -142,6 +153,7 @@ _signature(slp_batch_struct * o, slp_ins_srcptr ret)
         slp_type_t type = (slp_type_t) p->vals[ret->in[k]].type;
 
         o->ret[k] = slp_output(q, (type == SLP_CARRY) ? SLP_Z64 : type);
+        _set_word(q, q->nr_args - 1, o->plan->ret + k);
     }
     m = slp_scalar(q, SLP_Z64);
 
@@ -278,9 +290,6 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
 
     if (!plan->batch || w < 1 || plan->nr_args != p->nr_args)
         return SLP_ERR_ARG;
-    for (k = 0; k < p->nr_args; k++)
-        if (p->args[k].word != 0)
-            return SLP_ERR_UNSUPPORTED;
 
     for (ix = 0; ix < nr_ins; ix++)
     {
@@ -412,7 +421,24 @@ slp_compile_plan(slp_code_t f, slp_compiler_t c, const slp_t p, const slp_plan_t
     opts.objective = plan->objective;
 
     if (!plan->batch)
-        return slp_compile(f, c, p, &opts);
+    {
+        /* p, but for the words */
+        slp_struct r = *p;
+        slong k;
+
+        if (plan->nr_args != p->nr_args)
+            return SLP_ERR_ARG;
+        r.args = flint_malloc(FLINT_MAX(p->nr_args, 1) * sizeof(slp_arg_struct));
+        for (k = 0; k < p->nr_args; k++)
+        {
+            r.args[k] = p->args[k];
+            if (p->args[k].is_array && p->arrs[p->args[k].idx].type == SLP_MAIN)
+                r.args[k].word = (plan->args[k].word == 8 * p->ctx->sizeof_elem) ? 0 : plan->args[k].word;
+        }
+        status = slp_compile(f, c, &r, &opts);
+        flint_free(r.args);
+        return status;
+    }
 
     slp_init(q, p->ctx);
     status = slp_batch(q, p, plan);

@@ -370,7 +370,9 @@ model above:
   program is over nmod, nmod32, nmod16 or nmod8: only the modulus should have
   to be given.  Whether elements are padded, to leave room for sums reduced
   late, or packed, for more lanes, is then for the compiler to choose, by
-  the layouts of the arguments.  Till then the ring says it, for memory; scalars
+  the layouts of the arguments.  In memory, elements may have 8, 16 or 32 bits
+  if n fits (2026-12-25), but the caller has to say so (slp_arr_word, or
+  slp_plan_word and slp_plan_fix for a plan): slp_plan does not choose it yet.  Scalars
   are computed with in 64 bits in any case.  lower.c takes n and
   the width of a limb, and has the reductions for limbs of 64 and 32 bits
   (nmod and nmod32), the latter all by ops that vectors have.

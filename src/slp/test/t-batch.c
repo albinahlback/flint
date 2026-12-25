@@ -32,15 +32,70 @@ _batch_same(const slp_t p, slp_type_t type, const void * x, const void * y, slon
     return fl != 0;
 }
 
-/* The scalar or array of an instance, as elements to pack: a CARRY as a
- * Z64. */
-static const void *
-_batch_elems(int64_t * z, const slp_randtest_args_struct * a, slong k)
+/* Sets x to the scalar or array of an instance, of len elements, as elements
+ * to pack: as the ring has them, or a CARRY as a Z64. */
+static void
+_batch_elems(char * x, const slp_randtest_args_struct * a, slong k, slong len)
 {
-    if (a->is_array[k] || a->type[k] != SLP_CARRY)
-        return a->ptr[k];
-    *z = *(const int *) a->ptr[k];
-    return z;
+    slong sz = (a->type[k] == SLP_MAIN) ? (slong) a->ctx->sizeof_elem : 8, i;
+
+    if (a->word[k] != 0)
+        for (i = 0; i < len; i++)
+            _slp_word_set(x + i * sz, _slp_word_get((const char *) a->ptr[k] + i * (a->word[k] / 8),
+                        a->word[k] / 8), sz);
+    else if (a->is_array[k] || a->type[k] != SLP_CARRY)
+    {
+        if (len != 0)
+            memcpy(x, a->ptr[k], len * sz);
+    }
+    else
+        *(int64_t *) x = *(const int *) a->ptr[k];
+}
+
+/* That p is compiled by a plan for one instance, with the words the plan
+ * chooses, to the code of p with these words. */
+static void
+_batch_one(slp_compiler_t c, slp_t p, flint_rand_t state)
+{
+    slp_plan_t plan;
+    slp_code_t f;
+    slp_opts_struct opts;
+    uint8_t * code = NULL, * word = flint_malloc(FLINT_MAX(p->nr_args, 1));
+    slong k, len = 0;
+    int status;
+
+    slp_code_init(f);
+    slp_plan_init(plan, p, 0);
+    slp_plan_word(plan, 8 << n_randint(state, 4));
+    if (slp_plan(plan, c, p, NULL) != SLP_SUCCESS)
+        slp_plan_word(plan, 0);
+    if (slp_plan(plan, c, p, NULL) != SLP_SUCCESS)
+        flint_throw(FLINT_ERROR, "no plan for one instance\n");
+    status = slp_compile_plan(f, c, p, plan);
+    if (status == SLP_SUCCESS)
+    {
+        len = c->code.len;
+        code = flint_malloc(len);
+        memcpy(code, c->code.data, len);
+    }
+    for (k = 0; k < p->nr_args; k++)
+    {
+        word[k] = p->args[k].word;
+        if (p->args[k].is_array && p->arrs[p->args[k].idx].type == SLP_MAIN)
+            p->args[k].word = (plan->args[k].word == 8 * p->ctx->sizeof_elem) ? 0 : plan->args[k].word;
+    }
+    opts.target = &plan->target;
+    opts.fp = plan->fp;
+    opts.objective = plan->objective;
+    if (slp_compile(f, c, p, &opts) != status
+            || (status == SLP_SUCCESS && ((slong) c->code.len != len || memcmp(code, c->code.data, len) != 0)))
+        flint_throw(FLINT_ERROR, "the plan for one instance gives other code\n");
+    for (k = 0; k < p->nr_args; k++)
+        p->args[k].word = word[k];
+    flint_free(code);
+    flint_free(word);
+    slp_plan_clear(plan);
+    slp_code_clear(f);
 }
 
 /* Checks the batch of p by plan, for m instances (the last of them in the
@@ -70,7 +125,8 @@ _batch_check(const slp_t p, const slp_t q, const slp_code_struct * f, const slp_
         slp_randtest_args_rand(a + j, p, one, state);
         for (k = 0; k < n; k++)
         {
-            slong sz = (a[0].type[k] == SLP_MAIN) ? (slong) p->ctx->sizeof_elem
+            slong sz = (a[0].word[k] != 0) ? a[0].word[k] / 8
+                     : (a[0].type[k] == SLP_MAIN) ? (slong) p->ctx->sizeof_elem
                      : (a[0].type[k] == SLP_CARRY) ? (slong) sizeof(int) : 8;
 
             if (!plan->args[k].shared)
@@ -89,7 +145,7 @@ _batch_check(const slp_t p, const slp_t q, const slp_code_struct * f, const slp_
         int isret = (k >= n);
         slong len = (isret || !a[0].is_array[k]) ? 1 : a[0].len[k];
         slp_layout_srcptr l = isret ? plan->ret + (k - n) : plan->args + k;
-        slong sz = l->word / 8;
+        slong sz;
 
         if (k == nq - 1 || (!isret && !a[0].is_array[k] && l->shared))
             continue;
@@ -98,12 +154,13 @@ _batch_check(const slp_t p, const slp_t q, const slp_code_struct * f, const slp_
         out[k] = flint_malloc(size[k] + 1);
         if (!isret)
         {
-            char * x = flint_malloc(m0 * len * sz + 1);
-            int64_t z;
+            char * x;
 
-            for (j = 0; j < (l->shared ? 1 : m0) && len != 0; j++)
-                memcpy(x + j * len * sz, _batch_elems(&z, a + j, k), len * sz);
-            slp_pack(in[k], l, x, len, len, m0, (sz == 8 && a[0].type[k] != SLP_MAIN) ? NULL : p->ctx);
+            sz = (a[0].type[k] == SLP_MAIN) ? (slong) p->ctx->sizeof_elem : 8;
+            x = flint_malloc(m0 * len * sz + 1);
+            for (j = 0; j < (l->shared ? 1 : m0); j++)
+                _batch_elems(x + j * len * sz, a + j, k, len);
+            slp_pack(in[k], l, x, len, len, m0, (a[0].type[k] != SLP_MAIN) ? NULL : p->ctx);
             flint_free(x);
         }
     }
@@ -137,8 +194,8 @@ _batch_check(const slp_t p, const slp_t q, const slp_code_struct * f, const slp_
             slong len = (isret || !a[0].is_array[k]) ? 1 : a[0].len[k];
             slp_layout_srcptr l = isret ? plan->ret + (k - n) : plan->args + k;
             slp_type_t type;
-            slong sz = l->word / 8;
-            char * x;
+            slong sz;
+            char * x, * want;
 
             if (in[k] == NULL)
                 continue;
@@ -147,18 +204,16 @@ _batch_check(const slp_t p, const slp_t q, const slp_code_struct * f, const slp_
             else
                 type = (a[0].type[k] == SLP_CARRY) ? SLP_Z64 : a[0].type[k];
 
+            sz = (type == SLP_MAIN) ? (slong) p->ctx->sizeof_elem : 8;
+            want = flint_malloc(len * sz + 8);
             x = flint_malloc(m0 * len * sz + 1);
             slp_unpack(x, len, out[k], l, len, m0, (type == SLP_MAIN) ? p->ctx : NULL);
             for (j = 0; j < (l->shared ? 1 : m0); j++)
             {
-                int64_t z;
-                char e[8];
-                const void * want = e;
-
                 if (isret)
-                    _slp_word_set(e, ret[2 * j + k - n], sz);
+                    _slp_word_set(want, ret[2 * j + k - n], sz);
                 else
-                    want = _batch_elems(&z, a + j, k);
+                    _batch_elems(want, a + j, k, len);
                 if (!_batch_same(p, type, want, x + j * len * sz, len))
                 {
                     slp_print(p);
@@ -169,6 +224,7 @@ _batch_check(const slp_t p, const slp_t q, const slp_code_struct * f, const slp_
                 }
             }
             flint_free(x);
+            flint_free(want);
         }
         flint_free(args);
     }
@@ -208,7 +264,7 @@ TEST_FUNCTION_START(slp_batch, state)
 {
     static const int lanes[] = { 1, 1, 2, 3, 4, 8, 16 };
     slp_compiler_t c, c2;
-    slong iter, nr_ok = 0, nr_run = 0, nr_lanes = 0, nr_wide = 0, nr_wide_run = 0, nr_chosen = 0;
+    slong iter, nr_ok = 0, nr_run = 0, nr_lanes = 0, nr_wide = 0, nr_wide_run = 0, nr_chosen = 0, nr_narrow = 0;
 
     slp_compiler_init(c);
     slp_compiler_init(c2);
@@ -223,7 +279,7 @@ TEST_FUNCTION_START(slp_batch, state)
         slp_code_t f;
         slp_val r;
         slong k, where;
-        int status, w = lanes[n_randint(state, 7)], compiled, chosen;
+        int status, w = lanes[n_randint(state, 7)], compiled, chosen, word;
 
         switch (n_randint(state, 6))
         {
@@ -244,11 +300,16 @@ TEST_FUNCTION_START(slp_batch, state)
         if (n_randint(state, 8) != 0)
             o.w_op[SLP_OP_RETURN] = 0;
         slp_randtest(p, spec, state, &o);
+        _slp_randtest_words(p, state);
+        _batch_one(c, p, state);
 
         /* any sharing that is allowed, but that Z64 scalars, among them
            lengths and what those are derived from, stay shared */
         slp_plan_init(plan, p, 1);
         chosen = (n_randint(state, 4) == 0);
+        word = 8 << n_randint(state, 4);
+        if (_slp_word_fits(ctx, word) && n_randint(state, 2))
+            slp_plan_word(plan, word);
         for (k = 0; k < p->nr_args; k++)
         {
             int arr = p->args[k].is_array;
@@ -268,12 +329,20 @@ TEST_FUNCTION_START(slp_batch, state)
             if (chosen)
                 continue;
             GR_MUST_SUCCEED(slp_layout_native(l, type == SLP_CARRY ? SLP_Z64 : type, ctx, w));
-            slp_plan_fix(plan, k, l);
+            word = 8 << n_randint(state, 4);
+            if (type == SLP_MAIN && _slp_word_fits(ctx, word))
+                l->word = word;
+            if (n_randint(state, 4) != 0)
+                slp_plan_fix(plan, k, l);
         }
         if (slp_plan(plan, c, p, NULL) != SLP_SUCCESS)
             TEST_FUNCTION_FAIL("no plan\n");
         w = plan->lanes;
         nr_chosen += (chosen && w > 1);
+        for (k = 0, r = 0; k < p->nr_args; k++)
+            r |= (!plan->args[k].shared && plan->args[k].word < 8 * ctx->sizeof_elem
+                    && _slp_ctx_nmod(ctx) != 0);
+        nr_narrow += r;
 
         status = slp_batch(q, p, plan);
         for (k = 0, r = 0; k < p->nr_ins - 1; k++)
@@ -367,6 +436,8 @@ TEST_FUNCTION_START(slp_batch, state)
         gr_ctx_clear(ctx);
     }
 
+    if (FLINT_BITS == 64 && nr_narrow < iter / 40)
+        TEST_FUNCTION_FAIL("%wd plans with elements of fewer bits\n", nr_narrow);
     if (nr_wide < nr_lanes / 4)
         TEST_FUNCTION_FAIL("%wd of %wd batches widened\n", nr_wide, nr_lanes);
     if (c->host.arch != SLP_ARCH_UNKNOWN && nr_wide_run < nr_wide / 2)
