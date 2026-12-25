@@ -1268,7 +1268,7 @@ times as long, and spread about that as much as before.
 
 A scalar loop of n iterations that jumps are what limits takes n cycles on top of what a
 call of an empty function takes: 8 + n on Zen 4 (for n = 3 to 24, exactly), 2 + n on the
-M4, and on the Xeon about 7 + n, or 2 + 2 n where the body is more than 6 instructions.
+M4, and on the Xeon about 7 + n, or 2 + 2 n where the body is more than 8 (see below).
 Vectors for n <= 8 take 9 to 10 cycles on Zen 4 and 8 to 10 on the Xeon in all: their work
 is done while the call is.  So the cost model has a call as that many jumps, on top of
 those of loops but not of the units (_slp_call_cost), to choose between scalars and
@@ -1297,6 +1297,36 @@ Slower are the max of doubles on the Xeon with 256 bits (n = 6 to 31, by 12 to 3
 axpy for n = 2 to 5 if each call updates the same array: what a masked store has written is
 then loaded by the next call before it is in the cache, which takes 24 to 37 cycles.  With
 an array for each call the vectors take 9 (doubles), as long as scalars or less.
+
+### Reading instructions, and which W for short loops
+
+Why some scalar loops take 2 cycles an iteration on the Xeon: instructions come from the
+uop cache at most 8 at once (9 on Zen 4), and none after a jump together with those before
+it.  A loop of k instructions (dec and jne are one) takes the larger of k / 6 and k / 8
+(k / 9) rounded up: 1 cycle for 6, 1.33 for 8, 2 for 9 to 12, 3 for 17.  x[i] = min(max(a[i],
+b[i]), b[i]) is 9, as three are lea for the pointers, so 2 cycles, and 1.5 on Zen 4.
+
+This was tried in the cost model (2026-12-25), with the lea, with the copies made by
+unrolling sharing them, and with what entering between copies takes (6 cycles on Zen 4, 3
+on the Xeon).  The estimates of simple scalar loops became better, but not what is chosen,
+so it was left out.  Without the unrolling the estimates are much worse: most scalar loops
+are unrolled, and then do not see this.
+
+What did cost time was W for loops of fewer iterations than W: all W are estimated to take
+the same, and the largest was taken, as it may be up to 5% slower (MORE in compiler.c).  Now
+it may only if a loop is expected to run W times.  Kernels, trip counts and n as above:
+
+| | changed | mean of those | worst |
+|---|---|---|---|
+| Zen 4, 256 | 0 of 240 | | |
+| Zen 4, 512 | 25 of 240 | -8% | +1% |
+| Xeon, 512 | 62 of 240 | -14% | +10% |
+| Xeon, 256 | 26 of 240 | -17% | 0% |
+
+E.g. the max of doubles for n = 3 on the Xeon takes 8 cycles, not 10, and 9 not 21 if n
+varies.  +10% is a float dot for n about 31.  Against the best of W = 1, 2 and 4 registers,
+both ways to do the rests, and scalars, what is chosen for all kernels is slower by 2% on
+Zen 4, and by 4% (512 bits) and 6% (256) on the Xeon; it was 8% there.
 
 ### Alignment
 

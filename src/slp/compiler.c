@@ -357,8 +357,32 @@ _guards(slp_compiler_t c, slp_srcptr p, const slp_machine_struct * mach, const u
 
 /* A larger W is taken if this times the time estimated is less, so also if it
  * seems a little slower: it is faster if there are more iterations than thought,
- * and hardly slower if there are fewer, as the rest is in vectors too. */
+ * and hardly slower if there are fewer, as the rest is in vectors too.  But where no
+ * loop is expected to run W times it must be estimated to be faster: all W are then
+ * estimated to take the same, and the smallest is fastest. */
 #define MORE 0.95
+
+/* Whether an independent loop of p may well run w times. */
+static int
+_runs(const slp_t p, int w)
+{
+    slong ix;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        slp_val_info_srcptr v;
+        double n;
+
+        if (ins->op != SLP_OP_LOOP_BEGIN || !(ins->flags & SLP_INS_INDEPENDENT))
+            continue;
+        v = p->vals + ((slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0])[0];
+        n = (v->kind == SLP_VAL_CONST) ? (double) p->cst64[v->aux] : _slp_loop_expected(ins);
+        if (n >= w || (n == 0 && v->kind != SLP_VAL_CONST))
+            return 1;
+    }
+    return 0;
+}
 
 /* But vectors are only taken if this times their time is less than that of
  * scalars: where these are close, the vectors were mostly slower.  Here the call
@@ -508,7 +532,7 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     FLINT_SWAP(slp_struct, c->base, c->work);
     rest = _rests(c, B, t, wide, scalar, v, fp);
     for (w = 0; w <= 4 * v; w = (w == 0) ? v : 2 * w)
-        if (_widened(&x, c, B, t, wide, w, v, rest, fp) && (!any || MORE * x < cost))
+        if (_widened(&x, c, B, t, wide, w, v, rest, fp) && (!any || (_runs(&c->base, w) ? MORE : 1) * x < cost))
         {
             FLINT_SWAP(slp_struct, c->best, c->work);
             cost = x;

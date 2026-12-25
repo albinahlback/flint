@@ -1048,6 +1048,63 @@ _cut_masked(slp_compiler_t c)
     gr_ctx_clear(ctx);
 }
 
+/* The most x[i], with 8 doubles in a register: if n is expected to be less than 8, by
+ * pieces of one register (and the rest under a mask), as all sizes are estimated to
+ * take the same, but by larger ones if n is large. */
+static void
+_cut_short(slp_compiler_t c)
+{
+    static const int n[] = { 2, 3, 5, 7, 400 };
+    slp_target_struct t;
+    slp_opts_struct opts = { NULL, SLP_FP_FINITE | SLP_FP_NO_SIGNED_ZEROS | SLP_FP_REASSOC, SLP_OBJECTIVE_DEFAULT };
+    gr_ctx_t ctx;
+    int i;
+
+    memset(&t, 0, sizeof(t));
+    t.arch = SLP_ARCH_X86_64;
+    t.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_BMI2 | SLP_X86_EVEX;
+    t.vector_bits = 512;
+    t.model = SLP_MODEL_GOLDEN_COVE;
+    opts.target = &t;
+    GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+    for (i = 0; i < 5; i++)
+    {
+        slp_t p;
+        slp_code_t f;
+        slp_arr r, a;
+        slp_val m, zero, s;
+        slp_loop l;
+        slong k, nr = 0;
+
+        slp_init(p, ctx);
+        r = slp_inplace(p, SLP_MAIN);
+        a = slp_input(p, SLP_MAIN);
+        m = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, r, slp_const_z64(p, 1));
+        slp_arr_len(p, a, m);
+        zero = slp_const_z64(p, 0);
+        slp_fit_length(p, 20, 20, 20);
+        s = slp_load(p, r, zero, 0);
+        l = slp_loop_begin(p, m, 0, 1, 1, &s);
+        slp_loop_independent(p, l);
+        slp_loop_expect(p, l, n[i]);
+        s = slp_max(p, slp_load(p, a, slp_loop_index(l), 0), slp_loop_carried(l, 0));
+        slp_loop_end(p, l, &s, &s);
+        slp_store(p, r, zero, 0, s);
+
+        slp_code_init(f);
+        if (slp_compile(f, c, p, &opts) != SLP_SUCCESS)
+            flint_throw(FLINT_ERROR, "short loops: not compiled\n");
+        for (k = 0; k < c->work.nr_ins; k++)
+            nr += (c->work.ins[k].op == SLP_OP_LOAD && c->work.vals[c->work.ins[k].out0].lanes == 8);
+        if ((n[i] < 8) ? (nr != 1) : (nr < 3))
+            flint_throw(FLINT_ERROR, "short loops: %wd loads of vectors where %d iterations are expected\n", nr, n[i]);
+        slp_code_clear(f);
+        slp_clear(p);
+    }
+    gr_ctx_clear(ctx);
+}
+
 /* The sum of a[i] b[i] for i < n, by masks: with floats for all n, but over Z/nZ,
  * where adding up the lanes takes long, by scalars if n is less than a vector. */
 static void
@@ -1239,6 +1296,7 @@ TEST_FUNCTION_START(slp_cut, state)
         _cut_check(c, ctx, &a);
         _cut_masked(c);
         _cut_few(c);
+    _cut_short(c);
         GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
         for (iter = 0; iter < nr_iter; iter++)
             nr += _cut_random(c, (iter % 2) ? ctx : dbl, 2 << n_randint(state, 4), &a, state);
