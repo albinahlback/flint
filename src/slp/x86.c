@@ -296,6 +296,14 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "valignd", X86_VALIGND, F_VCMP, 1, 2, 0 },
     { "valignq", X86_VALIGNQ, F_VCMP, 1, 2, 0 },
     { "vpalignr", X86_VPALIGNR, F_VCMP, 1, 2, 0 },
+    { "vloadw", X86_VPMOVZXWD, F_VLOAD, 1, 1, LD },
+    { "vloadwx", X86_VPMOVZXWD, F_VLOADX, 1, 2, LD | SLP_MOP_INDEXED },
+    { "vstoren", X86_VPMOVDW, F_VSTORE, 0, 2, ST },
+    { "vstorenx", X86_VPMOVDW, F_VSTOREX, 0, 3, ST | SLP_MOP_INDEXED },
+    { "vstorel", X86_VMOVUPS_MX, F_VSTORE, 0, 2, ST },
+    { "vstorelx", X86_VMOVUPS_MX, F_VSTOREX, 0, 3, ST | SLP_MOP_INDEXED },
+    { "vpackusdw", X86_VPACKUSDW, F_VRRR, 1, 2, 0 },
+    { "vpackuswb", X86_VPACKUSWB, F_VRRR, 1, 2, 0 },
 };
 
 #undef LD
@@ -1682,7 +1690,19 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         {
             FLINT_ASSERT(!x->single);
             sc = (x->width == 8) ? 0 : (x->width == 16) ? 1 : 2;
-            if (info->fmt == F_LOAD || info->fmt == F_LOADX)
+            if (x->vec != 0)
+            {
+                /* (vectors of elements of 16 bits, or 8) */
+                FLINT_ASSERT(mop >= X86M_VLOADW && mop <= X86M_VSTORELX && sc < 2);
+                if (mop >= X86M_VSTOREL)
+                {
+                    FLINT_ASSERT(x->vec == 32 && U(0) < 16);
+                    op = (sc == 0) ? X86_VMOVSD_MX : X86_VMOVUPS_MX;
+                }
+                else if (sc == 0)
+                    op -= X86_VPMOVZXWD - X86_VPMOVZXBD;
+            }
+            else if (info->fmt == F_LOAD || info->fmt == F_LOADX)
                 op = (x->width == 8) ? X86_MOVZX8 : (x->width == 16) ? X86_MOVZX16 : X86_LOAD32;
             /* (movzx and imul by an immediate make theirs) */
             else if (info->fmt != F_MOVZX && info->fmt != F_IMULI)

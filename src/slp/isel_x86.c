@@ -239,6 +239,16 @@ _fpr(x86_isel_struct * o)
     return r;
 }
 
+/* A new register of a vector. */
+static uint32_t
+_vec(x86_isel_struct * o)
+{
+    uint32_t r = _slp_mir_vreg(o->m, SLP_RC_FPR);
+
+    o->m->vreg[r].flags = SLP_VREG_WIDE;
+    return r;
+}
+
 /* x if v of p, a float, is the NEG of x, with *neg flipped; else v. */
 static slp_val
 _unneg(const x86_isel_struct * o, slp_val v, int * neg)
@@ -2660,6 +2670,25 @@ _vunary(x86_isel_struct * o, unsigned op, uint32_t a, int imm)
     return d;
 }
 
+/* The 8 lanes of 32 bits of a, which fit in sz = 1 or 2 bytes, in the low 8 sz bytes
+ * of a register (without AVX-512, which has a store for that). */
+static uint32_t
+_pack(x86_isel_struct * o, uint32_t a, int sz)
+{
+    uint32_t t = _vec(o), d = _vec(o);
+
+    _op(o, X86M_VHIGH, 1, 1, OPS(t, a))->imm = 1;
+    o->m->ins[o->m->nr_ins - 1].vec = 32;
+    _op(o, X86M_VPACKUSDW, 1, 2, OPS(d, a, t))->vec = 16;
+    if (sz == 1)
+    {
+        t = d;
+        d = _vec(o);
+        _op(o, X86M_VPACKUSWB, 1, 2, OPS(d, t, t))->vec = 16;
+    }
+    return d;
+}
+
 /* Sets low to v of p, a vector of limbs of 32 bits, in the low halves of lanes
  * of 64: its even lanes, and its odd ones. */
 static void
@@ -3482,8 +3511,10 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             int sz = _slp_elem_size(p, arr);
             slp_mins_ptr x;
 
-            /* (vectors of narrower elements are not supported yet) */
-            if (p->vals[load ? r : s[0]].lanes > 1 && sz < 4)
+            /* (vectors of narrower elements under masks are not supported yet) */
+            int narrow = (p->vals[load ? r : s[0]].lanes > 1 && sz < 4);
+
+            if (narrow && masked)
                 return SLP_ERR_UNSUPPORTED;
 
             /* (_slp_split leaves only vectors under masks, with AVX-512) */
@@ -3531,6 +3562,31 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 if (load)
                     o->map[r] = d;
             }
+            else if (narrow && load)
+            {
+                d = _new(o, r);
+                if (k == SLP_NONE)
+                {
+                    x = _op(o, X86M_VLOADW, 1, 1, OPS(d, base));
+                    if (p->arrs[arr].kind == SLP_ARR_INPUT)
+                        o->m->vreg[d].flags |= SLP_VREG_REMAT;
+                }
+                else
+                    x = _op(o, X86M_VLOADWX, 1, 2, OPS(d, base, k));
+                o->map[r] = d;
+            }
+            else if (narrow)
+            {
+                unsigned mop = o->evex ? X86M_VSTOREN : X86M_VSTOREL;
+
+                a = _get(o, s[0]);
+                if (!o->evex)
+                    a = _pack(o, a, sz);
+                if (k == SLP_NONE)
+                    x = _op(o, mop, 0, 2, OPS(a, base));
+                else
+                    x = _op(o, mop + 1, 0, 3, OPS(a, base, k));
+            }
             else if (load)
             {
                 int isf = _isf(o, r) || p->vals[r].lanes > 1;
@@ -3560,7 +3616,12 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             x->aux = 1 + arr;
             if (p->vals[load ? r : s[0]].lanes > 1)
                 x->vec = o->bytes;
-            if (o->fl || p->vals[load ? r : s[0]].lanes > 1)
+            if (narrow)
+            {
+                x->width = (uint8_t) (8 * sz);
+                x->single = 0;
+            }
+            else if (o->fl || p->vals[load ? r : s[0]].lanes > 1)
                 x->single = (sz == 4);
             else
                 x->width = (sz < 8) ? (uint8_t) (8 * sz) : 0;

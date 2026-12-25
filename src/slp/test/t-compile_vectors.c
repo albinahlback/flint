@@ -957,9 +957,9 @@ _vec_narrow(slp_compiler_t c, int bits, int w, slong n, flint_rand_t state)
     }
     slp_loop_end(p, l, NULL, NULL);
 
+    _vec_check(c, p, args, size, 2, "narrow elements");
     if (_vec_target.arch == SLP_ARCH_ARM64)
     {
-        _vec_check(c, p, args, size, 2, "narrow elements");
         if (w >= 4 && _vec_count(c, A64M_VXTNW) == 0)
             flint_throw(FLINT_ERROR, "vectors: narrow elements: not stored from vectors\n");
         if ((_vec_count(c, A64M_VXTNH) != 0 || _vec_count(c, A64M_VUXTLB) != 0) && bits != 8)
@@ -967,12 +967,13 @@ _vec_narrow(slp_compiler_t c, int bits, int w, slong n, flint_rand_t state)
     }
     else if (w >= _vec_lanes(1))
     {
-        slp_code_t f;
+        int evex = ((_vec_target.features & SLP_X86_EVEX) == SLP_X86_EVEX);
 
-        slp_code_init(f);
-        if (slp_compile(f, c, p, &_vec_opts) != SLP_ERR_UNSUPPORTED)
-            flint_throw(FLINT_ERROR, "vectors: narrow elements: not refused\n");
-        slp_code_clear(f);
+        if (_vec_count(c, X86M_VSTOREN) + _vec_count(c, X86M_VSTORENX) == 0 ? evex : !evex)
+            flint_throw(FLINT_ERROR, "vectors: narrow elements: not stored by vpmovd%c\n", (bits == 8) ? 'b' : 'w');
+        if (!evex && (_vec_count(c, X86M_VSTOREL) + _vec_count(c, X86M_VSTORELX) == 0
+                    || (_vec_count(c, X86M_VPACKUSWB) != 0) != (bits == 8)))
+            flint_throw(FLINT_ERROR, "vectors: narrow elements: not packed\n");
     }
 
     slp_clear(p);
@@ -992,6 +993,7 @@ _vec_narrow_far(slp_compiler_t c, int bits, flint_rand_t state)
     size_t size[2] = { 16400 * (size_t) (bits / 8), 16400 * (size_t) (bits / 8) };
     void * args[2];
     slong k;
+    int w = _vec_lanes(1);
 
     for (k = 0; k < 2; k++)
         args[k] = flint_calloc(size[k], 1);
@@ -1007,9 +1009,9 @@ _vec_narrow_far(slp_compiler_t c, int bits, flint_rand_t state)
     slp_arr_len(p, a[0], len);
     slp_arr_len(p, a[1], len);
     i = slp_const_z64(p, 0);
-    slp_fit_length(p, 20, 20, 0);
-    for (k = 16376; k < 16396; k += 4)
-        slp_store(p, a[1], i, (int32_t) k, slp_load_lanes(p, a[0], i, (int32_t) k, 4));
+    slp_fit_length(p, 40, 40, 0);
+    for (k = 16336; k + w <= 16400; k += w)
+        slp_store(p, a[1], i, (int32_t) k, slp_load_lanes(p, a[0], i, (int32_t) k, w));
     _vec_check(c, p, args, size, 2, "narrow elements, far");
 
     slp_clear(p);
@@ -1696,11 +1698,8 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             _vec_narrow(c, (iter % 2) ? 8 : 16, (iter % 3) ? _vec_lanes(1) : 2 + (int) n_randint(state, 15),
                     1 + n_randint(state, (iter % 4) ? 8 : 48), state);
 
-        if (arm)
-        {
-            _vec_narrow_far(c, 8, state);
-            _vec_narrow_far(c, 16, state);
-        }
+        _vec_narrow_far(c, 8, state);
+        _vec_narrow_far(c, 16, state);
 
         /* limbs, in as many lanes as a register has and not */
         {

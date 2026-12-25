@@ -252,6 +252,17 @@ x86_cond_t;
                                                                before it, */
 #define X86_VMOVSLDUP (X86_OP(2, 1, 0x12, 0) | X86_VEX | X86_SINGLE | X86_L256)      /* or the
                                                                converse */
+/* loads of elements of 16 bits (or 8), zero-extended to lanes of 32, and stores of
+   the low bits of the lanes to such (AVX-512), with vvvv 0 */
+#define X86_VPMOVZXWD (_X86_VP(2, 0x33) | X86_VEX)
+#define X86_VPMOVZXBD (_X86_VP(2, 0x31) | X86_VEX)
+#define X86_VPMOVDW (X86_OP(2, 2, 0x33, 0) | X86_EVEX | X86_SINGLE | X86_L256)
+#define X86_VPMOVDB (X86_OP(2, 2, 0x31, 0) | X86_EVEX | X86_SINGLE | X86_L256)
+/* of xmm registers (VEX only): the lanes of vvvv, then rm, in half as many bits, those
+   above its most (signed, below 0) made that (0); and a store of 16 bytes */
+#define X86_VPACKUSDW (X86_OP(1, 2, 0x2b, 0) | X86_VEX)
+#define X86_VPACKUSWB (X86_OP(1, 1, 0x67, 0) | X86_VEX)
+#define X86_VMOVUPS_MX (X86_OP(0, 1, 0x11, 0) | X86_VEX)
 /* moves of lanes, by an imm8 (x86_vx_i8, with vvvv 0): lane l of reg is that of
    rm in bits 2 l and 2 l + 1, of the same 256 bits, or 128; or in bit l, of the
    same 128 bits */
@@ -789,8 +800,20 @@ x86_evex(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, unsigned rm, uns
     return n;
 }
 
-/* EVEX op reg, vvvv, [m], of an operand of 8 bytes (4 for X86_SINGLE, 32
- * for X86_L256, 64 for X86_L512). */
+/* The bytes of the operand in memory of an EVEX op: 8, 4 for X86_SINGLE, 32 for
+ * X86_L256 or 64 for X86_L512, and a half or quarter of these for elements of 16 or
+ * 8 bits (vpmovzxwd, vpmovdw; vpmovzxbd, vpmovdb). */
+static inline int
+_x86_evex_bytes(uint32_t op)
+{
+    int n = (op & X86_L512) ? 64 : (op & X86_L256) ? 32 : (op & X86_SINGLE) ? 4 : 8;
+
+    if (_X86_MAP(op) == 2 && (_X86_OPC(op) == 0x33 || _X86_OPC(op) == 0x31))
+        n /= (_X86_OPC(op) == 0x33) ? 2 : 4;
+    return n;
+}
+
+/* EVEX op reg, vvvv, [m]. */
 static inline unsigned
 x86_evex_m(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, x86_mem m)
 {
@@ -798,8 +821,7 @@ x86_evex_m(uint8_t * s, uint32_t op, unsigned reg, unsigned vvvv, x86_mem m)
     unsigned base = (m.base == X86_NOREG) ? 0 : m.base;
     unsigned n = _x86_evex_head(s, x86_evex_of(op), reg, vvvv, index >> 3, base >> 3, 0);
 
-    return n + _x86_modmem_n(s + n, reg, &m, (op & X86_L512) ? 64 : (op & X86_L256) ? 32
-                                              : (op & X86_SINGLE) ? 4 : 8);
+    return n + _x86_modmem_n(s + n, reg, &m, _x86_evex_bytes(op));
 }
 
 /* EVEX op reg, [m] of vectors, only of the lanes set in the mask register k: a

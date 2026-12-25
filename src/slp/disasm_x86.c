@@ -737,6 +737,20 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
         return 1;
     }
 
+    /* between lanes of 32 bits and elements of 16 (or 8) in memory */
+    if (map == 2 && mem && (op == 0x33 || op == 0x31) && (pp == 1 || (pp == 2 && evex)))
+    {
+        const char * sz = (op == 0x33) ? (zmm ? "ymmword" : "xmmword") : (zmm ? "xmmword" : "qword");
+
+        if (w || vvvv != 0 || k[0] != 0)
+            return 0;
+        if (pp == 1)
+            _out(s, n, "vpmovzx%cd %s, %s ptr %s", (op == 0x33) ? 'w' : 'b', r[reg], sz, d->mem);
+        else
+            _out(s, n, "vpmovd%c %s ptr %s, %s", (op == 0x33) ? 'w' : 'b', sz, d->mem, r[reg]);
+        return 1;
+    }
+
     /* limbs of 32 bits */
     if (pp == 1 && !w && !mem && strchr(k, 'z') == NULL)
     {
@@ -954,6 +968,10 @@ _vex(_dis * d, char * s, size_t n, int two)
     /* the general registers (BMI1, BMI2), of 64 bits (W 1) or 32 */
     if (map == 2 && op == 0xf6 && pp == 3 && w)
         _out(s, n, "mulx %s, %s, %s", _r64[d->reg], _r64[vvvv], _rm(d, b, sizeof(b)));
+    else if (map == 1 && pp == 0 && !w && op == 0x11 && mem && vvvv == 0)
+        _out(s, n, "vmovups xmmword ptr %s, %s", d->mem, _xmm[d->reg]);
+    else if (pp == 1 && !w && !mem && ((map == 2 && op == 0x2b) || (map == 1 && op == 0x67)))
+        _out(s, n, "vpackus%s %s, %s, %s", (map == 2) ? "dw" : "wb", _xmm[d->reg], _xmm[vvvv], _xmm[d->rm]);
     else if (mem && !(sc && (op == 0x10 || op == 0x11 || op == 0x51
                 || (op >= 0x58 && op <= 0x5f && op != 0x5a && op != 0x5b)) && !w)
             && !(map == 2 && pp == 1 && (op & 0xf9) == 0xb9))
@@ -1082,6 +1100,8 @@ _evex(_dis * d, char * s, size_t n)
     if (map == 2 && pp == 1)
         f = !w;
     d->n8 = (p2 & 0x40) ? 64 : (p2 & 0x20) ? 32 : f ? 4 : 8;
+    if ((p2 & 0x60) && map == 2 && (op == 0x33 || op == 0x31))
+        d->n8 /= (op == 0x33) ? 2 : 4;
     _modrm(d, rx, xx, bx);
     mem = (d->mod != 3);
     reg = d->reg | r4 << 4;

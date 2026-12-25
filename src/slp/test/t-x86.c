@@ -636,6 +636,22 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 6, { 0x62, 0xf2, 0x4d, 0x41, 0x40, 0xcb }, "vpmulld zmm1 {k1}, zmm22, zmm3" },
     { 6, { 0x62, 0xf2, 0x6d, 0x29, 0x3b, 0xcb }, "vpminud ymm1 {k1}, ymm2, ymm3" },
     { 6, { 0x62, 0x62, 0x6d, 0x49, 0x3f, 0xfb }, "vpmaxud zmm31 {k1}, zmm2, zmm3" },
+    { 6, { 0xc4, 0xe2, 0x7d, 0x33, 0x4f, 0x10 }, "vpmovzxwd ymm1, xmmword ptr [rdi + 16]" },
+    { 7, { 0xc4, 0x42, 0x7d, 0x31, 0x4c, 0x0c, 0x08 }, "vpmovzxbd ymm9, qword ptr [r12 + rcx + 8]" },
+    { 8, { 0x62, 0xe2, 0x7d, 0x28, 0x33, 0x4c, 0x4f, 0x01 }, "vpmovzxwd ymm17, xmmword ptr [rdi + 2*rcx + 16]" },
+    { 10, { 0x62, 0xe2, 0x7d, 0x28, 0x31, 0xae, 0x04, 0x00, 0x00, 0x00 }, "vpmovzxbd ymm21, qword ptr [rsi + 4]" },
+    { 7, { 0x62, 0xf2, 0x7d, 0x48, 0x33, 0x58, 0xfe }, "vpmovzxwd zmm3, ymmword ptr [rax - 64]" },
+    { 8, { 0x62, 0x02, 0x7d, 0x48, 0x31, 0x74, 0x0d, 0x03 }, "vpmovzxbd zmm30, xmmword ptr [r13 + r9 + 48]" },
+    { 7, { 0x62, 0xf2, 0x7e, 0x28, 0x33, 0x4f, 0x02 }, "vpmovdw xmmword ptr [rdi + 32], ymm1" },
+    { 8, { 0x62, 0xe2, 0x7e, 0x28, 0x31, 0x54, 0x17, 0x01 }, "vpmovdb qword ptr [rdi + rdx + 8], ymm18" },
+    { 11, { 0x62, 0x62, 0x7e, 0x48, 0x33, 0x8c, 0x24, 0x28, 0x00, 0x00, 0x00 }, "vpmovdw ymmword ptr [rsp + 40], zmm25" },
+    { 7, { 0x62, 0xd2, 0x7e, 0x48, 0x31, 0x50, 0x7f }, "vpmovdb xmmword ptr [r8 + 2032], zmm2" },
+    { 5, { 0xc4, 0xe2, 0x69, 0x2b, 0xcb }, "vpackusdw xmm1, xmm2, xmm3" },
+    { 5, { 0xc4, 0x42, 0x19, 0x2b, 0xcb }, "vpackusdw xmm9, xmm12, xmm11" },
+    { 4, { 0xc5, 0xe9, 0x67, 0xcb }, "vpackuswb xmm1, xmm2, xmm3" },
+    { 5, { 0xc4, 0x41, 0x19, 0x67, 0xcb }, "vpackuswb xmm9, xmm12, xmm11" },
+    { 5, { 0xc5, 0xf8, 0x11, 0x5e, 0x10 }, "vmovups xmmword ptr [rsi + 16], xmm3" },
+    { 6, { 0xc4, 0x01, 0x78, 0x11, 0x24, 0x5a }, "vmovups xmmword ptr [r10 + 2*r11], xmm12" },
 };
 
 static void
@@ -1854,6 +1870,38 @@ _x86_encode(uint8_t * out, unsigned * len)
     len[n++] = x86_evex(s, X86_VPMINUD, 1, 2, 3, 1);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_evex(s, x86_zmm(X86_VPMAXUD), 31, 2, 3, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_m(s, X86_VPMOVZXWD, 1, 0, x86_addr(X86_RDI, X86_NOREG, 0, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_m(s, X86_VPMOVZXBD, 9, 0, x86_addr(X86_R12, X86_RCX, 0, 8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_m(s, X86_VPMOVZXWD, 17, 0, x86_addr(X86_RDI, X86_RCX, 1, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_m(s, X86_VPMOVZXBD, 21, 0, x86_addr(X86_RSI, X86_NOREG, 0, 4));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_m(s, x86_zmm(X86_VPMOVZXWD), 3, 0, x86_addr(X86_RAX, X86_NOREG, 0, -64));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_m(s, x86_zmm(X86_VPMOVZXBD), 30, 0, x86_addr(X86_R13, X86_R9, 0, 48));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_m(s, X86_VPMOVDW, 1, 0, x86_addr(X86_RDI, X86_NOREG, 0, 32));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_m(s, X86_VPMOVDB, 18, 0, x86_addr(X86_RDI, X86_RDX, 0, 8));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_m(s, x86_zmm(X86_VPMOVDW), 25, 0, x86_addr(X86_RSP, X86_NOREG, 0, 40));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_m(s, x86_zmm(X86_VPMOVDB), 2, 0, x86_addr(X86_R8, X86_NOREG, 0, 2032));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VPACKUSDW, 1, 2, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VPACKUSDW, 9, 12, 11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VPACKUSWB, 1, 2, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VPACKUSWB, 9, 12, 11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_m(s, X86_VMOVUPS_MX, 3, 0, x86_addr(X86_RSI, X86_NOREG, 0, 16));
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_m(s, X86_VMOVUPS_MX, 12, 0, x86_addr(X86_R10, X86_R11, 1, 0));
 }
 
 #define NR_GOLDEN (sizeof(_x86_golden) / sizeof(_x86_golden[0]))

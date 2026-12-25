@@ -27,6 +27,8 @@ enum
     FX_STORE_VEC,       /* a store of a vector through b from below over the
                            word: not */
     FX_STORE_VEC_OTHER, /* one that ends where the word begins: folded */
+    FX_STORE_NARROW,    /* one of 8 lanes as 16 bytes, over the word: not */
+    FX_STORE_NARROW_OTHER,  /* and that ends where the word begins: folded */
     FX_STORE_BASE,      /* a store through another register: not */
     FX_STOREX,          /* an indexed store: not */
     FX_BASE,            /* b written between: not */
@@ -56,7 +58,8 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         slp_mins_ptr z;
         slong ix, nr_load = 0, nr_ins, use = -1;
         int fold = (c == FX_PLAIN || c == FX_ALU || c == FX_STORE_OTHER || c == FX_MULX
-                    || c == FX_CMP || c == FX_COPY || c == FX_STORE_VEC_OTHER);
+                    || c == FX_CMP || c == FX_COPY || c == FX_STORE_VEC_OTHER
+                    || c == FX_STORE_NARROW_OTHER);
 
         _slp_mir_reset(&m, SLP_ARCH_X86_64);
         b = _slp_mir_vreg(&m, SLP_RC_GPR);
@@ -96,6 +99,14 @@ TEST_FUNCTION_START(slp_fold_x86, state)
                 z = _slp_mir_add(&m, X86M_VSTORE, 0, 2, (const uint32_t []) { y, b });
                 z->imm = (c == FX_STORE_VEC) ? -16 : -24;
                 z->vec = 32;
+                break;
+            case FX_STORE_NARROW:
+            case FX_STORE_NARROW_OTHER:
+                y = _slp_mir_vreg(&m, SLP_RC_FPR);
+                z = _slp_mir_add(&m, X86M_VSTOREN, 0, 2, (const uint32_t []) { y, b });
+                z->imm = (c == FX_STORE_NARROW) ? -7 : -8;
+                z->vec = 32;
+                z->width = 16;
                 break;
             case FX_STORE_BASE:
                 _slp_mir_add(&m, X86M_STORE, 0, 2, (const uint32_t []) { x, d })->imm = 64;

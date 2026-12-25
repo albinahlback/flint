@@ -412,8 +412,11 @@ _slp_elem_shift(const slp_t p, slong arr)
     return (sz == 8) ? 3 : (sz == 4) ? 2 : sz - 1;
 }
 
-/* The size in bytes of what the load or store x moves (each, if a pair). */
-#define _SLP_MINS_SIZE(x) ((x)->vec ? (x)->vec : (x)->width ? (x)->width / 8 : (x)->single ? 4 : 8)
+/* The size in bytes of what the load or store x moves (each, if a pair): of a
+ * vector, with a width, that of as many elements of it as there are lanes of 32
+ * bits. */
+#define _SLP_MINS_SIZE(x) ((x)->vec ? ((x)->width ? (x)->vec / (32 / (x)->width) : (x)->vec) \
+                           : (x)->width ? (x)->width / 8 : (x)->single ? 4 : 8)
 
 void _slp_isel_scan_init(slp_ptr_scan_struct * S, const slp_t p, slp_arena_ptr a);
 
@@ -1150,6 +1153,19 @@ typedef enum
     X86M_VPALIGNR,                          /* fd; fa, fb, imm: the bytes from imm on
                                                of fb and then fa, in each 128 bits
                                                (not with AVX-512) */
+    /* between the lanes of 32 bits of a vector, of vec bytes, and as many elements of
+       width bits, 8 or 16, in memory */
+    X86M_VLOADW,                            /* fd; rb, imm: zero-extended */
+    X86M_VLOADWX,                           /* fd; rb, ri, imm */
+    X86M_VSTOREN,                           /* ; fs, rb, imm: the low bits of each
+                                               (AVX-512) */
+    X86M_VSTORENX,                          /* ; fs, rb, ri, imm */
+    X86M_VSTOREL,                           /* ; fs, rb, imm: the low bytes of fs, in
+                                               which they are already */
+    X86M_VSTORELX,                          /* ; fs, rb, ri, imm */
+    X86M_VPACKUSDW, X86M_VPACKUSWB,         /* fd; fa, fb: of xmm registers, the lanes of
+                                               32 bits (16) of fa, then fb, in half as
+                                               many bits, which they must fit */
     X86M_END
 }
 x86_mop_t;
