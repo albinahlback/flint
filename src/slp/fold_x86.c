@@ -150,8 +150,8 @@ _immediate(unsigned op)
     }
 }
 
-/* Whether the load [b + imm] may move down over the instructions after ix
- * up to (not including) u. */
+/* Whether the load [b + imm], of at most 8 bytes, may move down over the
+ * instructions after ix up to (not including) u. */
 static int
 _may_move(const slp_mir_struct * m, slong ix, slong u, uint32_t b, int64_t imm)
 {
@@ -173,7 +173,7 @@ _may_move(const slp_mir_struct * m, slong ix, slong u, uint32_t b, int64_t imm)
         if (fl & SLP_MOP_BRANCH)
             return 0;
         if ((fl & SLP_MOP_STORE) && ((fl & (SLP_MOP_INDEXED | SLP_MOP_PAIR))
-                || op[y->nr_def + 1] != b || (y->imm < imm + 8 && imm < y->imm + 8)))
+                || op[y->nr_def + 1] != b || (y->imm < imm + 8 && imm < y->imm + _SLP_MINS_SIZE(y))))
             return 0;
     }
     return 1;
