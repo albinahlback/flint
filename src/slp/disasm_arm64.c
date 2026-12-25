@@ -575,6 +575,11 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
             snprintf(s, n, "umull%s v%u.2d, v%u.%s, v%u.%s", ((w >> 30) & 1) ? "2" : "", RD, RN, q, RM, q);
             return 1;
         }
+        if ((w & 0xffe0bc00) == 0x2e608000)
+        {
+            snprintf(s, n, "%s v%u.4s, v%u.4h, v%u.4h", ((w >> 14) & 1) ? "umull" : "umlal", RD, RN, RM);
+            return 1;
+        }
         if ((w & 0xffe0bc00) == 0x4e801800)
         {
             snprintf(s, n, "uzp%u v%u.4s, v%u.4s, v%u.4s", 1 + ((w >> 14) & 1), RD, RN, RM);

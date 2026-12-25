@@ -1009,6 +1009,73 @@ _vec_narrow(slp_compiler_t c, int bits, int w, slong n, flint_rand_t state)
     gr_ctx_clear(ctx);
 }
 
+/* Products of vectors of limbs loaded from elements of bits bits, squares, and sums
+ * of products, stored in 32 bits.  If other, some of the vectors loaded are used
+ * otherwise too, or multiplied by what was not loaded. */
+static void
+_vec_halves(slp_compiler_t c, int bits, int other, flint_rand_t state)
+{
+    unsigned char xs[2][256];
+    uint32_t rs[256];
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a[2], r;
+    slp_val i, len, v[12], x, y;
+    size_t size[3] = { 256, 256, sizeof(rs) };
+    void * args[3] = { xs[0], xs[1], rs };
+    slong k, n = 1 + n_randint(state, 12);
+    int w = _vec_lanes(1);
+
+    for (k = 0; k < 256; k++)
+    {
+        xs[0][k] = n_randint(state, 4) ? (unsigned char) n_randlimb(state) : 0xff;
+        xs[1][k] = n_randint(state, 4) ? (unsigned char) n_randlimb(state) : 0xff;
+        rs[k] = 0;
+    }
+
+    gr_ctx_init_uint(ctx, 32);
+    slp_init(p, ctx);
+    a[0] = slp_input(p, SLP_MAIN);
+    a[1] = slp_input(p, SLP_MAIN);
+    r = slp_output(p, SLP_MAIN);
+    p->args[0].word = p->args[1].word = (uint8_t) bits;
+    len = slp_const_z64(p, 128);
+    slp_arr_len(p, a[0], len);
+    slp_arr_len(p, a[1], len);
+    slp_arr_len(p, r, slp_const_z64(p, 256));
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 100, 100, 40);
+    for (k = 0; k < n; k++)
+        v[k] = slp_load_lanes(p, a[n_randint(state, 2)], i, (int32_t) n_randint(state, 128 - w + 1), w);
+    x = slp_mul(p, v[0], v[n - 1]);
+    for (k = 0; k < 12; k++)
+    {
+        y = v[n_randint(state, n)];
+        switch (n_randint(state, other ? 6 : 4))
+        {
+            case 0: x = slp_add(p, x, slp_mul(p, y, v[n_randint(state, n)])); break;
+            case 1: x = slp_add(p, x, slp_sqr(p, y)); break;
+            case 2:
+            case 3: x = slp_fma(p, y, v[n_randint(state, n)], x); break;
+            case 4: x = slp_xor(p, x, y); break;
+            default: x = n_randint(state, 2) ? slp_mul(p, x, y) : slp_fma(p, y, x, v[0]);
+        }
+        slp_store(p, r, i, (int32_t) (w * k), x);
+    }
+    _vec_check(c, p, args, size, 3, "products of halves");
+    if (_vec_target.arch == SLP_ARCH_ARM64 && !other
+            && (_vec_count(c, A64M_VUMULLH) + _vec_count(c, A64M_VUMLALH) == 0 || _vec_count(c, A64M_VUXTLH) != 0
+                || _vec_count(c, A64M_VMUL) + _vec_count(c, A64M_VMLA) != 0))
+    {
+        _slp_mir_print(&c->mir);
+        flint_throw(FLINT_ERROR, "vectors: products not of halves\n");
+    }
+
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
 /* The same at offsets around the last that a load or store of four elements
  * reaches on arm64, 4096 times its size. */
 static void
@@ -1726,6 +1793,8 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             _vec_narrow(c, (iter % 2) ? 8 : 16, (iter % 3) ? _vec_lanes(1) : 2 + (int) n_randint(state, 15),
                     1 + n_randint(state, (iter % 4) ? 8 : 48), state);
 
+        for (iter = 0; iter < 60 * flint_test_multiplier(); iter++)
+            _vec_halves(c, (iter % 2) ? 8 : 16, (iter / 2) % 2, state);
         _vec_narrow_far(c, 8, state);
         _vec_narrow_far(c, 16, state);
 

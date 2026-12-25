@@ -230,6 +230,9 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_VUMULL  UINT32_C(0x2ea0c000)   /* the products, of 64 bits, of the
                                               words 0 and 1 */
 #define A64_VUMULL2 UINT32_C(0x6ea0c000)   /* ... and of the words 2 and 3 */
+#define A64_VUMULL_4H UINT32_C(0x2e60c000) /* the products, of 32 bits, of the
+                                              low 4 halves */
+#define A64_VUMLAL_4H UINT32_C(0x2e608000) /* vd + these */
 #define A64_VUZP1   UINT32_C(0x4e801800)   /* the words 0 and 2 of vn, then vm */
 #define A64_VUZP2   UINT32_C(0x4e805800)   /* ... and 1 and 3 */
 #define A64_VMLA    UINT32_C(0x4ea09400)   /* vd + vn vm */

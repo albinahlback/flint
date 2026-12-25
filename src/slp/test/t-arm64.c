@@ -247,9 +247,16 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0x4ea009c9, "rev64 v9.4s, v14.4s" },
     { 0x6e032041, "ext v1.16b, v2.16b, v3.16b, #4" },
     { 0x6e097a1f, "ext v31.16b, v16.16b, v9.16b, #15" },
+    { 0x2f08a503, "ushll v3.8h, v8.8b, #0" },
+    { 0x2f10a61f, "ushll v31.4s, v16.4h, #0" },
+    { 0x0e2129ea, "xtn v10.8b, v15.8h" },
+    { 0x0e612bd1, "xtn v17.4h, v30.4s" },
+    { 0x2e6fc145, "umull v5.4s, v10.4h, v15.4h" },
+    { 0x2e6283b8, "umlal v24.4s, v29.4h, v2.4h" },
 };
 
-static void
+/* Returns how many there are, to be as many as in _a64_golden. */
+static slong
 _a64_encode(uint32_t * w)
 {
     slong n = 0;
@@ -488,6 +495,9 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_rr(A64_VUXTL_4H, 31, 16);
     w[n++] = a64_rr(A64_VXTN_8H, 10, 15);
     w[n++] = a64_rr(A64_VXTN_4S, 17, 30);
+    w[n++] = a64_rrr(A64_VUMULL_4H, 5, 10, 15);
+    w[n++] = a64_rrr(A64_VUMLAL_4H, 24, 29, 2);
+    return n;
 }
 
 /* The value of the bitmask immediate with fields f = N:immr:imms, as the
@@ -547,10 +557,11 @@ typedef struct { uint64_t lo, hi; } _a64_pair;
 TEST_FUNCTION_START(slp_arm64, state)
 {
     slong i, n = sizeof(_a64_golden) / sizeof(_a64_golden[0]);
-    uint32_t w[sizeof(_a64_golden) / sizeof(_a64_golden[0])];
+    uint32_t w[1000];
 
     /* encodings agree with LLVM's */
-    _a64_encode(w);
+    if (_a64_encode(w) != n)
+        TEST_FUNCTION_FAIL("not as many instructions as references\n");
     for (i = 0; i < n; i++)
         if (w[i] != _a64_golden[i].ref)
             TEST_FUNCTION_FAIL("%s: %08x, expected %08x\n", _a64_golden[i].as,

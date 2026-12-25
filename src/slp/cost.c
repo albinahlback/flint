@@ -526,6 +526,59 @@ _masked(slp_cost_struct * o, slp_arena_ptr a)
     }
 }
 
+/* Whether v is a vector that a LOAD makes of elements of 16 bits or less. */
+static int
+_narrow_load(slp_srcptr p, slp_val v)
+{
+    slp_ins_srcptr ins = p->ins + p->vals[v].aux;
+
+    return p->vals[v].kind == SLP_VAL_INS && p->vals[v].lanes > 1 && ins->op == SLP_OP_LOAD
+        && _slp_elem_size(p, _slots(p, ins)[1]) < 4;
+}
+
+/* Sets o->own for vectors loaded from elements of 16 bits or less that only
+ * products of two of them read, if the machine has these: elements of 16 bits as of
+ * 32, and of 8 as of 16. */
+static void
+_halves(slp_cost_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    char * other;
+    slong ix, k;
+
+    if (!o->mach->halves || o->mach->narrow == NULL || o->fl != 0)
+        return;
+    for (ix = 0; ix < p->nr_ins && !(p->ins[ix].op == SLP_OP_LOAD && _narrow_load(p, p->ins[ix].out0)); ix++) ;
+    if (ix == p->nr_ins)
+        return;
+
+    other = _slp_arena_alloc(a, p->nr_vals);
+    memset(other, 0, p->nr_vals);
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        const uint32_t * s = _slots(p, p->ins + ix);
+        slp_op_t op = (slp_op_t) p->ins[ix].op;
+        int sqr = (op == SLP_OP_SQR);
+
+        k = 0;
+        if ((sqr || op == SLP_OP_MUL || op == SLP_OP_MULLO || op == SLP_OP_FMA)
+                && _narrow_load(p, s[0]) && _narrow_load(p, s[!sqr]))
+            k = 2 - sqr;
+        for (; k < p->ins[ix].nr_in; k++)
+            if (s[k] != SLP_NONE)
+                other[s[k]] = 1;
+    }
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_LOAD && _narrow_load(p, p->ins[ix].out0) && !other[p->ins[ix].out0])
+        {
+            const slp_op_cost_struct * c = _op_cost(o->mach, SLP_OP_LOAD, 0, 1);
+
+            if (_slp_elem_size(p, _slots(p, p->ins + ix)[1]) == 1 && o->mach->narrow[0][0].nr != 0)
+                c = o->mach->narrow[0];
+            _set_own(o, ix, c, c->nr, c->latency, a);
+        }
+}
+
 static void
 _add_set(slp_cost_struct * o, uint32_t units)
 {
@@ -1372,6 +1425,7 @@ _cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
     _carries(&o, a);
     _pairs(&o, a);
     _masked(&o, a);
+    _halves(&o, a);
     _units(&o, 0);
     _match(&o, a);
     _folded(&o, a);

@@ -248,6 +248,8 @@ typedef struct
        bits whose elements in memory are of 16 bits (0) or 8 (1), or where nr is 0,
        or this is NULL: as of elements of 32. */
     const slp_op_cost_struct (* narrow)[2];
+    int halves;                         /* whether products of two such vectors take
+                                           elements of 16 bits as they are loaded */
 }
 slp_machine_struct;
 
@@ -942,6 +944,9 @@ typedef enum
                                                halves as words */
     A64M_VXTNH, A64M_VXTNW,                 /* dd; vn: the low bytes of its halves,
                                                or the low halves of its words */
+    A64M_VUMULLH,                           /* vd; dn, dm: the products, of 32 bits,
+                                               of their halves */
+    A64M_VUMLALH,                           /* vd; vd, dn, dm: vd + these */
     A64M_END
 }
 a64_mop_t;

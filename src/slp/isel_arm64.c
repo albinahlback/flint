@@ -106,6 +106,9 @@ typedef struct
     slp_srcptr p;
     slp_arena_ptr a;
     uint32_t * map;             /* value of p -> virtual register */
+    uint32_t * half;            /* value of p that is a vector loaded from narrower
+                                   elements -> virtual register with these as
+                                   halves, in its low 8 bytes; others -> SLP_NONE */
     uint32_t * base;            /* array of p -> virtual register of its base */
     a64_block_struct * block;   /* the open blocks */
     slong depth;
@@ -1442,6 +1445,15 @@ _carries(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     o->map[ins->out0 + 1] = e;
 }
 
+/* Whether x and y are both loaded from elements of 16 bits or less, so that their
+ * product is one of halves.  (What made words of them goes away if nothing else
+ * reads it.) */
+static int
+_halves(const a64_isel_struct * o, slp_val x, slp_val y)
+{
+    return o->half[x] != SLP_NONE && o->half[y] != SLP_NONE;
+}
+
 /* As _vector, for limbs of 32 bits; scalars are in general registers,
  * zero-extended. */
 static int
@@ -1489,7 +1501,15 @@ _vlimb(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_ADD: mop = A64M_VADD; goto rrr;
         case SLP_OP_SUB: mop = A64M_VSUB; goto rrr;
         case SLP_OP_MUL:
-        case SLP_OP_MULLO: mop = A64M_VMUL; goto rrr;
+        case SLP_OP_MULLO:
+            if (_halves(o, s[0], s[1]))
+            {
+                d = _vec(o);
+                _op(o, A64M_VUMULLH, 1, 2, OPS(d, o->half[s[0]], o->half[s[1]]));
+                break;
+            }
+            mop = A64M_VMUL;
+            goto rrr;
         case SLP_OP_MIN: mop = A64M_VUMIN; goto rrr;
         case SLP_OP_MAX: mop = A64M_VUMAX; goto rrr;
         case SLP_OP_AND: mop = A64M_VAND; goto rrr;
@@ -1501,9 +1521,10 @@ _vlimb(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             break;
 
         case SLP_OP_SQR:
-            a = _get(o, s[0]);
+            mop = _halves(o, s[0], s[0]) ? A64M_VUMULLH : A64M_VMUL;
+            a = (mop == A64M_VUMULLH) ? o->half[s[0]] : _get(o, s[0]);
             d = _vec(o);
-            _op(o, A64M_VMUL, 1, 2, OPS(d, a, a));
+            _op(o, mop, 1, 2, OPS(d, a, a));
             break;
 
         case SLP_OP_ADC:
@@ -1540,7 +1561,10 @@ _vlimb(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             t = _vec(o);
             _op(o, SLP_MIR_COPY, 1, 1, OPS(t, _get(o, s[2])));
             d = _vec(o);
-            _op(o, A64M_VMLA, 1, 3, OPS(d, t, _get(o, s[0]), _get(o, s[1])));
+            if (_halves(o, s[0], s[1]))
+                _op(o, A64M_VUMLALH, 1, 3, OPS(d, t, o->half[s[0]], o->half[s[1]]));
+            else
+                _op(o, A64M_VMLA, 1, 3, OPS(d, t, _get(o, s[0]), _get(o, s[1])));
             break;
 
         default:
@@ -1785,9 +1809,9 @@ _address(a64_isel_struct * o, slong arr, slp_val i, int32_t off, int sz, int nr,
     return b;
 }
 
-/* The four elements of sz = 1 or 2 bytes in d as words. */
+/* The four elements of sz = 1 or 2 bytes in d as words, and in *half, as halves. */
 static uint32_t
-_to_words(a64_isel_struct * o, uint32_t d, int sz)
+_to_words(a64_isel_struct * o, uint32_t * half, uint32_t d, int sz)
 {
     uint32_t t;
 
@@ -1797,6 +1821,7 @@ _to_words(a64_isel_struct * o, uint32_t d, int sz)
         _op(o, A64M_VUXTLB, 1, 1, OPS(t, d));
         d = t;
     }
+    *half = d;
     t = _vec(o);
     _op(o, A64M_VUXTLH, 1, 1, OPS(t, d));
     return t;
@@ -2168,7 +2193,7 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 x->width = narrow ? 0 : 128;
                 x->single = (sz == 1);
                 if (load && narrow)
-                    o->map[r] = _to_words(o, d, sz);
+                    o->map[r] = _to_words(o, o->half + r, d, sz);
                 return SLP_SUCCESS;
             }
 
@@ -2855,6 +2880,7 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_a
     o.inv = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1));
     o.cin = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1));
     o.map = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
+    o.half = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
     o.base = _slp_arena_alloc(a, FLINT_MAX(p->nr_arrs, 1) * sizeof(uint32_t));
     o.pt = NULL;
     o.nr_pt = 0;
@@ -2863,7 +2889,7 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_a
     _slp_isel_scan_init(&o.scan, p, a);
     for (k = 0; k < p->nr_vals; k++)
     {
-        o.map[k] = SLP_NONE;
+        o.map[k] = o.half[k] = SLP_NONE;
         o.inv[k] = o.cin[k] = 0;
     }
     for (ix = 0; ix < p->nr_ins; ix++)

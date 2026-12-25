@@ -225,6 +225,8 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "uxtl.4s", A64_VUXTL_4H, F_RR, 1, 1, 0 },
     { "xtn.8b", A64_VXTN_8H, F_RR, 1, 1, 0 },
     { "xtn.4h", A64_VXTN_4S, F_RR, 1, 1, 0 },
+    { "umull.4s", A64_VUMULL_4H, F_RRR, 1, 2, 0 },
+    { "umlal.4s", A64_VUMLAL_4H, F_VTIED, 1, 3, SLP_MOP_TIED },
 };
 
 #undef LD
@@ -484,7 +486,7 @@ _machine(const slp_target_struct * t)
     static const slp_machine_struct m4 = {
         10, 31, 28, 2, { 24, 40 }, 2, 40, 300, 170, 1,
         { { 1, 1, 1, M4_INT }, { 1, 1, 2, M4_FP }, { 1, 1, 2, M4_FP } },
-        _m4_cost, _m4_vcost, 0, 0, { { 0 }, { 0 } }, _m4_narrow
+        _m4_cost, _m4_vcost, 0, 0, { { 0 }, { 0 } }, _m4_narrow, 1
     };
 
     (void) t;

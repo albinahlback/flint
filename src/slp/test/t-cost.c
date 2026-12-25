@@ -1225,6 +1225,66 @@ _cost_narrow(slp_compiler_t c)
             }
 }
 
+/* Vectors loaded from elements of 16 bits (or 8), on the M4: as of 32 bits (or 16)
+ * if only products of two of them read them. */
+static void
+_cost_halves(slp_compiler_t c)
+{
+    slp_target_struct t;
+    slp_op_cost_struct narrow[4][2];
+    slp_machine_struct m;
+    int word, kind;
+
+    memset(&t, 0, sizeof(t));
+    t.arch = SLP_ARCH_ARM64;
+    m = *_slp_backend(SLP_ARCH_ARM64)->machine(&t);
+    if (!m.halves)
+        flint_throw(FLINT_ERROR, "halves: not on the M4\n");
+    /* (so that the cost says how many of each there are) */
+    memset(narrow, 0, sizeof(narrow));
+    narrow[0][0] = (slp_op_cost_struct) { 1, 50, 1, UINT32_C(1) << 30 };
+    narrow[0][1] = (slp_op_cost_struct) { 1, 200, 1, UINT32_C(1) << 30 };
+    m.narrow = (const slp_op_cost_struct (*)[2]) narrow;
+
+    for (word = 8; word <= 16; word += 8)
+        for (kind = 0; kind < 4; kind++)
+        {
+            gr_ctx_t ctx;
+            slp_t p;
+            slp_arr a, b;
+            slp_val i0, len, x, y, z;
+            /* how many of the two loads make words of their elements */
+            int whole = (kind == 3) ? 2 : (kind == 2) ? 1 : 0;
+            double e, u;
+
+            gr_ctx_init_uint(ctx, 32);
+            slp_init(p, ctx);
+            a = slp_input(p, SLP_MAIN);
+            b = slp_output(p, SLP_MAIN);
+            p->args[0].word = (uint8_t) word;
+            len = slp_const_z64(p, 100);
+            slp_arr_len(p, a, len);
+            slp_arr_len(p, b, len);
+            i0 = slp_const_z64(p, 0);
+            slp_fit_length(p, 20, 20, 5);
+            x = slp_load_lanes(p, a, i0, 0, 4);
+            y = slp_load_lanes(p, a, i0, 4, 4);
+            if (kind == 0) z = slp_mul(p, x, y);
+            else if (kind == 1) z = slp_fma(p, x, y, slp_sqr(p, x));
+            /* (x is added as well) */
+            else if (kind == 2) z = slp_fma(p, x, y, x);
+            else z = slp_add(p, x, y);
+            slp_store(p, b, i0, 0, z);
+            e = (word == 8) ? 200 * whole + 50 * (2 - whole) : 50 * whole;
+            _slp_arena_reset(&c->arena);
+            u = _slp_cost(p, &m, &c->arena);
+            if (!(u >= e && u <= e + 25))
+                flint_throw(FLINT_ERROR, "halves: %d bits, kind %d: %f, expected %f\n", word, kind, u, e);
+            slp_clear(p);
+            gr_ctx_clear(ctx);
+        }
+}
+
 TEST_FUNCTION_START(slp_cost, state)
 {
     slp_compiler_t c;
@@ -1240,6 +1300,7 @@ TEST_FUNCTION_START(slp_cost, state)
                 (kind == 2) ? 512 : 256);
     _cost_512(c);
     _cost_narrow(c);
+    _cost_halves(c);
     _cost_widths(c);
     memset(&t, 0, sizeof(t));
     opts.target = &t;
