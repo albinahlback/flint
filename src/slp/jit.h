@@ -916,6 +916,11 @@ typedef enum
     A64M_VSHL, A64M_VUSHR,                  /* vd; vn, imm the count */
     A64M_VSRI,                              /* vd; vd, vn, imm: vn >> imm below
                                                the top imm bits of vd */
+    /* between the elements of a narrow array and the words of a vector register */
+    A64M_VUXTLB, A64M_VUXTLH,               /* vd; dn: its bytes as halves, or the
+                                               halves as words */
+    A64M_VXTNH, A64M_VXTNW,                 /* dd; vn: the low bytes of its halves,
+                                               or the low halves of its words */
     A64M_END
 }
 a64_mop_t;

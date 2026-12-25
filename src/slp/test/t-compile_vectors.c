@@ -883,6 +883,142 @@ _vec_count(const slp_compiler_t c, unsigned op)
     return n;
 }
 
+/* Vectors of w limbs of 32 bits from and to arrays with elements of 8 or 16, as
+ * scalars beside them, in a loop: at pointers that step by one element or by w,
+ * at the same place each time, and at an index that is no pointer; n values
+ * live at once, some of an input, which may be read again. */
+static void
+_vec_narrow(slp_compiler_t c, int bits, int w, slong n, flint_rand_t state)
+{
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a[2];
+    slp_val m, i, ix[4], s, mask, v[48], x;
+    slp_loop l;
+    uint32_t cst = (UINT32_C(1) << bits) - 1;
+    unsigned char xs[2][1024], g[4];
+    int64_t ms = n_randint(state, 9);
+    void * args[4] = { xs[0], xs[1], g, &ms };
+    size_t size[2] = { 512 * (size_t) (bits / 8), 512 * (size_t) (bits / 8) };
+    slong k, off = 512 - 8 * 16 - 16;
+    int lanes;
+
+    for (k = 0; k < 1024; k++)
+    {
+        xs[0][k] = n_randint(state, 4) ? (unsigned char) n_randlimb(state) : 0xff;
+        xs[1][k] = n_randint(state, 4) ? (unsigned char) n_randlimb(state) : 0xff;
+    }
+    for (k = 0; k < 4; k++)
+        g[k] = (unsigned char) n_randlimb(state);
+
+    gr_ctx_init_uint(ctx, 32);
+    slp_init(p, ctx);
+    a[0] = slp_input(p, SLP_MAIN);
+    a[1] = slp_inplace(p, SLP_MAIN);
+    s = slp_scalar(p, SLP_MAIN);
+    m = slp_scalar(p, SLP_Z64);
+    for (k = 0; k < 3; k++)
+        p->args[k].word = (uint8_t) bits;
+    x = slp_const_z64(p, 512);
+    slp_arr_len(p, a[0], x);
+    slp_arr_len(p, a[1], x);
+    mask = slp_const_main(p, &cst);
+    ix[2] = slp_const_z64(p, n_randint(state, 8));
+    ix[1] = slp_const_z64(p, w);
+    ix[3] = slp_const_z64(p, 5);
+    slp_fit_length(p, 20 * n + 20, 20 * n + 20, 20);
+
+    l = slp_loop_begin(p, m, 0, 1, 0, NULL);
+    ix[0] = slp_loop_index(l);
+    ix[1] = slp_mul(p, ix[0], ix[1]);
+    ix[3] = slp_and(p, ix[0], ix[3]);
+    for (k = 0; k < n; k++)
+    {
+        lanes = n_randint(state, 4) ? w : 1;
+        i = ix[n_randint(state, 4)];
+        v[k] = slp_load_lanes(p, a[n_randint(state, 2)], i, (int32_t) n_randint(state, (k % 2) ? 40 : off), lanes);
+        if (lanes == 1)
+            v[k] = slp_broadcast(p, v[k], w);
+        /* (stores near, which loads may not pass) */
+        if (n_randint(state, 3) == 0)
+        {
+            x = v[n_randint(state, k + 1)];
+            if (n_randint(state, 2))
+                x = slp_extract(p, x, n_randint(state, w));
+            slp_store(p, a[1], ix[n_randint(state, 4)], (int32_t) n_randint(state, 40), x);
+        }
+    }
+    x = slp_broadcast(p, s, w);
+    for (k = 0; k < n; k++)
+    {
+        x = slp_fma(p, x, slp_broadcast(p, slp_const_main(p, &cst), w), v[k]);
+        i = ix[n_randint(state, 4)];
+        slp_store(p, a[1], i, (int32_t) n_randint(state, off), slp_and(p, x, slp_broadcast(p, mask, w)));
+    }
+    slp_loop_end(p, l, NULL, NULL);
+
+    if (_vec_target.arch == SLP_ARCH_ARM64)
+    {
+        _vec_check(c, p, args, size, 2, "narrow elements");
+        if (w >= 4 && _vec_count(c, A64M_VXTNW) == 0)
+            flint_throw(FLINT_ERROR, "vectors: narrow elements: not stored from vectors\n");
+        if ((_vec_count(c, A64M_VXTNH) != 0 || _vec_count(c, A64M_VUXTLB) != 0) && bits != 8)
+            flint_throw(FLINT_ERROR, "vectors: narrow elements: of the wrong size\n");
+    }
+    else if (w >= _vec_lanes(1))
+    {
+        slp_code_t f;
+
+        slp_code_init(f);
+        if (slp_compile(f, c, p, &_vec_opts) != SLP_ERR_UNSUPPORTED)
+            flint_throw(FLINT_ERROR, "vectors: narrow elements: not refused\n");
+        slp_code_clear(f);
+    }
+
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
+/* The same at offsets around the last that a load or store of four elements
+ * reaches on arm64, 4096 times its size. */
+static void
+_vec_narrow_far(slp_compiler_t c, int bits, flint_rand_t state)
+{
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a[2];
+    slp_val i, len;
+    size_t size[2] = { 16400 * (size_t) (bits / 8), 16400 * (size_t) (bits / 8) };
+    void * args[2];
+    slong k;
+
+    for (k = 0; k < 2; k++)
+        args[k] = flint_calloc(size[k], 1);
+    for (k = 0; k < (slong) size[0]; k++)
+        ((unsigned char *) args[0])[k] = (unsigned char) n_randlimb(state);
+
+    gr_ctx_init_uint(ctx, 32);
+    slp_init(p, ctx);
+    a[0] = slp_input(p, SLP_MAIN);
+    a[1] = slp_output(p, SLP_MAIN);
+    p->args[0].word = p->args[1].word = (uint8_t) bits;
+    len = slp_const_z64(p, 16400);
+    slp_arr_len(p, a[0], len);
+    slp_arr_len(p, a[1], len);
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 20, 20, 0);
+    for (k = 16376; k < 16396; k += 4)
+        slp_store(p, a[1], i, (int32_t) k, slp_load_lanes(p, a[0], i, (int32_t) k, 4));
+    _vec_check(c, p, args, size, 2, "narrow elements, far");
+
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+    flint_free(args[0]);
+    flint_free(args[1]);
+}
+
 /* The ops under a mask (vmerge) in the code of _vec_conds, and those of them that
  * _slp_cost was found to see. */
 static slong _vec_nr_merged, _vec_nr_seen;
@@ -1555,6 +1691,16 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
         _vec_perms(c, tgt >= 2);
         for (iter = 0; iter < 90; iter++)
             _vec_carry(c, iter % 3, iter / 3 % 10, state);
+
+        for (iter = 0; iter < 1000 * mult; iter++)
+            _vec_narrow(c, (iter % 2) ? 8 : 16, (iter % 3) ? _vec_lanes(1) : 2 + (int) n_randint(state, 15),
+                    1 + n_randint(state, (iter % 4) ? 8 : 48), state);
+
+        if (arm)
+        {
+            _vec_narrow_far(c, 8, state);
+            _vec_narrow_far(c, 16, state);
+        }
 
         /* limbs, in as many lanes as a register has and not */
         {

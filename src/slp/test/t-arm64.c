@@ -484,6 +484,10 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_rr(A64_VREV64, 9, 14);
     w[n++] = a64_vext(1, 2, 3, 4);
     w[n++] = a64_vext(31, 16, 9, 15);
+    w[n++] = a64_rr(A64_VUXTL_8B, 3, 8);
+    w[n++] = a64_rr(A64_VUXTL_4H, 31, 16);
+    w[n++] = a64_rr(A64_VXTN_8H, 10, 15);
+    w[n++] = a64_rr(A64_VXTN_4S, 17, 30);
 }
 
 /* The value of the bitmask immediate with fields f = N:immr:imms, as the

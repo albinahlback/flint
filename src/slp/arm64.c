@@ -221,6 +221,10 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "shl.4s", A64_VSHL,  F_VSHI, 1, 1, 0 },
     { "ushr.4s", A64_VUSHR, F_VSHI, 1, 1, 0 },
     { "sri.4s", A64_VSRI,  F_VSRI, 1, 2, SLP_MOP_TIED },
+    { "uxtl.8h", A64_VUXTL_8B, F_RR, 1, 1, 0 },
+    { "uxtl.4s", A64_VUXTL_4H, F_RR, 1, 1, 0 },
+    { "xtn.8b", A64_VXTN_8H, F_RR, 1, 1, 0 },
+    { "xtn.4h", A64_VXTN_4S, F_RR, 1, 1, 0 },
 };
 
 #undef LD

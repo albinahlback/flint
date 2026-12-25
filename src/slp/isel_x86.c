@@ -3482,6 +3482,10 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             int sz = _slp_elem_size(p, arr);
             slp_mins_ptr x;
 
+            /* (vectors of narrower elements are not supported yet) */
+            if (p->vals[load ? r : s[0]].lanes > 1 && sz < 4)
+                return SLP_ERR_UNSUPPORTED;
+
             /* (_slp_split leaves only vectors under masks, with AVX-512) */
             if (masked)
             {

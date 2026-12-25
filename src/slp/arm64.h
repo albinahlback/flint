@@ -244,6 +244,11 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_VREV32  UINT32_C(0x6e600800)   /* the halves of each word swapped */
 #define A64_VREV64  UINT32_C(0x4ea00800)   /* words 0 and 1, and 2 and 3, swapped */
 #define A64_VEXT    UINT32_C(0x6e000000)   /* (with a64_vext) */
+#define A64_VUXTL_8B UINT32_C(0x2f08a400)  /* the low 8 bytes, to halves: ushll #0 */
+#define A64_VUXTL_4H UINT32_C(0x2f10a400)  /* the low 4 halves, to words */
+#define A64_VXTN_8H UINT32_C(0x0e212800)   /* the low bytes of the halves, in the
+                                              low 8 bytes (the others 0) */
+#define A64_VXTN_4S UINT32_C(0x0e612800)   /* the low halves of the words, ... */
 /* (with a64_vshift) */
 #define A64_VSHL    UINT32_C(0x4f005400)
 #define A64_VUSHR   UINT32_C(0x6f000400)

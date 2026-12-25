@@ -1743,12 +1743,12 @@ _float(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 static int _reaches(unsigned op, int sz, int64_t c);
 
 /* The register with the address of element i + *off, of sz bytes, of array
- * arr, less *byte, which is set, for a load or store of 16 bytes (whose
- * indexed forms do not count in elements).  It is the pointer of a loop,
+ * arr, less *byte, which is set, for a load or store of nr bytes, more than
+ * sz (whose indexed forms do not count in elements).  It is the pointer of a loop,
  * or the base of the array, or made for all accesses at i in a straight
  * run. */
 static uint32_t
-_address(a64_isel_struct * o, slong arr, slp_val i, int32_t off, int sz, int64_t * byte)
+_address(a64_isel_struct * o, slong arr, slp_val i, int32_t off, int sz, int nr, int64_t * byte)
 {
     const slp_ptr_struct * e = _slp_isel_ptr_of(o->pt, o->nr_pt, arr, i);
     uint32_t b = o->base[arr], t;
@@ -1777,12 +1777,45 @@ _address(a64_isel_struct * o, slong arr, slp_val i, int32_t off, int sz, int64_t
         b = o->addr[k].reg;
     }
 
-    if (!_reaches(A64M_LDR, 16, *byte))
+    if (!_reaches(A64M_LDR, nr, *byte))
     {
         b = _add_const(o, b, *byte);
         *byte = 0;
     }
     return b;
+}
+
+/* The four elements of sz = 1 or 2 bytes in d as words. */
+static uint32_t
+_to_words(a64_isel_struct * o, uint32_t d, int sz)
+{
+    uint32_t t;
+
+    if (sz == 1)
+    {
+        t = _vec(o);
+        _op(o, A64M_VUXTLB, 1, 1, OPS(t, d));
+        d = t;
+    }
+    t = _vec(o);
+    _op(o, A64M_VUXTLH, 1, 1, OPS(t, d));
+    return t;
+}
+
+/* The other way, for words that fit. */
+static uint32_t
+_from_words(a64_isel_struct * o, uint32_t a, int sz)
+{
+    uint32_t t = _fpr(o);
+
+    _op(o, A64M_VXTNW, 1, 1, OPS(t, a));
+    if (sz == 1)
+    {
+        a = t;
+        t = _fpr(o);
+        _op(o, A64M_VXTNH, 1, 1, OPS(t, a));
+    }
+    return t;
 }
 
 /* Instructions **************************************************************/
@@ -2110,20 +2143,32 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
             if (p->vals[load ? r : s[0]].lanes > 1)
             {
-                base = _address(o, s[load ? 1 : 2], i, (int32_t) s[load ? 2 : 3], sz, &byte);
+                /* (four limbs of 32 bits from elements of 16 or 8, in a d or s
+                   register, zero-extended after a load and cut before a store) */
+                int narrow = (sz < 4);
+
+                base = _address(o, s[load ? 1 : 2], i, (int32_t) s[load ? 2 : 3], sz, narrow ? 4 * sz : 16, &byte);
                 if (load)
                 {
-                    d = _vec(o);
+                    d = narrow ? _fpr(o) : _vec(o);
                     x = _op(o, A64M_LDR, 1, 1, OPS(d, base));
                     if (p->arrs[s[1]].kind == SLP_ARR_INPUT)
                         o->m->vreg[d].flags |= SLP_VREG_REMAT;
                     o->map[r] = d;
                 }
                 else
-                    x = _op(o, A64M_STR, 0, 2, OPS(_get(o, s[0]), base));
+                {
+                    a = _get(o, s[0]);
+                    if (narrow)
+                        a = _from_words(o, a, sz);
+                    x = _op(o, A64M_STR, 0, 2, OPS(a, base));
+                }
                 x->imm = byte;
                 x->aux = 1 + s[load ? 1 : 2];
-                x->width = 128;
+                x->width = narrow ? 0 : 128;
+                x->single = (sz == 1);
+                if (load && narrow)
+                    o->map[r] = _to_words(o, d, sz);
                 return SLP_SUCCESS;
             }
 

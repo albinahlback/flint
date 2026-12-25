@@ -585,6 +585,20 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
             snprintf(s, n, "neg v%u.4s, v%u.4s", RD, RN);
             return 1;
         }
+        if ((w & 0xfffffc00) == 0x2f08a400 || (w & 0xfffffc00) == 0x2f10a400)
+        {
+            int h = (w >> 20) & 1;
+
+            snprintf(s, n, "ushll v%u.%s, v%u.%s, #0", RD, h ? "4s" : "8h", RN, h ? "4h" : "8b");
+            return 1;
+        }
+        if ((w & 0xffbffc00) == 0x0e212800)
+        {
+            int h = (w >> 22) & 1;
+
+            snprintf(s, n, "xtn v%u.%s, v%u.%s", RD, h ? "4h" : "8b", RN, h ? "4s" : "8h");
+            return 1;
+        }
         if ((w & 0xfffffc00) == 0x6e600800)
         {
             snprintf(s, n, "rev32 v%u.8h, v%u.8h", RD, RN);
