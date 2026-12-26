@@ -904,6 +904,7 @@ _vec_nmod(slp_compiler_t c, int w, flint_rand_t state)
     void * args[1] = { xs };
     size_t size[1] = { sizeof(xs) };
     slong k, j, nr_op = 1 + n_randint(state, 12), nr_mul = 0;
+    int all;
 
     for (k = 0; k < 8 * 16; k++)
     {
@@ -940,8 +941,13 @@ _vec_nmod(slp_compiler_t c, int w, flint_rand_t state)
         slp_store(p, a, i, (int32_t) (w * k), v[k]);
 
     _vec_check(c, p, args, size, 1, "mod n");
-    /* (all on vectors, if there are as many lanes) */
-    if (nr_mul == 0 && w == _vec_lanes(0) && _vec_has_64())
+    /* (all on vectors, if there are as many lanes; but products for n near 2^62 and on
+       may be reduced by UDIVREM_2BY1) */
+    all = (nr_mul == 0 || _slp_backend(_vec_target.arch)->lanes(&_vec_target, 0, 64, SLP_OP_MULFULL) > 1);
+    for (k = 0; k < c->work.nr_ins; k++)
+        if (c->work.ins[k].op == SLP_OP_UDIVREM_2BY1 && n >> 60 != 0)
+            all = 0;
+    if (all && w == _vec_lanes(0) && _vec_has_64())
         for (k = 0; k < c->work.nr_vals; k++)
             if (c->work.vals[k].type == SLP_MAIN && c->work.vals[k].lanes == 1 && c->work.vals[k].kind != SLP_VAL_CONST)
             {
@@ -1002,6 +1008,53 @@ _vec_wide_narrow(slp_compiler_t c, int bits, int w, flint_rand_t state)
     slp_store_if(p, b, i, 2 * w, m, x);
     slp_store(p, d, i, w, slp_add(p, x, y));
     _vec_check(c, p, args, size, 3, "narrow elements of wide limbs");
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
+/* Products of vectors of limbs of bits in an arm that is run or not, and after it of
+ * the same factors: these need what the arm may have made for its own. */
+static void
+_vec_arm_products(slp_compiler_t c, int bits, int run, int other, flint_rand_t state)
+{
+    int w = _vec_lanes(bits == 32), size = bits / 8;
+    unsigned char xs[4 * 64];
+    int64_t cs = run;
+    void * args[2] = { xs, &cs };
+    size_t len[1] = { sizeof(xs) };
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a;
+    slp_val i, x, y, lo, hi, cond;
+    slp_cond q;
+    slong k;
+
+    for (k = 0; k < (slong) sizeof(xs) / size; k++)
+        _slp_word_set(xs + size * k, n_randint(state, 3) ? n_randlimb(state) : UWORD_MAX, size);
+    gr_ctx_init_uint(ctx, bits);
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    cond = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, a, slp_const_z64(p, sizeof(xs) / size));
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 40, 40, 40);
+    x = slp_load_lanes(p, a, i, 0, w);
+    y = slp_load_lanes(p, a, i, w, w);
+    q = slp_if(p, slp_ne(p, cond, i), 0);
+    slp_mulfull(p, &lo, &hi, x, y);
+    slp_store(p, a, i, 2 * w, slp_xor(p, lo, hi));
+    if (other)
+    {
+        slp_else(p, q, NULL);
+        slp_mulfull(p, &lo, &hi, y, y);
+        slp_store(p, a, i, 2 * w, slp_add(p, lo, hi));
+    }
+    slp_fi(p, q, NULL, NULL);
+    slp_mulfull(p, &lo, &hi, y, x);
+    slp_store(p, a, i, 0, slp_add(p, lo, slp_mullo(p, x, y)));
+    slp_store(p, a, i, w, slp_sub(p, hi, slp_mulhi(p, x, x)));
+    _vec_check(c, p, args, len, 1, "products in arms");
     slp_clear(p);
     _compile_drop(c, ctx);
     gr_ctx_clear(ctx);
@@ -1468,9 +1521,10 @@ _vec_conds(slp_compiler_t c, int kind, flint_rand_t state)
 
 /* Carries of vectors passed around a loop of n iterations: kind 0: (s, c) = x +
  * s + c; 1: the same by SBB; 2: a sum of two limbs, s = (s0, s1) + x, by an ADC
- * of 0 and the carry; with the lanes of c stored after it. */
+ * of 0 and the carry; 3: a sum of two limbs of products of x and x + s1; with the lanes
+ * of c stored after it.  Limbs of bits. */
 static void
-_vec_carry(slp_compiler_t c, int kind, int64_t n, flint_rand_t state)
+_vec_carry(slp_compiler_t c, int bits, int kind, int64_t n, flint_rand_t state)
 {
     gr_ctx_t ctx;
     slp_t p;
@@ -1478,26 +1532,24 @@ _vec_carry(slp_compiler_t c, int kind, int64_t n, flint_rand_t state)
     slp_val i, count, x, zero, one, co, v[3];
     slp_loop l;
     ulong t;
-    uint32_t z[80];
-    int w = _vec_lanes(1), k;
+    unsigned char z[80 * 8];
+    int w = _vec_lanes(bits == 32), size1 = bits / 8, k;
     void * args[2] = { z, &n };
-    size_t size[1] = { sizeof(z) };
+    size_t size[1] = { 80 * size1 };
 
-    gr_ctx_init_uint(ctx, 32);
+    gr_ctx_init_uint(ctx, bits);
     for (k = 0; k < 80; k++)
-        z[k] = n_randint(state, 3) ? (uint32_t) n_randlimb(state) : (uint32_t) -(int32_t) n_randint(state, 3);
+        _slp_word_set(z + size1 * k, n_randint(state, 3) ? n_randlimb(state) : -n_randint(state, 3), size1);
 
     slp_init(p, ctx);
     a = slp_inplace(p, SLP_MAIN);
     count = slp_scalar(p, SLP_Z64);
     slp_arr_len(p, a, slp_const_z64(p, 80));
     i = slp_const_z64(p, 0);
-    z[0] = 0;
-    zero = slp_const_main(p, z);
-    z[0] = 1;
-    one = slp_const_main(p, z);
-    t = n_randlimb(state);
-    z[0] = (uint32_t) t;
+    t = 0;
+    zero = slp_const_main(p, &t);
+    t = 1;
+    one = slp_const_main(p, &t);
     slp_fit_length(p, 30, 30, 10);
     zero = slp_broadcast(p, zero, w);
     one = slp_broadcast(p, one, w);
@@ -1505,7 +1557,7 @@ _vec_carry(slp_compiler_t c, int kind, int64_t n, flint_rand_t state)
     v[0] = slp_load_lanes(p, a, i, w, w);
     v[1] = slp_load_lanes(p, a, i, 2 * w, w);
     co = slp_lt(p, v[0], v[1]);
-    if (kind != 2)
+    if (kind < 2)
         v[1] = co;
     l = slp_loop_begin(p, count, 0, 1, 2, v);
     v[0] = slp_loop_carried(l, 0);
@@ -1516,11 +1568,15 @@ _vec_carry(slp_compiler_t c, int kind, int64_t n, flint_rand_t state)
         slp_sbb(p, v, v + 1, x, v[0], v[1]);
     else
     {
+        slp_val hi = zero;
+
+        if (kind == 3)
+            slp_mulfull(p, &x, &hi, x, slp_add(p, x, v[1]));
         slp_adc(p, v, &co, v[0], x, slp_broadcast(p, slp_const_carry(p, 0), w));
-        slp_adc(p, v + 1, &co, v[1], zero, co);
+        slp_adc(p, v + 1, &co, v[1], hi, co);
     }
     slp_loop_end(p, l, v, v);
-    if (kind != 2)
+    if (kind < 2)
         v[1] = slp_sel(p, v[1], one, zero);
     slp_store(p, a, i, 0, v[0]);
     slp_store(p, a, i, w, v[1]);
@@ -1922,7 +1978,7 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
 
         _vec_perms(c, tgt >= 2);
         for (iter = 0; iter < 90; iter++)
-            _vec_carry(c, iter % 3, iter / 3 % 10, state);
+            _vec_carry(c, (iter & 1) ? 64 : 32, iter / 2 % 4, iter / 8 % 10, state);
 
         for (iter = 0; iter < 1000 * mult; iter++)
             _vec_narrow(c, (iter % 2) ? 8 : 16, (iter % 3) ? _vec_lanes(1) : 2 + (int) n_randint(state, 15),
@@ -1962,6 +2018,8 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
                 _vec_nmod(c, (iter % 3) ? _vec_lanes(0) : 2 + (int) n_randint(state, 15), state);
             for (iter = 0; iter < 60; iter++)
                 _vec_wide_narrow(c, 8 << iter % 3, (iter % 4) ? _vec_lanes(0) : 2 + (int) n_randint(state, 15), state);
+            for (iter = 0; iter < 16; iter++)
+                _vec_arm_products(c, (iter & 1) ? 64 : 32, iter / 2 % 2, iter / 4 % 2, state);
             for (iter = 0; iter < 400 * mult; iter++)
                 _vec_pairs(c, (iter % 4) ? _vec_lanes(1) : 2 + (int) n_randint(state, 15), state);
             for (iter = 0; iter < 40; iter++)

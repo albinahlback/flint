@@ -799,7 +799,7 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
                  : (op == 0xd3) ? "vpsrlq" : NULL;
         else if (map == 2 && evex)
             name = (op == 0x3b) ? "vpminuq" : (op == 0x3f) ? "vpmaxuq" : (op == 0x15) ? "vprolvq"
-                 : (op == 0x14) ? "vprorvq" : NULL;
+                 : (op == 0x14) ? "vprorvq" : (op == 0x40) ? "vpmullq" : NULL;
         else if (map == 2)
             name = (op == 0x29) ? "vpcmpeqq" : (op == 0x37) ? "vpcmpgtq" : NULL;
         if (k[0] != 0 && (count || (map == 2 && (op == 0x15 || op == 0x14))))

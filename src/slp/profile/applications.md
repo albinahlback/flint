@@ -362,8 +362,8 @@ takes them, W chosen by cost.c.  Loose threads, besides those of the cost
 model above:
 
 - **vectors of integers**: limbs of 32 bits are in vectors, but for CLZ,
-  CTZ, POPCNT and divisions, and limbs of 64 bits (2026-12-26) but for these and
-  products; Z64 and limbs of 8 and 16 bits are done lane by lane, so batches of them
+  CTZ, POPCNT and divisions, and limbs of 64 bits (2026-12-26) but for these, and for
+  products on arm64; Z64 and limbs of 8 and 16 bits are done lane by lane, so batches of them
   gain nothing from SIMD.  Programs over Z/nZ are lowered to limbs once widened: to
   those of 32 bits if n is less than 2^32 and the elements of all arrays have at most
   32 bits in memory, of the ring of 64 bits too, else to those of 64.
@@ -382,9 +382,17 @@ model above:
   are computed with in 64 bits in any case.  lower.c takes n and
   the width of a limb, and has the reductions for limbs of 64 and 32 bits
   (nmod and nmod32), the latter all by ops that vectors have.
-- **limbs of 64 bits**: products are done lane by lane, so vectors gain for sums
-  only, for every n up to 2^64.  To come: products by those of 32 bits, then doubles
-  and IFMA for n of up to about 50 bits.  Sums of 4 elements in batches of 512, in ns
+- **limbs of 64 bits**: products are made of four of 32 by 32 bits on x86-64 (low ones
+  by vpmullq with AVX-512), and lane by lane on arm64, where that takes less time (a
+  full one 1.45 cycles a lane on the M4, for 2.08 by pieces).  For n near 2^62 and on
+  they are reduced by UDIVREM_2BY1, lane by lane, so vectors then gain for sums only.
+  To come: another reduction for these, dot products by halves, then doubles and IFMA
+  for n of up to about 50 bits.  In ns an instance for n = 2^60 - 93, batches of 512
+  (2026-12-26), Zen 4 and Golden Cove: 4 products 4.19 -> 2.41, 3.74 -> 2.75; axpy of 4
+  5.18 -> 2.77, 4.22 -> 3.15; Horner's rule 4.68 -> 2.72, 4.25 -> 3.19; 8 sums and a
+  product 2.63 -> 1.30, 3.56 -> 1.37.  Without AVX-512, products gain 5 % on Zen 4 and
+  on Golden Cove lose 45 %, where the tables of Zen 4 are used and vectors chosen all
+  the same.  Sums of 4 elements in batches of 512, in ns
   an instance (2026-12-26): for n near 2^64 1.58 -> 0.67 on Zen 4, 1.70 -> 0.38 on
   Golden Cove, 0.78 -> 0.49 on the M4.  Estimates that are nearly equal can choose
   wrongly on the M4: Horner's rule was 4 to 8 % slower by lanes, and 8 sums and a

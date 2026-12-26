@@ -362,7 +362,7 @@ _defer(slp_srcptr p, slong ix, slong end, slong j, slong * dix, slong * eix)
     slp_val h = B->out0 + 1 + (slp_val) j, v = _slots(p, p->ins + end)[j], w, cy;
     slong d, e = -1, x, k, nh = 0, nf = 0;
 
-    if (_slp_ctx_limb(p->ctx) != 64 || p->vals[v].kind != SLP_VAL_INS)
+    if (_slp_ctx_limb(p->ctx) != 64 || p->vals[v].kind != SLP_VAL_INS || p->vals[v].lanes > 1)
         return 0;
     d = p->vals[v].aux;
     if (d <= ix || d >= end || p->ins[d].op != SLP_OP_ADC || p->ins[d].out0 != v)
@@ -498,7 +498,7 @@ _merge(slp_srcptr p, slong ix, slong end, unsigned char * mc, slong * kh,
         ulong acc[3] = { 0, 0, 0 };
         int paired = 0;
 
-        if (p->vals[h].type != SLP_MAIN
+        if (p->vals[h].type != SLP_MAIN || p->vals[h].lanes > 1
                 || _uses_of(p, h, ix + 1, end, &at, &j) != 1
                 || at == end || p->ins[at].op != SLP_OP_ADC || j == 2)
             continue;
@@ -716,7 +716,7 @@ _split(slp_srcptr p, slong ix, slong end, slong j, slong * dix, slong * eix)
     ulong acc[3] = { 0, 0, 0 };
     int paired = 0;
 
-    if (_slp_ctx_limb(p->ctx) != 64 || p->vals[h].type != SLP_MAIN)
+    if (_slp_ctx_limb(p->ctx) != 64 || p->vals[h].type != SLP_MAIN || p->vals[h].lanes > 1)
         return 0;
 
     /* D_k, ..., D_1, down to w */

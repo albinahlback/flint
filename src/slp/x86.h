@@ -723,8 +723,8 @@ x86_packed(uint32_t op, int single)
 }
 
 /* The op on lanes of 64 bits of an op above on limbs of 32 (X86_VPADDD to X86_VPCMPUD,
- * but for the products), of ymm registers: vpaddq of vpaddd, and so on.  Those with no
- * form for AVX2 (vpminuq, vpmaxuq and vpsraq) are made EVEX ops. */
+ * but for X86_VPMULUDQ and on), of ymm registers: vpaddq of vpaddd, and so on.  Those
+ * with no form for AVX2 (vpminuq, vpmaxuq, vpsraq and vpmullq) are made EVEX ops. */
 static inline uint32_t
 x86_quad(uint32_t op)
 {
@@ -750,7 +750,8 @@ x86_quad(uint32_t op)
         }
     else
     {
-        FLINT_ASSERT(map == 2 ? (opc == 0x3b || opc == 0x3f || opc == 0x15 || opc == 0x14)
+        FLINT_ASSERT(map == 2 ? (opc == 0x3b || opc == 0x3f || opc == 0x15 || opc == 0x14
+                         || opc == 0x40)
                      : (map == 3 && opc == 0x1e));
         evex = 1;
     }

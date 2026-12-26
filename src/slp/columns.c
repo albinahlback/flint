@@ -169,12 +169,12 @@ _is_const(slp_srcptr p, slp_val v, uint64_t c)
           && _slp_word_get(GR_ENTRY(p->cst, p->vals[v].aux, p->ctx->sizeof_elem), p->ctx->sizeof_elem) == c;
 }
 
-/* An ADC of p over words of the limb ring. */
+/* An ADC of p over words of the limb ring (not on vectors, whose carries are masks). */
 static int
 _adc(slp_srcptr p, slong ix)
 {
     return p->ins[ix].op == SLP_OP_ADC && p->vals[p->ins[ix].out0].type == SLP_MAIN
-        && _slp_ctx_limb(p->ctx) == 64;
+        && p->vals[p->ins[ix].out0].lanes == 1 && _slp_ctx_limb(p->ctx) == 64;
 }
 
 /* Analysis *******************************************************************/

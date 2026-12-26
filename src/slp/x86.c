@@ -494,7 +494,7 @@ _slp_x86_vec(const slp_target_struct * t)
 
 /* four doubles or limbs of 64 bits, or eight floats or limbs of 32 bits, in ymm
    registers, or twice as many in zmm registers, and as many lanes of the masks that
-   compares make; shifts by a scalar (and no products of limbs of 64 bits) */
+   compares make; shifts by a scalar */
 static int
 _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
 {
@@ -503,12 +503,10 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
     if (limb == 32 || limb == 64)
         switch (op)
         {
-            case SLP_OP_MUL: case SLP_OP_MULLO: case SLP_OP_SQR: case SLP_OP_FMA:
-            case SLP_OP_MULHI: case SLP_OP_MULFULL:
-                return (limb == 32) ? _slp_x86_vec(t) / 4 : 1;
             case SLP_OP_BROADCAST:
-            case SLP_OP_ADD: case SLP_OP_SUB: case SLP_OP_NEG:
-            case SLP_OP_ADC: case SLP_OP_SBB:
+            case SLP_OP_ADD: case SLP_OP_SUB: case SLP_OP_NEG: case SLP_OP_MUL:
+            case SLP_OP_MULLO: case SLP_OP_SQR: case SLP_OP_FMA:
+            case SLP_OP_MULHI: case SLP_OP_MULFULL: case SLP_OP_ADC: case SLP_OP_SBB:
             case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP: case SLP_OP_ROTL: case SLP_OP_ROTR:
             case SLP_OP_MIN: case SLP_OP_MAX:
             case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
@@ -894,7 +892,9 @@ static const slp_op_cost_struct _gc_zmm_cost[SLP_OP_COUNT][3] = {
 
 /* Of limbs of 64 bits, what differs: vpcmpeqq, vpcmpgtq, vpminuq and vpmaxuq take a
  * cycle longer, by half of the units.  Without AVX-512 compares are signed, and so take
- * two flips of the top bit too, and min and max a compare and a blend. */
+ * two flips of the top bit too, and min and max a compare and a blend.  Products are
+ * by those of halves (whose shifts are counted, though those of constants are made
+ * before a loop), but for the low ones with AVX-512. */
 static const slp_op_cost_struct _zen4_ymm_cost64[SLP_OP_COUNT] = {
     [SLP_OP_EQ] = { 1, 1, 2, Z4_FADD },
     [SLP_OP_NE] = { 1, 1, 2, Z4_FADD },
@@ -904,6 +904,12 @@ static const slp_op_cost_struct _zen4_ymm_cost64[SLP_OP_COUNT] = {
     [SLP_OP_MAX] = { 4, 4, 4, Z4_FP },
     [SLP_OP_ADC] = { 9, 9, 6, Z4_FP },
     [SLP_OP_SBB] = { 9, 9, 6, Z4_FP },
+    [SLP_OP_MUL] = { 8, 8, 7, Z4_FP },
+    [SLP_OP_MULLO] = { 8, 8, 7, Z4_FP },
+    [SLP_OP_SQR] = { 5, 5, 6, Z4_FP },
+    [SLP_OP_FMA] = { 9, 9, 8, Z4_FP },
+    [SLP_OP_MULHI] = { 13, 13, 9, Z4_FP },
+    [SLP_OP_MULFULL] = { 15, 15, 10, Z4_FP },
 };
 
 static const slp_op_cost_struct _zen4_evex_cost64[SLP_OP_COUNT] = {
@@ -913,24 +919,41 @@ static const slp_op_cost_struct _zen4_evex_cost64[SLP_OP_COUNT] = {
     [SLP_OP_LE] = { 2, 2, 4, Z4_FADD },
     [SLP_OP_MIN] = { 1, 1, 2, Z4_FADD },
     [SLP_OP_MAX] = { 1, 1, 2, Z4_FADD },
+    [SLP_OP_MULHI] = { 13, 13, 9, Z4_FP },
+    [SLP_OP_MULFULL] = { 16, 15, 10, Z4_FP },
 };
 
 static const slp_op_cost_struct _zen4_zmm_cost64[SLP_OP_COUNT] = {
     [SLP_OP_MIN] = { 1, 2, 2, Z4_FADD },
     [SLP_OP_MAX] = { 1, 2, 2, Z4_FADD },
+    [SLP_OP_MULHI] = { 13, 26, 9, Z4_FP },
+    [SLP_OP_MULFULL] = { 16, 30, 10, Z4_FP },
 };
 
-/* (vpminuq and vpmaxuq take three cycles, by one port, of 256 or 512 bits) */
+/* (vpminuq and vpmaxuq take three cycles, by one port, and vpmullq 15 and is three
+   instructions, of 256 or 512 bits) */
 static const slp_op_cost_struct _gc_ymm_cost64[SLP_OP_COUNT] = {
     [SLP_OP_LT] = { 2, 2, 4, GC_FMUL },
     [SLP_OP_LE] = { 2, 2, 4, GC_FMUL },
     [SLP_OP_MIN] = { 1, 1, 3, GC_P0 },
     [SLP_OP_MAX] = { 1, 1, 3, GC_P0 },
+    [SLP_OP_MUL] = { 3, 3, 15, GC_FMUL },
+    [SLP_OP_MULLO] = { 3, 3, 15, GC_FMUL },
+    [SLP_OP_SQR] = { 3, 3, 15, GC_FMUL },
+    [SLP_OP_FMA] = { 4, 4, 16, GC_FP },
+    [SLP_OP_MULHI] = { 13, 13, 11, GC_FP },
+    [SLP_OP_MULFULL] = { 16, 15, 12, GC_FP },
 };
 
 static const slp_op_cost_struct _gc_zmm_cost64[SLP_OP_COUNT] = {
     [SLP_OP_MIN] = { 1, 1, 3, GC_P0 },
     [SLP_OP_MAX] = { 1, 1, 3, GC_P0 },
+    [SLP_OP_MUL] = { 3, 3, 15, GC_ZFP },
+    [SLP_OP_MULLO] = { 3, 3, 15, GC_ZFP },
+    [SLP_OP_SQR] = { 3, 3, 15, GC_ZFP },
+    [SLP_OP_FMA] = { 4, 4, 16, GC_ZFP },
+    [SLP_OP_MULHI] = { 13, 13, 11, GC_ZFP },
+    [SLP_OP_MULFULL] = { 16, 15, 12, GC_ZFP },
 };
 
 /* Loads, stores, and these by a mask, of vectors of limbs from and to elements of

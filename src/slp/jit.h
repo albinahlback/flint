@@ -1184,8 +1184,8 @@ typedef enum
     X86M_VBITSK,                            /* rd; fa, imm: bit l set if lane l of fa is
                                                not 0, or with imm = 1 if it is 0, by k1
                                                (AVX-512) */
-    /* of vectors of limbs of 32 bits, or of 64 if not single (see x86_quad; not the
-       product), all with vec */
+    /* of vectors of limbs of 32 bits, or of 64 if not single (see x86_quad; the
+       product then only with AVX-512), all with vec */
     X86M_VPADDD, X86M_VPSUBD, X86M_VPMULLD, /* fd; fa, fb */
     X86M_VPMINUD, X86M_VPMAXUD,             /* (unsigned) */
     X86M_VPSLLDX, X86M_VPSRLDX,             /* fd; fa, fb: by the low 64 bits of fb,

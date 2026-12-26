@@ -174,6 +174,13 @@ typedef struct
     int vlimb;                  /* there are vectors of limbs, of 32 or 64 bits */
     uint32_t odd;               /* a register with ones in the odd ones of their
                                    lanes (see _odd_ones), or SLP_NOREG */
+    uint32_t low;               /* ... or for limbs of 64 bits, in their low halves
+                                   (see _low_ones) */
+    uint32_t * high;            /* value of p, a vector of such -> a register with
+                                   its high halves, if high_at is 0 or epoch */
+    slong * high_at;            /* (or -1), */
+    slong epoch;                /* the number, from 1, of the stretch of code where what
+                                   was made may be used again (see _new_epoch) */
     int evex;                   /* those, or floats, with AVX-512 (SLP_X86_EVEX) */
     int bytes;                  /* those of a vector: 32, or 64 (zmm) */
     int vec;                    /* the bytes of the vectors that the
@@ -795,6 +802,7 @@ _twins(x86_isel_struct * o)
         if (x->op <= SLP_OP_FI)
             run++;
         else if ((x->op == SLP_OP_MUL || x->op == SLP_OP_MULLO || x->op == SLP_OP_MULHI)
+                 && p->vals[x->out0].lanes == 1
                  && !_imm(o, x->in[1], &c) && !_imm(o, x->in[0], &c))
         {
             h[n].run = run;
@@ -868,7 +876,7 @@ _starts(x86_isel_struct * o)
                     chain[ix] = chain[d];
             }
         }
-        if (x->op == SLP_OP_ADC && chain[ix] < 0 && _const(o, s[2], &w) && w == 0)
+        if (x->op == SLP_OP_ADC && p->vals[x->out0].lanes == 1 && chain[ix] < 0 && _const(o, s[2], &w) && w == 0)
             chain[ix] = ix;
     }
 
@@ -907,7 +915,7 @@ _mul_run(const x86_isel_struct * o, slp_val v)
 
         if (x->op <= SLP_OP_FI)
             break;
-        if (x->op != SLP_OP_MULFULL && x->op != SLP_OP_MULHI)
+        if ((x->op != SLP_OP_MULFULL && x->op != SLP_OP_MULHI) || o->p->vals[x->out0].lanes > 1)
             continue;
         if (x->in[0] != v && x->in[1] != v)
             break;
@@ -2653,6 +2661,15 @@ _lanes_64(x86_isel_struct * o, uint64_t w)
     return d;
 }
 
+/* Registers made where they were first needed are not used again from here on, as
+ * that code may not have been run (that in an arm), or was moved (that in a loop). */
+static void
+_new_epoch(x86_isel_struct * o)
+{
+    o->epoch++;
+    o->odd = o->low = SLP_NOREG;
+}
+
 /* A register with ones in the odd lanes of 32 bits and zeros in the others. */
 static uint32_t
 _odd_ones(x86_isel_struct * o)
@@ -2660,6 +2677,15 @@ _odd_ones(x86_isel_struct * o)
     if (o->odd == SLP_NOREG)
         o->odd = _lanes_64(o, UINT64_C(0xffffffff00000000));
     return o->odd;
+}
+
+/* A register with 2^32 - 1 in all lanes of 64 bits. */
+static uint32_t
+_low_ones(x86_isel_struct * o)
+{
+    if (o->low == SLP_NOREG)
+        o->low = _makef(o, UINT32_MAX);
+    return o->low;
 }
 
 /* The even lanes of a, and the odd ones of b. */
@@ -2896,8 +2922,73 @@ _mul_limbs(x86_isel_struct * o, slp_val lo, slp_val hi, slp_val x, slp_val y)
     _set_pair(o, lo, hi, e, f);
 }
 
+/* The high halves of the limbs of 64 bits of v of p, in the low ones. */
+static uint32_t
+_high_halves(x86_isel_struct * o, slp_val v)
+{
+    if (o->high_at[v] != 0 && o->high_at[v] != o->epoch)
+    {
+        o->high[v] = _vunary(o, X86M_VPSRLD, _get(o, v), 32);
+        o->high_at[v] = o->epoch;
+    }
+    return o->high[v];
+}
+
+/* The product of x and y of p, vectors of limbs of 64 bits: its halves lo (unless
+ * SLP_NONE) and hi of p, by four products of halves of them.  With these a0 b0, a1 b0
+ * and so on, none of the sums t = a1 b0 + floor(a0 b0 / 2^32), u = a0 b1 + t mod 2^32
+ * and hi = a1 b1 + floor(t / 2^32) + floor(u / 2^32) wraps, and lo is
+ * u 2^32 + a0 b0 mod 2^32. */
+static void
+_mul_wide(x86_isel_struct * o, slp_val lo, slp_val hi, slp_val x, slp_val y)
+{
+    uint32_t a0 = _get(o, x), b0 = _get(o, y), a1 = _high_halves(o, x), b1 = _high_halves(o, y);
+    uint32_t p00, p01, p10, p11, t, u, d;
+
+    p00 = _vop(o, X86M_VPMULUDQ, a0, b0);
+    p01 = _vop(o, X86M_VPMULUDQ, a0, b1);
+    p10 = (x == y) ? p01 : _vop(o, X86M_VPMULUDQ, a1, b0);
+    p11 = _vop(o, X86M_VPMULUDQ, a1, b1);
+    t = _vop(o, X86M_VPADDD, p10, _vunary(o, X86M_VPSRLD, p00, 32));
+    u = _vop(o, X86M_VPADDD, p01, _vop(o, X86M_VANDPD, t, _low_ones(o)));
+    d = _vop(o, X86M_VPADDD, p11, _vunary(o, X86M_VPSRLD, t, 32));
+    o->map[hi] = _vop(o, X86M_VPADDD, d, _vunary(o, X86M_VPSRLD, u, 32));
+    if (lo == SLP_NONE)
+        return;
+
+    u = _vunary(o, X86M_VPSLLD, u, 32);
+    d = _fpr(o);
+    if (o->evex)
+        _op(o, X86M_VPICK, 1, 3, OPS(d, _copy(o, p00, SLP_NOREG), _low_ones(o), u));
+    else
+    {
+        /* (of lanes of 32 bits) */
+        slp_mins_struct * z = _op(o, X86M_VBLEND, 1, 2, OPS(d, p00, u));
+
+        z->imm = 0xaa;
+        z->single = 1;
+    }
+    o->map[lo] = d;
+}
+
+/* The low half of that product: by an op of its own with AVX-512, else by three
+ * products of halves. */
+static uint32_t
+_mul_low(x86_isel_struct * o, slp_val x, slp_val y)
+{
+    uint32_t a = _get(o, x), b = _get(o, y), t;
+
+    if (o->limb == 32 || o->evex)
+        return _vop(o, X86M_VPMULLD, a, b);
+    t = _vop(o, X86M_VPMULUDQ, a, _high_halves(o, y));
+    if (x != y)
+        t = _vop(o, X86M_VPADDD, t, _vop(o, X86M_VPMULUDQ, _high_halves(o, x), b));
+    t = _vunary(o, X86M_VPSLLD, t, (x == y) ? 33 : 32);
+    return _vop(o, X86M_VPADDD, t, _vop(o, X86M_VPMULUDQ, a, b));
+}
+
 /* An arithmetic instruction ins of p (operands s) on vectors of limbs of 32 bits, or
- * of 64, of which there are no products. */
+ * of 64. */
 static int
 _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
@@ -2906,9 +2997,6 @@ _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     unsigned mop;
     int inv;
 
-    if (o->limb == 64 && (op == SLP_OP_MUL || op == SLP_OP_MULLO || op == SLP_OP_SQR || op == SLP_OP_FMA
-                || op == SLP_OP_MULHI || op == SLP_OP_MULFULL))
-        return SLP_ERR_UNSUPPORTED;
     if (o->pair != NULL && _paired(o, ins))
         return SLP_SUCCESS;
     a = _get(o, s[0]);
@@ -2922,7 +3010,7 @@ _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_ADD: mop = X86M_VPADDD; goto rrr;
         case SLP_OP_SUB: mop = X86M_VPSUBD; goto rrr;
         case SLP_OP_MUL:
-        case SLP_OP_MULLO: mop = X86M_VPMULLD; goto rrr;
+        case SLP_OP_MULLO: d = _mul_low(o, s[0], s[1]); break;
         case SLP_OP_MIN:
         case SLP_OP_MAX:
             mop = (op == SLP_OP_MIN) ? X86M_VPMINUD : X86M_VPMAXUD;
@@ -2945,7 +3033,7 @@ _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             break;
 
         case SLP_OP_SQR:
-            d = _vop(o, X86M_VPMULLD, a, a);
+            d = _mul_low(o, s[0], s[0]);
             break;
 
         case SLP_OP_NEG:
@@ -2957,7 +3045,8 @@ _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             break;
 
         case SLP_OP_MULHI:
-            _mul_limbs(o, SLP_NONE, ins->out0, s[0], s[1]);
+            if (o->limb == 64) _mul_wide(o, SLP_NONE, ins->out0, s[0], s[1]);
+            else _mul_limbs(o, SLP_NONE, ins->out0, s[0], s[1]);
             return SLP_SUCCESS;
 
         case SLP_OP_ADC:
@@ -2966,11 +3055,12 @@ _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             return SLP_SUCCESS;
 
         case SLP_OP_MULFULL:
-            _mul_limbs(o, ins->out0, ins->out0 + 1, s[0], s[1]);
+            if (o->limb == 64) _mul_wide(o, ins->out0, ins->out0 + 1, s[0], s[1]);
+            else _mul_limbs(o, ins->out0, ins->out0 + 1, s[0], s[1]);
             return SLP_SUCCESS;
 
         case SLP_OP_FMA:
-            d = _vop(o, X86M_VPMULLD, a, _get(o, s[1]));
+            d = _mul_low(o, s[0], s[1]);
             d = _vop(o, X86M_VPADDD, d, _get(o, s[2]));
             break;
 
@@ -3117,8 +3207,15 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             o->vec = o->bytes;
             d = _fpr(o);
             _op(o, X86M_VBCAST, 1, 1, OPS(d, a));
-            o->vec = 0;
             o->map[r] = d;
+            /* (its high halves here too, as often it is made before a loop with the
+               products, for wherever it is used) */
+            if (o->high != NULL && o->nr_mul[r] != 0)
+            {
+                _high_halves(o, r);
+                o->high_at[r] = 0;
+            }
+            o->vec = 0;
             return SLP_SUCCESS;
 
         case SLP_OP_INSERT:
@@ -3477,6 +3574,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             _copy_in(o, B->res, s, ins->nr_in, SLP_NONE, SLP_NONE, 0);
             _op(o, X86M_JMP, 0, 0, NULL)->aux = B->fi;
             _label(o, B->head);
+            _new_epoch(o);
             return SLP_SUCCESS;
         }
 
@@ -3485,6 +3583,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             x86_block_struct * B = o->block + --o->depth;
             slong k;
 
+            _new_epoch(o);
             if (!B->has_else)
             {
                 _label(o, B->head);
@@ -4032,7 +4131,9 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
         && (o.features & (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA))
                       == (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA);
     o.limb = _slp_ctx_limb(p->ctx);
-    o.odd = SLP_NOREG;
+    o.odd = o.low = SLP_NOREG;
+    o.epoch = 1;
+    o.high = NULL;
     o.vlimb = (o.limb == 32 || o.limb == 64) && (o.features & (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA))
                                          == (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA);
     o.evex = (o.fl || o.vlimb) && (o.features & SLP_X86_EVEX) == SLP_X86_EVEX;
@@ -4083,6 +4184,14 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
             o.nr_mul[ins->in[0]]++;
             o.nr_mul[ins->in[1]]++;
         }
+        /* (by halves too, see _mul_low) */
+        else if (o.vlimb && o.limb == 64 && !o.evex && (ins->op == SLP_OP_MUL || ins->op == SLP_OP_MULLO
+                    || ins->op == SLP_OP_SQR || ins->op == SLP_OP_FMA) && p->vals[ins->out0].lanes > 1)
+        {
+            o.nr_mul[s[0]]++;
+            if (ins->op != SLP_OP_SQR)
+                o.nr_mul[s[1]]++;
+        }
         else if (ins->op == SLP_OP_UDIVREM_2BY1)
         {
             o.nr_mul[ins->in[0]]++;
@@ -4101,6 +4210,13 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
         o.pair = _slp_arena_alloc(a, p->nr_vals * sizeof(x86_pair_struct));
         for (k = 0; k < p->nr_vals; k++)
             o.pair[k].even = o.pair[k].odd = o.pair[k].low[0] = o.pair[k].low[1] = SLP_NONE;
+    }
+    if (o.vlimb && o.limb == 64)
+    {
+        o.high = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
+        o.high_at = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slong));
+        for (k = 0; k < p->nr_vals; k++)
+            o.high_at[k] = -1;
     }
     _slp_isel_scan_init(&o.scan, p, a);
     o.map = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(uint32_t));
@@ -4203,9 +4319,9 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
                 && status == SLP_SUCCESS)
         {
             _slp_isel_hoist(m, ltop, lvtop, o.a);
-            /* (made at the end of the loop, it may be another there now) */
-            o.odd = SLP_NOREG;
         }
+        if (ins->op == SLP_OP_LOOP_END || ins->op == SLP_OP_DO_END)
+            _new_epoch(&o);
     }
 
     /* a program returning nothing may end without RETURN */

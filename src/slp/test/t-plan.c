@@ -290,7 +290,9 @@ TEST_FUNCTION_START(slp_plan, state)
                 slp_plan_expect(plan, want[i].n / nr);
             /* (a scalar is an array, but not of one instance) */
             WORDS(word, word, word, batch ? word : ring);
-            CHECK((plan->lanes > 1) == (batch && word != 64));
+            /* (with elements of 64 bits, if the target has their products) */
+            CHECK(plan->lanes == 1 || batch);
+            CHECK(plan->lanes > 1 || !batch || word == 64);
             CHECK(plan->args[0].lanes == plan->lanes && plan->args[1].lanes == plan->lanes);
             CHECK(slp_compile_plan(f, c, p, plan) == SLP_SUCCESS);
             if (ring == 32)
