@@ -725,9 +725,10 @@ _signature(slp_lower_struct * o)
         else
             o->map[g->idx] = slp_scalar(q, (slp_type_t) p->vals[g->idx].type);
 
-        /* (in memory as they were, which may be narrower than the limbs) */
+        /* (in memory as they were, which may be narrower than the limbs; scalars
+           of more bits have those of a limb as their low ones) */
         if (g->word != 0)
-            q->args[k].word = g->word;
+            q->args[k].word = (g->word < o->w) ? g->word : 0;
         else if (_slp_ctx_nmod(p->ctx) < o->w
                 && (g->is_array ? p->arrs[g->idx].type : p->vals[g->idx].type) == SLP_MAIN)
             q->args[k].word = (uint8_t) _slp_ctx_nmod(p->ctx);
@@ -1489,7 +1490,12 @@ _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr ar)
 
     /* (the arguments of q are those of p) */
     FLINT_ASSERT(_slp_ctx_nmod(p->ctx) != 0);
-    FLINT_ASSERT(_slp_ctx_limb(q->ctx) == 64 || _slp_ctx_limb(q->ctx) == _slp_ctx_nmod(p->ctx));
+    FLINT_ASSERT(_slp_ctx_limb(q->ctx) == 64 || _slp_ctx_limb(q->ctx) == _slp_ctx_nmod(p->ctx)
+            || (_slp_ctx_limb(q->ctx) == 32 && NMOD_CTX(p->ctx).n <= UINT32_MAX));
+#if FLINT_WANT_ASSERT
+    for (k = 0; k < p->nr_arrs; k++)
+        FLINT_ASSERT(p->arrs[k].type != SLP_MAIN || 8 * _slp_arg_size(p, p->arrs[k].arg) <= _slp_ctx_limb(q->ctx));
+#endif
 
     o.q = q;
     o.p = p;

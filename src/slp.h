@@ -1127,18 +1127,20 @@ void _slp_dce(slp_t q, const slp_t p, slp_arena_ptr a);
 void _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a);
 
 /* Sets q, which must be empty and over the limb ring of width W, to p, over
- * Z/nZ with elements of W bits (see _slp_ctx_nmod), or of 32 where W = 64,
- * its arithmetic written out on limbs (see
+ * Z/nZ with elements of W bits (see _slp_ctx_nmod), or of 32 where W = 64, or
+ * of 64 where W = 32 if n is less than 2^32 and no array of p has elements of
+ * more than 32, its arithmetic written out on limbs (see
  * lower.c), with scratch memory from a.  The arguments, arrays and returned
  * values of q are those of p, as words, of the size they have in p.  Returns SLP_SUCCESS, or
  * SLP_ERR_UNSUPPORTED for an op that has no such form, with q then only good
  * for being cleared or reset. */
 int _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr a);
 
-/* The limb ring of the width of the elements of ctx, Z/nZ, held by c: that
- * which programs over ctx are lowered to if vectors are used, or if they have
- * values of several lanes, while else they are lowered to limbs of 64 bits. */
-gr_ctx_struct * _slp_compiler_limb(slp_compiler_t c, const gr_ctx_t ctx);
+/* The limb ring, held by c, that p, over Z/nZ, is lowered to if vectors are
+ * used, or if it has values of several lanes, while else it is lowered to limbs
+ * of 64 bits: that of 32 bits if n is less than 2^32 and the elements of all
+ * arrays have at most these (see slp_arr_word). */
+gr_ctx_struct * _slp_compiler_limb(slp_compiler_t c, const slp_t p);
 
 /* The instructions of a program to move out of loops (see licm.c).  Those
  * moved to just before the LOOP_BEGIN, DO_BEGIN or IF ix are, in order,
@@ -1341,8 +1343,9 @@ void slp_plan_share(slp_plan_t plan, slong k, int shared);
  *
  * If word is 0, as at first, the elements of an array are as slp_arr_word said,
  * and slp_plan chooses for the others: as the ring has them, but over Z/nZ fewer
- * bits, if n fits, where the arrays are estimated to be so large that memory
- * is what the time goes to.  This it only does if it knows how large they are: by
+ * bits, if n fits, where that is estimated to be faster.  So 32 bits where the ring
+ * has 64 and there are vectors for 32 only; and otherwise where the arrays are
+ * so large that memory is what the time goes to.  This last it only does if it knows how large they are: by
  * lengths that are constants, or counts of loops of which slp_loop_expect
  * said how often they run, and of a batch by slp_plan_expect. */
 void slp_plan_word(slp_plan_t plan, int word);

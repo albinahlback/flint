@@ -1094,18 +1094,20 @@ TEST_FUNCTION_START(slp_lower, state)
             }
         }
 
-        /* random programs, as they are and simplified before and after */
+        /* random programs, as they are and simplified before and after; those with
+           elements of 64 bits on limbs of 32 too, if they have 32 in memory */
         for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
         {
-            ulong n = _lower_modulus(state, e);
+            int narrow = (e == 64 && n_randint(state, 2));
+            ulong n = _lower_modulus(state, narrow ? 32 : e);
             slp_randtest_opts_struct o;
             slp_randtest_spec_t spec;
             gr_ctx_t ctx, limb;
             slp_t p, q;
-            slong where;
+            slong where, i;
             int status, simplify = (int) n_randint(state, 2), loop = (n_randint(state, 5) == 0);
 
-            _lower_ctx(ctx, limb, n, e, w);
+            _lower_ctx(ctx, limb, n, e, narrow ? 32 : w);
             slp_init(q, limb);
             slp_randtest_opts_init(&o, ctx, n_randint(state, SLP_RAND_MIXED + 1));
             o.nr_ins = 1 + n_randint(state, 100);
@@ -1115,6 +1117,9 @@ TEST_FUNCTION_START(slp_lower, state)
             slp_init(p, ctx);
             slp_randtest(p, spec, state, &o);
             _slp_randtest_words(p, state);
+            for (i = 0; i < p->nr_arrs && narrow; i++)
+                if (p->arrs[i].type == SLP_MAIN && _slp_arg_size(p, p->arrs[i].arg) > 4)
+                    GR_MUST_SUCCEED(slp_arr_word(p, i, 32));
             _lower_compile_all(c, p, spec, state, 4);
 
             if (loop)

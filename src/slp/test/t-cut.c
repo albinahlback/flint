@@ -773,10 +773,10 @@ _cut_compile(slp_compiler_t c, gr_ctx_t ctx, slong size, flint_rand_t state)
 
 /* Loops over Z/nZ are widened before they are lowered: r[i] = a[i] is said to
  * be s ? f(r[i]) : g(r[i]), with ops that neither fail there nor are known on
- * limbs, is one on vectors, on limbs of 32 bits.  The elements of r and a have
- * wr and wa bits in memory. */
+ * limbs, is one on vectors, on limbs of 32 bits.  The elements of the ring have e
+ * bits, and those of r and a wr and wa in memory. */
 static void
-_cut_arms(slp_compiler_t c, ulong m, int wr, int wa, flint_rand_t state)
+_cut_arms(slp_compiler_t c, ulong m, int e, int wr, int wa, flint_rand_t state)
 {
     unsigned char r[2][4 * LEN], a[4 * LEN];
     gr_ctx_t ctx;
@@ -790,7 +790,8 @@ _cut_arms(slp_compiler_t c, ulong m, int wr, int wa, flint_rand_t state)
     int64_t n;
     int j, wide = 0, nr_if = 0;
 
-    GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, (unsigned int) m));
+    if (e == 32) GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, (unsigned int) m));
+    else gr_ctx_init_nmod(ctx, m);
     slp_init(p, ctx);
     slp_code_init(f);
     slp_fit_length(p, 20, 20, 0);
@@ -821,8 +822,8 @@ _cut_arms(slp_compiler_t c, ulong m, int wr, int wa, flint_rand_t state)
         wide |= (c->work.vals[i].lanes > 1);
     for (i = 0; i < c->work.nr_ins; i++)
         nr_if += (c->work.ins[i].op == SLP_OP_IF);
-    if (c->host.arch == SLP_ARCH_ARM64 && !wide)
-        flint_throw(FLINT_TEST_FAIL, "arms mod %wu: no vectors, %d ifs\n", m, nr_if);
+    if ((c->host.arch == SLP_ARCH_ARM64 && !wide && m <= UINT32_MAX) || (wide && m > UINT32_MAX))
+        flint_throw(FLINT_TEST_FAIL, "arms mod %wu: vectors or none, %d ifs\n", m, nr_if);
 
     /* p and what it was widened to, run; then p and its code */
     for (i = 0; i < 2 * (LEN + 1); i++)
@@ -872,7 +873,8 @@ _cut_arms(slp_compiler_t c, ulong m, int wr, int wa, flint_rand_t state)
  * and of b[i].  With vectors if the host has them, if they are said to be worth
  * it, and right for any count.  The sums and products of floats, which are exact
  * here, are only on vectors if fp allows it.  If word is not 0, the elements of
- * a and b, of Z/nZ, have so many bits in memory. */
+ * a and b, of Z/nZ, have so many bits in memory; and if size is 4, where the ring
+ * has elements of 8, the four sums have 32. */
 static void
 _cut_sums(slp_compiler_t c, gr_ctx_t ctx, slong size, int word, int kind, uint32_t fp, flint_rand_t state)
 {
@@ -900,6 +902,8 @@ _cut_sums(slp_compiler_t c, gr_ctx_t ctx, slong size, int word, int kind, uint32
     slp_arr_len(p, x[1], len);
     for (k = 0; k < 2 && word != 0; k++)
         GR_MUST_SUCCEED(slp_arr_word(p, x[k], word));
+    if (size == 4 && _slp_ctx_nmod(ctx) == 64)
+        GR_MUST_SUCCEED(slp_arr_word(p, y, 32));
     zero = slp_const_z64(p, 0);
     for (k = 0; k < nr; k++)
         s[k] = slp_load(p, y, zero, k);
@@ -1381,13 +1385,27 @@ TEST_FUNCTION_START(slp_cut, state)
                         gr_ctx_clear(ring[0]);
                         gr_ctx_init_nmod(ring[0], mods[k]);
                         _cut_sums(c, ring[0], 8, 0, j, 0, state);
+                        _cut_sums(c, ring[0], 4, 32, j, 0, state);
                         gr_ctx_clear(ring[0]);
                     }
             }
-            _cut_arms(c, 998244353, 32, 32, state);
-            _cut_arms(c, 1009, 32, 32, state);
-            _cut_arms(c, 1000000, 32, 32, state);
-            _cut_arms(c, UINT32_C(1) << 20, 32, 32, state);
+            for (j = 32; j <= 64; j *= 2)
+            {
+                _cut_arms(c, 998244353, j, 32, 32, state);
+                _cut_arms(c, 1009, j, 32, 32, state);
+                _cut_arms(c, 1000000, j, 32, 32, state);
+                _cut_arms(c, UINT32_C(1) << 20, j, 32, 32, state);
+            }
+            /* the largest n on limbs of 32 bits, and the first two that are not, of
+               which one has elements of 32 */
+            _cut_arms(c, UINT32_MAX, 64, 32, 32, state);
+            _cut_arms(c, UWORD(1) << 32, 64, 32, 32, state);
+            for (j = 0; j < 3; j++)
+            {
+                gr_ctx_init_nmod(ring[0], UWORD(1) << 32);
+                _cut_sums(c, ring[0], 8, 32, j, 0, state);
+                gr_ctx_clear(ring[0]);
+            }
             /* elements of fewer bits in memory than the ring has */
             {
                 static const ulong mods[] = { 2, 251, 256, 1009, 65521, 65536 };
@@ -1397,7 +1415,8 @@ TEST_FUNCTION_START(slp_cut, state)
                     for (wa = (mods[k] <= 256) ? 8 : 16; wa <= 32; wa *= 2)
                     {
                         for (wr = (mods[k] <= 256) ? 8 : 16; wr <= 32; wr *= 2)
-                            _cut_arms(c, mods[k], wr, wa, state);
+                            for (j = 32; j <= 64; j *= 2)
+                                _cut_arms(c, mods[k], j, wr, wa, state);
                         for (j = 0; j < 3; j++)
                         {
                             GR_MUST_SUCCEED(gr_ctx_init_nmod32(ring[0], (unsigned int) mods[k]));
@@ -1405,6 +1424,7 @@ TEST_FUNCTION_START(slp_cut, state)
                             gr_ctx_clear(ring[0]);
                             gr_ctx_init_nmod(ring[0], mods[k]);
                             _cut_sums(c, ring[0], 8, wa, j, 0, state);
+                            _cut_sums(c, ring[0], 4, wa, j, 0, state);
                             gr_ctx_clear(ring[0]);
                         }
                     }

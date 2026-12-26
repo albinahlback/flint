@@ -225,14 +225,18 @@ TEST_FUNCTION_START(slp_plan, state)
     }
 
     /* the word chosen, if nothing is said of it: r[i] = a[i] b[i] + s for i < n mod
-       m, by the size of the arrays, for a machine whose memory is slow */
+       m, by the size of the arrays, for a machine whose memory is slow.  Only n matters: over the ring of elements of 64 bits as
+       over that of 32, the code is the same */
     {
         static const struct { ulong m; double n; int word; } want[] = {
             { 251, 0, 0 }, { 251, 1000, 0 }, { 251, 1e7, 8 }, { 256, 1e7, 8 }, { 257, 1e7, 16 },
-            { 65521, 1e7, 16 }, { 65537, 1e7, 0 }, { 65521, 1000, 0 } };
+            { 65521, 1e7, 16 }, { 65537, 1e7, 0 }, { 65521, 1000, 0 },
+            { 4294967291, 1000, 0 }, { 4294967291, 1e7, 0 }, { 4294967311, 1e7, 64 } };
         slp_target_struct gc;
         slp_opts_struct o = { NULL, 0, SLP_OBJECTIVE_DEFAULT };
-        int i, batch, nr;
+        unsigned char * code = NULL;
+        size_t len = 0;
+        int i, batch, nr, ring;
 
         memset(&gc, 0, sizeof(gc));
         gc.arch = SLP_ARCH_X86_64;
@@ -242,6 +246,7 @@ TEST_FUNCTION_START(slp_plan, state)
 
         for (i = 0; i < (int) (sizeof(want) / sizeof(want[0])); i++)
         for (batch = 0; batch < 2; batch++)
+        for (ring = (want[i].m > UINT32_MAX) ? 64 : 32; ring <= 64; ring *= 2)
         {
             int word = want[i].word ? want[i].word : 32;
             gr_ctx_t ctx;
@@ -253,7 +258,10 @@ TEST_FUNCTION_START(slp_plan, state)
             slp_val n, v, t0;
             slp_loop lo;
 
-            GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, want[i].m));
+            if (ring == 32)
+                GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, (unsigned int) want[i].m));
+            else
+                gr_ctx_init_nmod(ctx, want[i].m);
             slp_init(p, ctx);
             slp_code_init(f);
             slp_fit_length(p, 10, 10, 10);
@@ -281,23 +289,32 @@ TEST_FUNCTION_START(slp_plan, state)
             if (batch)
                 slp_plan_expect(plan, want[i].n / nr);
             /* (a scalar is an array, but not of one instance) */
-            WORDS(word, word, word, batch ? word : 32);
+            WORDS(word, word, word, batch ? word : ring);
+            CHECK((plan->lanes > 1) == (batch && word != 64));
             CHECK(plan->args[0].lanes == plan->lanes && plan->args[1].lanes == plan->lanes);
             CHECK(slp_compile_plan(f, c, p, plan) == SLP_SUCCESS);
+            if (ring == 32)
+            {
+                len = c->code.len;
+                code = flint_realloc(code, len);
+                memcpy(code, c->code.data, len);
+            }
+            else if (word != 64)
+                CHECK(c->code.len == len && memcmp(c->code.data, code, len) == 0);
 
             /* what is said stays */
-            slp_plan_word(plan, 32);
-            WORDS(32, 32, 32, 32);
+            slp_plan_word(plan, ring);
+            WORDS(ring, ring, ring, ring);
             slp_plan_word(plan, 0);
             if (want[i].m <= 65536)
             {
                 CHECK(slp_arr_word(p, a, 16) == SLP_SUCCESS);
-                WORDS(word, 16, word, batch ? word : 32);
-                CHECK(slp_arr_word(p, a, 32) == SLP_SUCCESS);
+                WORDS(word, 16, word, batch ? word : ring);
+                CHECK(slp_arr_word(p, a, ring) == SLP_SUCCESS);
                 slp_layout_native(l, SLP_MAIN, ctx, plan->lanes);
                 l->word = 16;
                 slp_plan_fix(plan, 2, l);
-                WORDS(word, word, 16, batch ? word : 32);
+                WORDS(word, word, 16, batch ? word : ring);
                 CHECK(plan->lanes == l->lanes);
             }
             slp_plan_clear(plan);
@@ -306,6 +323,7 @@ TEST_FUNCTION_START(slp_plan, state)
             gr_ctx_clear(ctx);
 #undef WORDS
         }
+        flint_free(code);
     }
 
     /* a ring that is not of words */
@@ -361,11 +379,12 @@ TEST_FUNCTION_START(slp_plan, state)
         && plan->args[3].word == 64 && plan->ret[0].word == (wr) && plan->ret[1].word == 64)
 #define RING (e < 2 ? 32 : 64)
 
-            /* as p has them */
+            /* as p has them, but for vectors there are 32 bits instead of 64 */
             slp_plan_init(plan, p, batch);
-            WORDS(RING, RING, RING, RING);
+#define AUTO (batch ? 32 : RING)
+            WORDS(AUTO, AUTO, AUTO, AUTO);
             CHECK(slp_arr_word(p, a, 8) == SLP_SUCCESS);
-            WORDS(8, RING, RING, RING);
+            WORDS(8, AUTO, AUTO, AUTO);
             GR_MUST_SUCCEED(slp_get_str(&str, p));
             CHECK(strstr(str, " as u8") != NULL);
             flint_free(str);
@@ -397,19 +416,19 @@ TEST_FUNCTION_START(slp_plan, state)
             slp_plan_fix(plan, 0, l);
             WORDS(16, 8, batch ? 8 : RING, batch ? 8 : RING);
             slp_plan_word(plan, 0);
-            WORDS(16, RING, RING, RING);
+            WORDS(16, AUTO, AUTO, AUTO);
 
             /* a scalar has another word only where it is an array */
             slp_plan_fix(plan, 2, l);
             if (batch)
-                WORDS(16, RING, 16, RING);
+                WORDS(16, AUTO, 16, AUTO);
             else
                 CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_ARG);
             l->shared = batch;
             slp_plan_fix(plan, 2, l);
             CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_ARG);
             slp_plan_share(plan, 2, 0);
-            WORDS(16, RING, RING, RING);
+            WORDS(16, AUTO, AUTO, AUTO);
 
             /* no such words, whether asked for or fixed */
             slp_plan_word(plan, 24);
@@ -454,6 +473,7 @@ TEST_FUNCTION_START(slp_plan, state)
             slp_clear(p);
             gr_ctx_clear(ctx);
 #undef WORDS
+#undef AUTO
 #undef RING
         }
     }

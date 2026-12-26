@@ -364,8 +364,9 @@ model above:
 - **vectors of integers**: limbs of 32 bits are in vectors, but for CLZ,
   CTZ, POPCNT and divisions; Z64 and limbs of 8, 16 and 64 bits are done
   lane by lane, so batches of them gain nothing from SIMD.  Programs over
-  Z/nZ are lowered to limbs once widened, and so have vectors with elements
-  of 32 bits (nmod32), and none with 64.
+  Z/nZ are lowered to limbs once widened, and so have vectors if n is less
+  than 2^32 and the elements of all arrays have at most 32 bits in memory, of the
+  ring of 64 bits too (2026-12-26).
 - **the width of the elements of Z/nZ**: it should not matter whether a
   program is over nmod, nmod32, nmod16 or nmod8: only the modulus should have
   to be given.  Whether elements are padded, to leave room for sums reduced
@@ -373,10 +374,17 @@ model above:
   the layouts of the arguments.  In memory, elements may have 8, 16 or 32 bits
   if n fits (2026-12-25), but the caller has to say so (slp_arr_word, or
   slp_plan_word and slp_plan_fix for a plan), or slp_plan chooses it, if it knows
-  how large the arrays are (2026-12-26, see "The width chosen" below).  Scalars
+  how large the arrays are, and for the ring of 64 bits also takes 32 if that is
+  estimated to be faster, as vectors mostly are (2026-12-26, see "The width chosen"
+  below).  So for a plan nmod and nmod32 are the same, if n is less than 2^32, but for
+  how scalars are passed and what slp_plan_word(plan, 0) falls back to; slp_compile
+  takes elements as the ring has them, unless slp_arr_word is said.  Scalars
   are computed with in 64 bits in any case.  lower.c takes n and
   the width of a limb, and has the reductions for limbs of 64 and 32 bits
   (nmod and nmod32), the latter all by ops that vectors have.
+- **the ring of 64 bits, with elements of these in memory**: has no vectors.  They
+  would take loads that narrow and stores that widen, or for n above 2^32 products
+  of 64 bits by those of 32 or doubles.
 - **batches of few instances**: slp_plan_expect says how many there are, and the
   lanes are then chosen for that many, the padding of the last block counted
   (2026-12-26).  One instance mod 998244353 by Horner's rule (4 steps): 13 ns for

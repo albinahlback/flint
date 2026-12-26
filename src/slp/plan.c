@@ -11,6 +11,7 @@
 
 #include <math.h>
 #include <string.h>
+#include "nmod.h"
 #include "gr.h"
 #include "jit.h"
 
@@ -193,13 +194,27 @@ _check_fixed(const slp_plan_struct * plan, const slp_t p, slong k)
  * faster, as half as many instructions do the work. */
 #define WIDER 1.1
 
-/* The MAIN lanes of a register of the target t in code for programs over ctx:
- * those of the limbs, for Z/nZ. */
+/* The MAIN lanes of a register of the target in code for p by the plan, whose
+ * layouts are set: those of the limbs, for Z/nZ (see _slp_compiler_limb). */
 static int
-_vector_lanes(slp_compiler_t c, const slp_target_struct * t, gr_ctx_struct * ctx)
+_vector_lanes(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
 {
+    const slp_target_struct * t = &plan->target;
+    gr_ctx_struct * ctx = p->ctx;
+    slong ix, k;
+
     if (_slp_ctx_nmod(ctx))
-        ctx = _slp_compiler_limb(c, ctx);
+    {
+        ctx = (NMOD_CTX(ctx).n <= UINT32_MAX) ? c->limb32 : c->limb;
+        for (k = 0; k < p->nr_args; k++)
+            if (_arg_type(p, k) == SLP_MAIN && _in_memory(plan, p, k) && plan->args[k].word > 32)
+                ctx = c->limb;
+        /* (a batch puts what is returned in arrays) */
+        for (ix = 0; ix < p->nr_ins && plan->batch; ix++)
+            for (k = 0; k < plan->nr_ret && p->ins[ix].op == SLP_OP_RETURN; k++)
+                if (p->vals[p->ins[ix].in[k]].type == SLP_MAIN && plan->ret[k].word > 32)
+                    ctx = c->limb;
+    }
     return _slp_backend(t->arch)->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), SLP_OP_BROADCAST);
 }
 
@@ -267,8 +282,7 @@ _estimate(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
 static double
 _choose_lanes(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, int fixed)
 {
-    const slp_target_struct * t = &plan->target;
-    int v = _vector_lanes(c, t, p->ctx);
+    int v = _vector_lanes(plan, c, p);
     double cost[8], best = 0;
     int lanes[8], nr = 0, k, w;
 
@@ -310,7 +324,7 @@ _choose(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, int fixed)
 
     plan->lanes = (fixed != 0) ? fixed : 1;
     if (!plan->batch || fixed == 1 || plan->objective != SLP_OBJECTIVE_THROUGHPUT
-            || _vector_lanes(c, &plan->target, p->ctx) == 1)
+            || _vector_lanes(plan, c, p) == 1)
         return;
 
     if (!_slp_compiler_two_widths(c, &plan->target))
@@ -406,28 +420,32 @@ _memory(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
 #define NARROWER 0.95
 
 /* Chooses the word of the elements that nothing was said of, with the lanes for it
- * (or fixed), where those that the ring has were chosen, with lanes for them: fewer
- * bits, if n fits, where it is not the arithmetic that takes the time, but getting the
- * arrays from memory, which computing on elements of fewer bits is mostly slower than
- * without.  Returns it. */
+ * (or fixed), where those that the ring has were chosen, with lanes for them: 32
+ * bits instead of 64, if n fits, if that is estimated to be faster, as it mostly is for
+ * the vectors there are then; and fewer than 32 where it is not the arithmetic that
+ * takes the time, but getting the arrays from memory, as computing on such
+ * elements is mostly slower.  Returns it, or 0 for that of the ring. */
 static int
 _choose_word(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, slp_ins_srcptr ret, int fixed, int bits)
 {
     slp_plan_struct best = *plan;
-    double mem, cost, t;
-    int word, res = 0;
+    double mem, cost, time;
+    int word = _slp_ctx_nmod(p->ctx), res = 0;
 
-    if (plan->word != 0 || !_slp_word_fits(p->ctx, 32 - 16 * (_slp_ctx_nmod(p->ctx) == 32)))
+    if (plan->word != 0 || word == 0 || !_slp_word_fits(p->ctx, word / 2))
         return 0;
+    /* (without knowing how large the arrays are, as if they were small) */
     mem = _memory(plan, c, p);
-    if (mem <= 0)
+    if (word == 32 && mem <= 0)
         return 0;
     cost = _estimate(plan, c, p);
-    if (cost < 0 || mem <= cost)
+    if (cost < 0)
         return 0;
+    time = FLINT_MAX(mem, cost);
 
-    for (word = _slp_ctx_nmod(p->ctx) / 2; word >= 8 && _slp_word_fits(p->ctx, word); word /= 2)
+    while (word > 8 && (word != 32 || mem > cost) && _slp_word_fits(p->ctx, word / 2))
     {
+        word /= 2;
         plan->lanes = 1;
         plan->target.vector_bits = bits;
         if (_set_layouts(plan, p, ret, word) != SLP_SUCCESS)
@@ -436,11 +454,10 @@ _choose_word(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, slp_ins_sr
         cost = _estimate(plan, c, p);
         if (cost < 0)
             break;
-        t = _memory(plan, c, p);
-        t = FLINT_MAX(t, cost);
-        if (t < NARROWER * mem)
+        mem = _memory(plan, c, p);
+        if (FLINT_MAX(mem, cost) < NARROWER * time)
         {
-            mem = t;
+            time = FLINT_MAX(mem, cost);
             best = *plan;
             res = word;
         }

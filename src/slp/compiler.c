@@ -9,6 +9,7 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include "nmod.h"
 #include "gr.h"
 #include "jit.h"
 
@@ -281,9 +282,16 @@ _split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
 }
 
 gr_ctx_struct *
-_slp_compiler_limb(slp_compiler_t c, const gr_ctx_t ctx)
+_slp_compiler_limb(slp_compiler_t c, const slp_t p)
 {
-    return (_slp_ctx_nmod(ctx) == 32) ? c->limb32 : c->limb;
+    slong k;
+
+    if (NMOD_CTX(p->ctx).n > UINT32_MAX)
+        return c->limb;
+    for (k = 0; k < p->nr_arrs; k++)
+        if (p->arrs[k].type == SLP_MAIN && _slp_elem_size(p, k) > 4)
+            return c->limb;
+    return c->limb32;
 }
 
 /* q set to p, over Z/nZ, on the limbs of a ring held by c. */
@@ -510,12 +518,12 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     int status, any = 0, v, w, rest;
 
     /* Z/nZ is lowered after widening, as what it is lowered to for sums is no
-       longer seen to be one.  Elements of 32 bits are computed with in limbs of
-       these in vectors, but as scalars in limbs of 64 bits, which hold a
+       longer seen to be one.  Elements of 32 bits or fewer are computed with in
+       limbs of 32 in vectors, but as scalars in limbs of 64 bits, which hold a
        product */
     if (_slp_ctx_nmod(ctx))
     {
-        wide = _slp_compiler_limb(c, ctx);
+        wide = _slp_compiler_limb(c, &c->work);
         scalar = _has_lanes(&c->work) ? wide : c->limb;
     }
 
