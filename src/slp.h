@@ -1073,6 +1073,9 @@ typedef struct
     slp_buf_struct code;        /* the machine code of the last compilation */
     slp_target_struct host;     /* detected at init */
     struct slp_costs_struct * costs;    /* measured of it, or NULL */
+    double cache[2];            /* the bytes of its caches of levels 2 and 3, */
+    int caches;                 /* if this is 1; 0 if not yet asked for, -1
+                                   if not known */
     gr_ctx_t limb;              /* the limb ring, of work and tmp once a
                                    program over Z/nZ has been lowered ... */
     gr_ctx_t limb32;            /* ... that of 32 bits, if its elements are */
@@ -1347,7 +1350,10 @@ void slp_plan_share(slp_plan_t plan, slong k, int shared);
  * has 64 and there are vectors for 32 only; and otherwise where the arrays are
  * so large that memory is what the time goes to.  This last it only does if it knows how large they are: by
  * lengths that are constants, or counts of loops of which slp_loop_expect
- * said how often they run, and of a batch by slp_plan_expect. */
+ * said how often they run, and of a batch by slp_plan_expect.  For the host this goes
+ * by the caches of the cores that the calling thread may run on when c first plans
+ * such, the smallest if they differ: so the layouts may be others on another
+ * machine, or if the thread is bound to other cores. */
 void slp_plan_word(slp_plan_t plan, int word);
 
 /* Says that a batch is of about m instances, or if m is 0, as at first, that

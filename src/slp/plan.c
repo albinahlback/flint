@@ -375,6 +375,7 @@ static double
 _memory(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
 {
     double size = 0, read = 0, write = 0, m = plan->batch ? plan->expect : 1;
+    slp_memory_struct memory[SLP_MEMORIES];
     slong k;
 
     if (m == 0)
@@ -412,7 +413,8 @@ _memory(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
         write += plan->ret[k].word / 8;
     }
 
-    return _slp_memory_cost(_slp_compiler_machine(c, &plan->target), size, read, write);
+    _slp_compiler_memory(memory, c, &plan->target);
+    return _slp_memory_cost(memory, size, read, write);
 }
 
 /* A word of fewer bits is taken if the time estimated is less than this times that

@@ -141,12 +141,43 @@ slp_compiler_measure(slp_compiler_t c)
     return _slp_compiler_measure(c, 30);
 }
 
+/* Whether t is the host, maybe with other vectors. */
+static int
+_is_host(const slp_compiler_t c, const slp_target_struct * t)
+{
+    return t->arch == c->host.arch && t->features == c->host.features && t->model == c->host.model;
+}
+
 /* What the compiler has measured of the host that t is, or NULL. */
 static const slp_costs_struct *
 _measured(const slp_compiler_t c, const slp_target_struct * t)
 {
-    return (t->arch == c->host.arch && t->features == c->host.features && t->model == c->host.model)
-        ? c->costs : NULL;
+    return _is_host(c, t) ? c->costs : NULL;
+}
+
+void
+_slp_compiler_memory(slp_memory_struct * memory, slp_compiler_t c, const slp_target_struct * t)
+{
+    int k, last = -1;
+
+    memcpy(memory, _slp_compiler_machine(c, t)->memory, SLP_MEMORIES * sizeof(slp_memory_struct));
+    if (!_is_host(c, t))
+        return;
+    if (c->caches == 0)
+        c->caches = _slp_host_caches(c->cache) ? 1 : -1;
+    if (c->caches < 0)
+        return;
+
+    /* (behind the last cache is the memory, and before that is the third, if there
+       are two levels) */
+    for (k = 0; k < SLP_MEMORIES; k++)
+        if (memory[k].size != 0)
+        {
+            memory[k].size = c->cache[0];
+            last = k;
+        }
+    if (last >= 0)
+        memory[last].size = FLINT_MAX(c->cache[0], c->cache[1]);
 }
 
 const slp_machine_struct *

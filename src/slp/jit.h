@@ -749,7 +749,16 @@ double _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a
  * those of arrays that are written, once, where all that is gone over again
  * and again is size bytes; or 0 if they stay in the first caches.  A program takes
  * about the longer of this and _slp_cost. */
-double _slp_memory_cost(const slp_machine_struct * mach, double size, double read, double write);
+double _slp_memory_cost(const slp_memory_struct * memory, double size, double read, double write);
+
+/* Sets size to the bytes of the caches of levels 2 and 3 of the host, 0 for one
+ * that is not there: the least of those that the cores have which this thread may run on, or
+ * of the fast ones on Apple.  Returns 0 if they are not known. */
+int _slp_host_caches(double size[2]);
+
+/* Sets memory to that of the machine t, of SLP_MEMORIES levels, with the sizes of the
+ * caches of the host if t is that, which c reads when they are first asked for. */
+void _slp_compiler_memory(slp_memory_struct * memory, slp_compiler_t c, const slp_target_struct * t);
 
 /* Sets r to p with the words that plan has for its arrays, sharing all but its
  * arguments with p; to be undone by flint_free(r->args). */

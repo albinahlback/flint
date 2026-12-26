@@ -113,6 +113,7 @@ slp_compiler_init(slp_compiler_t c)
     c->code.alloc = 0;
     slp_target_host(&c->host);
     c->costs = NULL;
+    c->caches = 0;
     gr_ctx_init_limb(c->limb);
     gr_ctx_init_uint(c->limb32, 32);
 }

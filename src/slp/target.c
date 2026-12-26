@@ -9,7 +9,15 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+/* (for sched_getaffinity) */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+# define _GNU_SOURCE
+#endif
+
 #include <stdio.h>
+#if defined(__linux__)
+# include <sched.h>
+#endif
 #include "slp.h"
 #include "jit.h"
 
@@ -261,6 +269,119 @@ _slp_cpu_id(char s[SLP_CPU_ID])
     s[0] = '\0';
     return 0;
 #endif
+}
+
+/* Caches ********************************************************************/
+
+#if defined(__linux__)
+
+/* The caches of levels 2 and 3 of a cpu, by sysfs. */
+static void
+_cpu_caches(double size[2], int cpu)
+{
+    char name[96];
+    int k;
+
+    size[0] = size[1] = 0;
+    for (k = 1; k < 5; k++)
+    {
+        FILE * fp;
+        int level = 0;
+        unsigned long x = 0;
+        char unit = 0;
+
+        flint_sprintf(name, "/sys/devices/system/cpu/cpu%d/cache/index%d/level", cpu, k);
+        fp = fopen(name, "r");
+        if (fp == NULL)
+            break;
+        if (fscanf(fp, "%d", &level) != 1)
+            level = 0;
+        fclose(fp);
+        if (level != 2 && level != 3)
+            continue;
+
+        flint_sprintf(name, "/sys/devices/system/cpu/cpu%d/cache/index%d/size", cpu, k);
+        fp = fopen(name, "r");
+        if (fp == NULL)
+            break;
+        if (fscanf(fp, "%lu%c", &x, &unit) >= 1)
+            size[level - 2] = (double) x * ((unit == 'K') ? 1024 : (unit == 'M') ? 1048576 : 1);
+        fclose(fp);
+    }
+}
+
+#endif
+
+#ifdef SLP_HOST_X86_64
+
+/* Those of the core that this runs on, by cpuid. */
+static void
+_cpuid_caches(double size[2])
+{
+    uint32_t r[4], leaf;
+    int k;
+
+    size[0] = size[1] = 0;
+    _cpuid(r, 0, 0);
+    /* ("AuthenticAMD" and "HygonGenuine" have a leaf of their own) */
+    leaf = (r[2] == 0x444d4163 || r[2] == 0x656e6975) ? 0x8000001d : 4;
+    for (k = 0; k < 8; k++)
+    {
+        int type, level;
+
+        _cpuid(r, leaf, k);
+        type = r[0] & 31;
+        level = (r[0] >> 5) & 7;
+        if (type == 0)
+            break;
+        if (type != 2 && (level == 2 || level == 3))
+            size[level - 2] = ((double) (r[1] >> 22) + 1) * (((r[1] >> 12) & 1023) + 1)
+                * ((r[1] & 4095) + 1) * ((double) r[2] + 1);
+    }
+}
+
+#endif
+
+int
+_slp_host_caches(double size[2])
+{
+    size[0] = size[1] = 0;
+
+#if defined(__APPLE__) && defined(SLP_HOST_ARM64)
+    {
+        /* (of the fast cores) */
+        int64_t x = 0;
+        size_t len = sizeof(x);
+
+        if (sysctlbyname("hw.perflevel0.l2cachesize", &x, &len, NULL, 0) == 0 && x > 0)
+            size[0] = (len == 4) ? (double) *(int32_t *) &x : (double) x;
+    }
+#elif defined(__linux__)
+    {
+        cpu_set_t set;
+        int cpu, any = 0;
+
+        if (sched_getaffinity(0, sizeof(set), &set) == 0)
+            for (cpu = 0; cpu < CPU_SETSIZE; cpu++)
+                if (CPU_ISSET(cpu, &set))
+                {
+                    double x[2];
+
+                    _cpu_caches(x, cpu);
+                    if (x[0] == 0)
+                        continue;
+                    size[0] = any ? FLINT_MIN(size[0], x[0]) : x[0];
+                    size[1] = any ? FLINT_MIN(size[1], x[1]) : x[1];
+                    any = 1;
+                }
+    }
+#endif
+
+#ifdef SLP_HOST_X86_64
+    if (size[0] == 0)
+        _cpuid_caches(size);
+#endif
+    return size[0] != 0;
 }
 
 /* (where nothing is known of the model, a wait is taken to be there: not to

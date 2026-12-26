@@ -11,6 +11,7 @@
 
 #include "test_helpers.h"
 #include "slp.h"
+#include "../jit.h"
 
 /* Features this file was compiled for are on the machine running it. */
 static uint64_t
@@ -85,6 +86,22 @@ TEST_FUNCTION_START(slp_target, state)
     if (t->arch != u->arch || t->features != u->features || t->model != u->model
             || t->vector_bits != u->vector_bits)
         TEST_FUNCTION_FAIL("detection differs between calls\n");
+
+    /* the caches, if known: the third not smaller than the second, or not there */
+    {
+        double x[2], y[2];
+        int known = _slp_host_caches(x);
+
+        if (known != _slp_host_caches(y) || x[0] != y[0] || x[1] != y[1])
+            TEST_FUNCTION_FAIL("caches differ between calls\n");
+        if (known ? (x[0] < 65536 || x[0] > 1e9 || x[1] > 1e11 || (x[1] != 0 && x[1] < x[0]))
+                  : (x[0] != 0 || x[1] != 0))
+            TEST_FUNCTION_FAIL("caches of %f and %f bytes\n", x[0], x[1]);
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (!known)
+            TEST_FUNCTION_FAIL("caches not known on Apple\n");
+#endif
+    }
 
 #if defined(__x86_64__) || defined(_M_X64)
     if (t->arch != SLP_ARCH_X86_64)

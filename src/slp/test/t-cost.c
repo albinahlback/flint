@@ -1296,6 +1296,7 @@ _cost_memory(void)
     for (k = 0; k < 3; k++)
     {
         const slp_machine_struct * mach;
+        const slp_memory_struct * memory;
         double size, last = 0, x;
 
         memset(&t, 0, sizeof(t));
@@ -1303,14 +1304,15 @@ _cost_memory(void)
         t.features = (k == 2) ? SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_EVEX : 0;
         t.model = (k == 2) ? SLP_MODEL_GOLDEN_COVE : SLP_MODEL_GENERIC;
         mach = _slp_backend(t.arch)->machine(&t);
+        memory = mach->memory;
         for (size = 1024; size < 1e12; size *= 2)
         {
-            x = _slp_memory_cost(mach, size, 100, 50);
+            x = _slp_memory_cost(memory, size, 100, 50);
             if (x < last || (size < 5e5 && x != 0) || (size > 1e9 && x == 0)
-                    || _slp_memory_cost(mach, size, 200, 100) != 2 * x
-                    || (x != 0 && (_slp_memory_cost(mach, size, 100, 0) >= x || _slp_memory_cost(mach, size, 0, 50) >= x))
-                    || _slp_memory_cost(mach, size, 100, 0) + _slp_memory_cost(mach, size, 0, 50) < 0.999 * x
-                    || _slp_memory_cost(mach, size, 100, 0) + _slp_memory_cost(mach, size, 0, 50) > 1.001 * x)
+                    || _slp_memory_cost(memory, size, 200, 100) != 2 * x
+                    || (x != 0 && (_slp_memory_cost(memory, size, 100, 0) >= x || _slp_memory_cost(memory, size, 0, 50) >= x))
+                    || _slp_memory_cost(memory, size, 100, 0) + _slp_memory_cost(memory, size, 0, 50) < 0.999 * x
+                    || _slp_memory_cost(memory, size, 100, 0) + _slp_memory_cost(memory, size, 0, 50) > 1.001 * x)
                 flint_throw(FLINT_ERROR, "memory (%d): %f bytes take %f\n", k, size, x);
             last = x;
         }

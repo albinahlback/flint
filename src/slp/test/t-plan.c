@@ -302,6 +302,43 @@ TEST_FUNCTION_START(slp_plan, state)
             else if (word != 64)
                 CHECK(c->code.len == len && memcmp(c->code.data, code, len) == 0);
 
+            /* by the caches of the host, if it is that: with larger ones the arrays
+               are in them, and with smaller ones they are not */
+            if (want[i].n == 1e7 && want[i].m <= 65536)
+            {
+                slp_target_struct host = c->host;
+                slp_memory_struct mem[SLP_MEMORIES];
+                double old[2] = { c->cache[0], c->cache[1] };
+                int known = c->caches;
+
+                c->host = gc;
+                c->caches = 1;
+                c->cache[0] = 1e9;
+                c->cache[1] = 0;
+                WORDS(32, 32, 32, batch ? 32 : ring);
+                c->cache[1] = 1e10;
+                _slp_compiler_memory(mem, c, &gc);
+                CHECK(mem[0].size == 1e9 && mem[1].size == 1e10);
+                c->cache[1] = 0;
+                _slp_compiler_memory(mem, c, &gc);
+                CHECK(mem[0].size == 1e9 && mem[1].size == 1e9);
+                c->cache[0] = 1e6;
+                c->cache[1] = 2e6;
+                WORDS(word, word, word, batch ? word : ring);
+                /* (the tables, if they are not known, or for another machine) */
+                c->caches = -1;
+                c->cache[0] = c->cache[1] = 1e9;
+                WORDS(word, word, word, batch ? word : ring);
+                c->caches = 1;
+                c->cache[0] = 1e9;
+                c->host.features ^= SLP_X86_ADX;
+                WORDS(word, word, word, batch ? word : ring);
+                c->host = host;
+                c->caches = known;
+                c->cache[0] = old[0];
+                c->cache[1] = old[1];
+            }
+
             /* what is said stays */
             slp_plan_word(plan, ring);
             WORDS(ring, ring, ring, ring);

@@ -364,8 +364,9 @@ _table(slp_compiler_t c, ulong mod, const int * es, int nr, int rest, flint_rand
                     if (!have[j])
                         continue;
                     _rest(rest);
-                    /* (a call before, for what the others put out of the caches) */
-                    if (n <= (WORD(1) << 18))
+                    /* (a call before, for what the others put out of the caches, but
+                       where these are much too small in any case) */
+                    if (n <= (WORD(1) << 24))
                         _call(f[j], (kernel_t) k, y[j], n, mod);
                     g0 = _ghz();
                     t0 = _now();

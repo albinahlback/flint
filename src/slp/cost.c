@@ -1443,13 +1443,13 @@ _cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
 #define FULL 0.875
 
 double
-_slp_memory_cost(const slp_machine_struct * mach, double size, double read, double write)
+_slp_memory_cost(const slp_memory_struct * memory, double size, double read, double write)
 {
     int k;
 
     for (k = SLP_MEMORIES - 1; k >= 0; k--)
-        if (mach->memory[k].size != 0 && size > FULL * mach->memory[k].size)
-            return read / mach->memory[k].read + write / mach->memory[k].write;
+        if (memory[k].size != 0 && size > FULL * memory[k].size)
+            return read / memory[k].read + write / memory[k].write;
     return 0;
 }
 
