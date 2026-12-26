@@ -9,6 +9,7 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <math.h>
 #include <string.h>
 #include "gr.h"
 #include "jit.h"
@@ -60,6 +61,12 @@ void
 slp_plan_word(slp_plan_t plan, int word)
 {
     plan->word = word;
+}
+
+void
+slp_plan_expect(slp_plan_t plan, double m)
+{
+    plan->expect = (m > 0) ? m : 0;
 }
 
 void
@@ -177,12 +184,15 @@ _vector_lanes(slp_compiler_t c, const slp_target_struct * t, gr_ctx_struct * ctx
 }
 
 /* The time estimated for an instance by the plan, whose lanes are set, or -1
- * if it is not compiled so. */
+ * if it is not compiled so: that of a block, of many, by its lanes, or if
+ * plan->expect is said, that of the blocks these instances take, by how many
+ * they are. */
 static double
 _estimate(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
 {
     const slp_target_struct * t = &plan->target;
     double cost = -1;
+    slong ix;
     slp_t q;
 
     slp_init(q, p->ctx);
@@ -192,7 +202,18 @@ _estimate(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
         if (_slp_compiler_widen(c, t, plan->fp) == SLP_SUCCESS)
         {
             _slp_arena_reset(&c->arena);
-            cost = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena) / plan->lanes;
+            cost = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena);
+            if (plan->expect == 0)
+                cost /= plan->lanes;
+            else
+            {
+                /* (of as many blocks as the flags of the loop say, which is not
+                   just how many there are) */
+                double nr = ceil(plan->expect / plan->lanes);
+
+                for (ix = 0; q->ins[ix].op != SLP_OP_LOOP_BEGIN; ix++) ;
+                cost = cost / _slp_loop_expected(q->ins + ix) * nr / plan->expect;
+            }
         }
     }
     slp_clear(q);

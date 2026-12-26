@@ -375,7 +375,7 @@ _write_loop_begin(gr_stream_t out, slp_srcptr p, int width,
     {
         char buf[32];
 
-        snprintf(buf, sizeof(buf), ", expect %g", _slp_loop_expected(ins));
+        snprintf(buf, sizeof(buf), ", expect %.12g", _slp_loop_expected(ins));
         status |= gr_stream_write(out, buf);
     }
     status |= gr_stream_write(out, ")");

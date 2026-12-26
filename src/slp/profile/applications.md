@@ -376,6 +376,12 @@ model above:
   are computed with in 64 bits in any case.  lower.c takes n and
   the width of a limb, and has the reductions for limbs of 64 and 32 bits
   (nmod and nmod32), the latter all by ops that vectors have.
+- **batches of few instances**: slp_plan_expect says how many there are, and the
+  lanes are then chosen for that many, the padding of the last block counted
+  (2026-12-26).  One instance mod 998244353 by Horner's rule (4 steps): 13 ns for
+  22 on Zen 4, 15 for 38 on Golden Cove, 14 for 33 on the M4.  At 40 and 100
+  instances it was 2 to 14 % slower in three of 36 cases, 6 and 12 % faster in
+  two, and else as before.
 - **layouts of another radix**: a layout can describe digits (radix 2^52 for
   IFMA), but slp_plan refuses it.  Needs the conversions in and out, the
   arithmetic on digits, and the choice between it and full limbs.

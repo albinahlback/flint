@@ -1308,6 +1308,7 @@ typedef struct
     uint8_t * fixed;            /* ... whether the caller chose its layout */
     slong nr_args;
     int word;                   /* as slp_plan_word was given, or 0 */
+    double expect;              /* as slp_plan_expect was given, or 0 */
     slp_layout_struct ret[2];   /* of the returned values */
     int nr_ret;
     int batch;
@@ -1340,6 +1341,12 @@ void slp_plan_share(slp_plan_t plan, slong k, int shared);
  * and are often faster for arrays larger than the caches. */
 void slp_plan_word(slp_plan_t plan, int word);
 
+/* Says that a batch is of about m instances, or if m is 0, as at first, that
+ * this is not known, and then that they are many.  It is only used to choose
+ * between ways of doing the same (see slp_loop_expect), such as how many lanes
+ * to have: the last block is whole, so that many are slow for few instances. */
+void slp_plan_expect(slp_plan_t plan, double m);
+
 /* Fixes the layout of argument k to l, shared or not as l is; or to that of
  * p, with the instances one after the other, shared or not as it was. */
 void slp_plan_fix(slp_plan_t plan, slong k, const slp_layout_t l);
@@ -1349,6 +1356,7 @@ void slp_plan_fix_native(slp_plan_t plan, slong k);
  * opts (which may be NULL).  May be called again, for other options.  The
  * lanes are those of the layouts fixed that are not shared, which must
  * agree.  If there are none, they are chosen for the least time an instance
+ * (or for all those that slp_plan_expect said)
  * that is estimated for the program of slp_batch on the target (see
  * cost.c), from 1 and the first few powers of 2 times the lanes of a
  * register: more than those of one let several instances be done at once
@@ -2100,32 +2108,40 @@ SLP_INLINE void slp_loop_independent(slp_t p, slp_loop l)
  * code is no less right if it is wrong.  If nothing is said, and the count is
  * no constant, 64 is assumed.
  *
- * It is kept as (8 + m) 2^(e - 5), for e from 0 to 15 and m from 0 to 7, in the
- * lower bits of the flags of the LOOP_BEGIN as 8 e + m, which is 0 if nothing is
- * known.  So integers up to 16 are exact, larger ones are to 1/16 at worst, and
- * those from 15360 on are the same. */
+ * It is kept as a number k in the lower bits of the flags of the LOOP_BEGIN, 0
+ * if nothing is known, that stands for _slp_expect_value(k): up to 64 with 8 steps
+ * an octave, so that integers up to 16 are exact, and others to 1/16 at worst;
+ * then with 4 up to 1024, and 2 up to 3 * 2^32, as which all above are kept. */
+SLP_INLINE double
+_slp_expect_value(int k)
+{
+    if (k == 0)
+        return 0;
+    if (k <= 64)
+        return (8 + k % 8) * (double) (1 << (k / 8)) / 32;
+    if (k <= 80)
+        return (4 + k % 4) * (double) (1 << ((k - 64) / 4)) * 16;
+    return (2 + k % 2) * (double) (1 << ((k - 80) / 2)) * 512;
+}
+
 SLP_INLINE void
 slp_loop_expect(slp_t p, slp_loop l, double n)
 {
     slp_ins_ptr ins = p->ins + p->vals[l.index].aux;
-    double x = 32 * n;
-    int e;
+    int k = 1;
 
-    if (!(x >= 9))
-        x = 9;
-    for (e = 0; e < 15 && x >= 15.5; e++)
-        x /= 2;
-    x = FLINT_MIN(x, 15);
-    ins->flags = (uint8_t) ((ins->flags & SLP_INS_INDEPENDENT) | (8 * e + (int) (x + 0.5) - 8));
+    /* (the nearest, by ratio) */
+    while (n > 0 && k < SLP_INS_INDEPENDENT - 1
+            && n * n >= _slp_expect_value(k) * _slp_expect_value(k + 1))
+        k++;
+    ins->flags = (uint8_t) ((ins->flags & SLP_INS_INDEPENDENT) | k);
 }
 
 /* What slp_loop_expect said of the LOOP_BEGIN ins, as kept, or 0. */
 SLP_INLINE double
 _slp_loop_expected(slp_ins_srcptr ins)
 {
-    int k = ins->flags & (SLP_INS_INDEPENDENT - 1);
-
-    return (k == 0) ? 0 : (8 + k % 8) * (double) (1 << (k / 8)) / 32;
+    return _slp_expect_value(ins->flags & (SLP_INS_INDEPENDENT - 1));
 }
 
 SLP_INLINE slp_val slp_loop_carried(slp_loop l, slong k) { return l.index + 1 + k; }

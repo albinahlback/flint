@@ -175,6 +175,55 @@ TEST_FUNCTION_START(slp_plan, state)
         gr_ctx_clear(ctx);
     }
 
+    /* how many instances there are: r = a b + r of doubles, in lanes if they
+       are many, but not if there is one; the loop over the blocks is said to
+       be as long */
+    {
+        static const double ms[] = { 0, 1, 2, 3, 100, 1e6, -1 };
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_plan_t plan;
+        slp_val z;
+        slp_arr a, b, r;
+        slong ix;
+        int i, many = 0;
+
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+        slp_init(p, ctx);
+        slp_fit_length(p, 8, 8, 0);
+        r = slp_inplace(p, SLP_MAIN);
+        a = slp_input(p, SLP_MAIN);
+        b = slp_input(p, SLP_MAIN);
+        z = slp_const_z64(p, 0);
+        slp_arr_len(p, r, slp_const_z64(p, 4));
+        slp_arr_len(p, a, slp_const_z64(p, 4));
+        slp_arr_len(p, b, slp_const_z64(p, 4));
+        for (i = 0; i < 4; i++)
+        {
+            slp_fit_length(p, 8, 8, 0);
+            slp_store(p, r, z, i, slp_fma(p, slp_load(p, a, z, i), slp_load(p, b, z, i), slp_load(p, r, z, i)));
+        }
+        slp_plan_init(plan, p, 1);
+        for (i = 0; i < (int) (sizeof(ms) / sizeof(ms[0])); i++)
+        {
+            double x;
+
+            slp_plan_expect(plan, ms[i]);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_SUCCESS);
+            if (i == 0) many = plan->lanes;
+            CHECK(many > 1 && plan->lanes == ((ms[i] == 1) ? 1 : (ms[i] == 2 || ms[i] == 3) ? 2 : many));
+            slp_init(q, ctx);
+            CHECK(slp_batch(q, p, plan) == SLP_SUCCESS);
+            for (ix = 0; q->ins[ix].op != SLP_OP_LOOP_BEGIN; ix++) ;
+            x = _slp_loop_expected(q->ins + ix) * plan->lanes;
+            CHECK((ms[i] <= 0) ? x == 0 : (x >= ms[i] / 1.23 && x < 1.23 * (ms[i] + plan->lanes)));
+            slp_clear(q);
+        }
+        slp_plan_clear(plan);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
     /* a ring that is not of words */
     {
         gr_ctx_t ctx;

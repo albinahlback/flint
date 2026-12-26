@@ -9,6 +9,7 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <math.h>
 #include "ulong_extras.h"
 #include "gr.h"
 #include "slp.h"
@@ -334,6 +335,8 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
     slp_fit_length(q, 1, 1, 0);
     lb = slp_loop_begin(q, n, 0, 1, 0, NULL);
     slp_loop_independent(q, lb);
+    if (plan->expect != 0)
+        slp_loop_expect(q, lb, ceil(plan->expect / w));
     o.b = slp_loop_index(lb);
     o.l = SLP_NONE;
     if (w > 1)

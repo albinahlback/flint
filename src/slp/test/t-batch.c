@@ -307,6 +307,8 @@ TEST_FUNCTION_START(slp_batch, state)
            lengths and what those are derived from, stay shared */
         slp_plan_init(plan, p, 1);
         chosen = (n_randint(state, 4) == 0);
+        if (n_randint(state, 2))
+            slp_plan_expect(plan, 1 + (double) (n_randlimb(state) >> n_randint(state, FLINT_BITS)));
         word = 8 << n_randint(state, 4);
         if (_slp_word_fits(ctx, word) && n_randint(state, 2))
             slp_plan_word(plan, word);

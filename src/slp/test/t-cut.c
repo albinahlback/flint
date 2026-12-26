@@ -519,15 +519,31 @@ _cut_random(slp_compiler_t c, gr_ctx_t ctx, int w, slp_arena_ptr a, flint_rand_t
 static void
 _cut_expect(gr_ctx_t ctx, slp_arena_ptr a)
 {
-    static const double n[] = { 0, 0.3, 0.5, 1, 1.5, 3, 7.5, 16, 17, 64, 100, 1000.5, 20000, 1e300 };
+    static const double n[] = { 0, 0.3, 0.5, 1, 1.5, 3, 7.5, 16, 17, 64, 65, 100, 1000.5, 1024, 20000, 1e6, 3e9, 1e11, 1e300 };
     slp_t p, q[3];
     slong i, ix;
     int k, w, whole;
 
+    /* the numbers that are kept go up, and are kept as they are */
+    slp_init(p, ctx);
+    slp_fit_length(p, 2, 2, 0);
+    {
+        slp_loop l = slp_loop_begin(p, slp_const_z64(p, 1), 0, 1, 0, NULL);
+
+        for (k = 1; k < 128; k++)
+        {
+            slp_loop_expect(p, l, _slp_expect_value(k));
+            if (!(_slp_expect_value(k) > _slp_expect_value(k - 1)) || p->ins[0].flags != k)
+                flint_throw(FLINT_TEST_FAIL, "expected %f, kept as %d, not %d\n", _slp_expect_value(k),
+                        (int) p->ins[0].flags, k);
+        }
+    }
+    slp_clear(p);
+
     for (i = 0; i < (slong) (sizeof(n) / sizeof(n[0])); i++)
     for (whole = 0; whole < 2; whole++)
     {
-        double y, z = FLINT_MIN(FLINT_MAX(n[i], 9 / 32.0), 15360);
+        double y, z = FLINT_MIN(FLINT_MAX(n[i], 9 / 32.0), 12884901888.0), off = (z <= 64) ? 1.07 : (z <= 1024) ? 1.12 : 1.23;
         slp_arr r, x;
         slp_val len;
         slp_loop l;
@@ -552,7 +568,7 @@ _cut_expect(gr_ctx_t ctx, slp_arena_ptr a)
 
         y = _slp_loop_expected(p->ins);
         if (!(p->ins[0].flags & SLP_INS_INDEPENDENT) || slp_verify(NULL, p) != SLP_SUCCESS
-                || !(y >= z * 0.93 && y <= z * 1.07) || (n[i] >= 1 && n[i] <= 16 && y != n[i]))
+                || !(y >= z / off && y <= z * off) || (n[i] >= 1 && n[i] <= 16 && y != n[i]))
             flint_throw(FLINT_TEST_FAIL, "expected %f, kept as %f\n", n[i], y);
 
         slp_simplify(q[0], p);
