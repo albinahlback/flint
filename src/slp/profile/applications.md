@@ -982,25 +982,116 @@ cycles an instance, before and after:
 | b_zeval30 | 198 | 91.1 | 242 | 167 | 236 | 122 |
 | b_zntt30 | 61.0 | 35.9 | 143 | 91.5 | 117 | 66.2 |
 
-p-memory runs loops over Z/nZ, n = 998244353, on arrays in the first cache (2^10
-elements) and far larger than the caches (2^26, or 2^25 on x86-64), one
-thread.  Cycles an element, by the bits of the elements / of the limbs:
+p-memory runs loops over Z/nZ (r = a b, y = c x + y, a . b, and Horner's rule) on
+arrays in the first cache (2^10 elements) and larger, to 2^25, which no cache
+holds; one thread.  Cycles an element (2026-12-26), by the bits of the elements / of
+the limbs, or of the elements where the iterations are marked as independent
+(vec).  A star is the width that slp_plan chooses, where there are several.  (Zen 4
+with a rest of 30 ms before each timing, -r 30: without, its clock goes up
+and down by a tenth, and two runs did not agree.)
 
-| | n | M4: 64/64 | 32/64 | 32/32 | vector | Zen 4: 64/64 | 32/64 | 32/32 | vector | Xeon: 64/64 | 32/64 | 32/32 | vector |
+n = 998244353:
+
+| | elements | M4: 64/64 | 32/64 | 32/32 | vec 32 | Zen 4: 64/64 | 32/64 | 32/32 | vec 32 | Xeon: 64/64 | 32/64 | 32/32 | vec 32 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| mul | small | 1.64 | 1.64 | 2.66 | 0.94 | 5.54 | 5.95 | 7.02 | 0.83 | 3.01 | 3.01 | 4.37 | 0.58 |
-| | large | 1.65 | 1.58 | 2.68 | 0.95 | 6.02 | 5.73 | 7.23 | 1.87 | 6.21 | 3.53 | 4.61 | 2.74 |
-| axpy | small | 1.78 | 1.53 | 2.81 | 1.14 | 4.80 | 5.01 | 6.34 | 0.92 | 3.03 | 3.03 | 4.84 | 0.76 |
-| | large | 1.80 | 1.71 | 2.92 | 1.15 | 5.46 | 5.01 | 7.01 | 1.37 | 5.37 | 3.44 | 5.01 | 2.19 |
-| dot | small | 1.05 | 1.05 | 3.96 | | 1.68 | 1.71 | 4.35 | | 1.45 | 1.61 | 5.11 | |
-| | large | 1.10 | 1.06 | 4.01 | | 2.29 | 1.89 | 4.60 | | 4.33 | 2.41 | 5.25 | |
-| eval | small | 13.8 | 13.8 | 20.0 | | 14.9 | 14.9 | 19.0 | | 14.9 | 14.9 | 21.0 | |
-| | large | 14.0 | 14.0 | 20.2 | | 15.0 | 15.0 | 19.0 | | 15.1 | 15.0 | 21.1 | |
+| mul | 2^10 | 1.5 | 1.4 | 2.37 | 0.92 | 4.72 | 4.38 | 7.04 | 0.6 | 3.01 | 3 | 4.37 | 0.65 |
+| | 2^18 | 1.53 | 1.47 | 2.54 | 0.95 | 4.92 | 4.99 | 7.18 | 0.68 | 3.84 | 3 | 4.36 | 1.77 |
+| | 2^22 | 1.57 | 1.47 | 2.67 | 0.96 | 5.06 | 5.1 | 7.2 | 0.68 | 6.2 | 3.07 | 4.4 | 1.67 |
+| | 2^25 | 1.63 | 1.5 | 2.55 | 0.97 | 5.95 | 5.59 | 7.23 | 1.95 | 6.39 | 3.57 | 4.6 | 2.73 |
+| axpy | 2^10 | 1.58 | 1.53 | 2.75 | 1.15 | 4.65 | 4.63 | 6.32 | 0.7 | 3.03 | 3.02 | 4.84 | 0.73 |
+| | 2^18 | 1.69 | 1.47 | 2.58 | 1.16 | 5.34 | 4.81 | 6.97 | 0.87 | 3.03 | 3.01 | 4.82 | 0.83 |
+| | 2^22 | 1.71 | 1.57 | 2.78 | 1.16 | 5.32 | 4.76 | 6.96 | 0.78 | 4.84 | 3.02 | 4.83 | 1.11 |
+| | 2^25 | 1.84 | 1.62 | 2.75 | 1.16 | 5.84 | 5.17 | 6.99 | 1.49 | 5.51 | 3.45 | 5 | 2.22 |
+| dot | 2^10 | 1.05 | 1.05 | 3.98 | 0.7 | 1.7 | 1.67 | 4.33 | 0.44 | 1.45 | 1.61 | 5.11 | 0.38 |
+| | 2^18 | 1.07 | 1.03 | 4.03 | 0.63 | 1.83 | 1.74 | 4.53 | 0.44 | 2.33 | 1.59 | 5.15 | 0.58 |
+| | 2^22 | 1.07 | 1.06 | 4.03 | 0.63 | 1.93 | 1.74 | 4.52 | 0.39 | 4.28 | 1.64 | 5.15 | 1.07 |
+| | 2^25 | 1.13 | 1.04 | 4.03 | 0.63 | 2.04 | 1.77 | 4.54 | 0.82 | 4.62 | 2.58 | 5.25 | 1.98 |
+| eval | 2^10 | 13.9 | 13.9 | 20.1 | | 14.9 | 14.9 | 18.9 | | 14.9 | 14.8 | 21 | |
+| | 2^25 | 14.1 | 14.1 | 20.3 | | 15 | 15 | 18.9 | | 15 | 15 | 21.1 | |
 
-So padding in memory gains little in cache (at most 11 percent, the dot
-product on the Xeon, probably for the loads no longer folded into the
-products), and loses out of it where the memory is the bound: on the Xeon up
-to 1.8 times.
+n = 65521:
+
+| | elements | M4: 64/64 | 32/64 | 16/64 | vec 32 | vec 16 | Zen 4: 64/64 | 32/64 | 16/64 | vec 32 | vec 16 | Xeon: 64/64 | 32/64 | 16/64 | vec 32 | vec 16 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| mul | 2^10 | 1.09 | 1.08 | 1.06 | 0.57* | 0.63 | 3.48 | 3.02 | 3.01 | 0.43* | 0.59 | 3 | 3 | 3 | 0.44* | 0.6 |
+| | 2^18 | 1.12 | 1.11 | 1.1 | 0.57* | 0.64 | 3.66 | 3.31 | 3.16 | 0.51* | 0.61 | 3.85 | 2.99 | 2.99 | 1.55 | 0.59* |
+| | 2^22 | 1.15 | 1.15 | 1.16 | 0.61* | 0.64 | 4.17 | 3.32 | 3.16 | 0.56 | 0.63* | 6.14 | 3.15 | 3.02 | 1.74 | 1.32* |
+| | 2^25 | 1.15 | 1.17 | 1.16 | 0.55* | 0.65 | 4.96 | 4.11 | 3.82 | 1.91 | 1.13* | 6.26 | 3.48 | 3.06 | 2.65 | 1.51* |
+| axpy | 2^10 | 1.13 | 1.11 | 1.04 | 0.53* | 0.76 | 3.01 | 3.01 | 3.03 | 0.47* | 0.61 | 3.01 | 3.01 | 3.01 | 0.48* | 0.62 |
+| | 2^18 | 1.17 | 1.11 | 1.05 | 0.54* | 0.75 | 3.83 | 3.5 | 3.25 | 0.6* | 0.64 | 3.02 | 3 | 2.99 | 0.74 | 0.61* |
+| | 2^22 | 1.22 | 1.11 | 1.11 | 0.57* | 0.76 | 3.77 | 3.44 | 3.25 | 0.54 | 0.63* | 5.04 | 3.03 | 3 | 1.14 | 0.76* |
+| | 2^25 | 1.26 | 1.21 | 1.14 | 0.59* | 0.76 | 4.52 | 3.76 | 3.85 | 1.34 | 0.89* | 5.33 | 3.39 | 3.04 | 2.2 | 1.19* |
+| dot | 2^10 | 1.05 | 1.05 | 1.05 | 0.51* | 0.5 | 1.64 | 1.66 | 1.6 | 0.35* | 0.41 | 1.44 | 1.61 | 1.61 | 0.36* | 0.42 |
+| | 2^18 | 1.07 | 1.04 | 1.04 | 0.41* | 0.4 | 1.88 | 1.78 | 1.72 | 0.38* | 0.37 | 2.44 | 1.59 | 1.58 | 0.54 | 0.34* |
+| | 2^22 | 1.08 | 1 | 1.05 | 0.41* | 0.41 | 1.97 | 1.75 | 1.71 | 0.34 | 0.35* | 4.71 | 1.72 | 1.61 | 1.06 | 0.66* |
+| | 2^25 | 1.09 | 1.02 | 1.04 | 0.41* | 0.41 | 2.04 | 1.77 | 1.72 | 0.83 | 0.47* | 4.71 | 2.6 | 1.77 | 1.86 | 1.08* |
+| eval | 2^10 | 9.9 | 9.9 | 9.91 | | | 10.9 | 10.9 | 10.9 | | | 10.8 | 10.8 | 10.8 | | |
+| | 2^25 | 10.1 | 10.1 | 10.1 | | | 11 | 11 | 11 | | | 11.1 | 11 | 11 | | |
+
+n = 251:
+
+| | elements | M4: vec 32 | vec 16 | vec 8 | Zen 4: vec 32 | vec 16 | vec 8 | Xeon: vec 32 | vec 16 | vec 8 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| mul | 2^10 | 0.32* | 0.38 | 0.57 | 0.29* | 0.45 | 0.44 | 0.3* | 0.47 | 0.47 |
+| | 2^18 | 0.37* | 0.38 | 0.57 | 0.44 | 0.46* | 0.44 | 1.51 | 0.49* | 0.46 |
+| | 2^22 | 0.4 | 0.38* | 0.57 | 0.53 | 0.51* | 0.52 | 1.7 | 1.3 | 0.8* |
+| | 2^25 | 0.43 | 0.39* | 0.58 | 1.86 | 1.06 | 0.67* | 2.73 | 1.49 | 0.69* |
+| axpy | 2^10 | 0.32* | 0.51 | 0.69 | 0.32* | 0.45 | 0.45 | 0.4* | 0.49 | 0.49 |
+| | 2^18 | 0.31* | 0.51 | 0.69 | 0.46* | 0.48 | 0.46 | 0.62 | 0.48* | 0.47 |
+| | 2^22 | 0.33* | 0.51 | 0.69 | 0.38 | 0.47* | 0.46 | 1.11 | 0.7 | 0.7* |
+| | 2^25 | 0.35* | 0.51 | 0.7 | 1.31 | 0.81 | 0.62* | 2.12 | 1.19 | 0.66* |
+| dot | 2^10 | 0.49* | 0.48 | 0.56 | 0.35* | 0.4 | 0.4 | 0.36* | 0.43 | 0.39 |
+| | 2^18 | 0.41* | 0.4 | 0.5 | 0.4* | 0.37 | 0.33 | 0.57 | 0.34* | 0.34 |
+| | 2^22 | 0.41* | 0.41 | 0.5 | 0.34 | 0.35* | 0.36 | 1.06 | 0.67 | 0.53* |
+| | 2^25 | 0.41* | 0.41 | 0.51 | 0.93 | 0.62 | 0.53* | 1.94 | 1.13 | 0.5* |
+
+Padding to 64 bits in memory gains little in the first cache (at most 11 percent,
+the dot product on the Xeon, probably for the loads no longer folded into the
+products; on Zen 4 it is even up to 1.4 times slower), and loses out of it where the
+memory is the bound: on the Xeon up to 2.7 times.
+
+Elements of 16 bits, against 32, both on vectors: on the M4 never faster by more
+than a tenth, and mostly slower.  On Zen 4 and the Xeon slower in the first cache,
+by up to 1.6 times, and faster at 2^25, by 1.5 to 1.9 times; on the Xeon already at
+2^18, out of its second cache, by up to 3 times.  Those of 8 bits are up to 4 times
+as fast as those of 32 at 2^25 on the Xeon, and 2.8 on Zen 4.  On scalars
+16 bits against 32 hardly matter but on the Xeon at 2^25 (up to 1.5 times).
+
+The width chosen is within 2 percent of the best on the M4 and 7 on the Xeon.  On
+Zen 4 it is up to 1.24 times slower at 2^22, where the arrays still fit in the 96 MB
+that this core has, and the model has the 32 of most; and 1.21 times for the dot
+product mod 251 at 2^18, which is not explained.
+
+cost.c at first took such scalars to be faster than they are, and chose them for
+the dot products with W = 4 fixed on the M4 (45 cycles, vectors 32).  Not
+seen were (2026-12-24):
+
+- that a machine goes back to the beginning of a loop once a cycle at most,
+  also where the inner loops of several iterations overlap (an inner loop of 64
+  whose body takes no longer: 1.05 to 1.34 cycles an iteration);
+- that the end of an inner loop is mispredicted from some count on: about 40 on
+  the M4, 350 on Zen 4, 150 on Golden Cove, for 20 to 40 cycles.  (Loops of
+  unknown length are taken to be of 64, so that only the M4 pays this for them);
+- that MIN and MAX of words are a compare and a select, of 2 cycles, not 1.
+
+The dot product modulo 998244353 of 64 terms on the M4, cycles an instance:
+
+| W | before | after | time |
+|---|---|---|---|
+| 1 | 47.0 | 89.0 | 82.7 |
+| 2 | 53.3 | 89.5 | 88.7 |
+| 4 | 54.3 (scalars) | 75.7 (vectors) | 91 (scalars), 66.9 (vectors) |
+
+From about 180 terms on scalars are faster for W = 4, which a program can say
+by slp_loop_expect (a loop of unknown length is else taken to be of 64).  The
+choice then changes at about 90, so that between these it is up to 30 percent
+slower than the other.  (The times of p-bench are
+for 32 terms, the estimates for 64: they are not to be compared but for the
+order.)  The W that slp_plan chooses are as before on all three machines.
+
+Left: elements of 8 and
+16 bits have no ring that is compiled yet, but a word (slp_arg_struct) may be
+of these too.
 
 #### The width chosen
 
@@ -1036,37 +1127,6 @@ those chosen (bits), for 2^20 instances:
 2^14 instances the width stays 32.  Not seen: arrays gone over several times by one
 call, other threads that use the same cache or memory, and caches of another size
 than those of the model.
-
-cost.c at first took such scalars to be faster than they are, and chose them for
-the dot products with W = 4 fixed on the M4 (45 cycles, vectors 32).  Not
-seen were (2026-12-24):
-
-- that a machine goes back to the beginning of a loop once a cycle at most,
-  also where the inner loops of several iterations overlap (an inner loop of 64
-  whose body takes no longer: 1.05 to 1.34 cycles an iteration);
-- that the end of an inner loop is mispredicted from some count on: about 40 on
-  the M4, 350 on Zen 4, 150 on Golden Cove, for 20 to 40 cycles.  (Loops of
-  unknown length are taken to be of 64, so that only the M4 pays this for them);
-- that MIN and MAX of words are a compare and a select, of 2 cycles, not 1.
-
-The dot product modulo 998244353 of 64 terms on the M4, cycles an instance:
-
-| W | before | after | time |
-|---|---|---|---|
-| 1 | 47.0 | 89.0 | 82.7 |
-| 2 | 53.3 | 89.5 | 88.7 |
-| 4 | 54.3 (scalars) | 75.7 (vectors) | 91 (scalars), 66.9 (vectors) |
-
-From about 180 terms on scalars are faster for W = 4, which a program can say
-by slp_loop_expect (a loop of unknown length is else taken to be of 64).  The
-choice then changes at about 90, so that between these it is up to 30 percent
-slower than the other.  (The times of p-bench are
-for 32 terms, the estimates for 64: they are not to be compared but for the
-order.)  The W that slp_plan chooses are as before on all three machines.
-
-Left: elements of 8 and
-16 bits have no ring that is compiled yet, but a word (slp_arg_struct) may be
-of these too.
 
 ### The choice of W
 
