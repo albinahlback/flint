@@ -197,8 +197,8 @@ _flags(a64_isel_struct * o, int cc)
     return f;
 }
 
-/* (an op on floats is of their precision, and one that moves lanes of limbs,
-   which are of 32 bits, too) */
+/* (an op on floats is of their precision, and one that moves lanes of limbs of 32
+   bits, too; one on lanes of limbs is on lanes of their width) */
 static slp_mins_ptr
 _op(a64_isel_struct * o, unsigned op, slong nr_def, slong nr_use, const uint32_t * opnd)
 {
@@ -206,6 +206,8 @@ _op(a64_isel_struct * o, unsigned op, slong nr_def, slong nr_use, const uint32_t
 
     x->single = (o->single && op >= A64M_FADD && op <= A64M_FZERO)
         || (o->limb == 32 && (op == A64M_VDUPX || op == A64M_VGETX || op == A64M_VINSX));
+    if (o->limb == 64 && op >= A64M_VADD && op <= A64M_VSRI && op != A64M_VREV64 && op != A64M_VEXT)
+        x->width = 64;
     return x;
 }
 
@@ -1328,35 +1330,35 @@ _vcount(a64_isel_struct * o, uint32_t g, int neg)
     return d;
 }
 
-/* a, limbs of 32 bits, shifted by the scalar count n of p, or rotated.
+/* a, limbs of L = 32 or 64 bits, shifted by the scalar count n of p, or rotated.
  *
- * A rotation by a constant j to the left is shl by j and sri by 32 - j, which
- * puts the top j bits below, or for 16 one rev32.  By another count k, it is
- * the or of ushl by j = k mod 32 and by j - 32 (which for j = 0 gives 0). */
+ * A rotation by a constant j to the left is shl by j and sri by L - j, which
+ * puts the top j bits below, or for L / 2 one rev32 or rev64.  By another count k,
+ * it is the or of ushl by j = k mod L and by j - L (which for j = 0 gives 0). */
 static uint32_t
 _vshift(a64_isel_struct * o, slp_op_t op, uint32_t a, slp_val n)
 {
-    int rot = (op == SLP_OP_ROTL || op == SLP_OP_ROTR), right = (op == SLP_OP_DIV_2EXP);
+    int rot = (op == SLP_OP_ROTL || op == SLP_OP_ROTR), right = (op == SLP_OP_DIV_2EXP), L = o->limb;
     uint32_t d, e, k, t, f;
     uint64_t w;
 
     if (_const(o, n, &w))
     {
         if (rot)
-            w = ((op == SLP_OP_ROTL) ? w : -w) % 32;
+            w = ((op == SLP_OP_ROTL) ? w : -w) % (unsigned) L;
         if (w == 0)
             return a;
         d = _vec(o);
-        if (w >= 32)
+        if (w >= (unsigned) L)
             _op(o, A64M_FZERO, 1, 0, OPS(d));
-        else if (rot && w == 16)
-            _op(o, A64M_VREV32, 1, 1, OPS(d, a));
+        else if (rot && w == (unsigned) L / 2)
+            _op(o, (L == 32) ? A64M_VREV32 : A64M_VREV64, 1, 1, OPS(d, a));
         else
             _op(o, right ? A64M_VUSHR : A64M_VSHL, 1, 1, OPS(d, a))->imm = (int64_t) w;
-        if (!rot || w == 16)
+        if (!rot || w == (unsigned) L / 2)
             return d;
         e = _vec(o);
-        _op(o, A64M_VSRI, 1, 2, OPS(e, d, a))->imm = (int64_t) (32 - w);
+        _op(o, A64M_VSRI, 1, 2, OPS(e, d, a))->imm = (int64_t) (L - w);
         return e;
     }
 
@@ -1364,10 +1366,10 @@ _vshift(a64_isel_struct * o, slp_op_t op, uint32_t a, slp_val n)
     d = _vec(o);
     if (!rot)
     {
-        /* (ushl reads 8 bits of the count, and by 32 gives 0) */
-        t = _make(o, 32);
+        /* (ushl reads 8 bits of the count, and by L or more gives 0) */
+        t = _make(o, L);
         f = _flags(o, SLP_NOCC);
-        _op(o, A64M_CMPI, 1, 1, OPS(f, k))->imm = 32;
+        _op(o, A64M_CMPI, 1, 1, OPS(f, k))->imm = L;
         e = _gpr(o);
         _op(o, A64M_CSEL, 1, 3, OPS(e, k, t, f))->cc = A64_LO;
         _op(o, A64M_VUSHL, 1, 2, OPS(d, a, _vcount(o, e, right)));
@@ -1381,9 +1383,9 @@ _vshift(a64_isel_struct * o, slp_op_t op, uint32_t a, slp_val n)
         k = t;
     }
     t = _gpr(o);
-    _op(o, A64M_ANDI, 1, 1, OPS(t, k))->imm = 31;
+    _op(o, A64M_ANDI, 1, 1, OPS(t, k))->imm = L - 1;
     e = _gpr(o);
-    _op(o, A64M_SUBI, 1, 1, OPS(e, t))->imm = 32;
+    _op(o, A64M_SUBI, 1, 1, OPS(e, t))->imm = L;
     k = _vec(o);
     _op(o, A64M_VUSHL, 1, 2, OPS(k, a, _vcount(o, t, 0)));
     t = _vec(o);
@@ -1392,7 +1394,7 @@ _vshift(a64_isel_struct * o, slp_op_t op, uint32_t a, slp_val n)
     return d;
 }
 
-/* An ADC or SBB ins of p (operands s) on vectors of limbs of 32 bits.  A carry
+/* An ADC or SBB ins of p (operands s) on vectors of limbs.  A carry
  * is a mask, all ones being -1.  The carry out of d = a + b is d < b, and the
  * borrow of a - b is a < b, where b may have the carry in added to it if that
  * does not wrap, or is the carry alone; else there is another for the carry
@@ -1454,8 +1456,8 @@ _halves(const a64_isel_struct * o, slp_val x, slp_val y)
     return o->half[x] != SLP_NONE && o->half[y] != SLP_NONE;
 }
 
-/* As _vector, for limbs of 32 bits; scalars are in general registers,
- * zero-extended. */
+/* As _vector, for limbs of 32 or 64 bits; scalars are in general registers,
+ * zero-extended.  (Of 64 bits there are no products.) */
 static int
 _vlimb(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
@@ -1464,7 +1466,8 @@ _vlimb(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
     uint32_t d, e, t, a, b;
     unsigned mop;
 
-    if (o->limb != 32)
+    if (o->limb != 32 && (o->limb != 64 || op == SLP_OP_MUL || op == SLP_OP_MULLO || op == SLP_OP_SQR
+                || op == SLP_OP_FMA || op == SLP_OP_MULHI || op == SLP_OP_MULFULL))
         return SLP_ERR_UNSUPPORTED;
 
     switch (op)
@@ -1510,8 +1513,19 @@ _vlimb(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             }
             mop = A64M_VMUL;
             goto rrr;
-        case SLP_OP_MIN: mop = A64M_VUMIN; goto rrr;
-        case SLP_OP_MAX: mop = A64M_VUMAX; goto rrr;
+        case SLP_OP_MIN:
+        case SLP_OP_MAX:
+            mop = (op == SLP_OP_MIN) ? A64M_VUMIN : A64M_VUMAX;
+            if (o->limb == 32)
+                goto rrr;
+            /* (a where b > a, or a > b, else b, into the mask) */
+            a = _get(o, s[0]);
+            b = _get(o, s[1]);
+            t = _vec(o);
+            _op(o, A64M_VCMHI, 1, 2, (op == SLP_OP_MIN) ? OPS(t, b, a) : OPS(t, a, b));
+            d = _vec(o);
+            _op(o, A64M_VBSL, 1, 3, OPS(d, t, a, b));
+            break;
         case SLP_OP_AND: mop = A64M_VAND; goto rrr;
         case SLP_OP_OR: mop = A64M_VORR; goto rrr;
         case SLP_OP_XOR: mop = A64M_VEOR; goto rrr;

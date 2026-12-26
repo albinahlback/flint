@@ -223,7 +223,9 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_VBSL    UINT32_C(0x6e601c00)   /* vd ? vn : vm */
 #define A64_VNOT    UINT32_C(0x6e205800)
 
-/* on each of the four words of vd.4s (with a64_rrr or a64_rr) */
+/* on each of the four words of vd.4s (with a64_rrr or a64_rr); with A64_VD, but for
+   the products, uzp1, uzp2, umax and umin, on the two lanes of 64 bits of vd.2d */
+#define A64_VD      (UINT32_C(1) << 22)
 #define A64_VADD    UINT32_C(0x4ea08400)
 #define A64_VSUB    UINT32_C(0x6ea08400)
 #define A64_VMUL    UINT32_C(0x4ea09c00)
@@ -252,7 +254,7 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_VXTN_8H UINT32_C(0x0e212800)   /* the low bytes of the halves, in the
                                               low 8 bytes (the others 0) */
 #define A64_VXTN_4S UINT32_C(0x0e612800)   /* the low halves of the words, ... */
-/* (with a64_vshift) */
+/* (with a64_vshift, or a64_vshift_2d) */
 #define A64_VSHL    UINT32_C(0x4f005400)
 #define A64_VUSHR   UINT32_C(0x6f000400)
 #define A64_VSRI    UINT32_C(0x6f004400)   /* vn >> k, below the top k bits of
@@ -582,6 +584,15 @@ a64_vshift(uint32_t op, unsigned d, unsigned n, unsigned k)
 {
     FLINT_ASSERT(op == A64_VSHL ? k < 32 : (k >= 1 && k <= 32));
     return op | (op == A64_VSHL ? 32 + k : 64 - k) << 16 | a64_reg(n) << 5 | a64_reg(d);
+}
+
+/* The same on two lanes of 64 bits: vd.2d = vn.2d shifted by k, 0 <= k < 64 left or
+ * 1 <= k <= 64 right. */
+static inline uint32_t
+a64_vshift_2d(uint32_t op, unsigned d, unsigned n, unsigned k)
+{
+    FLINT_ASSERT(op == A64_VSHL ? k < 64 : (k >= 1 && k <= 64));
+    return op | (op == A64_VSHL ? 64 + k : 128 - k) << 16 | a64_reg(n) << 5 | a64_reg(d);
 }
 
 /* dup vd.2d, xn, or dup vd.4s, wn */

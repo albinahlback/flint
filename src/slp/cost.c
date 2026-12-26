@@ -126,10 +126,13 @@ slp_cost_struct;
 /* The cost of op, on floats of fl bits, or on Z64 if fl is 0, and on several
  * lanes if vec is not 0. */
 static const slp_op_cost_struct *
-_op_cost(const slp_machine_struct * mach, slp_op_t op, int fl, int vec)
+_op_cost(const slp_cost_struct * o, slp_op_t op, int fl, int vec)
 {
+    const slp_machine_struct * mach = o->mach;
     int k = (fl == 0) ? 0 : (fl == 32) ? 1 : 2;
 
+    if (vec && fl == 0 && mach->vcost64 != NULL && mach->vcost64[op].nr != 0 && _slp_ctx_limb(o->p->ctx) == 64)
+        return mach->vcost64 + op;
     if (vec && mach->vcost != NULL && mach->vcost[op][k].nr != 0)
         return mach->vcost[op] + k;
     return (mach->cost[op][k].nr != 0) ? mach->cost[op] + k : mach->rest + k;
@@ -142,7 +145,7 @@ _flagged_cost(const slp_cost_struct * o, slp_op_t op, unsigned flags, int fl, in
     if (fl != 0 && (op == SLP_OP_MIN || op == SLP_OP_MAX) && o->mach->minmax[vec].nr != 0
             && (flags & (SLP_INS_FINITE | SLP_INS_NO_SIGNED_ZEROS)) == (SLP_INS_FINITE | SLP_INS_NO_SIGNED_ZEROS))
         return o->mach->minmax + vec;
-    return _op_cost(o->mach, op, fl, vec);
+    return _op_cost(o, op, fl, vec);
 }
 
 static const uint32_t *
@@ -280,7 +283,7 @@ _carries(slp_cost_struct * o, slp_arena_ptr a)
             }
         }
 
-        c = _op_cost(o->mach, (slp_op_t) ins->op, o->fl, 1);
+        c = _op_cost(o, (slp_op_t) ins->op, o->fl, 1);
         if (c->nr < 4)
             continue;
         kind = _slp_carry_kind(&x, &y, p, ins);
@@ -363,14 +366,14 @@ _pairs(slp_cost_struct * o, slp_arena_ptr a)
 
         if (vec && y->kind == SLP_PAIR_SKIP)
         {
-            _set_own(o, ix, _op_cost(o->mach, SLP_OP_ADD, 0, 1), 0, 0, a);
+            _set_own(o, ix, _op_cost(o, SLP_OP_ADD, 0, 1), 0, 0, a);
             continue;
         }
         if (vec && y->kind == SLP_PAIR_SUM)
         {
             int nr = 2, join;
 
-            c = _op_cost(o->mach, SLP_OP_ADD, 0, 1);
+            c = _op_cost(o, SLP_OP_ADD, 0, 1);
             for (k = 0; k < 2; k++)
             {
                 const slp_val * v = k ? y->b : y->a;
@@ -386,7 +389,7 @@ _pairs(slp_cost_struct * o, slp_arena_ptr a)
         if (vec && y->kind == SLP_PAIR_MIN && (need[r] & APART))
         {
             /* (that SUB twice, on numbers) */
-            c = _op_cost(o->mach, SLP_OP_MIN, 0, 1);
+            c = _op_cost(o, SLP_OP_MIN, 0, 1);
             _set_own(o, ix, c, 4 * c->nr + (need[r] & JOINED), 2 * c->latency, a);
             need[y->a[1]] |= APART;
             if (!(need[r] & JOINED))
@@ -394,7 +397,7 @@ _pairs(slp_cost_struct * o, slp_arena_ptr a)
         }
         if (vec && y->kind == SLP_PAIR_SHIFT && x.nr_mul[r] == x.nr_use[r])
         {
-            c = _op_cost(o->mach, SLP_OP_DIV_2EXP, 0, 1);
+            c = _op_cost(o, SLP_OP_DIV_2EXP, 0, 1);
             _set_own(o, ix, c, 2 * c->nr, c->latency, a);
             NEED_PAIR(y->a[0], y->a[1]);
             continue;
@@ -402,7 +405,7 @@ _pairs(slp_cost_struct * o, slp_arena_ptr a)
         if (vec && need[r] == 0 && (ins->op == SLP_OP_SUB || ins->op == SLP_OP_MUL_2EXP || ins->op == SLP_OP_DIV_2EXP))
         {
             /* (a part of one of the above) */
-            _set_own(o, ix, _op_cost(o->mach, (slp_op_t) ins->op, 0, 1), 0, 0, a);
+            _set_own(o, ix, _op_cost(o, (slp_op_t) ins->op, 0, 1), 0, 0, a);
             continue;
         }
         if (vec && (ins->op == SLP_OP_MULFULL || ins->op == SLP_OP_MULHI))
@@ -434,7 +437,7 @@ _pairs(slp_cost_struct * o, slp_arena_ptr a)
                     nr++;
                 }
             }
-            c = _op_cost(o->mach, SLP_OP_MULFULL, 0, 1);
+            c = _op_cost(o, SLP_OP_MULFULL, 0, 1);
             k = c->latency - (c->nr == 8 ? 2 * (join == 0) + !moved : 0);
             _set_own(o, ix, c, (c->nr == 8) ? nr + 2 * join : c->nr, (int) FLINT_MAX(k, 1), a);
             continue;
@@ -571,7 +574,7 @@ _halves(slp_cost_struct * o, slp_arena_ptr a)
     for (ix = 0; ix < p->nr_ins; ix++)
         if (p->ins[ix].op == SLP_OP_LOAD && _narrow_load(p, p->ins[ix].out0) && !other[p->ins[ix].out0])
         {
-            const slp_op_cost_struct * c = _op_cost(o->mach, SLP_OP_LOAD, 0, 1);
+            const slp_op_cost_struct * c = _op_cost(o, SLP_OP_LOAD, 0, 1);
 
             if (_slp_elem_size(p, _slots(p, p->ins + ix)[1]) == 1 && o->mach->narrow[0][0].nr != 0)
                 c = o->mach->narrow[0];
@@ -594,11 +597,11 @@ _units(slp_cost_struct * o, int vec)
     slong ix;
     int i, j, k;
 
-    o->step = _op_cost(o->mach, SLP_OP_ADD, 0, 0);
+    o->step = _op_cost(o, SLP_OP_ADD, 0, 0);
     for (k = 0; k < NR_KINDS; k++)
     {
-        o->load[k] = _op_cost(o->mach, SLP_OP_LOAD, (k == KIND_WORD) ? 0 : o->fl, k == KIND_VEC);
-        o->store[k] = _op_cost(o->mach, SLP_OP_STORE, (k == KIND_WORD) ? 0 : o->fl, k == KIND_VEC);
+        o->load[k] = _op_cost(o, SLP_OP_LOAD, (k == KIND_WORD) ? 0 : o->fl, k == KIND_VEC);
+        o->store[k] = _op_cost(o, SLP_OP_STORE, (k == KIND_WORD) ? 0 : o->fl, k == KIND_VEC);
     }
     o->nr_set = 0;
     _add_set(o, o->step->units);
@@ -620,7 +623,7 @@ _units(slp_cost_struct * o, int vec)
                 _add_set(o, _cost_as(o, SLP_OP_LOAD, o->p->ins + ix, o->fl, 1)->units);
         }
     if (vec)
-        _add_set(o, _op_cost(o->mach, SLP_OP_SEL, o->fl, 1)->units);
+        _add_set(o, _op_cost(o, SLP_OP_SEL, o->fl, 1)->units);
 
     for (i = 0; i < o->nr_set; i++)
         o->group[i].units = o->set[i];
@@ -1506,7 +1509,7 @@ _add_wide(slp_cost_struct * o, slp_cost_sum_struct * s, slp_ins_srcptr ins, slon
         c = _cost_as(o, SLP_OP_LOAD, ins, o->fl, l > 1);
         s->nr += n * c->nr;
         _use(o, s, c, n);
-        c = _op_cost(o->mach, SLP_OP_SEL, o->fl, l > 1);
+        c = _op_cost(o, SLP_OP_SEL, o->fl, l > 1);
         s->nr += n * c->nr;
         _use(o, s, c, n);
     }

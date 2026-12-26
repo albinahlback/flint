@@ -60,8 +60,9 @@
  *
  *  - for other n < 2^(W - 1), Shoup's product.
  *
- * a mod n for a < 2 n is by a subtraction and its borrow, or for W = 32 the
- * least of a and a - n mod 2^W, which vectors have.
+ * a mod n for a < 2 n is by a subtraction and its borrow, or for W = 32 and for
+ * vectors the least of a and a - n mod 2^W.  For n of W bits, where a may not fit a
+ * limb, sums are made as a - (n - b), by its borrow.
  *
  * Sums are reduced late.  A sum with a product in it, whose one use is as a
  * term of another sum of its block, is kept as it is, in 1 to 3 limbs, or 4
@@ -236,7 +237,7 @@ _correct(slp_lower_struct * o, slp_val a)
 {
     slp_val d, borrow;
 
-    if (o->w < 64)
+    if (o->w < 64 || o->lanes > 1)
         return slp_min(o->q, a, slp_sub(o->q, a, _n(o)));
 
     slp_sbb(o->q, &d, &borrow, a, _n(o), _zero(o));
@@ -264,7 +265,7 @@ _sub(slp_lower_struct * o, slp_val a, slp_val b)
     slp_val d, borrow;
 
     /* (a - b < n, or it is 2^W less something below n, and so at least n) */
-    if (o->w < 64 && o->norm != 0)
+    if ((o->w < 64 || o->lanes > 1) && o->norm != 0)
     {
         d = slp_sub(q, a, b);
         return slp_min(q, d, slp_add(q, d, _n(o)));

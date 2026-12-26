@@ -286,6 +286,9 @@ x86_cond_t;
 #define X86_VPRORVD (_X86_VP(2, 0x14) | X86_EVEX)
 #define X86_VPCMPUD (_X86_VP(3, 0x1e) | X86_EVEX)
 
+/* reg = all ones where vvvv > rm as signed lanes of 64 bits, else 0 (VEX only) */
+#define X86_VPCMPGTQ (X86_OP(1, 2, 0x37, 0) | X86_VEX | X86_L256)
+
 /* AVX-512 (F), in x86_evex and x86_evex_m: as the
    above, with xmm0 to xmm31 and the mask register aaa (0 for none) */
 #define X86_VSCALEFSD (X86_OP(1, 2, 0x2d, 1) | X86_EVEX)  /* reg = vvvv 2^floor(rm) */
@@ -717,6 +720,42 @@ x86_packed(uint32_t op, int single)
     (void) pp;
     /* (the prefix of pd is 66, and ps has none) */
     return (op & ~X86_OP(3, 0, 0, 0)) | X86_OP(single ? 0 : 1, 0, 0, 0) | X86_L256;
+}
+
+/* The op on lanes of 64 bits of an op above on limbs of 32 (X86_VPADDD to X86_VPCMPUD,
+ * but for the products), of ymm registers: vpaddq of vpaddd, and so on.  Those with no
+ * form for AVX2 (vpminuq, vpmaxuq and vpsraq) are made EVEX ops. */
+static inline uint32_t
+x86_quad(uint32_t op)
+{
+    unsigned opc = _X86_OPC(op), map = _X86_MAP(op), to = opc;
+    int evex = 0;
+
+    FLINT_ASSERT((op & X86_SINGLE) && _X86_PP(op) == 1);
+    if (map == 1)
+        switch (opc)
+        {
+            case 0xfe: to = 0xd4; break;                /* vpaddq */
+            case 0xfa: to = 0xfb; break;                /* vpsubq */
+            case 0xf2: to = 0xf3; break;                /* vpsllq, by an xmm register */
+            case 0xd2: to = 0xd3; break;                /* vpsrlq */
+            case 0x76:                                  /* vpcmpeqq */
+                return X86_OP(1, 2, 0x29, 0) | X86_VEX | X86_L256;
+            default:
+                FLINT_ASSERT(opc == 0x72);
+                if (_X86_REG(op) == 6 || _X86_REG(op) == 2)
+                    to = 0x73;                          /* vpsllq, vpsrlq */
+                else
+                    evex = 1;                           /* vpsraq, vprolq */
+        }
+    else
+    {
+        FLINT_ASSERT(map == 2 ? (opc == 0x3b || opc == 0x3f || opc == 0x15 || opc == 0x14)
+                     : (map == 3 && opc == 0x1e));
+        evex = 1;
+    }
+    op = (op & ~(0xffu | X86_SINGLE)) | to;
+    return evex ? (op & ~X86_VEX) | X86_EVEX | X86_OP(0, 0, 0, 1) : op;
 }
 
 /* The op on zmm registers of an op of x86_packed on ymm registers (an op on

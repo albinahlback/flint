@@ -171,7 +171,7 @@ typedef struct
     int fl;                     /* MAIN values are floats (doubles, or ... */
     int single;                 /* ... of single precision), or limbs of 32
                                    bits, whose vectors take the same ops */
-    int vlimb;                  /* there are vectors of limbs of 32 bits */
+    int vlimb;                  /* there are vectors of limbs, of 32 or 64 bits */
     uint32_t odd;               /* a register with ones in the odd ones of their
                                    lanes (see _odd_ones), or SLP_NOREG */
     int evex;                   /* those, or floats, with AVX-512 (SLP_X86_EVEX) */
@@ -2341,8 +2341,8 @@ _lane(x86_isel_struct * o, slp_val v)
     return t;
 }
 
-/* The mask of the lanes where a and b, limbs of 32 bits, compare as op says,
- * or of those where they do not, with *inv set to 1. */
+/* The mask of the lanes where a and b, limbs, compare as op says, or of those where
+ * they do not, with *inv set to 1. */
 static uint32_t
 _cmp_limbs(x86_isel_struct * o, slp_op_t op, uint32_t a, uint32_t b, int * inv)
 {
@@ -2353,6 +2353,20 @@ _cmp_limbs(x86_isel_struct * o, slp_op_t op, uint32_t a, uint32_t b, int * inv)
     {
         _op(o, X86M_VPCMPUD, 1, 2, OPS(d, a, b))->imm = (op == SLP_OP_EQ) ? X86_CMPU_EQ
             : (op == SLP_OP_NE) ? X86_CMPU_NE : (op == SLP_OP_LT) ? X86_CMPU_LT : X86_CMPU_LE;
+        return d;
+    }
+
+    /* (AVX2 has no vpminuq: a < b by the signed compare of both with the top bit
+       flipped, and a <= b where not b < a) */
+    if (o->limb == 64 && !o->evex && (op == SLP_OP_LT || op == SLP_OP_LE))
+    {
+        uint32_t sign = _makef(o, _fsign(o));
+
+        a = _vop(o, X86M_VXORPD, a, sign);
+        b = _vop(o, X86M_VXORPD, b, sign);
+        *inv = (op == SLP_OP_LE);
+        if (*inv) _op(o, X86M_VPCMPGTQ, 1, 2, OPS(d, a, b));
+        else _op(o, X86M_VPCMPGTQ, 1, 2, OPS(d, b, a));
         return d;
     }
 
@@ -2492,14 +2506,14 @@ _mask_bits(x86_isel_struct * o, slp_val v)
     return d;
 }
 
-/* a, limbs of 32 bits, shifted by the scalar count n of p, or rotated: by a
- * constant, or by the low 64 bits of an xmm register, which from 32 on give 0.
- * Without AVX-512 a rotation is the or of two shifts, by j and by 32 - j (which
+/* a, limbs of L = 32 or 64 bits, shifted by the scalar count n of p, or rotated: by a
+ * constant, or by the low 64 bits of an xmm register, which from L on give 0.
+ * Without AVX-512 a rotation is the or of two shifts, by j and by L - j (which
  * for j = 0 gives 0). */
 static uint32_t
 _shift_limbs(x86_isel_struct * o, slp_op_t op, uint32_t a, slp_val n)
 {
-    int rot = (op == SLP_OP_ROTL || op == SLP_OP_ROTR), vec = o->vec;
+    int rot = (op == SLP_OP_ROTL || op == SLP_OP_ROTR), vec = o->vec, L = o->limb;
     uint32_t d, e, k, c[2];
     uint64_t w;
     int j;
@@ -2507,10 +2521,10 @@ _shift_limbs(x86_isel_struct * o, slp_op_t op, uint32_t a, slp_val n)
     if (_const(o, n, &w))
     {
         if (rot)
-            w = ((op == SLP_OP_ROTL) ? w : -w) % 32;
+            w = ((op == SLP_OP_ROTL) ? w : -w) % (unsigned) L;
         if (w == 0)
             return a;
-        if (w >= 32)
+        if (w >= (unsigned) L)
             return _makef(o, 0);
         d = _fpr(o);
         _op(o, (rot && o->evex) ? X86M_VPROLD : (op == SLP_OP_DIV_2EXP) ? X86M_VPSRLD : X86M_VPSLLD,
@@ -2518,7 +2532,7 @@ _shift_limbs(x86_isel_struct * o, slp_op_t op, uint32_t a, slp_val n)
         if (!rot || o->evex)
             return d;
         e = _fpr(o);
-        _op(o, X86M_VPSRLD, 1, 1, OPS(e, a))->imm = (int64_t) (32 - w);
+        _op(o, X86M_VPSRLD, 1, 1, OPS(e, a))->imm = (int64_t) (L - w);
         return _vop(o, X86M_VORPD, d, e);
     }
 
@@ -2537,9 +2551,9 @@ _shift_limbs(x86_isel_struct * o, slp_op_t op, uint32_t a, slp_val n)
     c[0] = k;
     if (rot)
     {
-        c[0] = _unary_imm(o, X86M_ANDI, k, 31);
+        c[0] = _unary_imm(o, X86M_ANDI, k, L - 1);
         c[1] = _gpr(o);
-        _op(o, X86M_LEA, 1, 1, OPS(c[1], _unary(o, X86M_NEG, c[0])))->imm = 32;
+        _op(o, X86M_LEA, 1, 1, OPS(c[1], _unary(o, X86M_NEG, c[0])))->imm = L;
     }
     o->vec = 0;
     for (j = 0; j <= rot; j++)
@@ -2557,7 +2571,7 @@ _shift_limbs(x86_isel_struct * o, slp_op_t op, uint32_t a, slp_val n)
     return _vop(o, X86M_VORPD, d, _vop(o, X86M_VPSRLDX, a, c[1 - j]));
 }
 
-/* An ADC or SBB ins of p (operands s) on vectors of limbs of 32 bits.  A carry
+/* An ADC or SBB ins of p (operands s) on vectors of limbs.  A carry
  * is a mask, all ones being -1.
  *
  * With AVX-512 the carry out, for any carry in, is the top bit of the majority of
@@ -2593,7 +2607,7 @@ _carries(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         else
             _op(o, X86M_VTERNLOG, 1, 3, OPS(t, _copy(o, a, SLP_NOREG), b, d))->imm = add ? 0xd4 : 0x8e;
         e = _fpr(o);
-        _op(o, X86M_VPSRAD, 1, 1, OPS(e, t))->imm = 31;
+        _op(o, X86M_VPSRAD, 1, 1, OPS(e, t))->imm = o->limb - 1;
     }
     else if (kind == SLP_CARRY_ZERO)
     {
@@ -2613,9 +2627,9 @@ _carries(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         d = _vop(o, back, t, c);
         e = _cmp_limbs(o, SLP_OP_LT, add ? t : a, b, &inv);
         t = _cmp_limbs(o, SLP_OP_LT, add ? d : t, add ? t : d, &inv2);
-        /* (the or of what both are negations of) */
-        FLINT_ASSERT(inv && inv2);
-        e = _vop(o, X86M_VANDPD, e, t);
+        /* (the or, maybe of what both are negations of) */
+        FLINT_ASSERT(inv == inv2);
+        e = _vop(o, inv ? X86M_VANDPD : X86M_VORPD, e, t);
     }
 
     o->map[ins->out0] = d;
@@ -2882,15 +2896,19 @@ _mul_limbs(x86_isel_struct * o, slp_val lo, slp_val hi, slp_val x, slp_val y)
     _set_pair(o, lo, hi, e, f);
 }
 
-/* An arithmetic instruction ins of p (operands s) on vectors of limbs of 32
- * bits. */
+/* An arithmetic instruction ins of p (operands s) on vectors of limbs of 32 bits, or
+ * of 64, of which there are no products. */
 static int
 _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
     slp_op_t op = (slp_op_t) ins->op;
-    uint32_t a, d;
+    uint32_t a, b, d;
     unsigned mop;
+    int inv;
 
+    if (o->limb == 64 && (op == SLP_OP_MUL || op == SLP_OP_MULLO || op == SLP_OP_SQR || op == SLP_OP_FMA
+                || op == SLP_OP_MULHI || op == SLP_OP_MULFULL))
+        return SLP_ERR_UNSUPPORTED;
     if (o->pair != NULL && _paired(o, ins))
         return SLP_SUCCESS;
     a = _get(o, s[0]);
@@ -2905,8 +2923,19 @@ _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_SUB: mop = X86M_VPSUBD; goto rrr;
         case SLP_OP_MUL:
         case SLP_OP_MULLO: mop = X86M_VPMULLD; goto rrr;
-        case SLP_OP_MIN: mop = X86M_VPMINUD; goto rrr;
-        case SLP_OP_MAX: mop = X86M_VPMAXUD; goto rrr;
+        case SLP_OP_MIN:
+        case SLP_OP_MAX:
+            mop = (op == SLP_OP_MIN) ? X86M_VPMINUD : X86M_VPMAXUD;
+            if (o->limb == 32 || o->evex)
+                goto rrr;
+            /* (a where a < b, or b < a, else b) */
+            b = _get(o, s[1]);
+            d = _fpr(o);
+            if (op == SLP_OP_MIN) mop = _cmp_limbs(o, SLP_OP_LT, a, b, &inv);
+            else mop = _cmp_limbs(o, SLP_OP_LT, b, a, &inv);
+            FLINT_ASSERT(!inv);
+            _op(o, X86M_VBLENDV, 1, 3, OPS(d, mop, a, b));
+            break;
         /* (the bits, as of floats) */
         case SLP_OP_AND: mop = X86M_VANDPD; goto rrr;
         case SLP_OP_OR: mop = X86M_VORPD; goto rrr;
@@ -4004,10 +4033,10 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
                       == (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA);
     o.limb = _slp_ctx_limb(p->ctx);
     o.odd = SLP_NOREG;
-    o.vlimb = o.limb == 32 && (o.features & (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA))
+    o.vlimb = (o.limb == 32 || o.limb == 64) && (o.features & (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA))
                                          == (SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA);
     o.evex = (o.fl || o.vlimb) && (o.features & SLP_X86_EVEX) == SLP_X86_EVEX;
-    o.single = o.vlimb || (o.fl && _slp_ctx_float(p->ctx) == 32);
+    o.single = (o.vlimb && o.limb == 32) || (o.fl && _slp_ctx_float(p->ctx) == 32);
     o.vec = 0;
     o.bytes = _slp_x86_vec(t);
     m->wide = o.bytes / 8;
@@ -4067,7 +4096,7 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
     o.nr_ends = 0;
     o.pair = NULL;
     o.from2 = NULL;
-    if (o.vlimb && _slp_pairs(&o.pairs, p, a))
+    if (o.vlimb && o.limb == 32 && _slp_pairs(&o.pairs, p, a))
     {
         o.pair = _slp_arena_alloc(a, p->nr_vals * sizeof(x86_pair_struct));
         for (k = 0; k < p->nr_vals; k++)

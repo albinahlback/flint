@@ -283,6 +283,7 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vprolvd", X86_VPROLVD, F_VRRR, 1, 2, 0 },
     { "vprorvd", X86_VPRORVD, F_VRRR, 1, 2, 0 },
     { "vpcmpud", X86_VPCMPEQD_Y, F_VPCMP, 1, 2, 0 },
+    { "vpcmpgtq", X86_VPCMPGTQ, F_VRRR, 1, 2, 0 },
     { "vpmuludq", X86_VPMULUDQ, F_VRRR, 1, 2, 0 },
     { "vpaddq", X86_VPADDQ, F_VRRR, 1, 2, 0 },
     { "vpsrlq", X86_VPSRLQ | X86_L256, F_VSHI, 1, 1, 0 },
@@ -491,30 +492,32 @@ _slp_x86_vec(const slp_target_struct * t)
     return (bits == 512) ? 64 : 32;
 }
 
-/* four doubles, or eight floats or limbs of 32 bits, in ymm registers, or
-   twice as many in zmm registers, and as many lanes of the masks that compares
-   make; shifts by a scalar */
+/* four doubles or limbs of 64 bits, or eight floats or limbs of 32 bits, in ymm
+   registers, or twice as many in zmm registers, and as many lanes of the masks that
+   compares make; shifts by a scalar (and no products of limbs of 64 bits) */
 static int
 _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
 {
     if (t == NULL || (t->features & _FEATURES_FP) != _FEATURES_FP)
         return 1;
-    if (limb == 32)
+    if (limb == 32 || limb == 64)
         switch (op)
         {
+            case SLP_OP_MUL: case SLP_OP_MULLO: case SLP_OP_SQR: case SLP_OP_FMA:
+            case SLP_OP_MULHI: case SLP_OP_MULFULL:
+                return (limb == 32) ? _slp_x86_vec(t) / 4 : 1;
             case SLP_OP_BROADCAST:
-            case SLP_OP_ADD: case SLP_OP_SUB: case SLP_OP_NEG: case SLP_OP_MUL:
-            case SLP_OP_MULLO: case SLP_OP_SQR: case SLP_OP_FMA:
-            case SLP_OP_MULHI: case SLP_OP_MULFULL: case SLP_OP_ADC: case SLP_OP_SBB:
+            case SLP_OP_ADD: case SLP_OP_SUB: case SLP_OP_NEG:
+            case SLP_OP_ADC: case SLP_OP_SBB:
             case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP: case SLP_OP_ROTL: case SLP_OP_ROTR:
             case SLP_OP_MIN: case SLP_OP_MAX:
             case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
             case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
             case SLP_OP_PERM:
-                return _slp_x86_vec(t) / 4;
+                return 8 * _slp_x86_vec(t) / limb;
             /* (by mask registers) */
             case SLP_OP_BITS: case SLP_OP_LOAD_IF: case SLP_OP_STORE_IF:
-                return ((t->features & SLP_X86_EVEX) == SLP_X86_EVEX) ? _slp_x86_vec(t) / 4 : 1;
+                return ((t->features & SLP_X86_EVEX) == SLP_X86_EVEX) ? 8 * _slp_x86_vec(t) / limb : 1;
             default:
                 return 1;
         }
@@ -889,6 +892,47 @@ static const slp_op_cost_struct _gc_zmm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_STORE_IF] = { { 2, 1, 1, GC_P5 }, { 2, 1, 1, GC_P5 }, { 2, 1, 1, GC_P5 } },
 };
 
+/* Of limbs of 64 bits, what differs: vpcmpeqq, vpcmpgtq, vpminuq and vpmaxuq take a
+ * cycle longer, by half of the units.  Without AVX-512 compares are signed, and so take
+ * two flips of the top bit too, and min and max a compare and a blend. */
+static const slp_op_cost_struct _zen4_ymm_cost64[SLP_OP_COUNT] = {
+    [SLP_OP_EQ] = { 1, 1, 2, Z4_FADD },
+    [SLP_OP_NE] = { 1, 1, 2, Z4_FADD },
+    [SLP_OP_LT] = { 3, 3, 3, Z4_FP },
+    [SLP_OP_LE] = { 3, 3, 3, Z4_FP },
+    [SLP_OP_MIN] = { 4, 4, 4, Z4_FP },
+    [SLP_OP_MAX] = { 4, 4, 4, Z4_FP },
+    [SLP_OP_ADC] = { 9, 9, 6, Z4_FP },
+    [SLP_OP_SBB] = { 9, 9, 6, Z4_FP },
+};
+
+static const slp_op_cost_struct _zen4_evex_cost64[SLP_OP_COUNT] = {
+    [SLP_OP_EQ] = { 1, 1, 2, Z4_FADD },
+    [SLP_OP_NE] = { 1, 1, 2, Z4_FADD },
+    [SLP_OP_LT] = { 2, 2, 4, Z4_FADD },
+    [SLP_OP_LE] = { 2, 2, 4, Z4_FADD },
+    [SLP_OP_MIN] = { 1, 1, 2, Z4_FADD },
+    [SLP_OP_MAX] = { 1, 1, 2, Z4_FADD },
+};
+
+static const slp_op_cost_struct _zen4_zmm_cost64[SLP_OP_COUNT] = {
+    [SLP_OP_MIN] = { 1, 2, 2, Z4_FADD },
+    [SLP_OP_MAX] = { 1, 2, 2, Z4_FADD },
+};
+
+/* (vpminuq and vpmaxuq take three cycles, by one port, of 256 or 512 bits) */
+static const slp_op_cost_struct _gc_ymm_cost64[SLP_OP_COUNT] = {
+    [SLP_OP_LT] = { 2, 2, 4, GC_FMUL },
+    [SLP_OP_LE] = { 2, 2, 4, GC_FMUL },
+    [SLP_OP_MIN] = { 1, 1, 3, GC_P0 },
+    [SLP_OP_MAX] = { 1, 1, 3, GC_P0 },
+};
+
+static const slp_op_cost_struct _gc_zmm_cost64[SLP_OP_COUNT] = {
+    [SLP_OP_MIN] = { 1, 1, 3, GC_P0 },
+    [SLP_OP_MAX] = { 1, 1, 3, GC_P0 },
+};
+
 /* Loads, stores, and these by a mask, of vectors of limbs from and to elements of
  * 16 bits, and of 8 (the latencies longer than those of whole vectors by as much
  * as was measured): shuffles, and without AVX-512, stores by two or three of them. */
@@ -949,16 +993,20 @@ static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct zen4 = { 6, 14, 14, 2, { 33, 40 }, 8, 320, 200, 0, 0,
-        ZEN4_REST, _zen4_cost, _zen4_ymm_cost, 1, 0, { ZEN4_MIN, ZEN4_MIN }, _zen4_narrow, 0, ZEN4_MEMORY };
+        ZEN4_REST, _zen4_cost, _zen4_ymm_cost, 1, 0, { ZEN4_MIN, ZEN4_MIN }, _zen4_narrow, 0, ZEN4_MEMORY,
+        _zen4_ymm_cost64 };
     static const slp_machine_struct zen4_evex = { 6, 30, 14, 2, { 33, 40 }, 8, 320, 200, 0, 0,
-        ZEN4_REST, _zen4_cost, _zen4_evex_cost, 1, 1, { ZEN4_MIN, ZEN4_MIN }, _zen4_evex_narrow, 0, ZEN4_MEMORY };
+        ZEN4_REST, _zen4_cost, _zen4_evex_cost, 1, 1, { ZEN4_MIN, ZEN4_MIN }, _zen4_evex_narrow, 0, ZEN4_MEMORY,
+        _zen4_evex_cost64 };
     static const slp_machine_struct zen4_zmm = { 6, 30, 14, 2, { 33, 40 }, 8, 320, 200, 0, 0,
         ZEN4_REST, _zen4_cost, _zen4_zmm_cost, 1, 1, { ZEN4_MIN, { 1, 2, 2, Z4_FADD } },
-        _zen4_zmm_narrow, 0, ZEN4_MEMORY };
+        _zen4_zmm_narrow, 0, ZEN4_MEMORY, _zen4_zmm_cost64 };
     static const slp_machine_struct gc = { 6, 30, 14, 2, { 27, 40 }, 7, 128, 300, 0, 0,
-        GC_REST, _gc_cost, _gc_ymm_cost, 1, 1, { GC_MIN, GC_MIN }, _gc_narrow, 0, GC_MEMORY };
+        GC_REST, _gc_cost, _gc_ymm_cost, 1, 1, { GC_MIN, GC_MIN }, _gc_narrow, 0, GC_MEMORY,
+        _gc_ymm_cost64 };
     static const slp_machine_struct gc_zmm = { 6, 30, 14, 2, { 27, 40 }, 7, 128, 300, 0, 0,
-        GC_REST, _gc_cost, _gc_zmm_cost, 1, 1, { GC_MIN, { 1, 1, 4, GC_ZFP } }, _gc_zmm_narrow, 0, GC_MEMORY };
+        GC_REST, _gc_cost, _gc_zmm_cost, 1, 1, { GC_MIN, { 1, 1, 4, GC_ZFP } }, _gc_zmm_narrow, 0, GC_MEMORY,
+        _gc_zmm_cost64 };
     int zmm = (_slp_x86_vec(t) == 64);
 
     if (t == NULL || (t->features & SLP_X86_EVEX) != SLP_X86_EVEX)
@@ -1732,7 +1780,10 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         else if (mop >= X86M_VPADDD && mop < X86M_END)
         {
             FLINT_ASSERT(x->vec != 0);
-            op = (x->vec == 64) ? x86_zmm(base) : base;
+            op = (!x->single && mop <= X86M_VPCMPUD) ? x86_quad(base) : base;
+            FLINT_ASSERT(!(op & X86_EVEX) || (m->features & SLP_X86_EVEX) == SLP_X86_EVEX);
+            if (x->vec == 64)
+                op = x86_zmm(op);
         }
         else if (x->vec != 0)
             op = _packed(base, x->single, x->vec == 64);
@@ -1889,9 +1940,9 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                     break;
                 }
                 e.k1 = X86_NOREG;
-                b->len += x86_vx_i8(s, (x->vec == 64) ? x86_zmm(X86_VPCMPUD) : X86_VPCMPUD, 1, U(0), U(1),
-                                    (unsigned) x->imm);
-                _mask_lanes(&e, D(0), 1, x->vec);
+                op = x->single ? X86_VPCMPUD : x86_quad(X86_VPCMPUD);
+                b->len += x86_vx_i8(s, (x->vec == 64) ? x86_zmm(op) : op, 1, U(0), U(1), (unsigned) x->imm);
+                _mask_lanes(&e, D(0), x->single, x->vec);
                 break;
             case F_VUCOM: b->len += x86_vx(s, op, U(0), 0, U(1)); break;
             case F_VCVTSI:

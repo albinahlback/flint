@@ -253,6 +253,19 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0x0e612bd1, "xtn v17.4h, v30.4s" },
     { 0x2e6fc145, "umull v5.4s, v10.4h, v15.4h" },
     { 0x2e6283b8, "umlal v24.4s, v29.4h, v2.4h" },
+    { 0x4eed8503, "add v3.2d, v8.2d, v13.2d" },
+    { 0x6ef485ea, "sub v10.2d, v15.2d, v20.2d" },
+    { 0x6ef78e4d, "cmeq v13.2d, v18.2d, v23.2d" },
+    { 0x6efe3734, "cmhi v20.2d, v25.2d, v30.2d" },
+    { 0x6ee53c1b, "cmhs v27.2d, v0.2d, v5.2d" },
+    { 0x6eec44e2, "ushl v2.2d, v7.2d, v12.2d" },
+    { 0x6ee0b9c9, "neg v9.2d, v14.2d" },
+    { 0x4f405797, "shl v23.2d, v28.2d, #0" },
+    { 0x4f7f547e, "shl v30.2d, v3.2d, #63" },
+    { 0x6f7f0545, "ushr v5.2d, v10.2d, #1" },
+    { 0x6f40062c, "ushr v12.2d, v17.2d, #64" },
+    { 0x6f794713, "sri v19.2d, v24.2d, #7" },
+    { 0x6f4047fa, "sri v26.2d, v31.2d, #64" },
 };
 
 /* Returns how many there are, to be as many as in _a64_golden. */
@@ -497,6 +510,19 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_rr(A64_VXTN_4S, 17, 30);
     w[n++] = a64_rrr(A64_VUMULL_4H, 5, 10, 15);
     w[n++] = a64_rrr(A64_VUMLAL_4H, 24, 29, 2);
+    w[n++] = a64_rrr(A64_VADD | A64_VD, 3, 8, 13);
+    w[n++] = a64_rrr(A64_VSUB | A64_VD, 10, 15, 20);
+    w[n++] = a64_rrr(A64_VCMEQ | A64_VD, 13, 18, 23);
+    w[n++] = a64_rrr(A64_VCMHI | A64_VD, 20, 25, 30);
+    w[n++] = a64_rrr(A64_VCMHS | A64_VD, 27, 0, 5);
+    w[n++] = a64_rrr(A64_VUSHL | A64_VD, 2, 7, 12);
+    w[n++] = a64_rr(A64_VNEG | A64_VD, 9, 14);
+    w[n++] = a64_vshift_2d(A64_VSHL, 23, 28, 0);
+    w[n++] = a64_vshift_2d(A64_VSHL, 30, 3, 63);
+    w[n++] = a64_vshift_2d(A64_VUSHR, 5, 10, 1);
+    w[n++] = a64_vshift_2d(A64_VUSHR, 12, 17, 64);
+    w[n++] = a64_vshift_2d(A64_VSRI, 19, 24, 7);
+    w[n++] = a64_vshift_2d(A64_VSRI, 26, 31, 64);
     return n;
 }
 

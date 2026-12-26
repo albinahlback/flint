@@ -554,7 +554,7 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
         return 1;
     }
 
-    /* vectors of four words */
+    /* vectors of four words, or of two of 64 bits (bit 22) */
     {
         static const struct { uint32_t w; const char * s; } rrr[] = {
             { 0x4ea08400, "add" }, { 0x6ea08400, "sub" }, { 0x4ea09c00, "mul" }, { 0x4ea09400, "mla" },
@@ -562,10 +562,13 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
             { 0x6ea03c00, "cmhs" }, { 0x6ea04400, "ushl" } };
         size_t k;
 
+        const char * t = ((w >> 22) & 1) ? "2d" : "4s";
+
+        /* (the products, umax and umin, from 2 to 5, are of words alone) */
         for (k = 0; k < sizeof(rrr) / sizeof(rrr[0]); k++)
-            if ((w & 0xffe0fc00) == rrr[k].w)
+            if ((w & ((k >= 2 && k <= 5) ? 0xffe0fc00 : 0xffa0fc00)) == rrr[k].w)
             {
-                snprintf(s, n, "%s v%u.4s, v%u.4s, v%u.4s", rrr[k].s, RD, RN, RM);
+                snprintf(s, n, "%s v%u.%s, v%u.%s, v%u.%s", rrr[k].s, RD, t, RN, t, RM, t);
                 return 1;
             }
         if ((w & 0xbfe0fc00) == 0x2ea0c000)
@@ -585,9 +588,9 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
             snprintf(s, n, "uzp%u v%u.4s, v%u.4s, v%u.4s", 1 + ((w >> 14) & 1), RD, RN, RM);
             return 1;
         }
-        if ((w & 0xfffffc00) == 0x6ea0b800)
+        if ((w & 0xffbffc00) == 0x6ea0b800)
         {
-            snprintf(s, n, "neg v%u.4s, v%u.4s", RD, RN);
+            snprintf(s, n, "neg v%u.%s, v%u.%s", RD, t, RN, t);
             return 1;
         }
         if ((w & 0xfffffc00) == 0x2f08a400 || (w & 0xfffffc00) == 0x2f10a400)
@@ -622,6 +625,16 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
         if ((w & 0xffe0fc00) == 0x4f205400)
         {
             snprintf(s, n, "shl v%u.4s, v%u.4s, #%u", RD, RN, RM);
+            return 1;
+        }
+        if ((w & 0xffc0fc00) == 0x4f405400)
+        {
+            snprintf(s, n, "shl v%u.2d, v%u.2d, #%u", RD, RN, (w >> 16) & 63);
+            return 1;
+        }
+        if ((w & 0xffc0fc00) == 0x6f400400 || (w & 0xffc0fc00) == 0x6f404400)
+        {
+            snprintf(s, n, "%s v%u.2d, v%u.2d, #%u", ((w >> 14) & 1) ? "sri" : "ushr", RD, RN, 64 - ((w >> 16) & 63));
             return 1;
         }
         if ((w & 0xffe0fc00) == 0x6f200400 || (w & 0xffe0fc00) == 0x6f204400)

@@ -709,34 +709,47 @@ _vec_memory(slp_compiler_t c, int single, flint_rand_t state)
     flint_free(y);
 }
 
-/* Limbs of 32 bits: random ops on vectors of w, n of them live at once, in a
+/* Whether the target has vectors of limbs of 64 bits. */
+static int
+_vec_has_64(void)
+{
+    return _slp_backend(_vec_target.arch)->lanes(&_vec_target, 0, 64, SLP_OP_BROADCAST) > 1;
+}
+
+/* Limbs of 32 or 64 bits: random ops on vectors of w, n of them live at once, in a
  * loop that passes them on, with shifts by constants and by words, masks, and
  * lanes that go to general registers and back.  Returns the vectors spilled. */
 static slong
-_vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
+_vec_limbs(slp_compiler_t c, int bits, slong n, int w, flint_rand_t state)
 {
-    static const uint32_t edge[6] = { 0, 1, 0x7fffffff, 0x80000000, 0xffffffff, 0xffff0000 };
+    /* (for 32 bits, the low halves) */
+    static const uint64_t edge[2][6] = {
+        { 0, 1, 0x7fffffff, 0x80000000, 0xffffffff, 0xffff0000 },
+        { 0, 1, INT64_MAX, UINT64_C(1) << 63, UINT64_MAX, UINT64_MAX << 32 } };
+    const uint64_t * edges = edge[bits == 64];
     gr_ctx_t ctx;
     slp_t p;
     slp_arr a, z;
     slp_val i, len, m, cnt, v[60], u[60], x, y, s, f;
     slp_loop l;
-    uint32_t xs[60 * 16 + 16], cst;
+    uint64_t xs[60 * 16 + 16], cst;
+    int sz = bits / 8;
     int64_t zs[8], ms = n_randint(state, 4), cs = n_randint(state, 2) ? (int64_t) n_randint(state, 300)
         : (int64_t) n_randbits(state, 40);
     void * args[4] = { xs, zs, &ms, &cs };
-    size_t size[2] = { sizeof(xs), sizeof(zs) };
+    size_t size[2] = { (60 * 16 + 16) * sz, sizeof(zs) };
     slong k, nr_op = n + n_randint(state, 20), nr = 0;
 
     for (k = 0; k < 60 * 16 + 16; k++)
-        xs[k] = n_randint(state, 4) ? (uint32_t) n_randlimb(state) : edge[n_randint(state, 6)];
+        _slp_word_set((char *) xs + sz * k, n_randint(state, 4) ? n_randlimb(state) : edges[n_randint(state, 6)], sz);
     /* (also counts whose low half alone is small) */
     if (n_randint(state, 4) == 0)
         cs = ((int64_t) 1 << (32 + n_randint(state, 20))) + (int64_t) n_randint(state, 40);
     for (k = 0; k < 8; k++)
-        zs[k] = n_randint(state, n_randint(state, 2) ? 70 : 300);
+        zs[k] = n_randint(state, n_randint(state, 2) ? 2 * bits + 6 : 300);
 
-    gr_ctx_init_uint(ctx, 32);
+    if (bits == 64) gr_ctx_init_limb(ctx);
+    else gr_ctx_init_uint(ctx, bits);
     slp_init(p, ctx);
     a = slp_inplace(p, SLP_MAIN);
     z = slp_inplace(p, SLP_Z64);
@@ -757,10 +770,10 @@ _vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
         slong at = (k < n) ? k : (slong) n_randint(state, n);
         int op = n_randint(state, 27);
 
-        cst = n_randint(state, 2) ? edge[n_randint(state, 6)] : (uint32_t) n_randlimb(state);
+        _slp_word_set(&cst, n_randint(state, 2) ? edges[n_randint(state, 6)] : n_randlimb(state), sz);
         s = slp_const_main(p, &cst);
         /* (all counts of a shift, and rotations by any) */
-        y = slp_const_z64(p, n_randint(state, 40));
+        y = slp_const_z64(p, n_randint(state, bits + 8));
         slp_fit_length(p, 28, 36, 0);
         if (n_randint(state, 3) == 0)
             y = n_randint(state, 2) ? cnt : slp_load(p, z, slp_loop_index(l), (int32_t) n_randint(state, 4));
@@ -810,7 +823,7 @@ _vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
                 {
                     /* a carry alone, into limbs that are all ones or 0 in
                        some lanes */
-                    uint32_t c[2] = { 0, UINT32_MAX };
+                    uint64_t c[2] = { 0, UINT64_MAX };
 
                     hi = slp_broadcast(p, slp_const_main(p, c), w);
                     y = slp_sel(p, slp_lt(p, f, u[n_randint(state, n)]), y,
@@ -870,6 +883,128 @@ _vec_limbs(slp_compiler_t c, slong n, int w, flint_rand_t state)
     _compile_drop(c, ctx);
     gr_ctx_clear(ctx);
     return nr;
+}
+
+/* Random ring ops mod n of more than 32 bits, on vectors of w: with n on both sides
+ * of 2^62 and of 2^63, where the sum of two values no longer fits a limb, and as great
+ * as it may be, and values at both ends of what they may be. */
+static void
+_vec_nmod(slp_compiler_t c, int w, flint_rand_t state)
+{
+    static const ulong mod[10] = { (UWORD(1) << 32) + 15, (UWORD(1) << 50) - 27, (UWORD(1) << 62) - 57,
+        (UWORD(1) << 62) + 135, (UWORD(1) << 63) - 25, UWORD(1) << 63, (UWORD(1) << 63) + 1,
+        (UWORD(1) << 63) + 29, UWORD_MAX - 58, UWORD_MAX };
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a;
+    slp_val i, v[8], x, y;
+    ulong n = n_randint(state, 4) ? mod[n_randint(state, 10)]
+            : (n_randlimb(state) | (UWORD(1) << (32 + n_randint(state, 32))));
+    ulong xs[8 * 16], cst;
+    void * args[1] = { xs };
+    size_t size[1] = { sizeof(xs) };
+    slong k, j, nr_op = 1 + n_randint(state, 12), nr_mul = 0;
+
+    for (k = 0; k < 8 * 16; k++)
+    {
+        ulong e[6] = { 0, 1, n - 1, n - 2, n / 2, n / 2 + 1 };
+
+        xs[k] = n_randint(state, 2) ? n_randlimb(state) % n : e[n_randint(state, 6)];
+    }
+    gr_ctx_init_nmod(ctx, n);
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    slp_arr_len(p, a, slp_const_z64(p, 8 * 16));
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 80, 80, 80);
+    for (k = 0; k < 8; k++)
+        v[k] = slp_load_lanes(p, a, i, (int32_t) (w * k), w);
+    for (k = 0; k < nr_op; k++)
+    {
+        j = n_randint(state, 8);
+        x = v[j];
+        y = v[n_randint(state, 8)];
+        cst = n_randlimb(state) % n;
+        switch (n_randint(state, 8))
+        {
+            case 0: case 1: x = slp_add(p, x, y); break;
+            case 2: case 3: x = slp_sub(p, x, y); break;
+            case 4: x = slp_neg(p, x); break;
+            case 5: x = slp_add(p, slp_broadcast(p, slp_const_main(p, &cst), w), y); break;
+            case 6: x = slp_mul(p, x, y); nr_mul++; break;
+            default: x = slp_fma(p, x, y, v[n_randint(state, 8)]); nr_mul++;
+        }
+        v[j] = x;
+    }
+    for (k = 0; k < 8; k++)
+        slp_store(p, a, i, (int32_t) (w * k), v[k]);
+
+    _vec_check(c, p, args, size, 1, "mod n");
+    /* (all on vectors, if there are as many lanes) */
+    if (nr_mul == 0 && w == _vec_lanes(0) && _vec_has_64())
+        for (k = 0; k < c->work.nr_vals; k++)
+            if (c->work.vals[k].type == SLP_MAIN && c->work.vals[k].lanes == 1 && c->work.vals[k].kind != SLP_VAL_CONST)
+            {
+                slp_print(&c->work);
+                flint_throw(FLINT_ERROR, "vectors: mod n: a scalar, n = %wu\n", n);
+            }
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
+/* Z/nZ on limbs of 64 bits, as one array has elements of these, with others whose
+ * elements in memory are of bits: these are loaded and stored one by one, also under
+ * a condition, for all lanes or each. */
+static void
+_vec_wide_narrow(slp_compiler_t c, int bits, int w, flint_rand_t state)
+{
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a, b, d;
+    slp_val i, x, y, z, m, e;
+    unsigned char xs[2][64 * 4];
+    ulong ds[64], n = (UWORD(1) << bits) - n_randint(state, 6);
+    int64_t cs = n_randint(state, 2);
+    void * args[4] = { xs[0], xs[1], ds, &cs };
+    size_t size[3] = { sizeof(xs[0]), sizeof(xs[1]), sizeof(ds) };
+    slong k;
+
+    /* (often the same, for the conditions) */
+    for (k = 0; k < 64; k++)
+    {
+        ds[k] = n_randint(state, 2) ? n_randlimb(state) % n : n - 1;
+        _slp_word_set(xs[0] + bits / 8 * k, n_randint(state, 2) ? n_randlimb(state) % n : n - 1, bits / 8);
+        _slp_word_set(xs[1] + bits / 8 * k, n_randlimb(state) % n, bits / 8);
+    }
+    gr_ctx_init_nmod(ctx, n);
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    b = slp_inplace(p, SLP_MAIN);
+    d = slp_inplace(p, SLP_MAIN);
+    m = slp_scalar(p, SLP_Z64);
+    if (slp_arr_word(p, a, bits) != SLP_SUCCESS || slp_arr_word(p, b, bits) != SLP_SUCCESS)
+        flint_throw(FLINT_ERROR, "vectors: narrow elements of wide limbs: %d bits\n", bits);
+    slp_arr_len(p, a, slp_const_z64(p, 64));
+    slp_arr_len(p, b, slp_const_z64(p, 64));
+    slp_arr_len(p, d, slp_const_z64(p, 64));
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 40, 40, 80);
+    m = slp_eq(p, m, i);
+    x = slp_load_lanes(p, a, i, 1, w);
+    z = slp_load_lanes(p, d, i, 0, w);
+    e = slp_eq(p, x, z);
+    y = slp_load_if(p, a, i, w + 1, m, w);
+    y = slp_add(p, slp_sub(p, x, y), z);
+    slp_store(p, b, i, 0, y);
+    slp_store_if(p, b, i, w, e, x);
+    x = slp_load_if(p, a, i, 2 * w, e, w);
+    slp_store_if(p, b, i, 2 * w, m, x);
+    slp_store(p, d, i, w, slp_add(p, x, y));
+    _vec_check(c, p, args, size, 3, "narrow elements of wide limbs");
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
 }
 
 /* The number of instructions of op in the code last made. */
@@ -1809,10 +1944,24 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
                 /* (a loop passes on at most 255 values, which are the lanes
                    of vectors that are not as many as a register has) */
                 n = 1 + n_randint(state, (iter % 4) ? 10 : (w % _vec_lanes(1)) ? FLINT_MIN(40, 250 / w) : 40);
-                nr_spill += _vec_limbs(c, n, w, state);
+                nr_spill += _vec_limbs(c, 32, n, w, state);
             }
             if (nr_spill == 0)
                 TEST_FUNCTION_FAIL("limbs: no vector spilled\n");
+            nr_spill = 0;
+            for (iter = 0; iter < 400 * mult; iter++)
+            {
+                int w = (iter % 3) ? _vec_lanes(0) : 2 + (int) n_randint(state, 7);
+
+                n = 1 + n_randint(state, (iter % 4) ? 10 : (w % _vec_lanes(0) || !_vec_has_64()) ? 30 : 40);
+                nr_spill += _vec_limbs(c, 64, n, w, state);
+            }
+            if (nr_spill == 0 && _vec_has_64())
+                TEST_FUNCTION_FAIL("limbs of 64 bits: no vector spilled\n");
+            for (iter = 0; iter < 2000 * mult; iter++)
+                _vec_nmod(c, (iter % 3) ? _vec_lanes(0) : 2 + (int) n_randint(state, 15), state);
+            for (iter = 0; iter < 60; iter++)
+                _vec_wide_narrow(c, 8 << iter % 3, (iter % 4) ? _vec_lanes(0) : 2 + (int) n_randint(state, 15), state);
             for (iter = 0; iter < 400 * mult; iter++)
                 _vec_pairs(c, (iter % 4) ? _vec_lanes(1) : 2 + (int) n_randint(state, 15), state);
             for (iter = 0; iter < 40; iter++)

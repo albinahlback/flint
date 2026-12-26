@@ -591,6 +591,30 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 5, { 0xc5, 0xf5, 0x73, 0xd2, 0x20 }, "vpsrlq ymm1, ymm2, 32" },
     { 7, { 0x62, 0xf1, 0xd5, 0x20, 0x73, 0xd2, 0x07 }, "vpsrlq ymm21, ymm2, 7" },
     { 7, { 0x62, 0xd1, 0xa5, 0x48, 0x73, 0xd4, 0x1d }, "vpsrlq zmm11, zmm12, 29" },
+    { 4, { 0xc5, 0xed, 0xfb, 0xcb }, "vpsubq ymm1, ymm2, ymm3" },
+    { 6, { 0x62, 0xf1, 0xcd, 0x40, 0xfb, 0xcb }, "vpsubq zmm1, zmm22, zmm3" },
+    { 4, { 0xc5, 0xed, 0xf3, 0xcb }, "vpsllq ymm1, ymm2, xmm3" },
+    { 6, { 0x62, 0xb1, 0xed, 0x48, 0xf3, 0xcb }, "vpsllq zmm1, zmm2, xmm19" },
+    { 5, { 0xc4, 0x41, 0x1d, 0xd3, 0xcb }, "vpsrlq ymm9, ymm12, xmm11" },
+    { 7, { 0x62, 0xf1, 0xf5, 0x48, 0x73, 0xf2, 0x3f }, "vpsllq zmm1, zmm2, 63" },
+    { 6, { 0x62, 0xf2, 0xd5, 0x28, 0x3b, 0xe6 }, "vpminuq ymm4, ymm5, ymm6" },
+    { 6, { 0x62, 0x92, 0xd5, 0x48, 0x3b, 0xe2 }, "vpminuq zmm4, zmm5, zmm26" },
+    { 6, { 0x62, 0xe2, 0xd5, 0x28, 0x3f, 0xe6 }, "vpmaxuq ymm20, ymm5, ymm6" },
+    { 5, { 0xc4, 0xe2, 0x55, 0x29, 0xe6 }, "vpcmpeqq ymm4, ymm5, ymm6" },
+    { 5, { 0xc4, 0x42, 0x1d, 0x29, 0xcb }, "vpcmpeqq ymm9, ymm12, ymm11" },
+    { 5, { 0xc4, 0xe2, 0x55, 0x37, 0xe6 }, "vpcmpgtq ymm4, ymm5, ymm6" },
+    { 5, { 0xc4, 0x42, 0x1d, 0x37, 0xcb }, "vpcmpgtq ymm9, ymm12, ymm11" },
+    { 7, { 0x62, 0xf1, 0xf5, 0x28, 0x72, 0xe2, 0x3f }, "vpsraq ymm1, ymm2, 63" },
+    { 7, { 0x62, 0xd1, 0xe5, 0x40, 0x72, 0xe4, 0x3f }, "vpsraq zmm19, zmm12, 63" },
+    { 7, { 0x62, 0xf1, 0xf5, 0x28, 0x72, 0xca, 0x20 }, "vprolq ymm1, ymm2, 32" },
+    { 7, { 0x62, 0xd1, 0xe5, 0x40, 0x72, 0xcc, 0x3f }, "vprolq zmm19, zmm12, 63" },
+    { 6, { 0x62, 0xf2, 0xed, 0x28, 0x15, 0xcb }, "vprolvq ymm1, ymm2, ymm3" },
+    { 6, { 0x62, 0xb2, 0xed, 0x48, 0x14, 0xcb }, "vprorvq zmm1, zmm2, zmm19" },
+    { 7, { 0x62, 0xf3, 0xed, 0x28, 0x1e, 0xcb, 0x00 }, "vpcmpequq k1, ymm2, ymm3" },
+    { 7, { 0x62, 0xf3, 0xed, 0x48, 0x1e, 0xcb, 0x01 }, "vpcmpltuq k1, zmm2, zmm3" },
+    { 6, { 0x62, 0xf1, 0xed, 0x29, 0xfb, 0xcb }, "vpsubq ymm1 {k1}, ymm2, ymm3" },
+    { 6, { 0x62, 0xf1, 0xed, 0x49, 0xd4, 0xcb }, "vpaddq zmm1 {k1}, zmm2, zmm3" },
+    { 6, { 0x62, 0xf2, 0xed, 0x29, 0x3b, 0xcb }, "vpminuq ymm1 {k1}, ymm2, ymm3" },
     { 6, { 0xc4, 0xe3, 0xfd, 0x01, 0xca, 0x4e }, "vpermpd ymm1, ymm2, 78" },
     { 7, { 0x62, 0xc3, 0xfd, 0x28, 0x01, 0xec, 0x39 }, "vpermpd ymm21, ymm12, 57" },
     { 7, { 0x62, 0xb3, 0xfd, 0x48, 0x01, 0xce, 0x4e }, "vpermpd zmm1, zmm22, 78" },
@@ -1787,6 +1811,54 @@ _x86_encode(uint8_t * out, unsigned * len)
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx_shift(s, x86_zmm(X86_VPSRLQ | X86_L256), 11, 12, 29);
     s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_quad(X86_VPSUBD), 1, 2, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_zmm(x86_quad(X86_VPSUBD)), 1, 22, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_quad(X86_VPSLLDX), 1, 2, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_zmm(x86_quad(X86_VPSLLDX)), 1, 2, 19);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_quad(X86_VPSRLDX), 9, 12, 11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_shift(s, x86_zmm(x86_quad(X86_VPSLLD)), 1, 2, 63);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_quad(X86_VPMINUD), 4, 5, 6);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_zmm(x86_quad(X86_VPMINUD)), 4, 5, 26);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_quad(X86_VPMAXUD), 20, 5, 6);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_quad(X86_VPCMPEQD_Y), 4, 5, 6);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_quad(X86_VPCMPEQD_Y), 9, 12, 11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VPCMPGTQ, 4, 5, 6);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VPCMPGTQ, 9, 12, 11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_shift(s, x86_quad(X86_VPSRAD), 1, 2, 63);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_shift(s, x86_zmm(x86_quad(X86_VPSRAD)), 19, 12, 63);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_shift(s, x86_quad(X86_VPROLD), 1, 2, 32);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_shift(s, x86_zmm(x86_quad(X86_VPROLD)), 19, 12, 63);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_quad(X86_VPROLVD), 1, 2, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_zmm(x86_quad(X86_VPRORVD)), 1, 2, 19);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_quad(X86_VPCMPUD), 1, 2, 3, X86_CMPU_EQ);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_zmm(x86_quad(X86_VPCMPUD)), 1, 2, 3, X86_CMPU_LT);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex(s, x86_quad(X86_VPSUBD), 1, 2, 3, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex(s, x86_zmm(x86_quad(X86_VPADDD)), 1, 2, 3, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex(s, x86_quad(X86_VPMINUD), 1, 2, 3, 1);
+    s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx_i8(s, X86_VPERMPD, 1, 0, 2, 78);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx_i8(s, X86_VPERMPD, 21, 0, 12, 57);
@@ -2028,7 +2100,10 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 7, { 0x62, 0xf3, 0x6d, 0x28, 0x1e, 0xcb, 0x05 } },    /* vpcmpnltud */
     { 7, { 0x62, 0xf1, 0x75, 0x28, 0x72, 0xca, 0x20 } },    /* vprold by 32 */
     { 7, { 0x62, 0xf1, 0x75, 0x28, 0x72, 0xc2, 0x07 } },    /* vprord */
-    { 6, { 0x62, 0xf2, 0xed, 0x28, 0x15, 0xcb } },    /* vprolvq */
+    { 6, { 0x62, 0xf2, 0xed, 0x29, 0x15, 0xcb } },    /* vprolvq under a mask */
+    { 7, { 0x62, 0xf1, 0xf5, 0x28, 0x72, 0xca, 0x40 } },    /* vprolq by 64 */
+    { 5, { 0xc4, 0xe2, 0x55, 0x39, 0xe6 } },    /* vpminsd */
+    { 5, { 0xc4, 0xe2, 0xd5, 0x37, 0xe6 } },    /* vpcmpgtq with W 1 */
     { 6, { 0x62, 0xf1, 0x7c, 0x29, 0x10, 0x1f } },    /* vmovups ymm3 {k1}, [rdi], not zeroing */
     { 6, { 0x62, 0xf1, 0x7c, 0xa9, 0x11, 0x1f } },    /* (a store, zeroing) */
     { 6, { 0x62, 0xf1, 0x7c, 0xa8, 0x10, 0x1f } },    /* (zeroing without a mask) */

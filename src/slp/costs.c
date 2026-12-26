@@ -37,6 +37,8 @@ _set_machine(slp_costs_struct * s, int k, const slp_target_struct * t)
     m->cost = (const slp_op_cost_struct (*)[3]) s->cost[k];
     m->vcost = (const slp_op_cost_struct (*)[3]) s->vcost[k];
     m->narrow = (const slp_op_cost_struct (*)[2]) s->narrow[k];
+    /* (not measured, and the units of the tables are not those of what is) */
+    m->vcost64 = NULL;
     /* (of an op that is not there: as an addition) */
     for (i = 0; i < 3; i++)
         m->rest[i] = s->cost[k][SLP_OP_ADD][i];

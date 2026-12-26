@@ -242,6 +242,15 @@ _slp_mir_print(const slp_mir_struct * m)
         n = strlen(info->name);
         if (x->single && n > 3 && strcmp(info->name + n - 3, ".2d") == 0)
             flint_printf("%.*s.4s", (int) n - 3, info->name);
+        else if (x->width == 64 && n > 3 && strcmp(info->name + n - 3, ".4s") == 0)
+            flint_printf("%.*s.2d", (int) n - 3, info->name);
+        else if (m->arch == SLP_ARCH_X86_64 && !x->single && x->op >= X86M_VPADDD && x->op <= X86M_VPCMPUD)
+        {
+            /* (named by its form on limbs of 32 bits: the q for the last d) */
+            const char * d = strrchr(info->name, 'd');
+
+            flint_printf("%.*sq%s", (int) (d - info->name), info->name, d + 1);
+        }
         else
             flint_printf("%s", info->name);
         if (x->vec != 0)

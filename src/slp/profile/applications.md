@@ -362,11 +362,11 @@ takes them, W chosen by cost.c.  Loose threads, besides those of the cost
 model above:
 
 - **vectors of integers**: limbs of 32 bits are in vectors, but for CLZ,
-  CTZ, POPCNT and divisions; Z64 and limbs of 8, 16 and 64 bits are done
-  lane by lane, so batches of them gain nothing from SIMD.  Programs over
-  Z/nZ are lowered to limbs once widened, and so have vectors if n is less
-  than 2^32 and the elements of all arrays have at most 32 bits in memory, of the
-  ring of 64 bits too (2026-12-26).
+  CTZ, POPCNT and divisions, and limbs of 64 bits (2026-12-26) but for these and
+  products; Z64 and limbs of 8 and 16 bits are done lane by lane, so batches of them
+  gain nothing from SIMD.  Programs over Z/nZ are lowered to limbs once widened: to
+  those of 32 bits if n is less than 2^32 and the elements of all arrays have at most
+  32 bits in memory, of the ring of 64 bits too, else to those of 64.
 - **the width of the elements of Z/nZ**: it should not matter whether a
   program is over nmod, nmod32, nmod16 or nmod8: only the modulus should have
   to be given.  Whether elements are padded, to leave room for sums reduced
@@ -382,9 +382,17 @@ model above:
   are computed with in 64 bits in any case.  lower.c takes n and
   the width of a limb, and has the reductions for limbs of 64 and 32 bits
   (nmod and nmod32), the latter all by ops that vectors have.
-- **the ring of 64 bits, with elements of these in memory**: has no vectors.  They
-  would take loads that narrow and stores that widen, or for n above 2^32 products
-  of 64 bits by those of 32 or doubles.
+- **limbs of 64 bits**: products are done lane by lane, so vectors gain for sums
+  only, for every n up to 2^64.  To come: products by those of 32 bits, then doubles
+  and IFMA for n of up to about 50 bits.  Sums of 4 elements in batches of 512, in ns
+  an instance (2026-12-26): for n near 2^64 1.58 -> 0.67 on Zen 4, 1.70 -> 0.38 on
+  Golden Cove, 0.78 -> 0.49 on the M4.  Estimates that are nearly equal can choose
+  wrongly on the M4: Horner's rule was 4 to 8 % slower by lanes, and 8 sums and a
+  product for n near 2^64 13 %.  Not measured at run time (slp_compiler_measure):
+  compares, min and max are then taken to cost what they do on limbs of 32 bits.
+  Without AVX-512, a mod n for a < 2 n <= 2^64 could be chosen by the sign of a - n (a
+  blend) in place of a min, which takes six instructions there.  Elements of less than
+  64 bits beside others of 64 are loaded and stored one by one.
 - **batches of few instances**: slp_plan_expect says how many there are, and the
   lanes are then chosen for that many, the padding of the last block counted
   (2026-12-26).  One instance mod 998244353 by Horner's rule (4 steps): 13 ns for

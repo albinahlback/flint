@@ -334,25 +334,28 @@ _enters(const slp_target_struct * t)
     return 0;
 }
 
-/* two doubles, or four floats or limbs of 32 bits; shifts by a scalar */
+/* two doubles or limbs of 64 bits, or four floats or limbs of 32 bits; shifts by a
+   scalar (there are no products of 64 bits) */
 static int
 _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
 {
     (void) t;
 
-    if (limb == 32)
+    if (limb == 32 || limb == 64)
         switch (op)
         {
+            case SLP_OP_MUL: case SLP_OP_MULLO: case SLP_OP_SQR: case SLP_OP_FMA:
+            case SLP_OP_MULHI: case SLP_OP_MULFULL:
+                return (limb == 32) ? 4 : 1;
             case SLP_OP_BROADCAST:
-            case SLP_OP_ADD: case SLP_OP_SUB: case SLP_OP_NEG: case SLP_OP_MUL:
-            case SLP_OP_MULLO: case SLP_OP_SQR: case SLP_OP_FMA:
-            case SLP_OP_MULHI: case SLP_OP_MULFULL: case SLP_OP_ADC: case SLP_OP_SBB:
+            case SLP_OP_ADD: case SLP_OP_SUB: case SLP_OP_NEG:
+            case SLP_OP_ADC: case SLP_OP_SBB:
             case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP: case SLP_OP_ROTL: case SLP_OP_ROTR:
             case SLP_OP_MIN: case SLP_OP_MAX:
             case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
             case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
             case SLP_OP_PERM:
-                return 4;
+                return 128 / limb;
             default:
                 return 1;
         }
@@ -473,6 +476,12 @@ static const slp_op_cost_struct _m4_vcost[SLP_OP_COUNT][3] = {
     [SLP_OP_ANY] = { { 4, 2, 8, M4_FMOV } },
 };
 
+/* Of limbs of 64 bits, what differs: by a compare and a bsl. */
+static const slp_op_cost_struct _m4_vcost64[SLP_OP_COUNT] = {
+    [SLP_OP_MIN] = { 2, 2, 4, M4_FP },
+    [SLP_OP_MAX] = { 2, 2, 4, M4_FP },
+};
+
 /* Of vectors of limbs from and to elements of 16 bits, and of 8: with one ushll
  * or xtn, and with two. */
 static const slp_op_cost_struct _m4_narrow[4][2] = {
@@ -490,7 +499,7 @@ _machine(const slp_target_struct * t)
         { { 1, 1, 1, M4_INT }, { 1, 1, 2, M4_FP }, { 1, 1, 2, M4_FP } },
         _m4_cost, _m4_vcost, 0, 0, { { 0 }, { 0 } }, _m4_narrow, 1,
         /* (hardly slower than the caches) */
-        { { 16 * MIB, 28, 28 } }
+        { { 16 * MIB, 28, 28 } }, _m4_vcost64
     };
 
     (void) t;
@@ -912,6 +921,22 @@ _w_form(unsigned op)
 }
 #endif
 
+#if FLINT_WANT_ASSERT
+/* Whether op, on the words of vectors, has a form for lanes of 64 bits. */
+static int
+_d_form(unsigned op)
+{
+    switch (op)
+    {
+        case A64M_VADD: case A64M_VSUB: case A64M_VCMEQ: case A64M_VCMHI: case A64M_VCMHS:
+        case A64M_VUSHL: case A64M_VNEG: case A64M_VSHL: case A64M_VUSHR: case A64M_VSRI:
+            return 1;
+        default:
+            return 0;
+    }
+}
+#endif
+
 /* The word of the branch x at offset at, to offset to. */
 static uint32_t
 _branch(const a64_emit_struct * e, slp_mins_srcptr x, size_t at, size_t to)
@@ -1098,11 +1123,13 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 FLINT_ASSERT(D == U(0));
                 w = a64_vinsx(D, (unsigned) x->imm, U(1), x->single ? 4 : 8);
                 break;
-            case F_VSHI: w = a64_vshift(info->base, D, U(0), (unsigned) x->imm); break;
+            case F_VSHI:
+                w = ((x->width == 64) ? a64_vshift_2d : a64_vshift)(info->base, D, U(0), (unsigned) x->imm);
+                break;
             case F_VEXT: w = a64_vext(D, U(0), U(1), (unsigned) x->imm); break;
             case F_VSRI:
                 FLINT_ASSERT(D == U(0));
-                w = a64_vshift(info->base, D, U(1), (unsigned) x->imm);
+                w = ((x->width == 64) ? a64_vshift_2d : a64_vshift)(info->base, D, U(1), (unsigned) x->imm);
                 break;
             case F_CSET: w = a64_csel(info->base, D, A64_ZR, A64_ZR, A64_INVERT((a64_cond_t) x->cc)); break;
             case F_LD:   w = _ldst(A64_LDR, A64_LDUR, D, U(0), x->imm, sz); break;
@@ -1169,6 +1196,13 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         {
             FLINT_ASSERT(_w_form(x->op));
             w &= ~A64_SF;
+        }
+        /* (an op on lanes of 64 bits, but for the shifts by immediates, made above) */
+        else if (x->width == 64)
+        {
+            FLINT_ASSERT(_d_form(x->op));
+            if (info->fmt != F_VSHI && info->fmt != F_VSRI)
+                w |= A64_VD;
         }
         /* (an op on floats: the single-precision form, which for fmov
            between registers moves a w register) */

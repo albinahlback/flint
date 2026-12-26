@@ -788,10 +788,47 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
         }
     }
 
-    /* (of 64 bits: W is 1 with EVEX) */
-    if (map == 1 && pp == 1 && (op == 0xf4 || op == 0xd4) && w == (unsigned) evex && !mem && k[0] == 0)
+    /* limbs of 64 bits (W is 1 with EVEX) */
+    if (pp == 1 && w == (unsigned) evex && !mem && strchr(k, 'z') == NULL)
     {
-        _out(s, n, "%s %s, %s, %s", (op == 0xf4) ? "vpmuludq" : "vpaddq", r[reg], r[vvvv], r[rm]);
+        const char * name = NULL;
+        int count = (map == 1 && (op == 0xf3 || op == 0xd3));
+
+        if (map == 1)
+            name = (op == 0xd4) ? "vpaddq" : (op == 0xfb) ? "vpsubq" : (op == 0xf3) ? "vpsllq"
+                 : (op == 0xd3) ? "vpsrlq" : NULL;
+        else if (map == 2 && evex)
+            name = (op == 0x3b) ? "vpminuq" : (op == 0x3f) ? "vpmaxuq" : (op == 0x15) ? "vprolvq"
+                 : (op == 0x14) ? "vprorvq" : NULL;
+        else if (map == 2)
+            name = (op == 0x29) ? "vpcmpeqq" : (op == 0x37) ? "vpcmpgtq" : NULL;
+        if (k[0] != 0 && (count || (map == 2 && (op == 0x15 || op == 0x14))))
+            return 0;
+        if (name != NULL)
+        {
+            _out(s, n, "%s %s%s, %s, %s", name, r[reg], k, r[vvvv], count ? _xmm[rm] : r[rm]);
+            return 1;
+        }
+        if (map == 1 && evex && op == 0x72 && (reg == 1 || reg == 4) && k[0] == 0)
+        {
+            imm = _byte(d);
+            if (imm >= 64)
+                d->ok = 0;
+            _out(s, n, "%s %s, %s, %u", (reg == 1) ? "vprolq" : "vpsraq", r[vvvv], r[rm], imm);
+            return 1;
+        }
+        if (map == 3 && evex && op == 0x1e && reg < 8 && k[0] == 0)
+        {
+            imm = _byte(d);
+            if (imm > 2 && imm != 4)
+                d->ok = 0;
+            _out(s, n, "vpcmp%suq k%u, %s, %s", _vcmp[imm & 7], reg, r[vvvv], r[rm]);
+            return 1;
+        }
+    }
+    if (map == 1 && pp == 1 && op == 0xf4 && w == (unsigned) evex && !mem && k[0] == 0)
+    {
+        _out(s, n, "vpmuludq %s, %s, %s", r[reg], r[vvvv], r[rm]);
         return 1;
     }
     if (map == 1 && pp == 2 && (op == 0x12 || op == 0x16) && !w && !mem && k[0] == 0 && vvvv == 0)

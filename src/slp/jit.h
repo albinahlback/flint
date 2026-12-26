@@ -268,6 +268,9 @@ typedef struct
     /* By size; the first are the caches that code is never slowed down by, which
        are left out.  (Not seen by _slp_cost, but by _slp_memory_cost.) */
     slp_memory_struct memory[SLP_MEMORIES];
+    /* By op, for a vector of limbs of 64 bits: where its nr is 0, or if this is
+       NULL, as of limbs of 32. */
+    const slp_op_cost_struct * vcost64;
 }
 slp_machine_struct;
 
@@ -956,7 +959,8 @@ typedef enum
     A64M_VAND, A64M_VORR, A64M_VEOR,        /* vd; vn, vm */
     A64M_VNOT,                              /* vd; vn */
     A64M_VBSL,                              /* vd; vd, vn, vm: vd ? vn : vm */
-    /* on the four words of a vector register */
+    /* on the four words of a vector register, or its two of 64 bits if the width is
+       64 (not the products, uzp, umax and umin) */
     A64M_VADD, A64M_VSUB, A64M_VMUL,        /* vd; vn, vm */
     A64M_VUMULL, A64M_VUMULL2,              /* vd; vn, vm: the products, of 64 bits,
                                                of words 0 and 1, or 2 and 3 */
@@ -1180,7 +1184,8 @@ typedef enum
     X86M_VBITSK,                            /* rd; fa, imm: bit l set if lane l of fa is
                                                not 0, or with imm = 1 if it is 0, by k1
                                                (AVX-512) */
-    /* of vectors of limbs of 32 bits, all with vec */
+    /* of vectors of limbs of 32 bits, or of 64 if not single (see x86_quad; not the
+       product), all with vec */
     X86M_VPADDD, X86M_VPSUBD, X86M_VPMULLD, /* fd; fa, fb */
     X86M_VPMINUD, X86M_VPMAXUD,             /* (unsigned) */
     X86M_VPSLLDX, X86M_VPSRLDX,             /* fd; fa, fb: by the low 64 bits of fb,
@@ -1193,6 +1198,9 @@ typedef enum
     X86M_VPCMPUD,                           /* fd; fa, fb: all ones where predicate
                                                imm holds (X86_CMPU_...), else 0;
                                                without AVX-512, only EQ */
+    X86M_VPCMPGTQ,                          /* fd; fa, fb: all ones where fa > fb, as
+                                               signed lanes of 64 bits, else 0 (not
+                                               with AVX-512) */
     X86M_VPMULUDQ,                          /* fd; fa, fb: the products, of 64 bits,
                                                of the even lanes */
     X86M_VPADDQ,                            /* fd; fa, fb: sums of 64 bits */

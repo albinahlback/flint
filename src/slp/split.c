@@ -11,6 +11,7 @@
 
 #include "gr.h"
 #include "slp.h"
+#include "jit.h"
 
 /* Values of several lanes split into parts that a register holds.
  *
@@ -31,6 +32,9 @@
  * Each part of the result of a PERM is a part of its operand, if it is all of
  * its lanes in order, or a PERM of it, if the target has that (see
  * _slp_perm_kind), else it is put together from lanes.
+ *
+ * Limbs of 64 bits whose elements in memory are narrower are loaded and stored by
+ * lanes, as no target has that for vectors.
  *
  * A LOAD_IF or STORE_IF by lanes, or by one condition for all, is an if around
  * loads or stores, and a BITS by lanes shifts and masks: no target need have
@@ -68,6 +72,13 @@ _has_vec(const slp_split_struct * o, slp_val v)
     int type = o->p->vals[v].type;
 
     return o->w > 1 && (type == SLP_MAIN || (type == SLP_CARRY && o->masks));
+}
+
+/* Whether the elements of array arr of p are loaded and stored one by one. */
+static int
+_by_element(const slp_split_struct * o, slp_arr arr)
+{
+    return o->p->arrs[arr].type == SLP_MAIN && _slp_ctx_limb(o->p->ctx) == 64 && _slp_elem_size(o->p, arr) < 8;
 }
 
 /* The parts of v of p that are vectors, and all its parts. */
@@ -334,7 +345,8 @@ _conditional(slp_split_struct * o, slong ix)
     slp_val v = load ? ins->out0 : s[0], c = s[at + 1], i = _part(o, s[at], 0), a, zero = SLP_NONE;
     slp_arr arr = s[ins->nr_in];
     int32_t off = (int32_t) s[ins->nr_in + 1];
-    int j, l, w, nr = _nr_part(o, v), lanes = p->vals[v].lanes, one = (p->vals[c].lanes == 1), vec;
+    int j, l, w, nr = _nr_part(o, v), lanes = p->vals[v].lanes, vec;
+    int one = (p->vals[c].lanes == 1 && !_by_element(o, arr));
     slp_val * t, * r;
     slp_cond h;
 
@@ -378,7 +390,7 @@ _conditional(slp_split_struct * o, slong ix)
         return SLP_SUCCESS;
     }
 
-    vec = (o->lanes[op] == o->w && _has_vec(o, v) && _has_vec(o, c)) ? _nr_vec(o, v) : 0;
+    vec = (o->lanes[op] == o->w && _has_vec(o, v) && _has_vec(o, c) && !_by_element(o, arr)) ? _nr_vec(o, v) : 0;
     for (j = 0; j < vec; j++)
     {
         slp_val b = _part(o, c, j);
@@ -393,7 +405,7 @@ _conditional(slp_split_struct * o, slong ix)
 
     for (l = vec * o->w; l < lanes; l++)
     {
-        slp_val b = _lane(o, c, l), x;
+        slp_val b = _lane(o, c, (p->vals[c].lanes == 1) ? 0 : l), x;
 
         a = load ? SLP_NONE : _lane(o, v, l);
         slp_fit_length(q, 4, 2, 0);
@@ -484,6 +496,23 @@ _instruction(slp_split_struct * o, slong ix)
 
             if (off > INT32_MAX - lanes)
                 return SLP_ERR_UNSUPPORTED;
+            if (_by_element(o, s[load ? 1 : 2]))
+            {
+                a = _part(o, s[load ? 0 : 1], 0);
+                for (l = 0; l < lanes; l++)
+                {
+                    slp_val x = load ? SLP_NONE : _lane(o, v, l);
+
+                    slp_fit_length(q, 1, 1, 0);
+                    if (load)
+                        o->lane[o->at[v] + l] = slp_load(q, s[1], a, off + l);
+                    else
+                        slp_store(q, s[2], a, off + l, x);
+                }
+                if (load)
+                    _from_lanes(o, v);
+                return SLP_SUCCESS;
+            }
             for (j = 0; j < _nr_part(o, v); j++)
             {
                 w = _part_lanes(o, v, j, &l);

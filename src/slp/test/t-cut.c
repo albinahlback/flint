@@ -822,7 +822,8 @@ _cut_arms(slp_compiler_t c, ulong m, int e, int wr, int wa, flint_rand_t state)
         wide |= (c->work.vals[i].lanes > 1);
     for (i = 0; i < c->work.nr_ins; i++)
         nr_if += (c->work.ins[i].op == SLP_OP_IF);
-    if ((c->host.arch == SLP_ARCH_ARM64 && !wide && m <= UINT32_MAX) || (wide && m > UINT32_MAX))
+    if ((c->host.arch == SLP_ARCH_ARM64 && !wide && m <= UINT32_MAX)
+            || (wide && _slp_ctx_limb(c->work.ctx) != ((m <= UINT32_MAX) ? 32 : 64)))
         flint_throw(FLINT_TEST_FAIL, "arms mod %wu: vectors or none, %d ifs\n", m, nr_if);
 
     /* p and what it was widened to, run; then p and its code */
