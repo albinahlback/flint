@@ -47,10 +47,11 @@
  *    s = b - 1, x may be twice as great, and be a product of 31 bits by 31;
  *    then the terms may come to more than n, but not to 2 n, so that two
  *    corrections do, if the remainder is less than 2^W.  As n and the most x
- *    may be are known, so is which it is (see _barrett2_ok).
+ *    may be are known, so is which it is (see _barrett2_ok).  So are products of
+ *    63 bits by 63 for W = 64, where most n >= 2^62 do, but only vectors take it.
  *
  *  - RED_FULL, for other n: the division of Moller and Granlund, by
- *    n 2^norm, written out for W = 32.
+ *    n 2^norm, written out for W = 32 and for vectors.
  *
  * Products by a constant w have cheaper ways, for n not a power of 2:
  *
@@ -61,7 +62,9 @@
  *  - for other n < 2^(W - 1), Shoup's product.
  *
  * a mod n for a < 2 n is by a subtraction and its borrow, or for W = 32 and for
- * vectors the least of a and a - n mod 2^W.  For n of W bits, where a may not fit a
+ * vectors the least of a and a - n mod 2^W.  Where vectors have no least of two limbs
+ * of 64 bits, but can select by the top bit of one, that of a - n says which it is,
+ * for n < 2^63 (signs).  For n of W bits, where a may not fit a
  * limb, sums are made as a - (n - b), by its borrow.
  *
  * Sums are reduced late.  A sum with a product in it, whose one use is as a
@@ -146,6 +149,7 @@ typedef struct
     int norm;               /* W less the bits of n */
     ulong ninv;             /* floor((2^(2 W) - 1) / (n 2^norm)) - 2^W */
     int red;                /* RED_* */
+    int signs;              /* whether to select by top bits */
     int max_wide;           /* the most limbs of a wide value */
     slp_val nv;             /* n, or SLP_NONE before its first use */
     slp_arena_ptr ar;
@@ -231,11 +235,24 @@ _mask(slp_lower_struct * o, slp_val a)
     return slp_and(o->q, a, _limb(o, o->n - 1));
 }
 
+/* a if the top bit of d is set, else b, for vectors of limbs of 64 bits */
+static slp_val
+_sel_top(slp_lower_struct * o, slp_val d, slp_val a, slp_val b)
+{
+    return slp_sel(o->q, slp_lt(o->q, d, _limb(o, UWORD(1) << 63)), b, a);
+}
+
 /* a mod n for a < 2n */
 static slp_val
 _correct(slp_lower_struct * o, slp_val a)
 {
     slp_val d, borrow;
+
+    if (o->signs && o->lanes > 1)
+    {
+        d = slp_sub(o->q, a, _n(o));
+        return _sel_top(o, d, a, d);
+    }
 
     if (o->w < 64 || o->lanes > 1)
         return slp_min(o->q, a, slp_sub(o->q, a, _n(o)));
@@ -267,8 +284,11 @@ _sub(slp_lower_struct * o, slp_val a, slp_val b)
     /* (a - b < n, or it is 2^W less something below n, and so at least n) */
     if ((o->w < 64 || o->lanes > 1) && o->norm != 0)
     {
+        slp_val e;
+
         d = slp_sub(q, a, b);
-        return slp_min(q, d, slp_add(q, d, _n(o)));
+        e = slp_add(q, d, _n(o));
+        return (o->signs && o->lanes > 1) ? _sel_top(o, d, e, d) : slp_min(q, d, e);
     }
 
     slp_sbb(q, &d, &borrow, a, b, _zero(o));
@@ -333,7 +353,26 @@ _barrett2_ok(int * s, const slp_lower_struct * o, const ulong * b)
     if (bits_b <= bits + o->w - 2)
         return 1;
 
-    if (o->w == 64 || (b[0] >> (bits - 1)) > o->top)
+    if (o->w == 64)
+    {
+        ulong n = o->n, e1, e0;
+
+        /* e, of two limbs: 2^64 times the most of the last two terms, less than
+           2^(63 + bits) */
+        if (o->lanes == 1 || b[2] != 0 || b[3] != 0 || (b[1] >> (bits - 1)) != 0)
+            return 0;
+        *s = bits - 1;
+        t = (b[1] << (64 - *s)) | (b[0] >> *s);
+        rho = -(_barrett(o) * n);
+        umul_ppmm(e1, e0, t, rho);
+        e1 += (UWORD(1) << *s) - 1;
+        if (e1 < n || (e1 == n && e0 == 0))
+            return 1;
+        /* (2^64 - n, that n more than it is less than 2^64) */
+        return (e1 < -n && e1 < 2 * n) ? 2 : 0;
+    }
+
+    if ((b[0] >> (bits - 1)) > o->top)
         return 0;
 
     /* e: 2^32 times the most of the last two terms, less than 2^63 */
@@ -358,9 +397,10 @@ _barrett2(slp_lower_struct * o, slp_val hi, slp_val lo, int s, int nr)
     x = slp_or(q, _shl(o, hi, o->w - s), _shr(o, lo, s));
     t = _shr(o, slp_mulhi(q, x, _limb(o, _barrett(o))), o->w - 1 - o->norm - s);
     x = slp_sub(q, lo, slp_mul(q, t, _n(o)));
-    for ( ; nr > 0; nr--)
-        x = _correct(o, x);
-    return x;
+    /* (x may be n + 2^63 or more, so that the top bit does not say) */
+    if (nr == 2)
+        x = (o->w == 64) ? slp_min(q, x, slp_sub(q, x, _n(o))) : _correct(o, x);
+    return _correct(o, x);
 }
 
 /* and 2^-norm times the remainder by 2^norm n, for hi < 2^norm n. */
@@ -370,7 +410,7 @@ _divide(slp_lower_struct * o, slp_val hi, slp_val lo)
     slp_ptr q = o->q;
     slp_val m = _limb(o, o->n << o->norm), v = _limb(o, o->ninv), t, r;
 
-    if (o->w == 64)
+    if (o->w == 64 && o->lanes == 1)
         slp_udivrem_2by1(q, &t, &r, hi, lo, m, v);
     else
     {
@@ -404,9 +444,13 @@ _muladd(slp_lower_struct * o, slp_val a, slp_val b, slp_val c)
         return (o->red == RED_LEMIRE) ? _lemire(o, x) : _barrett1(o, x);
     }
 
-    /* (for RED_FULL, the product times 2^norm: it is less than n 2^norm
+    /* (scalars have a division that is faster) */
+    _bound_square(most, o->n);
+    nr = (o->red == RED_FULL && o->lanes == 1) ? 0 : _barrett2_ok(&s, o, most);
+
+    /* (for a division, the product times 2^norm: it is less than n 2^norm
        times 2^W) */
-    if (o->red == RED_FULL)
+    if (nr == 0)
     {
         b = _shl(o, b, norm);
         if (c != SLP_NONE)
@@ -422,10 +466,8 @@ _muladd(slp_lower_struct * o, slp_val a, slp_val b, slp_val c)
         slp_adc(q, &hi, &carry, hi, _limb(o, 0), carry);
     }
 
-    if (o->red == RED_FULL)
+    if (nr == 0)
         return _divide(o, hi, lo);
-    _bound_square(most, o->n);
-    nr = _barrett2_ok(&s, o, most);
     return _barrett2(o, hi, lo, s, nr);
 }
 
@@ -1483,7 +1525,7 @@ _lower_loop(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
 }
 
 int
-_slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr ar)
+_slp_lower_nmod(slp_t q, const slp_t p, int signs, slp_arena_ptr ar)
 {
     slp_lower_struct o;
     slong ix, k, nr_slots = 4, nr_vals = p->nr_vals;
@@ -1508,6 +1550,7 @@ _slp_lower_nmod(slp_t q, const slp_t p, slp_arena_ptr ar)
     o.ninv = NMOD_CTX(p->ctx).ninv >> (64 - o.w);
     o.max_wide = (o.w == 64) ? 3 : 4;
     o.nv = SLP_NONE;
+    o.signs = (signs && o.w == 64 && o.norm != 0);
     o.ar = ar;
     _choose(&o);
 

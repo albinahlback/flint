@@ -599,6 +599,10 @@ _cost_512(slp_compiler_t c)
         if (!evex && mach->vcost[SLP_OP_SEL][0].nr
                 != ((t.model == SLP_MODEL_GOLDEN_COVE || t.model == SLP_MODEL_INTEL) ? 3 : 1))
             flint_throw(FLINT_ERROR, "costs without AVX-512, model %d\n", (int) t.model);
+        /* (by top bits where there is no least of limbs of 64 bits, and a division of
+           two limbs by one is no single instruction) */
+        if (mach->signs != !evex || mach->cost[SLP_OP_UDIVREM_2BY1][0].nr < 10)
+            flint_throw(FLINT_ERROR, "costs of limbs of 64 bits, model %d\n", (int) t.model);
     }
 
     GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
@@ -626,6 +630,34 @@ _cost_512(slp_compiler_t c)
     slp_plan_clear(plan);
     slp_clear(p);
     gr_ctx_clear(ctx);
+
+    /* a compare with 2^63 for a select alone takes nothing, if that goes by top bits */
+    {
+        slp_machine_struct m = *_slp_backend(t.arch)->machine(NULL);
+        ulong top = UWORD(1) << 63;
+        slp_arr a;
+        slp_val i, v[4];
+
+        slp_init(p, c->limb);
+        a = slp_inplace(p, SLP_MAIN);
+        slp_arr_len(p, a, slp_const_z64(p, 32));
+        slp_fit_length(p, 40, 40, 0);
+        i = slp_const_z64(p, 0);
+        for (k = 0; k < 4; k++)
+            v[k] = slp_load_lanes(p, a, i, 4 * k, 4);
+        for (k = 0; k < 4; k++)
+            slp_store(p, a, i, 4 * k, slp_sel(p, slp_lt(p, v[k], slp_broadcast(p, slp_const_main(p, &top), 4)),
+                        v[(k + 1) % 4], v[k]));
+        for (k = 0; k < 2; k++)
+        {
+            m.signs = k;
+            _slp_arena_reset(&c->arena);
+            x[k] = _slp_cost(p, &m, &c->arena);
+        }
+        if (!(x[1] < 0.8 * x[0]))
+            flint_throw(FLINT_ERROR, "selects by top bits: costs %f and %f\n", x[0], x[1]);
+        slp_clear(p);
+    }
 }
 
 /* A call takes as long as call jumps: on top of those of a loop, but not of what else

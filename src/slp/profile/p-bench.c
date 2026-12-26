@@ -49,6 +49,8 @@
  * -ffp-contract=off (slp's floats round each op).
  * The vectors of the JIT's code for batches are of SLP_BENCH_BITS bits, if set
  * (256, or 512 where the host has AVX-512), else of the default of the host.
+ * With SLP_BENCH_AVX2 set, the JIT's code, of loops and batches, is for the host
+ * as if it had no AVX-512 (the C compilers' and references are as ever).
  * References outside FLINT are loaded where given: blst's field
  * multiplications from the shared library at SLP_BENCH_BLST (see _blst).
  *
@@ -1485,7 +1487,8 @@ _build_poly1305(slp_t p, gr_ctx_t ctx, slong n)
  * floor(c 2^64 / p), p - 2 (an exponent: of inverses by
  * Fermat) and 1 / p mod 2^64; filled by _nmod_tables_init. */
 enum { NM_P, NM_NINV, NM_NORM, NM_C, NM_CPRE, NM_PM2, NM_BINV, NM_LEN };
-static ulong _nm16[NM_LEN], _nm30[NM_LEN], _nm21[NM_LEN], _nm32[NM_LEN], _nm50[NM_LEN], _nm62[NM_LEN], _nm64[NM_LEN];
+static ulong _nm16[NM_LEN], _nm30[NM_LEN], _nm21[NM_LEN], _nm32[NM_LEN], _nm50[NM_LEN],
+    _nm60[NM_LEN], _nm62[NM_LEN], _nm63[NM_LEN], _nm64[NM_LEN];
 
 static void
 _nmod_table(ulong * t, ulong p)
@@ -1511,7 +1514,9 @@ _nmod_tables_init(void)
     _nmod_table(_nm30, 998244353);
     _nmod_table(_nm32, n_nextprime(UWORD(1) << 31, 1));
     _nmod_table(_nm50, n_nextprime(UWORD(1) << 49, 1));
+    _nmod_table(_nm60, (UWORD(1) << 60) - 93);
     _nmod_table(_nm62, n_nextprime(UWORD(1) << 61, 1));
+    _nmod_table(_nm63, (UWORD(1) << 63) - 25);
     _nmod_table(_nm64, n_nextprime(UWORD(1) << 63, 1));
 }
 
@@ -2052,6 +2057,70 @@ _build_zn_one(slp_t p, gr_ctx_t ctx, int axpy)
 
 static void _build_zn_one_mul(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_one(p, ctx, 0); }
 static void _build_zn_one_axpy(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_one(p, ctx, 1); }
+
+/* A few operations written out, for batches: of ap and bp of n elements, and rp,
+ * rp = ap + bp, ap bp or rp + ap bp by elements; or returned, the sum of the products,
+ * the value at bp[0] of the polynomial of coefficients ap, or ap[0] times the sum of
+ * bp - ap. */
+enum { ZN_FEW_ADD, ZN_FEW_MUL, ZN_FEW_AXPY, ZN_FEW_DOT, ZN_FEW_EVAL, ZN_FEW_SUMS };
+
+static void
+_build_zn_few(slp_t p, gr_ctx_t ctx, slong n, int what)
+{
+    slp_arr rp, ap, bp;
+    slp_val i0, len, x = SLP_NONE, y;
+    slong k;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 8 * n + 16, 8 * n + 16, 0);
+    len = slp_const_z64(p, n);
+    i0 = slp_const_z64(p, 0);
+    if (what <= ZN_FEW_AXPY)
+    {
+        rp = (what == ZN_FEW_AXPY) ? slp_inplace(p, SLP_MAIN) : slp_output(p, SLP_MAIN);
+        slp_arr_len(p, rp, len);
+    }
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, bp, (what == ZN_FEW_EVAL) ? slp_const_z64(p, 1) : len);
+
+    if (what == ZN_FEW_EVAL)
+    {
+        y = slp_load(p, bp, i0, 0);
+        x = slp_load(p, ap, i0, (int32_t) n - 1);
+        for (k = n - 2; k >= 0; k--)
+            x = slp_fma(p, x, y, slp_load(p, ap, i0, (int32_t) k));
+        slp_return(p, x);
+        return;
+    }
+    for (k = 0; k < n; k++)
+    {
+        slp_val a = slp_load(p, ap, i0, (int32_t) k), b = slp_load(p, bp, i0, (int32_t) k);
+
+        if (what == ZN_FEW_DOT)
+            x = (k == 0) ? slp_mul(p, a, b) : slp_fma(p, a, b, x);
+        else if (what == ZN_FEW_SUMS)
+            x = (k == 0) ? slp_sub(p, b, a) : slp_add(p, slp_sub(p, x, a), b);
+        else
+        {
+            y = (what == ZN_FEW_ADD) ? slp_add(p, a, b) : (what == ZN_FEW_MUL) ? slp_mul(p, a, b)
+                : slp_fma(p, a, b, slp_load(p, rp, i0, (int32_t) k));
+            slp_store(p, rp, i0, (int32_t) k, y);
+        }
+    }
+    if (what == ZN_FEW_SUMS)
+        x = slp_mul(p, x, slp_load(p, ap, i0, 0));
+    if (what > ZN_FEW_AXPY)
+        slp_return(p, x);
+}
+
+static void _build_zn_add_few(slp_t p, gr_ctx_t ctx, slong n) { _build_zn_few(p, ctx, n, ZN_FEW_ADD); }
+static void _build_zn_mul_few(slp_t p, gr_ctx_t ctx, slong n) { _build_zn_few(p, ctx, n, ZN_FEW_MUL); }
+static void _build_zn_axpy_few(slp_t p, gr_ctx_t ctx, slong n) { _build_zn_few(p, ctx, n, ZN_FEW_AXPY); }
+static void _build_zn_dot_few(slp_t p, gr_ctx_t ctx, slong n) { _build_zn_few(p, ctx, n, ZN_FEW_DOT); }
+static void _build_zn_eval_few(slp_t p, gr_ctx_t ctx, slong n) { _build_zn_few(p, ctx, n, ZN_FEW_EVAL); }
+static void _build_zn_sums_few(slp_t p, gr_ctx_t ctx, slong n) { _build_zn_few(p, ctx, n, ZN_FEW_SUMS); }
 
 /* ap -> the transform of length n = 2^k <= 32 of ap, in bit-reversed order: the
  * values of the polynomial at the powers of a root of unity, for a modulus
@@ -3572,19 +3641,25 @@ _ref_zn_##name##_##bits(slong n) \
 }
 ZN_REF(mul, 32, _zn_mul)
 ZN_REF(mul, 62, _zn_mul)
+ZN_REF(mul, 63, _zn_mul)
 ZN_REF(mul, 64, _zn_mul)
 ZN_REF(scal, 32, _zn_scal)
 ZN_REF(scal, 62, _zn_scal)
+ZN_REF(scal, 63, _zn_scal)
 ZN_REF(scal, 64, _zn_scal)
 ZN_REF(axpy, 32, _zn_axpy)
 ZN_REF(axpy, 62, _zn_axpy)
+ZN_REF(axpy, 63, _zn_axpy)
+ZN_REF(axpy, 64, _zn_axpy)
 ZN_REF(dot, 21, _zn_dot)
 ZN_REF(dot, 32, _zn_dot)
 ZN_REF(dot, 50, _zn_dot)
 ZN_REF(dot, 62, _zn_dot)
+ZN_REF(dot, 63, _zn_dot)
 ZN_REF(dot, 64, _zn_dot)
 ZN_REF(eval, 32, _zn_eval)
 ZN_REF(eval, 62, _zn_eval)
+ZN_REF(eval, 63, _zn_eval)
 ZN_REF(eval, 64, _zn_eval)
 ZN_REF(mat, 50, _zn_mat)
 #undef ZN_REF
@@ -3990,11 +4065,11 @@ static const kernel kernels[] = {
         1, "_nmod_vec_dot", _ref_zn_dot_##b, 1, NULL, 0, 0, _nm##b, 0, 1 }
 #define ZN_EVAL(b) { "zeval" #b, _build_zn_horner, 0, 3, { { ARG_RED, 1 }, { ARG_N, 0 }, { ARG_RLIMB, 0 } }, \
         1, "nmod_poly_evaluate", _ref_zn_eval_##b, 1, NULL, 0, 0, _nm##b, 0, 1 }
-    ZN_VEC3(32), ZN_VEC3(62), ZN_VEC3(64),
-    ZN_SCAL(32), ZN_SCAL(62), ZN_SCAL(64),
-    ZN_AXPY(32), ZN_AXPY(62),
-    ZN_DOT(21, ), ZN_DOT(21, _m), ZN_DOT(32, ), ZN_DOT(50, ), ZN_DOT(50, _m), ZN_DOT(62, ), ZN_DOT(64, ),
-    ZN_EVAL(32), ZN_EVAL(62), ZN_EVAL(64),
+    ZN_VEC3(32), ZN_VEC3(62), ZN_VEC3(63), ZN_VEC3(64),
+    ZN_SCAL(32), ZN_SCAL(62), ZN_SCAL(63), ZN_SCAL(64),
+    ZN_AXPY(32), ZN_AXPY(62), ZN_AXPY(63), ZN_AXPY(64),
+    ZN_DOT(21, ), ZN_DOT(21, _m), ZN_DOT(32, ), ZN_DOT(50, ), ZN_DOT(50, _m), ZN_DOT(62, ), ZN_DOT(63, ), ZN_DOT(64, ),
+    ZN_EVAL(32), ZN_EVAL(62), ZN_EVAL(63), ZN_EVAL(64),
     { "zmat50", _build_zn_mat, 1, 3, { { ARG_OUT, 4 }, { ARG_RED, 4 }, { ARG_RED, 4 } },
         0, "nmod_mat_mul", _ref_zn_mat_50, 0, four, 0, 0, _nm50, 0, 1 },
     { "zfq50", _build_zn_fq_mul, 1, 3, { { ARG_OUT, 1 }, { ARG_RED, 1 }, { ARG_RED, 1 } },
@@ -4513,6 +4588,18 @@ _time_all(double * t, double * lat, const bench_fn * f, int nf, bench_args * A)
 
 #define MAX_CC 4
 
+/* What the JIT compiles for: the host, or the host without AVX-512. */
+static void
+_bench_target(slp_target_struct * t, const slp_compiler_struct * comp)
+{
+    *t = comp->host;
+    if (t->arch == SLP_ARCH_X86_64 && getenv("SLP_BENCH_AVX2") != NULL)
+    {
+        t->features &= ~SLP_X86_EVEX;
+        t->vector_bits = 256;
+    }
+}
+
 static void
 _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
 {
@@ -4586,6 +4673,7 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             FILE * out;
             bench_fn ref = { (K->ref != NULL) ? K->ref(n) : NULL, K->nr_args + 1 };
             slp_opts_struct opts[1];
+            slp_target_struct target;
             slong r;
 
             if (K->zn)
@@ -4603,7 +4691,8 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             _result(&want, &A, ret, K->nr_ret);
 
             /* the JIT */
-            opts->target = NULL;
+            _bench_target(&target, comp);
+            opts->target = &target;
             opts->fp = K->fp;
             opts->objective = SLP_OBJECTIVE_DEFAULT;
             if (slp_compile(f, comp, p, opts) != SLP_SUCCESS)
@@ -4641,7 +4730,7 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
 
                 _slp_arena_init(&ar);
                 slp_init(q, limb);
-                if (_slp_lower_nmod(q, p, &ar) != SLP_SUCCESS)
+                if (_slp_lower_nmod(q, p, 0, &ar) != SLP_SUCCESS)
                     flint_abort();
                 slp_emit_c(out, q, "kernel");
                 slp_clear(q);
@@ -5083,6 +5172,22 @@ static const batch_kernel batch_kernels[] = {
         1, 0, 0, 32, _nm30, 0, NULL, NULL, 0 },
     { "b_zntt30", _build_zn_ntt, 16, 64, 1, { { BATCH_INOUT, -16 } },
         0, 0, 0, 32, _nm30, 0, NULL, NULL, 0 },
+    /* (elements of 64 bits, n on each side of the bounds of the reductions) */
+#define ZN_FEW(b) \
+    { "b_zadd" #b, _build_zn_add_few, 4, 256, 3, { { BATCH_OUT, 1 }, { BATCH_IN, 1 }, { BATCH_IN, 1 } }, \
+        0, 0, 0, 0, _nm##b, 0, NULL, NULL, 0 }, \
+    { "b_zmul" #b, _build_zn_mul_few, 4, 256, 3, { { BATCH_OUT, 1 }, { BATCH_IN, 1 }, { BATCH_IN, 1 } }, \
+        0, 0, 0, 0, _nm##b, 0, NULL, NULL, 0 }, \
+    { "b_zaxpy" #b, _build_zn_axpy_few, 4, 256, 3, { { BATCH_INOUT, 1 }, { BATCH_IN, 1 }, { BATCH_IN, 1 } }, \
+        0, 0, 0, 0, _nm##b, 0, NULL, NULL, 0 }, \
+    { "b_zdot" #b, _build_zn_dot_few, 4, 256, 2, { { BATCH_IN, 1 }, { BATCH_IN, 1 } }, \
+        1, 0, 0, 0, _nm##b, 0, NULL, NULL, 0 }, \
+    { "b_zeval" #b, _build_zn_eval_few, 4, 256, 2, { { BATCH_IN, 1 }, { BATCH_IN, -1 } }, \
+        1, 0, 0, 0, _nm##b, 0, NULL, NULL, 0 }, \
+    { "b_zsum" #b, _build_zn_sums_few, 4, 256, 2, { { BATCH_IN, 1 }, { BATCH_IN, 1 } }, \
+        1, 0, 0, 0, _nm##b, 0, NULL, NULL, 0 }
+    ZN_FEW(60), ZN_FEW(63), ZN_FEW(64),
+#undef ZN_FEW
 };
 
 #define NR_BATCH_KERNELS ((slong) (sizeof(batch_kernels) / sizeof(batch_kernels[0])))
@@ -5426,7 +5531,7 @@ _batch_emit(const char * src, const slp_t p, const slp_plan_t plan, gr_ctx_struc
 
         _slp_arena_init(&a);
         slp_init(r, limb);
-        if (_slp_lower_nmod(r, q, &a) != SLP_SUCCESS)
+        if (_slp_lower_nmod(r, q, 0, &a) != SLP_SUCCESS)
             flint_abort();
         if (slp_emit_c(out, r, "kernel") != 0)
             flint_abort();
@@ -5516,8 +5621,8 @@ _bench_batch(const char * dir, const batch_kernel * K, const compiler * cc, int 
     K->build(p, ctx, K->n);
     _batch_data_init(D, K, p, state);
 
-    target = comp->host;
-    if (getenv("SLP_BENCH_BITS") != NULL)
+    _bench_target(&target, comp);
+    if (getenv("SLP_BENCH_BITS") != NULL && getenv("SLP_BENCH_AVX2") == NULL)
         target.vector_bits = atoi(getenv("SLP_BENCH_BITS"));
     opts->target = &target;
     opts->fp = K->fp;

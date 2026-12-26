@@ -385,23 +385,35 @@ model above:
 - **limbs of 64 bits**: products are made of four of 32 by 32 bits on x86-64 (low ones
   by vpmullq with AVX-512), and lane by lane on arm64, where that takes less time (a
   full one 1.45 cycles a lane on the M4, for 2.08 by pieces).  For n near 2^62 and on
-  they are reduced by UDIVREM_2BY1, lane by lane, so vectors then gain for sums only.
-  To come: another reduction for these, dot products by halves, then doubles and IFMA
-  for n of up to about 50 bits.  In ns an instance for n = 2^60 - 93, batches of 512
-  (2026-12-26), Zen 4 and Golden Cove: 4 products 4.19 -> 2.41, 3.74 -> 2.75; axpy of 4
-  5.18 -> 2.77, 4.22 -> 3.15; Horner's rule 4.68 -> 2.72, 4.25 -> 3.19; 8 sums and a
-  product 2.63 -> 1.30, 3.56 -> 1.37.  Without AVX-512, products by vectors take 10 %
-  less time than scalar ones on Zen 4 and 45 % more on Golden Cove, whose costs without
-  it are those of all other processors of Intel too (2026-12-27); scalar ones are chosen
-  on both.  Sums of 4 elements in batches of 512, in ns
-  an instance (2026-12-26): for n near 2^64 1.58 -> 0.67 on Zen 4, 1.70 -> 0.38 on
-  Golden Cove, 0.78 -> 0.49 on the M4.  Estimates that are nearly equal can choose
-  wrongly on the M4: Horner's rule was 4 to 8 % slower by lanes, and 8 sums and a
-  product for n near 2^64 13 %.  Not measured at run time (slp_compiler_measure):
-  compares, min and max are then taken to cost what they do on limbs of 32 bits.
-  Without AVX-512, a mod n for a < 2 n <= 2^64 could be chosen by the sign of a - n (a
-  blend) in place of a min, which takes six instructions there.  Elements of less than
-  64 bits beside others of 64 are loaded and stored one by one.
+  scalars are reduced by UDIVREM_2BY1, and vectors by Barrett's reduction with two
+  corrections, or that division written out where these do not do, as for n > 2^63.
+  To come: dot products by halves, then doubles and IFMA for n of up to about 50 bits.
+
+  Cycles an instance by p-bench (2026-12-27; b_zadd60 and so on: 4 sums, products or
+  fmas, a dot product of 4 terms, a polynomial of 4 coefficients, and 7 sums and a
+  product; n = 2^60 - 93, 2^63 - 25 and the first prime above 2^63), for one lane ->
+  as slp_plan chooses:
+
+  | | Zen 4: 60 | 63 | 64 | Golden Cove: 60 | 63 | 64 |
+  |---|---|---|---|---|---|---|
+  | b_zadd | 6.16 -> 1.34 | 6.20 -> 1.34 | 7.75 -> 1.95 | 6.11 -> 0.99 | 6.11 -> 0.98 | 6.78 -> 1.52 |
+  | b_zmul | 20.1 -> 11.6 | 25.2 -> 11.2 | 23.0 -> 14.7 | 14.9 -> 11.0 | 19.8 -> 10.9 | 16.6 -> 13.8 |
+  | b_zaxpy | 24.8 -> 13.4 | 29.1 -> 13.0 | 26.3 -> 16.8 | 16.8 -> 12.6 | 23.2 -> 12.4 | 19.0 -> 15.5 |
+  | b_zdot | 11.3 | 14.4 -> 9.4 | 16.8 -> 12.6 | 7.7 | 10.4 | 13.5 |
+  | b_zeval | 22.4 -> 13.1 | 17.7 -> 12.7 | 21.8 -> 17.2 | 16.9 -> 12.7 | 15.9 -> 12.5 | 19.8 -> 16.1 |
+  | b_zsum | 15.3 -> 5.9 | 17.5 -> 5.8 | 16.4 -> 9.0 | 12.6 -> 5.3 | 13.9 -> 5.2 | 14.1 -> 7.2 |
+
+  Without AVX-512 (SLP_BENCH_AVX2) products gain on Zen 4 alone, for n < 2^63 (b_zmul60
+  20.2 -> 15.8, b_zmul63 25.5 -> 15.4), and b_zaxpy60 is left to scalars; on Golden Cove,
+  whose costs without it are those of all other processors of Intel too, scalar products
+  are chosen, and sums gain (b_zadd60 6.11 -> 2.07).  There a mod n for a < 2 n < 2^64 is
+  chosen by the sign of a - n (a blend), as a min takes six instructions.  On the M4
+  estimates are nearly equal, and choose wrongly by up to 15 % (b_zdot63 7.0 by one
+  lane, 8.1 as chosen).  Loops over one array (zmul62 and so on) are not marked
+  independent, and so are scalar.
+  Not measured at run time (slp_compiler_measure): compares, min and max are then taken
+  to cost what they do on limbs of 32 bits.  Elements of less than 64 bits beside others
+  of 64 are loaded and stored one by one.
 - **batches of few instances**: slp_plan_expect says how many there are, and the
   lanes are then chosen for that many, the padding of the last block counted
   (2026-12-26).  One instance mod 998244353 by Horner's rule (4 steps): 13 ns for

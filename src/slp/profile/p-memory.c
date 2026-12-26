@@ -216,7 +216,7 @@ _compile(slp_code_t f, slp_compiler_t c, kernel_t k, int j, ulong n, slong len)
 
         slp_compiler_optimize(c, p);
         _slp_arena_init(&a);
-        status = _slp_lower_nmod(q, &c->work, &a);
+        status = _slp_lower_nmod(q, &c->work, 0, &a);
         _slp_arena_clear(&a);
         if (status == SLP_SUCCESS)
             status = slp_compile(f, c, q, NULL);

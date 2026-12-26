@@ -424,6 +424,8 @@ static const slp_op_cost_struct _m4_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_INV] = { { 1, 2, 7, M4_DIV }, { 1, 1, 8, M4_FDIV }, { 1, 1, 10, M4_FDIV } },
     [SLP_OP_REM] = { { 2, 2, 10, M4_DIV }, { 0 }, { 0 } },
     [SLP_OP_DIVREM] = { { 2, 2, 10, M4_DIV }, { 0 }, { 0 } },
+    /* (without those for the quotient, which the arithmetic of Z/nZ does not use) */
+    [SLP_OP_UDIVREM_2BY1] = { { 11, 11, 13, M4_INT }, { 0 }, { 0 } },
     [SLP_OP_SQRT] = { { 0 }, { 1, 2, 10, M4_FDIV }, { 1, 2, 13, M4_FDIV } },
     /* by several instructions, on both sides */
     [SLP_OP_MUL_2EXP] = { { 0 }, { 8, 4, 10, M4_FP }, { 8, 4, 10, M4_FP } },

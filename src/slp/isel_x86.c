@@ -222,6 +222,8 @@ typedef struct
     const uint32_t * from2;     /* registers to copy into the carried ones of a
                                    loop in place of its values, for those that
                                    are not SLP_NONE; or NULL */
+    uint8_t * top;          /* by instruction: whether it is an LT not made, as SELs go
+                               by the top bits (see _slp_top_tests), or NULL */
 }
 x86_isel_struct;
 
@@ -2420,6 +2422,13 @@ _mask(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_LE:
             a = _get(o, s[0]);
             b = _get(o, s[1]);
+            if (o->top != NULL && o->top[ins - o->p->ins])
+            {
+                /* (x >= 2^63 where the top bit, by which vblendvpd goes, is set) */
+                d = a;
+                inv = 1;
+                break;
+            }
             if (!o->fl)
             {
                 d = _cmp_limbs(o, op, a, b, &inv);
@@ -4197,6 +4206,12 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
             o.nr_mul[ins->in[0]]++;
             o.nr_mul[ins->in[3]]++;
         }
+    }
+    o.top = NULL;
+    if (o.vlimb && o.limb == 64 && !o.evex && p->nr_ins != 0)
+    {
+        o.top = _slp_arena_alloc(a, p->nr_ins);
+        _slp_top_tests(o.top, p);
     }
     _twins(&o);
     _starts(&o);

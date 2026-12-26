@@ -96,6 +96,42 @@ _slp_carry_kind(slp_val * x, slp_val * y, const slp_t p, slp_ins_srcptr ins)
     return _below_ones(p, *y) ? SLP_CARRY_NEAR : SLP_CARRY_ANY;
 }
 
+/* The value whose top bits LT ins of p tests by lanes, x < 2^63, or SLP_NONE. */
+static slp_val
+_top_test(slp_srcptr p, slp_ins_srcptr ins)
+{
+    uint64_t w;
+
+    return (ins->op == SLP_OP_LT && _slp_ctx_limb(p->ctx) == 64 && p->vals[ins->in[0]].type == SLP_MAIN
+            && _const_lanes(p, ins->in[1], &w) && w == UINT64_C(1) << 63) ? ins->in[0] : SLP_NONE;
+}
+
+int
+_slp_top_tests(uint8_t * top, const slp_t p)
+{
+    slong ix, k;
+    int any = 0;
+
+    memset(top, 0, p->nr_ins);
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (_top_test(p, p->ins + ix) != SLP_NONE)
+            top[ix] = any = 1;
+    if (!any)
+        return 0;
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
+
+        for (k = 0; k < ins->nr_in; k++)
+            if (s[k] != SLP_NONE && p->vals[s[k]].kind == SLP_VAL_INS
+                    && !(k == 0 && ins->op == SLP_OP_SEL && p->vals[ins->out0].type == SLP_MAIN
+                        && p->vals[ins->out0].lanes > 1))
+                top[p->vals[s[k]].aux] = 0;
+    }
+    return 1;
+}
+
 /* Pairs *********************************************************************/
 
 /* (the constant shift count v of p) */

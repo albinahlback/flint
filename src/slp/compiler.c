@@ -297,13 +297,13 @@ _slp_compiler_limb(slp_compiler_t c, const slp_t p)
 
 /* q set to p, over Z/nZ, on the limbs of a ring held by c. */
 static int
-_lower(slp_ptr q, slp_compiler_t c, slp_srcptr p, gr_ctx_struct * limb)
+_lower(slp_ptr q, slp_compiler_t c, slp_srcptr p, const slp_machine_struct * mach, gr_ctx_struct * limb)
 {
     int status;
 
     _slp_arena_reset(&c->arena);
     _slp_reset(q, limb);
-    status = _slp_lower_nmod(q, p, &c->arena);
+    status = _slp_lower_nmod(q, p, mach->signs, &c->arena);
     if (status == SLP_SUCCESS)
         _check(q, "_slp_lower_nmod");
     return status;
@@ -311,14 +311,14 @@ _lower(slp_ptr q, slp_compiler_t c, slp_srcptr p, gr_ctx_struct * limb)
 
 /* c->work, if over Z/nZ, on those limbs, and optimised. */
 static int
-_lower_work(slp_compiler_t c, gr_ctx_struct * limb)
+_lower_work(slp_compiler_t c, const slp_machine_struct * mach, gr_ctx_struct * limb)
 {
     int status;
 
     if (!_slp_ctx_nmod(c->work.ctx))
         return SLP_SUCCESS;
 
-    status = _lower(&c->tmp, c, &c->work, limb);
+    status = _lower(&c->tmp, c, &c->work, mach, limb);
     if (status == SLP_SUCCESS)
     {
         FLINT_SWAP(slp_struct, c->work, c->tmp);
@@ -345,7 +345,7 @@ _guards(slp_compiler_t c, slp_srcptr p, const slp_machine_struct * mach, const u
         return guard;
     }
 
-    if (_lower(&c->alt, c, p, limb) != SLP_SUCCESS)
+    if (_lower(&c->alt, c, p, mach, limb) != SLP_SUCCESS)
         return NULL;
     _slp_arena_reset(&c->arena);
     guard = _slp_arena_alloc(&c->arena, p->nr_ins);
@@ -443,7 +443,7 @@ _widened(double * cost, slp_compiler_t c, const slp_backend_struct * B, const sl
 
     FLINT_SWAP(slp_struct, c->work, c->tmp);
     _optimize_again(c, fp);
-    if (_lower_work(c, limb) != SLP_SUCCESS || _split(c, B, t) != SLP_SUCCESS)
+    if (_lower_work(c, mach, limb) != SLP_SUCCESS || _split(c, B, t) != SLP_SUCCESS)
         return 0;
     _slp_arena_reset(&c->arena);
     *cost = _slp_cost(&c->work, mach, &c->arena);
@@ -496,7 +496,7 @@ _rests(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
         _slp_arena_reset(&c->arena);
         _slp_reset(&c->work, p->ctx);
         _slp_dce(&c->work, p, &c->arena);
-        if (_lower_work(c, scalar) == SLP_SUCCESS && _split(c, B, t) == SLP_SUCCESS)
+        if (_lower_work(c, _slp_compiler_machine(c, t), scalar) == SLP_SUCCESS && _split(c, B, t) == SLP_SUCCESS)
         {
             _slp_arena_reset(&c->arena);
             y = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena);
@@ -531,7 +531,7 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     v = B->lanes(t, _slp_ctx_float(wide), _slp_ctx_limb(wide), SLP_OP_BROADCAST);
     if (v == 1 || !_has_independent(&c->work))
     {
-        status = _lower_work(c, scalar);
+        status = _lower_work(c, _slp_compiler_machine(c, t), scalar);
         return (status == SLP_SUCCESS) ? _split(c, B, t) : status;
     }
 
@@ -550,7 +550,7 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
 
     /* and as it was */
     FLINT_SWAP(slp_struct, c->work, c->base);
-    status = _lower_work(c, scalar);
+    status = _lower_work(c, _slp_compiler_machine(c, t), scalar);
     if (status == SLP_SUCCESS)
         status = _split(c, B, t);
     if (any && status == SLP_SUCCESS)

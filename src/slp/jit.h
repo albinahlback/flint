@@ -271,6 +271,9 @@ typedef struct
     /* By op, for a vector of limbs of 64 bits: where its nr is 0, or if this is
        NULL, as of limbs of 32. */
     const slp_op_cost_struct * vcost64;
+    int signs;                          /* whether a SEL of such vectors can go by their
+                                           top bits (see _slp_top_tests), and MINs of
+                                           them are dear */
 }
 slp_machine_struct;
 
@@ -495,6 +498,11 @@ void _slp_isel_coalesce(slp_mir_ptr m, slong top, const uint32_t * in, const uin
  * be added to it; or for any y. */
 enum { SLP_CARRY_NONE, SLP_CARRY_ZERO, SLP_CARRY_NEAR, SLP_CARRY_ANY };
 int _slp_carry_kind(slp_val * x, slp_val * y, const slp_t p, slp_ins_srcptr ins);
+
+/* Sets top[ix] for each LT of p that is x < 2^63 for vectors x of limbs of 64 bits and
+ * that only SELs of such vectors use, so that where these go by the top bit of each
+ * lane, as vblendvpd does, they can go by x itself.  Returns 0 if there are none. */
+int _slp_top_tests(uint8_t * top, const slp_t p);
 
 /* A product of vectors of limbs of 32 bits is made on x86-64 as two vectors of
  * 64-bit products, and joining those into its high and low halves takes four

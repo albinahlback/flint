@@ -294,6 +294,23 @@ _carries(slp_cost_struct * o, slp_arena_ptr a)
     }
 }
 
+/* Sets o->own for compares that SELs do without. */
+static void
+_top_bits(slp_cost_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    uint8_t * top;
+    slong ix;
+
+    if (!o->mach->signs || p->nr_ins == 0 || _slp_ctx_limb(p->ctx) != 64)
+        return;
+    top = _slp_arena_alloc(a, p->nr_ins);
+    if (_slp_top_tests(top, p))
+        for (ix = 0; ix < p->nr_ins; ix++)
+            if (top[ix])
+                _set_own(o, ix, _ins_cost(o, p->ins + ix), 0, 0, a);
+}
+
 /* What a value of a pair is needed as: one vector (JOINED), and as a half of
  * numbers of 64 bits in two vectors (APART). */
 enum { JOINED = 1, APART = 2 };
@@ -1426,6 +1443,7 @@ _cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
     o.own = NULL;
     o.pair_lo = NULL;
     _carries(&o, a);
+    _top_bits(&o, a);
     _pairs(&o, a);
     _masked(&o, a);
     _halves(&o, a);

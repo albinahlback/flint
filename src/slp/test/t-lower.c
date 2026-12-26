@@ -86,13 +86,13 @@ _lower_modulus(flint_rand_t state, int w)
 
 /* q, over limb, set to p lowered. */
 static int
-_lower(slp_t q, const slp_t p)
+_lower(slp_t q, const slp_t p, int signs)
 {
     slp_arena_struct a;
     int status;
 
     _slp_arena_init(&a);
-    status = _slp_lower_nmod(q, p, &a);
+    status = _slp_lower_nmod(q, p, signs, &a);
     _slp_arena_clear(&a);
     return status;
 }
@@ -145,22 +145,30 @@ _lower_agrees(const slp_t p, const slp_struct * q, const slp_code_struct * f,
 #define _LOWER_OPS 13
 
 /* rp, a, b, c -> every op, with the constant w and counts k (for a power of
- * 2) and, for odd n, a quotient by 2^k */
+ * 2) and, for odd n, a quotient by 2^k; on vectors of lanes if that is not 1,
+ * of which one lane is taken */
 static void
-_lower_every_op(slp_t p, gr_ctx_t ctx, ulong w, slong k)
+_lower_every_op(slp_t p, gr_ctx_t ctx, ulong w, slong k, int lanes)
 {
     slp_arr rp;
-    slp_val a, b, c, v, r[_LOWER_OPS];
+    slp_val a, b, c, a1, c1, v, r[_LOWER_OPS];
     slong i;
 
     slp_init(p, ctx);
-    slp_fit_length(p, 64, 64, 0);
+    slp_fit_length(p, 80, 80, 0);
     rp = slp_output(p, SLP_MAIN);
-    a = slp_scalar(p, SLP_MAIN);
+    a = a1 = slp_scalar(p, SLP_MAIN);
     b = slp_scalar(p, SLP_MAIN);
-    c = slp_scalar(p, SLP_MAIN);
+    c = c1 = slp_scalar(p, SLP_MAIN);
     slp_arr_len(p, rp, slp_const_z64(p, _LOWER_OPS));
     v = _lower_const(p, w);
+    if (lanes > 1)
+    {
+        a = slp_broadcast(p, a, lanes);
+        b = slp_broadcast(p, b, lanes);
+        c = slp_broadcast(p, c, lanes);
+        v = slp_broadcast(p, v, lanes);
+    }
 
     r[0] = slp_add(p, a, b);
     r[1] = slp_sub(p, a, b);
@@ -178,8 +186,12 @@ _lower_every_op(slp_t p, gr_ctx_t ctx, ulong w, slong k)
                                   : slp_sel(p, slp_eq(p, a, b), c, a);
 
     for (i = 0; i < _LOWER_OPS; i++)
+    {
+        if (lanes > 1)
+            r[i] = slp_extract(p, r[i], (int) (i % lanes));
         slp_store(p, rp, slp_const_z64(p, i), 0, r[i]);
-    slp_return2(p, r[5], slp_ne(p, a, c));
+    }
+    slp_return2(p, r[5], slp_ne(p, a1, c1));
 }
 
 /* Operands for n: the ends, products close to n^2, and b with a b close to 0 mod n, where the
@@ -823,12 +835,16 @@ TEST_FUNCTION_START(slp_lower, state)
             slp_t p, q;
             slong i, j;
 
+            /* (one where what is left before two corrections may be n + 2^63 or
+               more: for 2 % of the products of values close to n) */
+            if (e == 64 && n_randint(state, 8) == 0)
+                n = UWORD(7946033052280402337);
             _lower_ctx(ctx, limb, n, e, w);
             _lower_operands(cst, n, state);
-            _lower_every_op(p, ctx, cst[n_randint(state, 3)], n_randint(state, 200));
+            _lower_every_op(p, ctx, cst[n_randint(state, 3)], n_randint(state, 200), 1 << n_randint(state, 3));
             slp_init(q, limb);
 
-            if (_lower(q, p) != SLP_SUCCESS)
+            if (_lower(q, p, n_randint(state, 2)) != SLP_SUCCESS)
                 _lower_fail(p, q, n, "not lowered");
 
             for (i = 0; i < 20; i++)
@@ -897,7 +913,7 @@ TEST_FUNCTION_START(slp_lower, state)
                 a = slp_scalar(p, SLP_MAIN);
                 b = slp_scalar(p, SLP_MAIN);
                 slp_return(p, slp_fma(p, a, b, slp_scalar(p, SLP_MAIN)));
-                if (_lower(q, p) != SLP_SUCCESS)
+                if (_lower(q, p, 0) != SLP_SUCCESS)
                     _lower_fail(p, q, n, "not lowered");
                 GR_MUST_SUCCEED(slp_run((uint64_t *) &y, q, args, SLP_RUN_DEBUG));
                 if (y != 0)
@@ -923,7 +939,7 @@ TEST_FUNCTION_START(slp_lower, state)
                 _lower_ctx(ctx, limb, n, e, w);
                 _lower_sums(p, ctx, state);
                 slp_init(q, limb);
-                if (_lower(q, p) != SLP_SUCCESS)
+                if (_lower(q, p, 0) != SLP_SUCCESS)
                     _lower_fail(p, q, n, "sums not lowered");
                 if (slp_verify(&where, q) != SLP_SUCCESS)
                     _lower_fail(p, q, n, "sums lowered to an invalid program");
@@ -975,7 +991,7 @@ TEST_FUNCTION_START(slp_lower, state)
             _lower_ctx(ctx, limb, n, e, w);
             _lower_one_sum(p, ctx, nr, loop, sub);
             slp_init(q, limb);
-            if (_lower(q, p) != SLP_SUCCESS)
+            if (_lower(q, p, 0) != SLP_SUCCESS)
                 _lower_fail(p, q, n, "a sum not lowered");
             /* one reduction, for sums of products not masked */
             if ((n & (n - 1)) != 0 && _lower_count(q, SLP_OP_MULHI)
@@ -988,7 +1004,7 @@ TEST_FUNCTION_START(slp_lower, state)
 
                 _lower_one_sum(r, ctx, nr, 1, sub);
                 slp_init(t, limb);
-                if (_lower(t, r) != SLP_SUCCESS || _lower_carried(t) != _lower_carried(q))
+                if (_lower(t, r, 0) != SLP_SUCCESS || _lower_carried(t) != _lower_carried(q))
                     _lower_fail(p, q, n, "a sum of at most nr terms carried as if it had more");
                 slp_clear(r);
                 slp_clear(t);
@@ -1011,7 +1027,7 @@ TEST_FUNCTION_START(slp_lower, state)
             _lower_ctx(ctx, limb, n, e, w);
             _lower_many_sums(p, ctx, 1 + n_randint(state, 8), state);
             slp_init(q, limb);
-            if (_lower(q, p) != SLP_SUCCESS)
+            if (_lower(q, p, 0) != SLP_SUCCESS)
                 _lower_fail(p, q, n, "several sums not lowered");
             _lower_check_sums(c, p, q, state, 1, 0);
             _lower_check_sums(c, p, q, state, 0, 0);
@@ -1031,7 +1047,7 @@ TEST_FUNCTION_START(slp_lower, state)
             _lower_ctx(ctx, limb, n, e, w);
             _lower_wide(p, ctx, 2 + n_randint(state, 15), state);
             slp_init(q, limb);
-            if (_lower(q, p) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+            if (_lower(q, p, 0) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
                 _lower_fail(p, q, n, "lanes not lowered");
             _lower_check_sums(c, p, q, state, 1, 0);
             _lower_check_sums(c, p, q, state, 0, 0);
@@ -1062,7 +1078,7 @@ TEST_FUNCTION_START(slp_lower, state)
                 if (simplify)
                     slp_simplify(p, p);
                 slp_init(q, limb);
-                if (slp_verify(NULL, p) != SLP_SUCCESS || _lower(q, p) != SLP_SUCCESS)
+                if (slp_verify(NULL, p) != SLP_SUCCESS || _lower(q, p, 0) != SLP_SUCCESS)
                     _lower_fail(p, q, n, "a sum with a fact not lowered");
                 nr_wide = _lower_carried(q);
                 if (nr_wide != ((k / 2 == 17) ? 1 : (used ? 2 : 3) + (w == 32)))
@@ -1085,7 +1101,7 @@ TEST_FUNCTION_START(slp_lower, state)
                 _lower_ctx(ctx, limb, n, e, w);
                 _lower_facts(p, ctx, k / 2);
                 slp_init(q, limb);
-                if (_lower(q, p) != SLP_SUCCESS || _lower_carried(q) != ((k / 2 == 17) ? 1 : 2))
+                if (_lower(q, p, 0) != SLP_SUCCESS || _lower_carried(q) != ((k / 2 == 17) ? 1 : 2))
                     _lower_fail(p, q, n, "a sum not folded");
                 slp_clear(p);
                 slp_clear(q);
@@ -1164,7 +1180,7 @@ TEST_FUNCTION_START(slp_lower, state)
 
             if (simplify)
                 slp_simplify(p, p);
-            if (_lower(q, p) != SLP_SUCCESS)
+            if (_lower(q, p, 0) != SLP_SUCCESS)
                 _lower_fail(p, q, n, "not lowered");
             if ((status = slp_verify(&where, q)) != SLP_SUCCESS)
             {
@@ -1240,7 +1256,7 @@ TEST_FUNCTION_START(slp_lower, state)
                     a = slp_scalar(p, SLP_MAIN);
                     b = slp_scalar(p, SLP_MAIN);
                     slp_return(p, slp_mul(p, a, j ? _lower_const(p, cst) : b));
-                    if (_lower(q, p) != SLP_SUCCESS)
+                    if (_lower(q, p, 0) != SLP_SUCCESS)
                         _lower_fail(p, q, t[i].n, "not lowered");
                     for (k = 0; k < 7; k++)
                         if (_lower_count(q, op[k]) != t[i].nr[j][k])
@@ -1273,7 +1289,7 @@ TEST_FUNCTION_START(slp_lower, state)
                             : (i == 2) ? slp_div_2exp(p, a, k)
                             /* (2 has no inverse) */
                             : slp_div_2exp(p, a, slp_const_z64(p, 1)));
-                if (_lower(q, p) != SLP_ERR_UNSUPPORTED)
+                if (_lower(q, p, 0) != SLP_ERR_UNSUPPORTED)
                     _lower_fail(p, q, 10, "lowered");
                 {
                     slp_code_t f;

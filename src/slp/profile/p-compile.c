@@ -821,7 +821,7 @@ main(int argc, char ** argv)
             {
                 _slp_arena_reset(&a);
                 _slp_reset(q, ctx);
-                h += _slp_lower_nmod(q, z[k], &a);
+                h += _slp_lower_nmod(q, z[k], 0, &a);
             }
             TIMEIT_STOP_VALUES(tcpu, tlower);
 

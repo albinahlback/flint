@@ -378,7 +378,7 @@ TEST_FUNCTION_START(slp_batch, state)
 
                 slp_init(z, _slp_compiler_limb(c, q));
                 _slp_arena_reset(&c->arena);
-                if (_slp_lower_nmod(z, q, &c->arena) == SLP_SUCCESS && _batch_marked(q, w)
+                if (_slp_lower_nmod(z, q, 0, &c->arena) == SLP_SUCCESS && _batch_marked(q, w)
                         && !_batch_marked(z, w))
                     TEST_FUNCTION_FAIL("mark lost by lowering\n");
                 slp_clear(z);
@@ -394,7 +394,7 @@ TEST_FUNCTION_START(slp_batch, state)
 
                 slp_init(z, (from == 2) ? _slp_compiler_limb(c, q) : ctx);
                 _slp_arena_reset(&c->arena);
-                if (from == 2 && _slp_lower_nmod(z, &c->work, &c->arena) != SLP_SUCCESS)
+                if (from == 2 && _slp_lower_nmod(z, &c->work, 0, &c->arena) != SLP_SUCCESS)
                     from = 1;
                 slp_init(y, (from == 2) ? _slp_compiler_limb(c, q) : ctx);
                 _slp_arena_reset(&c->arena);

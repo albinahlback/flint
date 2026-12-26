@@ -577,6 +577,8 @@ static const slp_op_cost_struct _zen4_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_INV] = { { 1, 7, 12, Z4_DIV }, { 1, 3, 11, Z4_FDIV }, { 1, 5, 13, Z4_FDIV } },
     [SLP_OP_REM] = { { 1, 7, 12, Z4_DIV }, { 0 }, { 0 } },
     [SLP_OP_DIVREM] = { { 1, 7, 12, Z4_DIV }, { 0 }, { 0 } },
+    /* (13, and the moves, where the quotient is not used, as in the arithmetic of Z/nZ) */
+    [SLP_OP_UDIVREM_2BY1] = { { 16, 13, 16, Z4_INT }, { 0 }, { 0 } },
     [SLP_OP_SQRT] = { { 0 }, { 1, 5, 15, Z4_FDIV }, { 1, 8, 21, Z4_FDIV } },
     /* made as IEEE 754-2019 has them */
     /* (of words, a compare and a cmov) */
@@ -768,6 +770,8 @@ static const slp_op_cost_struct _gc_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_INV] = { { 2, 10, 15, GC_P1 }, { 1, 3, 11, GC_FDIV }, { 1, 4, 14, GC_FDIV } },
     [SLP_OP_REM] = { { 2, 10, 18, GC_P1 }, { 0 }, { 0 } },
     [SLP_OP_DIVREM] = { { 2, 10, 18, GC_P1 }, { 0 }, { 0 } },
+    /* (13, and the moves, where the quotient is not used, as in the arithmetic of Z/nZ) */
+    [SLP_OP_UDIVREM_2BY1] = { { 16, 13, 16, GC_INT }, { 0 }, { 0 } },
     [SLP_OP_SQRT] = { { 0 }, { 1, 3, 12, GC_FDIV }, { 1, 6, 18, GC_FDIV } },
     /* (on both units) */
     [SLP_OP_ROUND] = { { 0 }, { 1, 2, 8, GC_FMUL }, { 1, 2, 8, GC_FMUL } },
@@ -1080,7 +1084,7 @@ _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct zen4 = { 6, 14, 14, 2, { 33, 40 }, 8, 320, 200, 0, 0,
         ZEN4_REST, _zen4_cost, _zen4_ymm_cost, 1, 0, { ZEN4_MIN, ZEN4_MIN }, _zen4_narrow, 0, ZEN4_MEMORY,
-        _zen4_ymm_cost64 };
+        _zen4_ymm_cost64, 1 };
     static const slp_machine_struct zen4_evex = { 6, 30, 14, 2, { 33, 40 }, 8, 320, 200, 0, 0,
         ZEN4_REST, _zen4_cost, _zen4_evex_cost, 1, 1, { ZEN4_MIN, ZEN4_MIN }, _zen4_evex_narrow, 0, ZEN4_MEMORY,
         _zen4_evex_cost64 };
@@ -1092,7 +1096,7 @@ _machine(const slp_target_struct * t)
         _gc_ymm_cost64 };
     static const slp_machine_struct gc_avx2 = { 6, 14, 14, 2, { 27, 40 }, 7, 128, 300, 0, 0,
         GC_REST, _gc_cost, _gc_avx2_cost, 1, 0, { GC_MIN, GC_MIN }, _gc_avx2_narrow, 0, GC_MEMORY,
-        _gc_avx2_cost64 };
+        _gc_avx2_cost64, 1 };
     static const slp_machine_struct gc_zmm = { 6, 30, 14, 2, { 27, 40 }, 7, 128, 300, 0, 0,
         GC_REST, _gc_cost, _gc_zmm_cost, 1, 1, { GC_MIN, { 1, 1, 4, GC_ZFP } }, _gc_zmm_narrow, 0, GC_MEMORY,
         _gc_zmm_cost64 };
