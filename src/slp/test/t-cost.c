@@ -1285,6 +1285,38 @@ _cost_halves(slp_compiler_t c)
         }
 }
 
+/* The time that memory takes goes up with the size, and with the bytes; there is
+ * none for arrays that the first caches hold. */
+static void
+_cost_memory(void)
+{
+    slp_target_struct t;
+    int k;
+
+    for (k = 0; k < 3; k++)
+    {
+        const slp_machine_struct * mach;
+        double size, last = 0, x;
+
+        memset(&t, 0, sizeof(t));
+        t.arch = (k == 0) ? SLP_ARCH_ARM64 : SLP_ARCH_X86_64;
+        t.features = (k == 2) ? SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_EVEX : 0;
+        t.model = (k == 2) ? SLP_MODEL_GOLDEN_COVE : SLP_MODEL_GENERIC;
+        mach = _slp_backend(t.arch)->machine(&t);
+        for (size = 1024; size < 1e12; size *= 2)
+        {
+            x = _slp_memory_cost(mach, size, 100, 50);
+            if (x < last || (size < 5e5 && x != 0) || (size > 1e9 && x == 0)
+                    || _slp_memory_cost(mach, size, 200, 100) != 2 * x
+                    || (x != 0 && (_slp_memory_cost(mach, size, 100, 0) >= x || _slp_memory_cost(mach, size, 0, 50) >= x))
+                    || _slp_memory_cost(mach, size, 100, 0) + _slp_memory_cost(mach, size, 0, 50) < 0.999 * x
+                    || _slp_memory_cost(mach, size, 100, 0) + _slp_memory_cost(mach, size, 0, 50) > 1.001 * x)
+                flint_throw(FLINT_ERROR, "memory (%d): %f bytes take %f\n", k, size, x);
+            last = x;
+        }
+    }
+}
+
 TEST_FUNCTION_START(slp_cost, state)
 {
     slp_compiler_t c;
@@ -1295,6 +1327,7 @@ TEST_FUNCTION_START(slp_cost, state)
     int kind;
 
     slp_compiler_init(c);
+    _cost_memory();
     for (kind = 0; kind < 3; kind++)
         _cost_pairs(c, SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_BMI2 | (kind ? SLP_X86_EVEX : 0),
                 (kind == 2) ? 512 : 256);

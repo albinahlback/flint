@@ -936,20 +936,29 @@ static const slp_op_cost_struct _gc_zmm_narrow[4][2] = {
 #define ZEN4_MIN { 1, 1, 2, Z4_FADD }
 #define GC_MIN { 1, 1, 4, GC_FMUL }
 
+/* The third cache and the memory, by loops of one thread over arrays of 2^11 to 2^26
+ * elements of Z/nZ of 8, 16 and 32 bits (2026-12-26), on a 7950X3D and a Xeon
+ * 6538Y+.  (Zen 4 has mostly 32 MB of the third cache for 8 cores, that one 96 for
+ * half of its cores.  Its rate is that of the hardware: loops reached 24, but were
+ * then partly held up by what they do themselves.) */
+#define MIB 1048576.0
+#define ZEN4_MEMORY { { 1 * MIB, 32, 32 }, { 32 * MIB, 9.5, 4.7 } }
+#define GC_MEMORY { { 2 * MIB, 6.4, 6.4 }, { 60 * MIB, 4.3, 4.3 } }
+
 static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct zen4 = { 6, 14, 14, 2, { 33, 40 }, 8, 320, 200, 0, 0,
-        ZEN4_REST, _zen4_cost, _zen4_ymm_cost, 1, 0, { ZEN4_MIN, ZEN4_MIN }, _zen4_narrow };
+        ZEN4_REST, _zen4_cost, _zen4_ymm_cost, 1, 0, { ZEN4_MIN, ZEN4_MIN }, _zen4_narrow, 0, ZEN4_MEMORY };
     static const slp_machine_struct zen4_evex = { 6, 30, 14, 2, { 33, 40 }, 8, 320, 200, 0, 0,
-        ZEN4_REST, _zen4_cost, _zen4_evex_cost, 1, 1, { ZEN4_MIN, ZEN4_MIN }, _zen4_evex_narrow };
+        ZEN4_REST, _zen4_cost, _zen4_evex_cost, 1, 1, { ZEN4_MIN, ZEN4_MIN }, _zen4_evex_narrow, 0, ZEN4_MEMORY };
     static const slp_machine_struct zen4_zmm = { 6, 30, 14, 2, { 33, 40 }, 8, 320, 200, 0, 0,
         ZEN4_REST, _zen4_cost, _zen4_zmm_cost, 1, 1, { ZEN4_MIN, { 1, 2, 2, Z4_FADD } },
-        _zen4_zmm_narrow };
+        _zen4_zmm_narrow, 0, ZEN4_MEMORY };
     static const slp_machine_struct gc = { 6, 30, 14, 2, { 27, 40 }, 7, 128, 300, 0, 0,
-        GC_REST, _gc_cost, _gc_ymm_cost, 1, 1, { GC_MIN, GC_MIN }, _gc_narrow };
+        GC_REST, _gc_cost, _gc_ymm_cost, 1, 1, { GC_MIN, GC_MIN }, _gc_narrow, 0, GC_MEMORY };
     static const slp_machine_struct gc_zmm = { 6, 30, 14, 2, { 27, 40 }, 7, 128, 300, 0, 0,
-        GC_REST, _gc_cost, _gc_zmm_cost, 1, 1, { GC_MIN, { 1, 1, 4, GC_ZFP } }, _gc_zmm_narrow };
+        GC_REST, _gc_cost, _gc_zmm_cost, 1, 1, { GC_MIN, { 1, 1, 4, GC_ZFP } }, _gc_zmm_narrow, 0, GC_MEMORY };
     int zmm = (_slp_x86_vec(t) == 64);
 
     if (t == NULL || (t->features & SLP_X86_EVEX) != SLP_X86_EVEX)

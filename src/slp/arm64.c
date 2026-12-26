@@ -480,13 +480,17 @@ static const slp_op_cost_struct _m4_narrow[4][2] = {
     { { 2, 1, 1, M4_STORE }, { 3, 2, 1, M4_FP } }
 };
 
+#define MIB 1048576.0
+
 static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct m4 = {
         10, 31, 28, 2, { 24, 40 }, 2, 40, 300, 170, 1,
         { { 1, 1, 1, M4_INT }, { 1, 1, 2, M4_FP }, { 1, 1, 2, M4_FP } },
-        _m4_cost, _m4_vcost, 0, 0, { { 0 }, { 0 } }, _m4_narrow, 1
+        _m4_cost, _m4_vcost, 0, 0, { { 0 }, { 0 } }, _m4_narrow, 1,
+        /* (hardly slower than the caches) */
+        { { 16 * MIB, 28, 28 } }
     };
 
     (void) t;

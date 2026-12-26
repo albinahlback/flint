@@ -211,6 +211,21 @@ _slp_narrow_op(slp_op_t op)
         : (op == SLP_OP_LOAD_IF) ? 2 : (op == SLP_OP_STORE_IF) ? 3 : -1;
 }
 
+/* A cache, or the memory: what arrays of more than size bytes in all are taken
+ * from and put back to, by loops over all of them, and how many bytes a
+ * cycle of arrays that are read, and of those that are written (whether read too
+ * or not). */
+typedef struct
+{
+    double size;
+    double read;
+    double write;
+}
+slp_memory_struct;
+
+/* The levels that a machine has of these, at most. */
+#define SLP_MEMORIES 2
+
 /* A machine, as far as _slp_cost knows it. */
 typedef struct
 {
@@ -250,6 +265,9 @@ typedef struct
     const slp_op_cost_struct (* narrow)[2];
     int halves;                         /* whether products of two such vectors take
                                            elements of 16 bits as they are loaded */
+    /* By size; the first are the caches that code is never slowed down by, which
+       are left out.  (Not seen by _slp_cost, but by _slp_memory_cost.) */
+    slp_memory_struct memory[SLP_MEMORIES];
 }
 slp_machine_struct;
 
@@ -726,6 +744,16 @@ int _slp_regalloc(slp_mir_ptr m, slp_arena_ptr a);
  * for comparing programs.  p must have no SEAMs, and values of no more lanes
  * than a register has.  Scratch memory comes from a. */
 double _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a);
+
+/* An estimate of the cycles for getting the bytes of arrays that are read, and
+ * those of arrays that are written, once, where all that is gone over again
+ * and again is size bytes; or 0 if they stay in the first caches.  A program takes
+ * about the longer of this and _slp_cost. */
+double _slp_memory_cost(const slp_machine_struct * mach, double size, double read, double write);
+
+/* Sets r to p with the words that plan has for its arrays, sharing all but its
+ * arguments with p; to be undone by flint_free(r->args). */
+void _slp_plan_words(slp_ptr r, const slp_t p, const slp_plan_struct * plan);
 
 /* As _slp_cost, with what it takes to call code for p: jumps, that those of its loops
  * wait for, but not the rest of what it does. */

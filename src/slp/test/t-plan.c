@@ -224,6 +224,90 @@ TEST_FUNCTION_START(slp_plan, state)
         gr_ctx_clear(ctx);
     }
 
+    /* the word chosen, if nothing is said of it: r[i] = a[i] b[i] + s for i < n mod
+       m, by the size of the arrays, for a machine whose memory is slow */
+    {
+        static const struct { ulong m; double n; int word; } want[] = {
+            { 251, 0, 0 }, { 251, 1000, 0 }, { 251, 1e7, 8 }, { 256, 1e7, 8 }, { 257, 1e7, 16 },
+            { 65521, 1e7, 16 }, { 65537, 1e7, 0 }, { 65521, 1000, 0 } };
+        slp_target_struct gc;
+        slp_opts_struct o = { NULL, 0, SLP_OBJECTIVE_DEFAULT };
+        int i, batch, nr;
+
+        memset(&gc, 0, sizeof(gc));
+        gc.arch = SLP_ARCH_X86_64;
+        gc.model = SLP_MODEL_GOLDEN_COVE;
+        gc.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_BMI1 | SLP_X86_BMI2 | SLP_X86_EVEX;
+        o.target = &gc;
+
+        for (i = 0; i < (int) (sizeof(want) / sizeof(want[0])); i++)
+        for (batch = 0; batch < 2; batch++)
+        {
+            int word = want[i].word ? want[i].word : 32;
+            gr_ctx_t ctx;
+            slp_t p;
+            slp_plan_t plan;
+            slp_code_t f;
+            slp_layout_t l;
+            slp_arr a, b, r;
+            slp_val n, v, t0;
+            slp_loop lo;
+
+            GR_MUST_SUCCEED(gr_ctx_init_nmod32(ctx, want[i].m));
+            slp_init(p, ctx);
+            slp_code_init(f);
+            slp_fit_length(p, 10, 10, 10);
+            r = slp_output(p, SLP_MAIN);
+            a = slp_input(p, SLP_MAIN);
+            b = slp_input(p, SLP_MAIN);
+            v = slp_scalar(p, SLP_MAIN);
+            n = batch ? slp_const_z64(p, 4) : slp_scalar(p, SLP_Z64);
+            nr = batch ? 4 : 1;
+            slp_arr_len(p, r, n);
+            slp_arr_len(p, a, n);
+            slp_arr_len(p, b, n);
+            lo = slp_loop_begin(p, n, 0, 1, 0, NULL);
+            slp_loop_independent(p, lo);
+            if (!batch && want[i].n != 0)
+                slp_loop_expect(p, lo, want[i].n);
+            t0 = slp_fma(p, slp_load(p, a, lo.index, 0), slp_load(p, b, lo.index, 0), v);
+            slp_store(p, r, lo.index, 0, t0);
+            slp_loop_end(p, lo, NULL, NULL);
+
+#define WORDS(wr, wa, wb, wv) CHECK(slp_plan(plan, c, p, &o) == SLP_SUCCESS && plan->args[0].word == (wr) \
+        && plan->args[1].word == (wa) && plan->args[2].word == (wb) && plan->args[3].word == (wv))
+
+            slp_plan_init(plan, p, batch);
+            if (batch)
+                slp_plan_expect(plan, want[i].n / nr);
+            /* (a scalar is an array, but not of one instance) */
+            WORDS(word, word, word, batch ? word : 32);
+            CHECK(plan->args[0].lanes == plan->lanes && plan->args[1].lanes == plan->lanes);
+            CHECK(slp_compile_plan(f, c, p, plan) == SLP_SUCCESS);
+
+            /* what is said stays */
+            slp_plan_word(plan, 32);
+            WORDS(32, 32, 32, 32);
+            slp_plan_word(plan, 0);
+            if (want[i].m <= 65536)
+            {
+                CHECK(slp_arr_word(p, a, 16) == SLP_SUCCESS);
+                WORDS(word, 16, word, batch ? word : 32);
+                CHECK(slp_arr_word(p, a, 32) == SLP_SUCCESS);
+                slp_layout_native(l, SLP_MAIN, ctx, plan->lanes);
+                l->word = 16;
+                slp_plan_fix(plan, 2, l);
+                WORDS(word, word, 16, batch ? word : 32);
+                CHECK(plan->lanes == l->lanes);
+            }
+            slp_plan_clear(plan);
+            slp_code_clear(f);
+            slp_clear(p);
+            gr_ctx_clear(ctx);
+#undef WORDS
+        }
+    }
+
     /* a ring that is not of words */
     {
         gr_ctx_t ctx;

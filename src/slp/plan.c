@@ -105,10 +105,26 @@ _in_memory(const slp_plan_struct * plan, const slp_t p, slong k)
     return p->args[k].is_array || (plan->batch && !plan->args[k].shared);
 }
 
+void
+_slp_plan_words(slp_ptr r, const slp_t p, const slp_plan_struct * plan)
+{
+    slong k;
+
+    *r = *p;
+    r->args = flint_malloc(FLINT_MAX(p->nr_args, 1) * sizeof(slp_arg_struct));
+    for (k = 0; k < p->nr_args; k++)
+    {
+        r->args[k] = p->args[k];
+        if (p->args[k].is_array && _arg_type(p, k) == SLP_MAIN)
+            r->args[k].word = (plan->args[k].word == 8 * p->ctx->sizeof_elem) ? 0 : plan->args[k].word;
+    }
+}
+
 /* Sets the layouts of the arguments that are not fixed, and those of the
- * values returned by ret (if any are), with plan->lanes. */
+ * values returned by ret (if any are), with plan->lanes.  Elements have the word
+ * that was asked for, else that of p, else word (0: as the ring has them). */
 static int
-_set_layouts(slp_plan_struct * plan, const slp_t p, slp_ins_srcptr ret)
+_set_layouts(slp_plan_struct * plan, const slp_t p, slp_ins_srcptr ret, int word)
 {
     slong k;
     int status;
@@ -124,9 +140,13 @@ _set_layouts(slp_plan_struct * plan, const slp_t p, slp_ins_srcptr ret)
             return status;
         if (p->args[k].word != 0)
             l->word = p->args[k].word;
-        if (plan->word != 0 && plan->fixed[k] == PLAN_FREE && _arg_type(p, k) == SLP_MAIN
-                && _in_memory(plan, p, k))
-            l->word = plan->word;
+        if (plan->fixed[k] == PLAN_FREE && _arg_type(p, k) == SLP_MAIN && _in_memory(plan, p, k))
+        {
+            if (plan->word != 0)
+                l->word = plan->word;
+            else if (word != 0 && p->args[k].word == 0)
+                l->word = word;
+        }
     }
 
     for (k = 0; k < plan->nr_ret; k++)
@@ -136,8 +156,8 @@ _set_layouts(slp_plan_struct * plan, const slp_t p, slp_ins_srcptr ret)
         status = _native(plan->ret + k, type, p, plan->lanes, 0);
         if (status != SLP_SUCCESS)
             return status;
-        if (plan->word != 0 && plan->batch && type == SLP_MAIN)
-            plan->ret[k].word = plan->word;
+        if ((plan->word != 0 || word != 0) && plan->batch && type == SLP_MAIN)
+            plan->ret[k].word = (plan->word != 0) ? plan->word : word;
     }
 
     return SLP_SUCCESS;
@@ -183,7 +203,7 @@ _vector_lanes(slp_compiler_t c, const slp_target_struct * t, gr_ctx_struct * ctx
     return _slp_backend(t->arch)->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), SLP_OP_BROADCAST);
 }
 
-/* The time estimated for an instance by the plan, whose lanes are set, or -1
+/* The time estimated for an instance by the plan, whose lanes and layouts are set, or -1
  * if it is not compiled so: that of a block, of many, by its lanes, or if
  * plan->expect is said, that of the blocks these instances take, by how many
  * they are. */
@@ -194,6 +214,23 @@ _estimate(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
     double cost = -1;
     slong ix;
     slp_t q;
+
+    if (!plan->batch)
+    {
+        slp_struct r;
+
+        _slp_plan_words(&r, p, plan);
+        _slp_compiler_optimize(c, &r, plan->fp);
+        if (_slp_compiler_widen(c, t, plan->fp) == SLP_SUCCESS)
+        {
+            _slp_arena_reset(&c->arena);
+            cost = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena);
+        }
+        flint_free(r.args);
+        _slp_reset(&c->work, c->limb);
+        _slp_reset(&c->tmp, c->limb);
+        return cost;
+    }
 
     slp_init(q, p->ctx);
     if (slp_batch(q, p, plan) == SLP_SUCCESS)
@@ -295,12 +332,131 @@ _choose(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, int fixed)
     }
 }
 
+/* What the Z64 v of p is, as a length: a constant, or as often as a loop
+ * of that count is expected to run, or 0 if that is not known. */
+static double
+_length(const slp_t p, slp_val v)
+{
+    double x = 0;
+    slong ix;
+
+    if (p->vals[v].kind == SLP_VAL_CONST)
+        return (double) (int64_t) p->cst64[p->vals[v].aux];
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+
+        if (ins->op == SLP_OP_LOOP_BEGIN
+                && ((slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0])[0] == v)
+            x = FLINT_MAX(x, _slp_loop_expected(ins));
+    }
+    return x;
+}
+
+/* The time estimated for getting the arrays of the plan to and from where they are,
+ * by instance, as if all of each were gone over once, and called again and again
+ * on the same; or -1 if it is not known how large they are.  (A shared array is
+ * gone over by every instance, and taken to stay in the first caches.) */
+static double
+_memory(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
+{
+    double size = 0, read = 0, write = 0, m = plan->batch ? plan->expect : 1;
+    slong k;
+
+    if (m == 0)
+        return -1;
+
+    for (k = 0; k < p->nr_args; k++)
+    {
+        slp_layout_srcptr l = plan->args + k;
+        double x = l->word / 8;
+        slp_arr_info_srcptr arr = NULL;
+
+        if (p->args[k].is_array)
+        {
+            arr = p->arrs + p->args[k].idx;
+            x *= _length(p, arr->len);
+            if (arr->times != SLP_NONE)
+                x *= _length(p, arr->times);
+            if (x == 0 && !(p->vals[arr->len].kind == SLP_VAL_CONST && arr->times == SLP_NONE))
+                return -1;
+        }
+        else if (!_in_memory(plan, p, k))
+            continue;
+
+        size += l->shared ? x : m * x;
+        if (l->shared)
+            continue;
+        if (arr != NULL && arr->kind != SLP_ARR_INPUT)
+            write += x;
+        else
+            read += x;
+    }
+    for (k = 0; k < plan->nr_ret && plan->batch; k++)
+    {
+        size += m * (plan->ret[k].word / 8);
+        write += plan->ret[k].word / 8;
+    }
+
+    return _slp_memory_cost(_slp_compiler_machine(c, &plan->target), size, read, write);
+}
+
+/* A word of fewer bits is taken if the time estimated is less than this times that
+ * with more. */
+#define NARROWER 0.95
+
+/* Chooses the word of the elements that nothing was said of, with the lanes for it
+ * (or fixed), where those that the ring has were chosen, with lanes for them: fewer
+ * bits, if n fits, where it is not the arithmetic that takes the time, but getting the
+ * arrays from memory, which computing on elements of fewer bits is mostly slower than
+ * without.  Returns it. */
+static int
+_choose_word(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, slp_ins_srcptr ret, int fixed, int bits)
+{
+    slp_plan_struct best = *plan;
+    double mem, cost, t;
+    int word, res = 0;
+
+    if (plan->word != 0 || !_slp_word_fits(p->ctx, 32 - 16 * (_slp_ctx_nmod(p->ctx) == 32)))
+        return 0;
+    mem = _memory(plan, c, p);
+    if (mem <= 0)
+        return 0;
+    cost = _estimate(plan, c, p);
+    if (cost < 0 || mem <= cost)
+        return 0;
+
+    for (word = _slp_ctx_nmod(p->ctx) / 2; word >= 8 && _slp_word_fits(p->ctx, word); word /= 2)
+    {
+        plan->lanes = 1;
+        plan->target.vector_bits = bits;
+        if (_set_layouts(plan, p, ret, word) != SLP_SUCCESS)
+            break;
+        _choose(plan, c, p, fixed);
+        cost = _estimate(plan, c, p);
+        if (cost < 0)
+            break;
+        t = _memory(plan, c, p);
+        t = FLINT_MAX(t, cost);
+        if (t < NARROWER * mem)
+        {
+            mem = t;
+            best = *plan;
+            res = word;
+        }
+    }
+
+    plan->lanes = best.lanes;
+    plan->target = best.target;
+    return res;
+}
+
 int
 slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
 {
     const slp_backend_struct * B;
     slong k, ix;
-    int lanes = 0, status;
+    int lanes = 0, status, word, bits;
 
     if (plan->nr_args != p->nr_args)
         return SLP_ERR_ARG;
@@ -377,9 +533,11 @@ slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
 
     /* (the words, by which the lanes are chosen, and then the lanes) */
     plan->lanes = 1;
-    status = _set_layouts(plan, p, p->ins + ix);
+    bits = plan->target.vector_bits;
+    status = _set_layouts(plan, p, p->ins + ix, 0);
     if (status != SLP_SUCCESS)
         return status;
     _choose(plan, c, p, lanes);
-    return _set_layouts(plan, p, p->ins + ix);
+    word = _choose_word(plan, c, p, p->ins + ix, lanes, bits);
+    return _set_layouts(plan, p, p->ins + ix, word);
 }

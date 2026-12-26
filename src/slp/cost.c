@@ -54,7 +54,7 @@
  * of sets need be looked at, and only of sets that overlap: that of two that do
  * not takes no longer than the one of them that takes longer.
  *
- * Not seen are dependencies through memory, caches, how well a branch is
+ * Not seen are dependencies through memory, caches (but see _slp_memory_cost), how well a branch is
  * predicted, and what instruction selection makes of several ops together, but for
  * products of pairs and ops under a mask (see _pairs and _masked). */
 
@@ -1437,6 +1437,20 @@ _cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
     /* (the units go on with what calls before have left meanwhile) */
     s.jumps += call;
     return FLINT_MAX(_cycles(&o, &s), s.end * _share(mach, &s));
+}
+
+/* A cache is full before arrays are as large as it is, as there is more in it. */
+#define FULL 0.875
+
+double
+_slp_memory_cost(const slp_machine_struct * mach, double size, double read, double write)
+{
+    int k;
+
+    for (k = SLP_MEMORIES - 1; k >= 0; k--)
+        if (mach->memory[k].size != 0 && size > FULL * mach->memory[k].size)
+            return read / mach->memory[k].read + write / mach->memory[k].write;
+    return 0;
 }
 
 double

@@ -13,6 +13,7 @@
 #include "ulong_extras.h"
 #include "gr.h"
 #include "slp.h"
+#include "jit.h"
 
 /* The program for a batch (see slp_batch in slp.h).  The element i + off
  * of an array of len elements an instance that varies is element
@@ -425,19 +426,11 @@ slp_compile_plan(slp_code_t f, slp_compiler_t c, const slp_t p, const slp_plan_t
 
     if (!plan->batch)
     {
-        /* p, but for the words */
-        slp_struct r = *p;
-        slong k;
+        slp_struct r;
 
         if (plan->nr_args != p->nr_args)
             return SLP_ERR_ARG;
-        r.args = flint_malloc(FLINT_MAX(p->nr_args, 1) * sizeof(slp_arg_struct));
-        for (k = 0; k < p->nr_args; k++)
-        {
-            r.args[k] = p->args[k];
-            if (p->args[k].is_array && p->arrs[p->args[k].idx].type == SLP_MAIN)
-                r.args[k].word = (plan->args[k].word == 8 * p->ctx->sizeof_elem) ? 0 : plan->args[k].word;
-        }
+        _slp_plan_words(&r, p, plan);
         status = slp_compile(f, c, &r, &opts);
         flint_free(r.args);
         return status;

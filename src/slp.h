@@ -1335,10 +1335,16 @@ void slp_plan_share(slp_plan_t plan, slong k, int shared);
 
 /* Asks for elements of word bits, 8, 16, 32 or 64, in memory for all MAIN
  * arrays that are not fixed, those of scalars that vary and of the values
- * returned by a batch included; or if word is 0, as at first, for elements
- * as p has them: those of an array as slp_arr_word said, others as in the
- * ring.  Fewer bits than the ring has are for Z/nZ, if n is at most 2^word,
- * and are often faster for arrays larger than the caches. */
+ * returned by a batch included.  Fewer bits than the ring has are for Z/nZ, if
+ * n is at most 2^word, and are often faster for arrays larger than the caches,
+ * but mostly slower for smaller ones.
+ *
+ * If word is 0, as at first, the elements of an array are as slp_arr_word said,
+ * and slp_plan chooses for the others: as the ring has them, but over Z/nZ fewer
+ * bits, if n fits, where the arrays are estimated to be so large that memory
+ * is what the time goes to.  This it only does if it knows how large they are: by
+ * lengths that are constants, or counts of loops of which slp_loop_expect
+ * said how often they run, and of a batch by slp_plan_expect. */
 void slp_plan_word(slp_plan_t plan, int word);
 
 /* Says that a batch is of about m instances, or if m is 0, as at first, that

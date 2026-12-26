@@ -372,7 +372,8 @@ model above:
   late, or packed, for more lanes, is then for the compiler to choose, by
   the layouts of the arguments.  In memory, elements may have 8, 16 or 32 bits
   if n fits (2026-12-25), but the caller has to say so (slp_arr_word, or
-  slp_plan_word and slp_plan_fix for a plan): slp_plan does not choose it yet.  Scalars
+  slp_plan_word and slp_plan_fix for a plan), or slp_plan chooses it, if it knows
+  how large the arrays are (2026-12-26, see "The width chosen" below).  Scalars
   are computed with in 64 bits in any case.  lower.c takes n and
   the width of a limb, and has the reductions for limbs of 64 and 32 bits
   (nmod and nmod32), the latter all by ops that vectors have.
@@ -1000,6 +1001,41 @@ So padding in memory gains little in cache (at most 11 percent, the dot
 product on the Xeon, probably for the loads no longer folded into the
 products), and loses out of it where the memory is the bound: on the Xeon up
 to 1.8 times.
+
+#### The width chosen
+
+Loops r = a b, y = c x + y, a . b and the sum of a, mod 251 and 65521 (nmod32), on
+2^11 to 2^26 elements of 8, 16 and 32 bits (2026-12-26, one thread): the time is
+the longer of that of the arithmetic (cost.c) and that of getting the arrays
+to and from where they are, bytes over a rate by level, those of arrays written
+counted once:
+
+| | from | read, bytes a cycle | written |
+|---|---|---|---|
+| Zen 4 (7950X3D), third cache | 1 MB | 32 (24 seen) | 32 |
+| memory | 32 MB (96 on half of its cores) | 9.5 | 4.7 |
+| Xeon 6538Y+, third cache | 2 MB | 6.4 | 6.4 |
+| memory | 60 MB | 4.3 | 4.3 |
+| M4, memory | 16 MB | 28 | 28 |
+
+slp_plan so chooses, of the loops above, widths that take 1, 2 and 0.2 percent more
+than the best on the M4, Zen 4 and the Xeon, on average.  Batches, which the
+rates were not made from: cycles an instance with elements of 32 bits, and with
+those chosen (bits), for 2^20 instances:
+
+| | M4: 32 | chosen | Zen 4: 32 | chosen | Xeon: 32 | chosen |
+|---|---|---|---|---|---|---|
+| r += a b, 4 elements, mod 251 | 3.42 | 1.79 (16) | 7.47 | 3.05 (16) | 12.2 | 2.71 (8) |
+| 4 coefficients by Horner's rule, mod 251 | 1.06 | 1.06 (32) | 3.25 | 3.25 (32) | 6.01 | 1.85 (8) |
+| 2 x 2 matrix by vector, mod 251 | 1.12 | 1.01 (16) | 3.85 | 1.62 (16) | 5.70 | 1.75 (8) |
+| r += a b, mod 65521 | 2.41 | 2.41 (32) | 7.30 | 3.07 (16) | 9.46 | 4.68 (16) |
+| Horner, mod 65521 | 2.05 | 2.05 (32) | 3.67 | 3.67 (32) | 6.35 | 3.07 (16) |
+| matrix by vector, mod 65521 | 2.19 | 2.19 (32) | 4.28 | 2.15 (16) | 6.82 | 3.24 (16) |
+
+(The 3.42 of the M4 is probably noise: with 2^23 instances it is 1.96.)  For 2^10 and
+2^14 instances the width stays 32.  Not seen: arrays gone over several times by one
+call, other threads that use the same cache or memory, and caches of another size
+than those of the model.
 
 cost.c at first took such scalars to be faster than they are, and chose them for
 the dot products with W = 4 fixed on the M4 (45 cycles, vectors 32).  Not
