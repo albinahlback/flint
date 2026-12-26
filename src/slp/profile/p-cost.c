@@ -17,7 +17,7 @@
  *
  * (words, floats, doubles, and in the comment vectors of 32-bit limbs) for
  * vectors of so many bits (0, the default, for those the target has, and
- * 1 for scalars); or
+ * 1 for scalars), or if bits is avx2, for x86-64 as if it had no AVX-512; or
  *
  *     p-cost save FILE
  *
@@ -78,6 +78,11 @@ main(int argc, char ** argv)
     slp_target_host(t);
     if (bits > 1 && t->arch == SLP_ARCH_X86_64)
         t->vector_bits = bits;
+    if (argc > 1 && strcmp(argv[1], "avx2") == 0 && t->arch == SLP_ARCH_X86_64)
+    {
+        t->features &= ~SLP_X86_EVEX;
+        t->vector_bits = 256;
+    }
     slp_compiler_init(c);
     if (_slp_measure(&m, c, t, bits != 1, 30) != SLP_SUCCESS)
     {

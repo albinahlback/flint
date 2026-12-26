@@ -515,7 +515,9 @@ typedef enum
 {
     SLP_MODEL_GENERIC,          /* no tuning for a microarchitecture */
     SLP_MODEL_ZEN4,             /* AMD Zen 4 (x86-64) */
-    SLP_MODEL_GOLDEN_COVE       /* Intel Sapphire and Emerald Rapids (x86-64) */
+    SLP_MODEL_GOLDEN_COVE,      /* Intel Sapphire and Emerald Rapids (x86-64) */
+    SLP_MODEL_INTEL             /* another of Intel: only its costs without AVX-512
+                                   are taken to be those of Golden Cove */
 }
 slp_model_t;
 

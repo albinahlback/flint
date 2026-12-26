@@ -545,8 +545,8 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
  * that it was seen to slow others down in. */
 
 /* Of Zen 4.  Two of the four floating-point units add, the others multiply.
- * (Used for all of x86-64 that has no tables, until there are measurements at
- * run time.) */
+ * (Used for all of x86-64 that has no tables, unless its costs are measured at run
+ * time.) */
 #define Z4_INT     0x000f
 #define Z4_CMOV    0x0009
 #define Z4_SHIFT   0x0006
@@ -843,6 +843,48 @@ static const slp_op_cost_struct _gc_ymm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_STORE_IF] = { { 2, 1, 1, GC_P5 }, { 2, 1, 1, GC_P5 }, { 2, 1, 1, GC_P5 } },
 };
 
+/* The same without AVX-512, for other processors of Intel too: a blend is three
+ * instructions, and floats are scaled by many.  (Measured on that Xeon, with these
+ * instructions alone.  Scalars are taken to be as with AVX-512.) */
+static const slp_op_cost_struct _gc_avx2_cost[SLP_OP_COUNT][3] = {
+    [SLP_OP_DIV] = { { 0 }, { 1, 5, 11, GC_FDIV }, { 1, 8, 14, GC_FDIV } },
+    [SLP_OP_INV] = { { 0 }, { 1, 5, 11, GC_FDIV }, { 1, 8, 14, GC_FDIV } },
+    [SLP_OP_SQRT] = { { 0 }, { 1, 6, 12, GC_FDIV }, { 1, 12, 18, GC_FDIV } },
+    [SLP_OP_EQ] = { { 1, 1, 1, GC_FMUL }, { 1, 1, 5, GC_FMUL }, { 1, 1, 5, GC_FMUL } },
+    [SLP_OP_NE] = { { 1, 1, 1, GC_FMUL }, { 1, 1, 5, GC_FMUL }, { 1, 1, 5, GC_FMUL } },
+    [SLP_OP_LT] = { { 2, 2, 2, GC_FMUL }, { 1, 1, 5, GC_FMUL }, { 1, 1, 5, GC_FMUL } },
+    [SLP_OP_LE] = { { 2, 2, 2, GC_FMUL }, { 1, 1, 5, GC_FMUL }, { 1, 1, 5, GC_FMUL } },
+    [SLP_OP_SEL] = { { 3, 3, 3, GC_FP }, { 3, 3, 3, GC_FP }, { 3, 3, 3, GC_FP } },
+    /* (only of limbs) */
+    [SLP_OP_LOAD] = { { 1, 1, 7, GC_LOAD } },
+    [SLP_OP_STORE] = { { 1, 1, 1, GC_STORE } },
+    [SLP_OP_ADD] = { { 1, 1, 1, GC_FP } },
+    [SLP_OP_SUB] = { { 1, 1, 1, GC_FP } },
+    [SLP_OP_AND] = { { 1, 1, 1, GC_FP } },
+    [SLP_OP_OR] = { { 1, 1, 1, GC_FP } },
+    [SLP_OP_XOR] = { { 1, 1, 1, GC_FP } },
+    [SLP_OP_NEG] = { { 2, 1, 1, GC_FP } },
+    [SLP_OP_NOT] = { { 2, 2, 1, GC_FP } },
+    [SLP_OP_MUL] = { { 1, 1, 10, GC_P0 } },
+    [SLP_OP_MULLO] = { { 1, 1, 10, GC_P0 } },
+    [SLP_OP_ADC] = { { 7, 7, 4, GC_FP } },
+    [SLP_OP_SBB] = { { 7, 7, 4, GC_FP } },
+    [SLP_OP_MULHI] = { { 6, 6, 8, GC_FP } },
+    [SLP_OP_MULFULL] = { { 8, 8, 8, GC_FP } },
+    [SLP_OP_SQR] = { { 1, 1, 10, GC_P0 } },
+    [SLP_OP_FMA] = { { 2, 1, 11, GC_P0 } },
+    [SLP_OP_MUL_2EXP] = { { 1, 1, 1, GC_FMUL }, { 21, 13, 12, GC_FMUL }, { 21, 13, 12, GC_FMUL } },
+    [SLP_OP_DIV_2EXP] = { { 1, 1, 1, GC_FMUL }, { 21, 13, 12, GC_FMUL }, { 21, 13, 12, GC_FMUL } },
+    [SLP_OP_ROTL] = { { 3, 2, 2, GC_FMUL } },
+    [SLP_OP_ROTR] = { { 3, 2, 2, GC_FMUL } },
+    [SLP_OP_MIN] = { { 1, 1, 1, GC_FMUL } },
+    [SLP_OP_MAX] = { { 1, 1, 1, GC_FMUL } },
+    [SLP_OP_BROADCAST] = { { 2, 2, 5, GC_P5 } },
+    [SLP_OP_EXTRACT] = { { 3, 2, 5, GC_P5 } },
+    [SLP_OP_PERM] = { { 1, 1, 3, GC_P5 } },
+    [SLP_OP_INSERT] = { { 3, 2, 5, GC_P5 } },
+};
+
 static const slp_op_cost_struct _gc_zmm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_LOAD] = { { 1, 1, 7, GC_ZLOAD }, { 1, 1, 7, GC_ZLOAD }, { 1, 1, 7, GC_ZLOAD } },
     [SLP_OP_STORE] = { { 1, 1, 1, GC_ZSTORE }, { 1, 1, 1, GC_ZSTORE }, { 1, 1, 1, GC_ZSTORE } },
@@ -892,18 +934,19 @@ static const slp_op_cost_struct _gc_zmm_cost[SLP_OP_COUNT][3] = {
 
 /* Of limbs of 64 bits, what differs: vpcmpeqq, vpcmpgtq, vpminuq and vpmaxuq take a
  * cycle longer, by half of the units.  Without AVX-512 compares are signed, and so take
- * two flips of the top bit too, and min and max a compare and a blend.  Products are
+ * two flips of the top bit too, by a mask made for each in two instructions, and min and
+ * max a compare and a blend.  Products are
  * by those of halves (whose shifts are counted, though those of constants are made
  * before a loop), but for the low ones with AVX-512. */
 static const slp_op_cost_struct _zen4_ymm_cost64[SLP_OP_COUNT] = {
     [SLP_OP_EQ] = { 1, 1, 2, Z4_FADD },
     [SLP_OP_NE] = { 1, 1, 2, Z4_FADD },
-    [SLP_OP_LT] = { 3, 3, 3, Z4_FP },
-    [SLP_OP_LE] = { 3, 3, 3, Z4_FP },
-    [SLP_OP_MIN] = { 4, 4, 4, Z4_FP },
-    [SLP_OP_MAX] = { 4, 4, 4, Z4_FP },
-    [SLP_OP_ADC] = { 9, 9, 6, Z4_FP },
-    [SLP_OP_SBB] = { 9, 9, 6, Z4_FP },
+    [SLP_OP_LT] = { 5, 5, 4, Z4_FP },
+    [SLP_OP_LE] = { 5, 5, 4, Z4_FP },
+    [SLP_OP_MIN] = { 6, 6, 5, Z4_FP },
+    [SLP_OP_MAX] = { 6, 6, 5, Z4_FP },
+    [SLP_OP_ADC] = { 13, 13, 7, Z4_FP },
+    [SLP_OP_SBB] = { 13, 13, 7, Z4_FP },
     [SLP_OP_MUL] = { 8, 8, 7, Z4_FP },
     [SLP_OP_MULLO] = { 8, 8, 7, Z4_FP },
     [SLP_OP_SQR] = { 5, 5, 6, Z4_FP },
@@ -943,6 +986,21 @@ static const slp_op_cost_struct _gc_ymm_cost64[SLP_OP_COUNT] = {
     [SLP_OP_FMA] = { 4, 4, 16, GC_FP },
     [SLP_OP_MULHI] = { 13, 13, 11, GC_FP },
     [SLP_OP_MULFULL] = { 16, 15, 12, GC_FP },
+};
+
+static const slp_op_cost_struct _gc_avx2_cost64[SLP_OP_COUNT] = {
+    [SLP_OP_LT] = { 5, 5, 5, GC_FP },
+    [SLP_OP_LE] = { 5, 5, 5, GC_FP },
+    [SLP_OP_MIN] = { 8, 8, 8, GC_FP },
+    [SLP_OP_MAX] = { 8, 8, 8, GC_FP },
+    [SLP_OP_ADC] = { 13, 13, 8, GC_FP },
+    [SLP_OP_SBB] = { 13, 13, 8, GC_FP },
+    [SLP_OP_MUL] = { 8, 8, 9, GC_FP },
+    [SLP_OP_MULLO] = { 8, 8, 9, GC_FP },
+    [SLP_OP_SQR] = { 5, 5, 8, GC_FP },
+    [SLP_OP_FMA] = { 9, 9, 10, GC_FP },
+    [SLP_OP_MULHI] = { 13, 13, 11, GC_FP },
+    [SLP_OP_MULFULL] = { 15, 15, 12, GC_FP },
 };
 
 static const slp_op_cost_struct _gc_zmm_cost64[SLP_OP_COUNT] = {
@@ -988,6 +1046,11 @@ static const slp_op_cost_struct _gc_narrow[4][2] = {
     { { 2, 2, 1, GC_P5 }, { 2, 2, 1, GC_P5 } }
 };
 
+static const slp_op_cost_struct _gc_avx2_narrow[4][2] = {
+    { { 1, 1, 9, GC_P5 }, { 1, 1, 9, GC_P5 } },
+    { { 3, 2, 1, GC_P5 }, { 4, 3, 1, GC_P5 } }
+};
+
 static const slp_op_cost_struct _gc_zmm_narrow[4][2] = {
     { { 1, 1, 9, GC_P5 }, { 1, 1, 9, GC_P5 } },
     { { 1, 2, 1, GC_P5 }, { 1, 2, 1, GC_P5 } },
@@ -1027,11 +1090,17 @@ _machine(const slp_target_struct * t)
     static const slp_machine_struct gc = { 6, 30, 14, 2, { 27, 40 }, 7, 128, 300, 0, 0,
         GC_REST, _gc_cost, _gc_ymm_cost, 1, 1, { GC_MIN, GC_MIN }, _gc_narrow, 0, GC_MEMORY,
         _gc_ymm_cost64 };
+    static const slp_machine_struct gc_avx2 = { 6, 14, 14, 2, { 27, 40 }, 7, 128, 300, 0, 0,
+        GC_REST, _gc_cost, _gc_avx2_cost, 1, 0, { GC_MIN, GC_MIN }, _gc_avx2_narrow, 0, GC_MEMORY,
+        _gc_avx2_cost64 };
     static const slp_machine_struct gc_zmm = { 6, 30, 14, 2, { 27, 40 }, 7, 128, 300, 0, 0,
         GC_REST, _gc_cost, _gc_zmm_cost, 1, 1, { GC_MIN, { 1, 1, 4, GC_ZFP } }, _gc_zmm_narrow, 0, GC_MEMORY,
         _gc_zmm_cost64 };
     int zmm = (_slp_x86_vec(t) == 64);
 
+    if (t != NULL && (t->features & SLP_X86_EVEX) != SLP_X86_EVEX
+            && (t->model == SLP_MODEL_GOLDEN_COVE || t->model == SLP_MODEL_INTEL))
+        return &gc_avx2;
     if (t == NULL || (t->features & SLP_X86_EVEX) != SLP_X86_EVEX)
         return &zen4;
     if (t->model == SLP_MODEL_GOLDEN_COVE)

@@ -217,8 +217,8 @@ _model(void)
     /* "GenuineIntel": Sapphire Rapids and Emerald Rapids (not those with slow
        cores besides, which look the same on both) */
     if (r0[1] == 0x756e6547 && r0[3] == 0x49656e69 && r0[2] == 0x6c65746e
-            && family == 6 && (model == 0x8f || model == 0xcf))
-        return SLP_MODEL_GOLDEN_COVE;
+            && family == 6)
+        return (model == 0x8f || model == 0xcf) ? SLP_MODEL_GOLDEN_COVE : SLP_MODEL_INTEL;
 
     return SLP_MODEL_GENERIC;
 }
@@ -455,4 +455,6 @@ slp_target_print(const slp_target_t t)
         flint_printf(", zen4");
     else if (t->model == SLP_MODEL_GOLDEN_COVE)
         flint_printf(", golden cove");
+    else if (t->model == SLP_MODEL_INTEL)
+        flint_printf(", intel");
 }

@@ -390,9 +390,10 @@ model above:
   for n of up to about 50 bits.  In ns an instance for n = 2^60 - 93, batches of 512
   (2026-12-26), Zen 4 and Golden Cove: 4 products 4.19 -> 2.41, 3.74 -> 2.75; axpy of 4
   5.18 -> 2.77, 4.22 -> 3.15; Horner's rule 4.68 -> 2.72, 4.25 -> 3.19; 8 sums and a
-  product 2.63 -> 1.30, 3.56 -> 1.37.  Without AVX-512, products gain 5 % on Zen 4 and
-  on Golden Cove lose 45 %, where the tables of Zen 4 are used and vectors chosen all
-  the same.  Sums of 4 elements in batches of 512, in ns
+  product 2.63 -> 1.30, 3.56 -> 1.37.  Without AVX-512, products by vectors take 10 %
+  less time than scalar ones on Zen 4 and 45 % more on Golden Cove, whose costs without
+  it are those of all other processors of Intel too (2026-12-27); scalar ones are chosen
+  on both.  Sums of 4 elements in batches of 512, in ns
   an instance (2026-12-26): for n near 2^64 1.58 -> 0.67 on Zen 4, 1.70 -> 0.38 on
   Golden Cove, 0.78 -> 0.49 on the M4.  Estimates that are nearly equal can choose
   wrongly on the M4: Horner's rule was 4 to 8 % slower by lanes, and 8 sums and a

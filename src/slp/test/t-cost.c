@@ -580,9 +580,10 @@ _cost_512(slp_compiler_t c)
     memset(&t, 0, sizeof(t));
     opts.target = &t;
     t.arch = SLP_ARCH_X86_64;
-    for (k = 0; k < 18; k++)
+    for (k = 0; k < 24; k++)
     {
-        static const slp_model_t models[] = { SLP_MODEL_GOLDEN_COVE, SLP_MODEL_ZEN4, SLP_MODEL_GENERIC };
+        static const slp_model_t models[] = { SLP_MODEL_GOLDEN_COVE, SLP_MODEL_ZEN4, SLP_MODEL_GENERIC, SLP_MODEL_INTEL };
+        const slp_machine_struct * mach;
         int evex = k % 2;
 
         t.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | (evex ? SLP_X86_EVEX : 0);
@@ -592,6 +593,12 @@ _cost_512(slp_compiler_t c)
                             || (t.vector_bits == 0 && t.model == SLP_MODEL_GOLDEN_COVE))) ? 64 : 32))
             flint_throw(FLINT_ERROR, "vectors of %d bytes, %d bits asked for (%d, model %d)\n",
                     _slp_x86_vec(&t), t.vector_bits, evex, (int) t.model);
+
+        /* (a blend of ymm registers is one instruction on AMD, three on Intel) */
+        mach = _slp_backend(t.arch)->machine(&t);
+        if (!evex && mach->vcost[SLP_OP_SEL][0].nr
+                != ((t.model == SLP_MODEL_GOLDEN_COVE || t.model == SLP_MODEL_INTEL) ? 3 : 1))
+            flint_throw(FLINT_ERROR, "costs without AVX-512, model %d\n", (int) t.model);
     }
 
     GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
