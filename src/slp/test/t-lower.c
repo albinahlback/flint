@@ -507,8 +507,8 @@ _lower_sums(slp_t p, gr_ctx_t ctx, flint_rand_t state)
 }
 
 /* Runs p of _lower_sums (or one with its arguments) and q, p lowered, and
- * the code of p, on elements random (max = 0) or all n - 1, and len (or if
- * it is 0, a random one). */
+ * the code of p if c is not NULL, on elements random (max = 0) or all n - 1, and len
+ * (or if it is 0, a random one). */
 static void
 _lower_check_sums(slp_compiler_t c, const slp_t p, const slp_t q, flint_rand_t state, int max, int64_t len)
 {
@@ -533,7 +533,7 @@ _lower_check_sums(slp_compiler_t c, const slp_t p, const slp_t q, flint_rand_t s
 
     slp_target_host(&host);
     slp_code_init(f);
-    if (host.arch != SLP_ARCH_UNKNOWN)
+    if (c != NULL && host.arch != SLP_ARCH_UNKNOWN)
     {
         if (slp_compile(f, c, p, NULL) != SLP_SUCCESS)
             _lower_fail(p, q, n, "sums not compiled");
@@ -663,6 +663,122 @@ _lower_wide(slp_t p, gr_ctx_t ctx, int lanes, flint_rand_t state)
     for (k = 0; k < 4 && (k + 1) * lanes <= _LOWER_LEN; k++)
         slp_store(p, rp, i0, k * lanes, (k == 0) ? res[0] : (k == 1) ? res[1] : (k == 2) ? x : y);
     slp_return(p, slp_add(p, res[2], slp_extract(p, y, (int) n_randint(state, lanes))));
+}
+
+/* rp, ap, len, a, b -> what loops leave that sum products of vectors, a few in an
+ * iteration or many, added and subtracted, with squares, products by constants, elements
+ * alone and sums of these, in several sums at once and beside values carried otherwise;
+ * one loop at times in another */
+static void
+_lower_halved(slp_t p, gr_ctx_t ctx, int lanes, flint_rand_t state)
+{
+    ulong n = NMOD_CTX(ctx).n;
+    slp_arr rp, ap;
+    slp_val len, i0, v[6], s[5], res[5], out[3], a, b, x, y;
+    slp_loop l, m;
+    slong k, j, t, nr, nest = (n_randint(state, 4) == 0);
+    int32_t min = 0, mult = 1;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 64, 64, 64);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    len = slp_scalar(p, SLP_Z64);
+    a = slp_scalar(p, SLP_MAIN);
+    b = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, slp_const_z64(p, _LOWER_LEN));
+    slp_arr_len(p, ap, slp_const_z64(p, 2 * _LOWER_LEN));
+    i0 = slp_const_z64(p, 0);
+    if (n_randint(state, 3) == 0)
+    {
+        mult = 1 + (int32_t) n_randint(state, 12);
+        k = mult * (slong) n_randint(state, _LOWER_LEN / mult + 1);
+        min = n_randint(state, 2) ? (int32_t) k : 0;
+        len = slp_const_z64(p, k);
+    }
+    else if (n_randint(state, 3) == 0)
+        _lower_assume(p, len, INT64_C(1) << (6 + n_randint(state, 40)), (int) n_randint(state, _LOWER_FORMS));
+
+    s[0] = slp_broadcast(p, a, lanes);
+    s[1] = slp_load_lanes(p, ap, i0, 1, lanes);
+    s[2] = b;
+    s[3] = slp_broadcast(p, b, lanes);
+    if (nest)
+    {
+        slp_fit_length(p, 8, 16, 16);
+        s[4] = s[1];
+        m = slp_loop_begin(p, slp_const_z64(p, 1 + n_randint(state, 3)), 1, 1, 5, s);
+        for (k = 0; k < 3; k++)
+            s[k] = slp_loop_carried(m, k);
+    }
+    slp_fit_length(p, 16, 16, 16);
+    l = slp_loop_begin(p, len, min, mult, 4, s);
+    v[0] = slp_load_lanes(p, ap, l.index, 0, lanes);
+    v[1] = slp_load_lanes(p, ap, l.index, _LOWER_LEN - lanes, lanes);
+    v[2] = slp_load_lanes(p, ap, l.index, (int32_t) n_randint(state, _LOWER_LEN - lanes + 1), lanes);
+    v[3] = slp_broadcast(p, slp_loop_carried(l, 2), lanes);
+    v[4] = slp_broadcast(p, _lower_const(p, n_randint(state, 2) ? n - 1 : n_randlimb(state) % n), lanes);
+    v[5] = slp_broadcast(p, _lower_const(p, (n_randint(state, 3) << (32 * n_randint(state, 2))) % n), lanes);
+    for (j = 0; j < 2; j++)
+    {
+        x = slp_loop_carried(l, j);
+        nr = 1 + n_randint(state, n_randint(state, 4) ? 3 : 20);
+        for (k = 0; k < nr; k++)
+        {
+            int sub = (n_randint(state, 3) == 0);
+
+            slp_fit_length(p, 40, 40, 0);
+            if (n_randint(state, 3) == 0)
+            {
+                x = slp_fma(p, v[n_randint(state, 6)], v[n_randint(state, 6)], x);
+                continue;
+            }
+            y = n_randint(state, 4) ? slp_mul(p, v[n_randint(state, 6)], v[n_randint(state, 6)]) : v[n_randint(state, 6)];
+            for (t = n_randint(state, 4); t > 0; t--)
+            {
+                slp_val z = v[n_randint(state, 6)];
+
+                switch (n_randint(state, 5))
+                {
+                    case 0: y = slp_fma(p, z, v[n_randint(state, 6)], y); break;
+                    case 1: y = slp_sub(p, y, slp_mul(p, z, v[n_randint(state, 6)])); break;
+                    case 2: y = slp_sub(p, z, y); break;
+                    case 3: y = slp_sub(p, slp_sqr(p, z), y); break;
+                    default: y = slp_add(p, slp_sqr(p, z), y); break;
+                }
+            }
+            x = sub ? slp_sub(p, x, y) : n_randint(state, 2) ? slp_add(p, x, y) : slp_add(p, y, x);
+        }
+        out[j] = x;
+    }
+    slp_fit_length(p, 16, 16, 16);
+    s[0] = out[0];
+    s[1] = out[1];
+    s[2] = slp_fma(p, slp_load(p, ap, l.index, 0), a, slp_loop_carried(l, 2));
+    /* (no sum of the others, or one of elements alone, or one of none) */
+    s[3] = (nr % 3 == 0) ? slp_mul(p, slp_loop_carried(l, 3), v[0]) : (nr % 3 == 1)
+        ? slp_add(p, slp_loop_carried(l, 3), v[1]) : slp_loop_carried(l, 3);
+    slp_loop_end(p, l, s, res);
+    if (nest)
+    {
+        slp_fit_length(p, 16, 16, 16);
+        /* (what a loop leaves as a term) */
+        res[0] = slp_fma(p, res[1], res[1], res[0]);
+        x = slp_loop_carried(m, 3);
+        x = slp_add(p, slp_fma(p, res[1], res[1], x), res[3]);
+        res[4] = slp_fma(p, res[1], res[0], slp_loop_carried(m, 4));
+        res[3] = x;
+        slp_loop_end(p, m, res, res);
+        res[1] = slp_add(p, res[1], res[4]);
+    }
+
+    slp_fit_length(p, 16, 16, 16);
+    out[0] = res[0];
+    out[1] = res[1];
+    out[2] = slp_sub(p, slp_mul(p, res[0], res[3]), res[1]);
+    for (k = 0; k < 3 && (k + 1) * lanes <= _LOWER_LEN; k++)
+        slp_store(p, rp, i0, (int32_t) (k * lanes), out[k]);
+    slp_return(p, slp_add(p, res[2], slp_extract(p, res[3], (int) n_randint(state, lanes))));
 }
 
 /* ap, len -> the sum of the squares of ap by a loop, with facts on len of
@@ -1051,6 +1167,76 @@ TEST_FUNCTION_START(slp_lower, state)
                 _lower_fail(p, q, n, "lanes not lowered");
             _lower_check_sums(c, p, q, state, 1, 0);
             _lower_check_sums(c, p, q, state, 0, 0);
+            slp_clear(p);
+            slp_clear(q);
+            gr_ctx_clear(ctx);
+            gr_ctx_clear(limb);
+        }
+
+        /* there, sums of products of halves, over blocks of a few iterations at times */
+        for (iter = 0; iter < 3000 * flint_test_multiplier() && k0 == 1; iter++)
+        {
+            ulong n = n_randint(state, 4) ? _vec_columns_modulus(state) : _lower_modulus(state, e);
+            int how = SLP_LOWER_HALVES | (int) n_randint(state, 2);
+            gr_ctx_t ctx, limb;
+            slp_t p, q;
+
+            if (n_randint(state, 3))
+                how |= SLP_LOWER_PIECE(1 + (int) n_randint(state, 6));
+            _lower_ctx(ctx, limb, n, e, w);
+            _lower_halved(p, ctx, 2 + (int) n_randint(state, 7), state);
+            slp_init(q, limb);
+            if (_lower(q, p, how) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+                _lower_fail(p, q, n, "sums in halves not lowered");
+            _lower_check_sums(NULL, p, q, state, 1, 0);
+            _lower_check_sums(NULL, p, q, state, 0, 0);
+            _lower_check_sums(NULL, p, q, state, 0, _LOWER_LEN);
+            if (iter % 8 == 0)
+                _lower_check_sums(c, p, q, state, iter % 16 == 0, 0);
+            slp_clear(p);
+            slp_clear(q);
+            gr_ctx_clear(ctx);
+            gr_ctx_clear(limb);
+        }
+
+        /* how many values these are, and whether the loop is cut: for n of so many bits,
+           and at most 2^k iterations if k is not 0 */
+        for (iter = 0; iter < 14 && k0 == 1; iter++)
+        {
+            static const struct { int bits, k, carried, loops; } known[14] = {
+                { 33, 0, 4, 2 }, { 40, 0, 4, 2 }, { 50, 0, 4, 2 }, { 54, 0, 5, 2 }, { 60, 0, 6, 2 },
+                { 63, 0, 6, 2 }, { 64, 0, 6, 2 }, { 50, 12, 4, 1 }, { 50, 20, 5, 1 }, { 60, 3, 4, 1 },
+                { 60, 2, 4, 1 }, { 64, 29, 6, 1 }, { 64, 40, 6, 2 }, { 63, 30, 6, 1 } };
+            ulong n = (UWORD_MAX >> (64 - known[iter].bits)) - 58;
+            gr_ctx_t ctx, limb;
+            slp_t p, q;
+            slp_arr ap;
+            slp_val len, s, x;
+            slp_loop l;
+
+            _lower_ctx(ctx, limb, n, e, w);
+            slp_init(p, ctx);
+            slp_fit_length(p, 16, 16, 16);
+            ap = slp_input(p, SLP_MAIN);
+            len = slp_scalar(p, SLP_Z64);
+            slp_arr_len(p, ap, slp_const_z64(p, 4));
+            if (known[iter].k != 0)
+                slp_assume(p, slp_le(p, len, slp_const_z64(p, INT64_C(1) << known[iter].k)));
+            s = slp_load_lanes(p, ap, slp_const_z64(p, 0), 0, 2);
+            l = slp_loop_begin(p, len, 0, 1, 1, &s);
+            x = slp_load_lanes(p, ap, slp_const_z64(p, 0), 2, 2);
+            s = slp_fma(p, x, slp_load_lanes(p, ap, slp_const_z64(p, 0), 1, 2), slp_loop_carried(l, 0));
+            slp_loop_end(p, l, &s, &s);
+            slp_return(p, slp_extract(p, s, 0));
+            slp_init(q, limb);
+            if (_lower(q, p, SLP_LOWER_HALVES) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+                _lower_fail(p, q, n, "a sum in halves not lowered");
+            if (_lower_carried(q) != known[iter].carried || _lower_count(q, SLP_OP_LOOP_END) != known[iter].loops)
+            {
+                flint_printf("%d bits, 2^%d: %wd carried, %wd loops\n", known[iter].bits, known[iter].k,
+                    _lower_carried(q), (slong) _lower_count(q, SLP_OP_LOOP_END));
+                _lower_fail(p, q, n, "a sum in halves carried otherwise than expected");
+            }
             slp_clear(p);
             slp_clear(q);
             gr_ctx_clear(ctx);

@@ -388,13 +388,15 @@ model above:
   scalars are reduced by UDIVREM_2BY1, and vectors by Barrett's reduction with two
   corrections, or that division written out where these do not do, as for n > 2^63.
   Sums of two products or more for n < 2^62 are kept in columns of products of halves
-  of them (see lower.c), but not where a loop carries them: for those, and for greater n,
-  the products are still made whole.  To come: loops, then doubles and IFMA for n of up
-  to about 50 bits.
+  of them (see lower.c).  Where a loop carries sums with products, they are of halves for
+  every n, each column in a sum mod 2^64 and one of high halves, with no carries: 16
+  operations a product for n < 2^63, or 18.  A loop not known to run less than about 2^31
+  times is cut into blocks, reduced one by one.  In straight-line sums for greater n the
+  products are still made whole.  To come: doubles and IFMA for n of up to about 50 bits.
 
   Cycles an instance by p-bench (2026-12-27; b_zadd60 and so on: 4 sums, products or
-  fmas, a dot product of 4 terms, a polynomial of 4 coefficients, and 7 sums and a
-  product; n = 2^60 - 93, 2^63 - 25 and the first prime above 2^63), for one lane ->
+  fmas, a dot product of 4 terms, a polynomial of 4 coefficients, 7 sums and a
+  product, and b_zdotn a dot product of 32 terms by a loop of any length; n = 2^60 - 93, 2^63 - 25 and the first prime above 2^63), for one lane ->
   as slp_plan chooses:
 
   | | Zen 4: 60 | 63 | 64 | Golden Cove: 60 | 63 | 64 |
@@ -404,16 +406,22 @@ model above:
   | b_zaxpy | 24.8 -> 13.4 | 29.1 -> 13.0 | 26.3 -> 16.8 | 16.8 -> 12.6 | 23.2 -> 12.4 | 19.0 -> 15.5 |
   | b_zdot | 11.3 -> 5.5 | 14.4 -> 9.4 | 16.8 -> 12.6 | 7.7 -> 5.3 | 10.4 | 13.5 |
   | b_zeval | 22.4 -> 13.1 | 17.7 -> 12.7 | 21.8 -> 17.2 | 16.9 -> 12.7 | 15.9 -> 12.5 | 19.8 -> 16.1 |
+  | b_zdotn | 101 -> 44.7 | 100 -> 44.7 | 98.5 -> 46.1 | 79.5 -> 43.9 | 79.5 -> 43.1 | 78.2 -> 44.3 |
   | b_zsum | 15.3 -> 5.9 | 17.5 -> 5.8 | 16.4 -> 9.0 | 12.6 -> 5.3 | 13.9 -> 5.2 | 14.1 -> 7.2 |
 
   Without AVX-512 (SLP_BENCH_AVX2) products gain on Zen 4 alone, for n < 2^63 (b_zmul60
-  20.2 -> 15.8, b_zmul63 25.5 -> 15.4, b_zdot60 11.3 -> 7.2), and b_zaxpy60 is left to scalars; on Golden Cove,
+  20.2 -> 15.8, b_zmul63 25.5 -> 15.4, b_zdot60 11.3 -> 7.2, b_zaxpy60 24.8 -> 19.3, b_zeval60
+  22.4 -> 16.5), and for loops of products for every n (b_zdotn60 110 -> 63.5); on Golden Cove,
   whose costs without it are those of all other processors of Intel too, scalar products
   are chosen, and sums gain (b_zadd60 6.11 -> 2.07).  There a mod n for a < 2 n < 2^64 is
   chosen by the sign of a - n (a blend), as a min takes six instructions.  On the M4
   estimates are nearly equal, and choose wrongly by up to 15 % (b_zdot63 7.0 by one
   lane, 8.1 as chosen).  Loops over one array (zmul62 and so on) are not marked
-  independent, and so are scalar.
+  independent, and so are scalar, but for zdot50_v to zdot64_v.  Of 256 terms those take
+  1.5 cycles a term on Zen 4, for 2.3 (zdot50_v 1.2), but of 16 terms 4.9 to 5.3, for 3.1, as 64
+  are assumed if slp_loop_expect does not say; on Golden Cove they are left to scalars (1.58),
+  but for zdot50_v without AVX-512 (1.25).  There, without AVX-512, b_zdotn60 is too (79.5; 63.0 by 4
+  lanes): its scalar loop takes 2.4 cycles a term, and is thought to take 1.5.
   Not measured at run time (slp_compiler_measure): compares, min and max are then taken
   to cost what they do on limbs of 32 bits.  Elements of less than 64 bits beside others
   of 64 are loaded and stored one by one.

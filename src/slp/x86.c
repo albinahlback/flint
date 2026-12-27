@@ -570,8 +570,10 @@ static const slp_op_cost_struct _zen4_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_MUL] = { { 1, 1, 3, Z4_MUL }, { 1, 1, 3, Z4_FMUL }, { 1, 1, 3, Z4_FMUL } },
     [SLP_OP_SQR] = { { 1, 1, 3, Z4_MUL }, { 1, 1, 3, Z4_FMUL }, { 1, 1, 3, Z4_FMUL } },
     [SLP_OP_MULLO] = { { 1, 1, 3, Z4_MUL }, { 0 }, { 0 } },
-    [SLP_OP_MULHI] = { { 1, 1, 3, Z4_MUL }, { 0 }, { 0 } },
-    [SLP_OP_MULFULL] = { { 1, 1, 3, Z4_MUL }, { 0 }, { 0 } },
+    /* (alone 1.26 cycles each, but with the sums and reductions they are made for
+       2: a mulx, add, adc and adc take 2.05, or 1.87 if unrolled) */
+    [SLP_OP_MULHI] = { { 2, 2, 3, Z4_MUL }, { 0 }, { 0 } },
+    [SLP_OP_MULFULL] = { { 2, 2, 3, Z4_MUL }, { 0 }, { 0 } },
     [SLP_OP_FMA] = { { 2, 1, 4, Z4_MUL }, { 1, 1, 4, Z4_FMUL }, { 1, 1, 4, Z4_FMUL } },
     [SLP_OP_DIV] = { { 1, 7, 12, Z4_DIV }, { 1, 3, 11, Z4_FDIV }, { 1, 5, 13, Z4_FDIV } },
     [SLP_OP_INV] = { { 1, 7, 12, Z4_DIV }, { 1, 3, 11, Z4_FDIV }, { 1, 5, 13, Z4_FDIV } },

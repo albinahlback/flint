@@ -9,6 +9,8 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <math.h>
+#include <string.h>
 #include "ulong_extras.h"
 #include "mpn_extras.h"
 #include "nmod.h"
@@ -91,6 +93,20 @@
  * of a column to the next one, are needed only every few terms, where the bound of a
  * column says so, and to make limbs of them in the end.
  *
+ * On such vectors a chain with products in it is, for every n >= 2^32, a chain of
+ * halves: x y = p0 + p1 2^32 + p2 2^64, where p1 is the sum of two products of halves.
+ * The columns p0, p1 and p2 of an iteration are each added up, as far as the sum t is
+ * sure to fit a limb, and then t is added to one sum mod 2^64, L, and t >> 32 to
+ * another, H.  With less than 2^31 such t, the sum of their low halves is
+ * L - H 2^32, exactly, so that nothing needs a carry in the loop.  H is left out where
+ * L does not overflow.  What is subtracted is x (n - y).  If the loop is not known to
+ * run seldom enough, it is made one of blocks of 2^k iterations,
+ *
+ *     loop ((len - 1) >> k) + 1: with b = i << k,
+ *         loop min(len - b, 2^k): with j = b + l, body at j
+ *
+ * with the sums reduced after each; k is at least MIN_PIECE where that leaves out an H.
+ *
  * For n = 2^k, the ring ops need nothing reduced: values are any limbs that
  * are right mod n, masked only where they are used otherwise.
  *
@@ -107,6 +123,16 @@
  * are used, or 2^128 for W = 32. */
 #define NR_BOUND 4
 #define MAX_WIDE 4
+
+/* The most values that one of p carried by a loop is carried as: a wide value, or L
+ * and H of three columns. */
+#define MAX_CARRIED 6
+
+/* Sums in halves: of loops cut into blocks of 2^k iterations, the least k to leave
+ * an H out for (it saves 2 instructions an iteration, for some 60 a block), and the
+ * least of all. */
+#define MIN_PIECE 12
+#define MIN_PIECE_ANY 6
 
 /* More than any op here takes: the most is less than 10 instructions for
  * the terms, 4 for their sum, and 70 to reduce 4 limbs (by a reduction of a
@@ -145,6 +171,33 @@ typedef struct
 }
 _acc_struct;
 
+/* A chain in halves.  Column k is of weight 2^(32 k). */
+typedef struct
+{
+    /* of an iteration: */
+    ulong inc[NR_BOUND];        /* the most it adds, */
+    ulong most[3][2];           /* and to each column, */
+    ulong nr[3];                /* in so many t */
+    int products;               /* and how many products */
+    int fits;                   /* whether that is all right */
+    /* while being made: t, and the most it may be (none if 0) */
+    slp_val t[3];
+    ulong b[3];
+    /* the sums, SLP_NONE if left out */
+    slp_val lo[3], hi[3];
+    int has_lo[3], has_hi[3];
+    ulong trip;                 /* the most iterations until it is reduced */
+}
+_halved_struct;
+
+/* A loop made one of blocks of 2^k iterations: the two. */
+typedef struct
+{
+    int k;
+    slp_loop outer, inner;
+}
+_piece_struct;
+
 typedef struct
 {
     slp_ptr q;
@@ -160,6 +213,8 @@ typedef struct
     int red;                /* RED_* */
     int signs;              /* whether to select by top bits */
     int radix;              /* r of the columns, or 0 if there are none */
+    int halves;             /* whether to have chains in halves, */
+    int piece;              /* and of at most 2^piece iterations if not 0 (to test) */
     int max_wide;           /* the most limbs of a wide value */
     slp_val nv;             /* n, or SLP_NONE before its first use */
     slp_arena_ptr ar;
@@ -167,6 +222,8 @@ typedef struct
     /* by value of p */
     _wide_struct ** wide;   /* if it is not reduced, else NULL */
     _acc_struct ** acc;     /* of the values of a chain, else NULL */
+    _halved_struct ** halved;   /* of the values of a chain in halves, and those that
+                               are only terms of it, else NULL; if halves */
     uint32_t * use;         /* the instruction of its last use */
     uint8_t * slot;         /* the operand it is there */
     uint8_t * nr_use;       /* its uses, 2 if more */
@@ -177,6 +234,8 @@ typedef struct
 
     /* by instruction of p: the one that began the block it is in */
     uint32_t * block;
+    _piece_struct ** pieces;    /* by LOOP_BEGIN: if it is cut, else NULL; if halves */
+    ulong * stack;          /* room for the terms of a sum; if halves */
 
     /* the facts that hold here, in the order learnt */
     _fact_struct * fact;
@@ -1175,6 +1234,324 @@ _facts(slp_lower_struct * o, slong ix)
     }
 }
 
+/* Chains in halves ***********************************************************/
+
+/* Adds t of column k to the sums, or if o->q is not being made yet (make = 0),
+ * counts it. */
+static void
+_halved_flush(slp_lower_struct * o, _halved_struct * h, int k, int make)
+{
+    slp_ptr q = o->q;
+
+    if (h->b[k] == 0)
+        return;
+    if (make)
+    {
+        h->lo[k] = slp_add(q, h->lo[k], h->t[k]);
+        if (h->has_hi[k])
+            h->hi[k] = slp_add(q, h->hi[k], _shr(o, h->t[k], 32));
+    }
+    else
+    {
+        add_ssaaaa(h->most[k][1], h->most[k][0], h->most[k][1], h->most[k][0], 0, h->b[k]);
+        h->nr[k]++;
+    }
+    h->b[k] = 0;
+}
+
+/* Adds v, at most b, to column k. */
+static void
+_halved_add(slp_lower_struct * o, _halved_struct * h, int k, slp_val v, ulong b, int make)
+{
+    if (b > UWORD_MAX - h->b[k])
+        _halved_flush(o, h, k, make);
+    if (make && b != 0)
+        h->t[k] = (h->b[k] == 0) ? v : slp_add(o->q, h->t[k], v);
+    h->b[k] += b;
+}
+
+/* The operand v of p, or n - v if neg, by halves, and the most they may be;
+ * returns the most it may be itself. */
+static ulong
+_halved_operand(slp_lower_struct * o, slp_val * x, ulong * b, slp_val v, int neg, int make)
+{
+    ulong most = o->n - !neg;
+
+    x[0] = x[1] = SLP_NONE;
+    if (_is_const(o->p, v))
+    {
+        most = _const(o, v);
+        if (neg && most != 0)
+            most = o->n - most;
+        b[0] = most & UINT32_MAX;
+        b[1] = most >> 32;
+        if (make)
+        {
+            x[0] = _limb(o, b[0]);
+            x[1] = _limb(o, b[1]);
+        }
+        return most;
+    }
+
+    b[0] = UINT32_MAX;
+    b[1] = most >> 32;
+    if (make)
+    {
+        v = _map(o, v);
+        if (neg)
+            v = slp_sub(o->q, _n(o), v);
+        x[0] = slp_and(o->q, v, _limb(o, UINT32_MAX));
+        x[1] = _shr(o, v, 32);
+    }
+    return most;
+}
+
+/* Adds x y to h, or -x y if neg, for x and y of p. */
+static void
+_halved_product(slp_lower_struct * o, _halved_struct * h, slp_val x, slp_val y, int neg, int make)
+{
+    slp_val a[2], b[2];
+    ulong ab[2], bb[2], m[NR_BOUND], ma, mb;
+    int i, j, twice = (x == y && !neg);
+
+    if (neg && _is_const(o->p, x))
+        FLINT_SWAP(slp_val, x, y);
+
+    ma = _halved_operand(o, a, ab, x, 0, make);
+    if (twice)
+    {
+        b[0] = a[0], b[1] = a[1];
+        bb[0] = ab[0], bb[1] = ab[1];
+        mb = ma;
+    }
+    else
+        mb = _halved_operand(o, b, bb, y, neg, make);
+
+    if (!make)
+    {
+        _bound_set_ui(m, 0);
+        umul_ppmm(m[1], m[0], ma, mb);
+        h->fits &= (mpn_add_n(h->inc, h->inc, m, NR_BOUND) == 0);
+        h->products++;
+    }
+
+    for (i = 0; i < 2; i++)
+        for (j = twice ? i : 0; j < 2; j++)
+        {
+            ulong most = ab[i] * bb[j];
+            slp_val v = (make && most != 0) ? slp_mul(o->q, a[i], b[j]) : SLP_NONE;
+
+            if (most == 0)
+                continue;
+            if (twice && i != j && most <= UWORD_MAX / 2)
+            {
+                if (make)
+                    v = _shl(o, v, 1);
+                most *= 2;
+            }
+            else if (twice && i != j)
+                _halved_add(o, h, i + j, v, most, make);
+            _halved_add(o, h, i + j, v, most, make);
+        }
+}
+
+/* Whether v is the sum of terms of its own that a chain may take instead. */
+static int
+_halved_opens(const slp_lower_struct * o, slp_val v)
+{
+    return o->wide[v] != NULL && o->p->vals[v].kind == SLP_VAL_INS && _is_ring(o->p, o->p->ins + o->p->vals[v].aux);
+}
+
+/* Adds what ins, an op of the chain h, adds to it. */
+static void
+_halved_terms(slp_lower_struct * o, _halved_struct * h, slp_ins_srcptr ins, int make)
+{
+    slp_srcptr p = o->p;
+    ulong * stack = o->stack;
+    slong nr = 0;
+    int first = 1;
+
+    /* (each is 2 v, or 2 v + 1 if it is subtracted) */
+    for ( ; ; )
+    {
+        const uint32_t * s = ins->in;
+        int neg = 0, k;
+        slp_val v;
+
+        if (make)
+            slp_fit_length(o->q, NR_ROOM_INS, NR_ROOM_VALS, 0);
+
+        if (!first)
+        {
+            if (nr == 0)
+                break;
+            v = (slp_val) (stack[--nr] >> 1);
+            neg = (int) (stack[nr] & 1);
+
+            /* (in the second pass, those opened in the first are marked) */
+            if (make ? (o->halved[v] == NULL) : !_halved_opens(o, v))
+            {
+                ulong most = o->n - !neg;
+
+                if (make)
+                {
+                    v = _map(o, v);
+                    if (neg)
+                        v = slp_sub(o->q, _n(o), v);
+                }
+                else
+                    h->fits &= (mpn_add_1(h->inc, h->inc, NR_BOUND, most) == 0);
+                _halved_add(o, h, 0, v, most, make);
+                continue;
+            }
+            ins = p->ins + p->vals[v].aux;
+            s = ins->in;
+        }
+
+        switch (ins->op)
+        {
+            case SLP_OP_ADD:
+            case SLP_OP_SUB:
+                for (k = 1; k >= 0; k--)
+                    if (!first || o->acc[s[k]] == NULL)
+                        stack[nr++] = 2 * (ulong) s[k] + (neg ^ (k == 1 && ins->op == SLP_OP_SUB));
+                break;
+            default:
+                FLINT_ASSERT(ins->op == SLP_OP_MUL || ins->op == SLP_OP_SQR || ins->op == SLP_OP_FMA);
+                _halved_product(o, h, s[0], s[(ins->op == SLP_OP_SQR) ? 0 : 1], neg, make);
+                if (ins->op == SLP_OP_FMA && !first)
+                    stack[nr++] = 2 * (ulong) s[2] + neg;
+        }
+        first = 0;
+    }
+}
+
+/* The most iterations that a chain h may be summed over for the sums of low halves to
+ * be right, if it has all H. */
+static ulong
+_halved_trip(const _halved_struct * h)
+{
+    ulong nr = FLINT_MAX(h->nr[0], FLINT_MAX(h->nr[1], h->nr[2]));
+
+    return ((UWORD(1) << 31) - 1) / FLINT_MAX(nr, 1);
+}
+
+/* Whether L of column k does not overflow in trip iterations (with room for _col_add). */
+static int
+_halved_low(const slp_lower_struct * o, const _halved_struct * h, int k, ulong trip)
+{
+    ulong hi, lo, x = (k == 0) ? o->n - 1 : 0;
+
+    if (h->most[k][1] != 0)
+        return 0;
+    umul_ppmm(hi, lo, h->most[k][0], trip);
+    return hi == 0 && x <= UWORD_MAX - UINT32_MAX && lo <= UWORD_MAX - UINT32_MAX - x;
+}
+
+/* Decides which chains of the loop from b to ix, that runs trip times at most, are in
+ * halves, and whether it is cut for them. */
+static void
+_halved_chains(slp_lower_struct * o, slong b, slong ix, ulong trip)
+{
+    slp_srcptr p = o->p;
+    slp_ins_srcptr begin = p->ins + b;
+    slong nr = begin->nr_out - 1, k;
+    int piece = 0, any = 0, j;
+
+    /* (a loop with SEAMs has other counts) */
+    for (k = b; k < ix; k++)
+        if (p->ins[k].op == SLP_OP_SEAM)
+            return;
+
+    for (k = 0; k < nr; k++)
+    {
+        slp_val c = begin->out0 + 1 + k, v;
+        _halved_struct * h;
+        ulong most;
+
+        if (o->acc[c] == NULL || p->vals[c].lanes == 1)
+            continue;
+
+        h = _slp_arena_alloc(o->ar, sizeof(_halved_struct));
+        memset(h, 0, sizeof(_halved_struct));
+        h->fits = 1;
+        for (v = c; (v = _chain_next(o, v, b)) != SLP_NONE; )
+            _halved_terms(o, h, p->ins + p->vals[v].aux, 0);
+        for (j = 0; j < 3; j++)
+            _halved_flush(o, h, j, 0);
+
+        most = _halved_trip(h);
+        if (!h->fits || h->products == 0 || most < (UWORD(1) << MIN_PIECE_ANY))
+            continue;
+
+        if (trip > most || (o->piece != 0 && trip >> o->piece != 0))
+        {
+            int m = FLINT_BIT_COUNT(most) - 1;
+
+            for (j = 0; j < 3; j++)
+            {
+                int i = m;
+
+                while (i >= MIN_PIECE && !_halved_low(o, h, j, UWORD(1) << i))
+                    i--;
+                if (i >= MIN_PIECE)
+                    m = i;
+            }
+            if (o->piece != 0)
+                m = FLINT_MIN(m, o->piece);
+            piece = (piece == 0) ? m : FLINT_MIN(piece, m);
+        }
+        o->halved[c] = h;
+        any = 1;
+    }
+    if (!any)
+        return;
+
+    if (piece != 0)
+    {
+        o->pieces[b] = _slp_arena_alloc(o->ar, sizeof(_piece_struct));
+        o->pieces[b]->k = piece;
+        trip = UWORD(1) << piece;
+    }
+
+    for (k = 0; k < nr; k++)
+    {
+        slp_val c = begin->out0 + 1 + k, v;
+        _halved_struct * h = o->halved[c];
+
+        if (h == NULL)
+            continue;
+        h->trip = trip;
+        for (j = 0; j < 3; j++)
+        {
+            h->has_lo[j] = (j == 0 || h->nr[j] != 0);
+            h->has_hi[j] = h->has_lo[j] && !_halved_low(o, h, j, trip);
+        }
+        for (v = c; (v = _chain_next(o, v, b)) != SLP_NONE; )
+            o->halved[v] = h;
+    }
+
+    /* the terms, from the last: those a chain takes, or that such a term is of */
+    for (k = ix - 1; k > b; k--)
+    {
+        slp_ins_srcptr ins = p->ins + k;
+        slp_val v = ins->out0;
+
+        if (o->block[k] != (uint32_t) b)
+            continue;
+        if (_is_ring(p, ins))
+        {
+            if (o->wide[v] != NULL)
+                o->halved[v] = o->halved[p->ins[o->use[v]].out0];
+        }
+        else
+            /* (what inner loops leave) */
+            for (j = 0; j < ins->nr_out && ins->op == SLP_OP_LOOP_END; j++)
+                if (o->wide[v + j] != NULL && o->halved[p->ins[o->use[v + j]].out0] != NULL)
+                    o->wide[v + j] = NULL;
+    }
+}
+
 /* Decides which chains of the loop that instruction ix ends to carry
  * unreduced, now that what they add is known. */
 static void
@@ -1188,6 +1565,14 @@ _end_chains(slp_lower_struct * o, slong ix)
     slong k, nr_slots = ins->nr_in;
     ulong trip = (ulong) FLINT_MAX(_most(o, nv), 0);
 
+    if (o->halves)
+    {
+        _halved_chains(o, b, ix, trip);
+        for (k = 0; k < ins->nr_in; k++)
+            if (o->halved[begin->out0 + 1 + k] != NULL)
+                nr_slots += MAX_CARRIED - 1;
+    }
+
     for (k = 0; k < ins->nr_in; k++)
     {
         slp_val c = begin->out0 + 1 + k, v;
@@ -1196,7 +1581,7 @@ _end_chains(slp_lower_struct * o, slong ix)
         _wide_struct * w;
         int fold = 0;
 
-        if (acc == NULL)
+        if (acc == NULL || (o->halves && o->halved[c] != NULL))
             continue;
 
         _bound_set_ui(bound, 0);
@@ -1277,7 +1662,7 @@ _columns(slp_lower_struct * o)
 
         if (!_is_ring(p, ins))
             continue;
-        if (o->acc[ins->out0] != NULL && o->wide[ins->out0] != NULL)
+        if (o->acc[ins->out0] != NULL && (o->wide[ins->out0] != NULL || o->halved[ins->out0] != NULL))
             continue;
         nr[ins->out0] = (ins->op == SLP_OP_MUL || ins->op == SLP_OP_SQR || ins->op == SLP_OP_FMA);
         for (k = 0; k < ins->nr_in; k++)
@@ -1290,7 +1675,7 @@ _columns(slp_lower_struct * o)
         slp_ins_srcptr ins = p->ins + ix;
         slp_val v = ins->out0;
 
-        if (!_is_ring(p, ins) || (o->acc[v] != NULL && o->wide[v] != NULL))
+        if (!_is_ring(p, ins) || (o->acc[v] != NULL && (o->wide[v] != NULL || o->halved[v] != NULL)))
             continue;
         o->cols[v] = (o->wide[v] != NULL) ? o->cols[p->ins[o->use[v]].out0]
             : (nr[v] >= 2 && p->vals[v].lanes > 1);
@@ -1637,6 +2022,88 @@ _lower_cols(slp_lower_struct * o, slp_ins_srcptr ins)
         o->map[ins->out0] = _cols_reduce(o, &w);
 }
 
+/* The values that h is carried in, to s, or set to those of s; returns how many. */
+static slong
+_halved_get(slp_val * s, const _halved_struct * h)
+{
+    slong n = 0;
+    int k;
+
+    for (k = 0; k < 3; k++)
+    {
+        if (h->has_lo[k])
+            s[n++] = h->lo[k];
+        if (h->has_hi[k])
+            s[n++] = h->hi[k];
+    }
+    return n;
+}
+
+static slong
+_halved_set(_halved_struct * h, const slp_val * s)
+{
+    slong n = 0;
+    int k;
+
+    for (k = 0; k < 3; k++)
+    {
+        if (h->has_lo[k])
+            h->lo[k] = s[n++];
+        if (h->has_hi[k])
+            h->hi[k] = s[n++];
+    }
+    return n;
+}
+
+/* h as it is where the loop begins with v. */
+static void
+_halved_start(slp_lower_struct * o, _halved_struct * h, slp_val v)
+{
+    int k;
+
+    for (k = 0; k < 3; k++)
+        h->lo[k] = h->hi[k] = _limb(o, 0);
+    h->lo[0] = v;
+    if (h->has_hi[0])
+        h->hi[0] = _shr(o, v, 32);
+}
+
+/* h mod n, where the loop ends. */
+static slp_val
+_halved_reduce(slp_lower_struct * o, _halved_struct * h)
+{
+    _wide_struct w;
+    int radix = o->radix, k;
+    slp_val r;
+
+    w.nr = 0;
+    w.fold = 0;
+    mpn_mul_1(w.bound, h->inc, NR_BOUND, h->trip);
+    mpn_add_1(w.bound, w.bound, NR_BOUND, o->n - 1);
+
+    o->radix = 32;
+    for (k = 0; k < 3; k++)
+    {
+        ulong x = (k == 0) ? o->n - 1 : 0;
+
+        if (!h->has_lo[k])
+            continue;
+        if (h->has_hi[k])
+        {
+            /* (less than 2^31 terms below 2^32) */
+            ulong b = (h->nr[k] * h->trip + 1) * UINT32_MAX;
+
+            _col_add(o, &w, k, slp_sub(o->q, h->lo[k], _shl(o, h->hi[k], 32)), b);
+            _col_add(o, &w, k + 1, h->hi[k], b);
+        }
+        else
+            _col_add(o, &w, k, h->lo[k], h->most[k][0] * h->trip + x);
+    }
+    r = _cols_reduce(o, &w);
+    o->radix = radix;
+    return r;
+}
+
 /* A sum with operands or a result not reduced. */
 static void
 _lower_sum(slp_lower_struct * o, slp_ins_srcptr ins)
@@ -1739,75 +2206,192 @@ _lower_mask(slp_lower_struct * o, slp_ins_srcptr ins)
     return SLP_SUCCESS;
 }
 
-/* A LOOP_BEGIN or LOOP_END, the wide values it carries as their limbs, the
- * others as they are; t and u have room for the operands. */
+/* What value k that the loop at begin carries is, where it is carried or left, from the
+ * values s of q; returns how many it takes.  where is the value of p it is then. */
+static slong
+_carried(slp_lower_struct * o, slp_ins_srcptr begin, slong k, slp_val where, const slp_val * s)
+{
+    slp_val c = begin->out0 + 1 + k;
+    const _wide_struct * w = o->wide[c];
+    int i;
+
+    if (o->halves && o->halved[c] != NULL && where == c)
+        return _halved_set(o->halved[c], s);
+    if (w == NULL)
+    {
+        o->map[where] = s[0];
+        return 1;
+    }
+
+    if (o->wide[where] != NULL)
+        for (i = 0; i < w->nr; i++)
+            o->wide[where]->limb[i] = s[i];
+    else
+    {
+        slp_fit_length(o->q, NR_ROOM_INS, NR_ROOM_VALS, 0);
+        o->lanes = o->p->vals[where].lanes;
+        o->map[where] = (o->red == RED_MASK) ? _mask(o, s[0]) : _reduce(o, s, w->nr, w->bound);
+    }
+    return w->nr;
+}
+
+/* The loop of n values t that is the LOOP_BEGIN ins, of len iterations. */
+static slp_loop
+_begin_loop(slp_lower_struct * o, slp_ins_srcptr ins, slp_val len, int32_t min, int32_t mult, slong n, const slp_val * t)
+{
+    slp_loop l;
+
+    slp_fit_length(o->q, 1, 1 + n, 3 + n);
+    l = slp_loop_begin(o->q, len, min, mult, n, t);
+    o->q->ins[o->q->nr_ins - 1].flags = ins->flags;
+    return l;
+}
+
+/* A LOOP_BEGIN, the wide values it carries as their limbs, or sums if they are in
+ * halves, the others as they are; t and u have room for the operands. */
 static void
-_lower_loop(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
+_lower_loop_begin(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
 {
     slp_srcptr p = o->p;
+    slp_ptr q = o->q;
     slp_ins_srcptr ins = p->ins + ix;
     const uint32_t * s = _slots(p, ins);
-    int begins = (ins->op == SLP_OP_LOOP_BEGIN);
-    slp_ins_srcptr begin = begins ? ins : p->ins + _begin(p, ins);
-    slong nr = begin->nr_out - 1, k, n = 0;
+    slong nr = ins->nr_out - 1, k, m, n = 0;
+    int32_t min = (int32_t) s[ins->nr_in], mult = (int32_t) s[ins->nr_in + 1];
+    _piece_struct * c = o->halves ? o->pieces[ix] : NULL;
+    slp_val len, base = SLP_NONE;
+    slp_loop l;
+    int i;
+
+    for (k = 0; k < nr; k++)
+    {
+        const _wide_struct * w = o->wide[ins->out0 + 1 + k];
+
+        slp_fit_length(q, NR_ROOM_INS, NR_ROOM_VALS, 0);
+        o->lanes = p->vals[ins->out0 + 1 + k].lanes;
+        t[n++] = _map(o, s[1 + k]);
+        for (i = 1; w != NULL && i < w->nr; i++)
+            t[n++] = _limb(o, 0);
+    }
+    len = _map(o, s[0]);
+
+    if (c != NULL)
+    {
+        slp_val log = slp_const_z64(q, c->k), size = slp_const_z64(q, INT64_C(1) << c->k), one = slp_const_z64(q, 1);
+        double x = _slp_loop_expected(ins);
+
+        slp_fit_length(q, 8, 8, 0);
+        c->outer = _begin_loop(o, ins, slp_add(q, slp_div_2exp(q, slp_sub(q, len, one), log), one),
+            min > 0, 1, n, t);
+        q->ins[q->nr_ins - 1].flags = 0;
+        slp_loop_expect(q, c->outer, FLINT_MAX(1, x / ldexp(1.0, c->k)));
+        slp_fit_length(q, 8, 8, 0);
+        base = slp_mul_2exp(q, slp_loop_index(c->outer), log);
+        len = slp_min(q, slp_sub(q, len, base), size);
+        for (k = 0; k < n; k++)
+            t[k] = slp_loop_carried(c->outer, k);
+        /* (each block is of one iteration or more) */
+        min = 1;
+        mult = FLINT_MIN(mult & -mult, INT32_C(1) << FLINT_MIN(c->k, 30));
+    }
+
+    for (k = 0, m = 0, n = 0; k < nr; k++)
+    {
+        const _wide_struct * w = o->wide[ins->out0 + 1 + k];
+        _halved_struct * h = o->halves ? o->halved[ins->out0 + 1 + k] : NULL;
+
+        if (h != NULL)
+        {
+            slp_fit_length(q, NR_ROOM_INS, NR_ROOM_VALS, 0);
+            o->lanes = p->vals[ins->out0 + 1 + k].lanes;
+            _halved_start(o, h, t[m++]);
+            n += _halved_get(u + n, h);
+        }
+        else
+            for (i = 0; i < ((w == NULL) ? 1 : w->nr); i++)
+                u[n++] = t[m++];
+    }
+
+    l = _begin_loop(o, ins, len, min, mult, n, u);
+    o->ins[ix] = q->nr_ins - 1;
+    if (c != NULL)
+        c->inner = l;
+    slp_fit_length(q, 1, 1, 0);
+    o->map[ins->out0] = (c == NULL) ? l.index : slp_add(q, slp_loop_index(l), base);
+    for (k = 0; k < n; k++)
+        u[k] = slp_loop_carried(l, k);
+    for (k = 0, n = 0; k < nr; k++)
+        n += _carried(o, ins, k, ins->out0 + 1 + k, u + n);
+}
+
+/* The LOOP_END of such a loop. */
+static void
+_lower_loop_end(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    slp_ins_srcptr ins = p->ins + ix, begin = p->ins + _begin(p, ins);
+    const uint32_t * s = _slots(p, ins);
+    slong nr = begin->nr_out - 1, k, m, n = 0;
+    _piece_struct * c = o->halves ? o->pieces[_begin(p, ins)] : NULL;
     slp_loop l;
     int i;
 
     for (k = 0; k < nr; k++)
     {
         const _wide_struct * w = o->wide[begin->out0 + 1 + k];
+        _halved_struct * h = o->halves ? o->halved[begin->out0 + 1 + k] : NULL;
 
         o->lanes = p->vals[begin->out0 + 1 + k].lanes;
-        if (w == NULL)
-            t[n++] = _map(o, s[begins + k]);
+        if (h != NULL)
+        {
+            slp_fit_length(q, NR_ROOM_INS, NR_ROOM_VALS, 0);
+            for (i = 0; i < 3; i++)
+                _halved_flush(o, h, i, 1);
+            n += _halved_get(t + n, h);
+        }
+        else if (w == NULL)
+            t[n++] = _map(o, s[k]);
         else
             for (i = 0; i < w->nr; i++)
-                t[n++] = !begins ? o->wide[s[k]]->limb[i]
-                       : (i == 0) ? _map(o, s[1 + k]) : _limb(o, 0);
+                t[n++] = o->wide[s[k]]->limb[i];
     }
 
-    if (begins)
-    {
-        slp_val len = _map(o, s[0]);
-
-        slp_fit_length(o->q, 1, 1 + n, 3 + n);
-        l = slp_loop_begin(o->q, len, (int32_t) s[ins->nr_in], (int32_t) s[ins->nr_in + 1], n, t);
-        o->q->ins[o->q->nr_ins - 1].flags = ins->flags;
-        o->map[ins->out0] = l.index;
-        for (k = 0; k < n; k++)
-            u[k] = slp_loop_carried(l, k);
-    }
+    if (c != NULL)
+        l = c->inner;
     else
     {
         l.index = o->map[begin->out0];
         l.nr_carried = n;
-        slp_fit_length(o->q, 1, n, 1 + n);
-        slp_loop_end(o->q, l, t, u);
     }
-    o->ins[ix] = o->q->nr_ins - 1;
+    slp_fit_length(q, 1, n, 1 + n);
+    slp_loop_end(q, l, t, u);
 
-    for (k = 0, n = 0; k < nr; k++)
+    for (k = 0, m = 0, n = 0; k < nr; k++)
     {
         const _wide_struct * w = o->wide[begin->out0 + 1 + k];
-        slp_val v = ins->out0 + begins + k;
+        _halved_struct * h = o->halves ? o->halved[begin->out0 + 1 + k] : NULL;
 
-        if (w == NULL)
+        if (h != NULL)
         {
-            o->map[v] = u[n++];
-            continue;
+            slp_fit_length(q, NR_ROOM_INS, NR_ROOM_VALS, 0);
+            o->lanes = p->vals[begin->out0 + 1 + k].lanes;
+            m += _halved_set(h, u + m);
+            t[n++] = _halved_reduce(o, h);
         }
-
-        if (o->wide[v] != NULL)
-            for (i = 0; i < w->nr; i++)
-                o->wide[v]->limb[i] = u[n + i];
         else
-        {
-            slp_fit_length(o->q, NR_ROOM_INS, NR_ROOM_VALS, 0);
-            o->lanes = p->vals[v].lanes;
-            o->map[v] = (o->red == RED_MASK) ? _mask(o, u[n]) : _reduce(o, u + n, w->nr, w->bound);
-        }
-        n += w->nr;
+            for (i = 0; i < ((w == NULL) ? 1 : w->nr); i++)
+                t[n++] = u[m++];
     }
+    if (c != NULL)
+    {
+        slp_fit_length(q, 1, n, 1 + n);
+        slp_loop_end(q, c->outer, t, t);
+    }
+    o->ins[ix] = q->nr_ins - 1;
+
+    for (k = 0, n = 0; k < nr; k++)
+        n += _carried(o, begin, k, ins->out0 + k, t + n);
 }
 
 int
@@ -1839,6 +2423,10 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
     o.signs = ((how & SLP_LOWER_SIGNS) && o.w == 64 && o.norm != 0);
     o.radix = ((how & SLP_LOWER_HALVES) && o.w == 64 && o.norm >= 2 && o.n > UINT32_MAX && (o.n & (o.n - 1)) != 0)
         ? FLINT_MAX((65 - o.norm) / 2, 24) : 0;
+    o.halves = ((how & SLP_LOWER_HALVES) && o.w == 64 && o.n > UINT32_MAX && (o.n & (o.n - 1)) != 0);
+    o.piece = (how >> 8) & 31;
+    o.halved = NULL;
+    o.pieces = NULL;
     o.ar = ar;
     _choose(&o);
 
@@ -1847,9 +2435,9 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
 
     o.map = _slp_arena_alloc(ar, p->nr_vals * sizeof(slp_val));
     o.ins = _slp_arena_alloc(ar, p->nr_ins * sizeof(uint32_t));
-    /* (a value carried may take MAX_WIDE of them) */
-    t = _slp_arena_alloc(ar, MAX_WIDE * nr_slots * sizeof(uint32_t));
-    u = _slp_arena_alloc(ar, MAX_WIDE * nr_slots * sizeof(uint32_t));
+    /* (a value carried may take MAX_CARRIED of them) */
+    t = _slp_arena_alloc(ar, MAX_CARRIED * nr_slots * sizeof(uint32_t));
+    u = _slp_arena_alloc(ar, MAX_CARRIED * nr_slots * sizeof(uint32_t));
     o.wide = _slp_arena_alloc(ar, nr_vals * sizeof(_wide_struct *));
     o.acc = _slp_arena_alloc(ar, nr_vals * sizeof(_acc_struct *));
     o.use = _slp_arena_alloc(ar, nr_vals * sizeof(uint32_t));
@@ -1862,6 +2450,16 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
     o.fact = _slp_arena_alloc(ar, p->nr_ins * sizeof(_fact_struct));
     o.mark = _slp_arena_alloc(ar, p->nr_ins * sizeof(slong));
     o.nr_facts = 0;
+    if (o.halves)
+    {
+        o.halved = _slp_arena_alloc(ar, FLINT_MAX(nr_vals, 1) * sizeof(_halved_struct *));
+        o.pieces = _slp_arena_alloc(ar, FLINT_MAX(p->nr_ins, 1) * sizeof(_piece_struct *));
+        o.stack = _slp_arena_alloc(ar, (nr_vals + 2) * sizeof(ulong));
+        for (k = 0; k < nr_vals; k++)
+            o.halved[k] = NULL;
+        for (ix = 0; ix < p->nr_ins; ix++)
+            o.pieces[ix] = NULL;
+    }
     _analyse(&o);
     if (o.radix != 0)
     {
@@ -1881,9 +2479,14 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
         const uint32_t * s = ins->in;
         slp_val a, b;
 
-        if (ins->op == SLP_OP_LOOP_BEGIN || ins->op == SLP_OP_LOOP_END)
+        if (ins->op == SLP_OP_LOOP_BEGIN)
         {
-            _lower_loop(&o, ix, t, u);
+            _lower_loop_begin(&o, ix, t, u);
+            continue;
+        }
+        if (ins->op == SLP_OP_LOOP_END)
+        {
+            _lower_loop_end(&o, ix, t, u);
             continue;
         }
 
@@ -1903,6 +2506,13 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
 
         if (_is_ring(p, ins))
         {
+            if (o.halves && o.halved[ins->out0] != NULL)
+            {
+                /* (its terms are made with it) */
+                if (o.acc[ins->out0] != NULL)
+                    _halved_terms(&o, o.halved[ins->out0], ins, 1);
+                continue;
+            }
             if (o.red == RED_MASK)
             {
                 if (_lower_mask(&o, ins) != SLP_SUCCESS)

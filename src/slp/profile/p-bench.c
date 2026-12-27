@@ -1973,9 +1973,10 @@ _build_zn_scalar(slp_t p, gr_ctx_t ctx, int add)
 static void _build_zn_scal(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_scalar(p, ctx, 0); }
 static void _build_zn_axpy(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_scalar(p, ctx, 1); }
 
-/* ap, bp, n -> the sum of ap[i] bp[i], for n at most max (if not 0) */
+/* ap, bp, n -> the sum of ap[i] bp[i], for n at most max (if not 0), the iterations
+ * marked as independent or not */
 static void
-_build_zn_dot_max(slp_t p, gr_ctx_t ctx, int64_t max)
+_build_zn_dot_max(slp_t p, gr_ctx_t ctx, int64_t max, int independent)
 {
     slp_arr ap, bp;
     slp_val nv, s;
@@ -1993,14 +1994,17 @@ _build_zn_dot_max(slp_t p, gr_ctx_t ctx, int64_t max)
         slp_assume(p, slp_le(p, nv, slp_const_z64(p, max)));
 
     l = slp_loop_begin(p, nv, 1, 1, 1, &s);
+    if (independent)
+        slp_loop_independent(p, l);
     s = slp_mul(p, slp_load(p, ap, l.index, 0), slp_load(p, bp, l.index, 0));
     s = slp_add(p, slp_loop_carried(l, 0), s);
     slp_loop_end(p, l, &s, &s);
     slp_return(p, s);
 }
 
-static void _build_zn_dot(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_dot_max(p, ctx, 0); }
-static void _build_zn_dot_m(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_dot_max(p, ctx, INT64_C(1) << 20); }
+static void _build_zn_dot(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_dot_max(p, ctx, 0, 0); }
+static void _build_zn_dot_m(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_dot_max(p, ctx, INT64_C(1) << 20, 0); }
+static void _build_zn_dot_v(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_dot_max(p, ctx, 0, 1); }
 
 /* cp, n, x -> the sum of cp[i] x^i, by Horner */
 static void
@@ -4054,7 +4058,8 @@ static const kernel kernels[] = {
         { ARG_MOD, NM_P }, { ARG_MOD, NM_NINV }, { ARG_MOD, NM_NORM } },
         1, "n_powmod2_preinv", _ref_nm_powmod, 1, bits62, 0, 0, _nm62 },
 
-    /* programs over Z/nZ, by the bits of n (_m: at most 2^20 terms) */
+    /* programs over Z/nZ, by the bits of n (_m: at most 2^20 terms; _v: iterations
+     * marked as independent) */
 #define ZN_VEC3(b) { "zmul" #b, _build_zn_mul, 0, 4, { { ARG_OUT, 1 }, { ARG_RED, 1 }, { ARG_RED, 1 }, { ARG_N, 0 } }, \
         0, "_nmod_vec_mul", _ref_zn_mul_##b, 0, NULL, 0, 0, _nm##b, 0, 1 }
 #define ZN_SCAL(b) { "zscal" #b, _build_zn_scal, 0, 3, { { ARG_OUT, 1 }, { ARG_RED, 1 }, { ARG_N, 0 } }, \
@@ -4069,6 +4074,7 @@ static const kernel kernels[] = {
     ZN_SCAL(32), ZN_SCAL(62), ZN_SCAL(63), ZN_SCAL(64),
     ZN_AXPY(32), ZN_AXPY(62), ZN_AXPY(63), ZN_AXPY(64),
     ZN_DOT(21, ), ZN_DOT(21, _m), ZN_DOT(32, ), ZN_DOT(50, ), ZN_DOT(50, _m), ZN_DOT(62, ), ZN_DOT(63, ), ZN_DOT(64, ),
+    ZN_DOT(50, _v), ZN_DOT(62, _v), ZN_DOT(63, _v), ZN_DOT(64, _v),
     ZN_EVAL(32), ZN_EVAL(62), ZN_EVAL(63), ZN_EVAL(64),
     { "zmat50", _build_zn_mat, 1, 3, { { ARG_OUT, 4 }, { ARG_RED, 4 }, { ARG_RED, 4 } },
         0, "nmod_mat_mul", _ref_zn_mat_50, 0, four, 0, 0, _nm50, 0, 1 },
@@ -5181,6 +5187,8 @@ static const batch_kernel batch_kernels[] = {
     { "b_zaxpy" #b, _build_zn_axpy_few, 4, 256, 3, { { BATCH_INOUT, 1 }, { BATCH_IN, 1 }, { BATCH_IN, 1 } }, \
         0, 0, 0, 0, _nm##b, 0, NULL, NULL, 0 }, \
     { "b_zdot" #b, _build_zn_dot_few, 4, 256, 2, { { BATCH_IN, 1 }, { BATCH_IN, 1 } }, \
+        1, 0, 0, 0, _nm##b, 0, NULL, NULL, 0 }, \
+    { "b_zdotn" #b, _build_zn_dot, 32, 128, 3, { { BATCH_IN, 1 }, { BATCH_IN, 1 }, { BATCH_N, 0 } }, \
         1, 0, 0, 0, _nm##b, 0, NULL, NULL, 0 }, \
     { "b_zeval" #b, _build_zn_eval_few, 4, 256, 2, { { BATCH_IN, 1 }, { BATCH_IN, -1 } }, \
         1, 0, 0, 0, _nm##b, 0, NULL, NULL, 0 }, \
