@@ -37,8 +37,8 @@ _set_machine(slp_costs_struct * s, int k, const slp_target_struct * t)
     m->cost = (const slp_op_cost_struct (*)[3]) s->cost[k];
     m->vcost = (const slp_op_cost_struct (*)[3]) s->vcost[k];
     m->narrow = (const slp_op_cost_struct (*)[2]) s->narrow[k];
-    /* (not measured, and the units of the tables are not those of what is) */
-    m->vcost64 = NULL;
+    m->vcost64 = s->vcost64[k];
+    m->half = s->half[k];
     /* (nor is this, of many instructions on words, most as additions are) */
     if (s->cost[k][SLP_OP_UDIVREM_2BY1][0].nr == 0)
     {
@@ -116,12 +116,14 @@ _slp_compiler_measure(slp_compiler_t c, int rests)
         {
             s->cost[k][op][0] = m[1].cost[op][0];
             s->vcost[k][op][0] = m[1].limb[op];
+            s->vcost64[k][op] = m[1].limb64[op];
             for (i = 1; i < 3; i++)
             {
                 s->cost[k][op][i] = m[0].cost[op][i];
                 s->vcost[k][op][i] = m[1].cost[op][i];
             }
         }
+        s->half[k] = m[1].half;
         memcpy(s->narrow[k], m[1].narrow, sizeof(m[1].narrow));
         /* (what is done on masks is not measured) */
         for (j = 0; j < (int) sizeof(masks); j++)
@@ -217,49 +219,55 @@ _slp_compiler_two_widths(const slp_compiler_t c, const slp_target_struct * t)
 /* A line for the processor, one for each size of vectors, each followed by
  * those for its costs that are given, and a last one:
  *
- *     slp-costs 3 PROCESSOR FEATURES
+ *     slp-costs 4 PROCESSOR FEATURES
  *     vectors BITS ISSUE
  *     OP VECTOR COLUMN NR USE LATENCY UNITS
  *     end
  *
  * Ops are by name, as their numbers may change.  VECTOR is 0 or 1, or 2 for the
  * loads and stores of vectors of limbs from and to elements of 16 bits (COLUMN 0)
- * or 8 (1).  (Version 1 had no vectors of limbs, and is refused; version 2 had not
- * these, which are then taken to cost what those of 32 bits do.) */
+ * or 8 (1), or 3 for ops on vectors of limbs of 64 bits (0), and products of these below
+ * 2^32 (1).  (Versions before 4 did not have all of these, nor products of scalar limbs, and
+ * are refused: it is better to go by the tables, or to measure again.) */
+
+/* Where the costs of op are for VECTOR and COLUMN, or NULL if there are none such. */
+static slp_op_cost_struct *
+_entry(slp_costs_struct * s, int k, int op, int vector, int column)
+{
+    if (vector < 0 || vector > 3 || column < 0 || column > 2)
+        return NULL;
+    if (vector == 2)
+        return (column > 1 || _slp_narrow_op((slp_op_t) op) < 0) ? NULL
+            : s->narrow[k][_slp_narrow_op((slp_op_t) op)] + column;
+    if (vector == 3)
+        return (column == 0) ? s->vcost64[k] + op : (column == 1 && op == SLP_OP_MUL) ? s->half + k : NULL;
+    return (vector ? s->vcost : s->cost)[k][op] + column;
+}
 
 int
 slp_compiler_fprint_costs(FILE * fp, const slp_compiler_t c)
 {
-    const slp_costs_struct * s = c->costs;
+    slp_costs_struct * s = c->costs;
     char cpu[SLP_CPU_ID];
     int k, op, v, i;
 
     if (s == NULL || !_slp_cpu_id(cpu))
         return SLP_ERR_UNSUPPORTED;
 
-    flint_fprintf(fp, "slp-costs 3 %s %wx\n", cpu, (ulong) c->host.features);
+    flint_fprintf(fp, "slp-costs 4 %s %wx\n", cpu, (ulong) c->host.features);
     for (k = 0; k < s->nr; k++)
     {
         flint_fprintf(fp, "vectors %d %d\n", s->bits[k], s->issue[k]);
         for (op = 0; op < SLP_OP_COUNT; op++)
-            for (v = 0; v < 2; v++)
+            for (v = 0; v < 4; v++)
                 for (i = 0; i < 3; i++)
                 {
-                    const slp_op_cost_struct * e = (v ? s->vcost : s->cost)[k][op] + i;
+                    const slp_op_cost_struct * e = _entry(s, k, op, v, i);
 
-                    if (e->nr != 0)
+                    if (e != NULL && e->nr != 0)
                         flint_fprintf(fp, "%s %d %d %d %d %d %wx\n", slp_op_info[op].name, v, i,
                                 e->nr, e->use, e->latency, (ulong) e->units);
                 }
-        for (op = 0; op < SLP_OP_COUNT; op++)
-            for (i = 0; i < 2 && _slp_narrow_op((slp_op_t) op) >= 0; i++)
-            {
-                const slp_op_cost_struct * e = s->narrow[k][_slp_narrow_op((slp_op_t) op)] + i;
-
-                if (e->nr != 0)
-                    flint_fprintf(fp, "%s 2 %d %d %d %d %wx\n", slp_op_info[op].name, i,
-                            e->nr, e->use, e->latency, (ulong) e->units);
-            }
     }
     flint_fprintf(fp, "end\n");
     return ferror(fp) ? SLP_ERR_FORMAT : SLP_SUCCESS;
@@ -297,7 +305,7 @@ slp_compiler_fread_costs(slp_compiler_t c, FILE * fp)
     /* (features fit in 32 bits, the least a long has) */
     if (!_line(line, sizeof(line), fp) || sscanf(line, "slp-costs %d %63s %lx", &version, name, &f) != 3)
         return SLP_ERR_FORMAT;
-    if ((version != 2 && version != 3) || strcmp(name, cpu) != 0 || f != (unsigned long) c->host.features)
+    if (version != 4 || strcmp(name, cpu) != 0 || f != (unsigned long) c->host.features)
         return SLP_ERR_UNSUPPORTED;
 
     s = flint_calloc(1, sizeof(slp_costs_struct));
@@ -323,14 +331,11 @@ slp_compiler_fread_costs(slp_compiler_t c, FILE * fp)
             if (k < 0 || sscanf(line, "%63s %d %d %d %d %d %lx", name, x, x + 1, x + 2, x + 3, x + 4, &u) != 7)
                 break;
             for (op = 0; op < SLP_OP_COUNT && strcmp(slp_op_info[op].name, name) != 0; op++) ;
-            if (op == SLP_OP_COUNT || x[0] < 0 || x[0] > version - 1 || x[1] < 0 || x[1] > 2
-                    || (x[0] == 2 && (x[1] > 1 || _slp_narrow_op((slp_op_t) op) < 0)))
+            if (op == SLP_OP_COUNT || (e = _entry(s, k, op, x[0], x[1])) == NULL)
                 break;
             for (i = 2; i < 5 && x[i] >= 1 && x[i] <= 255; i++) ;
             if (i < 5 || u == 0 || u > UINT32_MAX)
                 break;
-            e = (x[0] == 2) ? s->narrow[k][_slp_narrow_op((slp_op_t) op)] + x[1]
-                : (x[0] ? s->vcost : s->cost)[k][op] + x[1];
             e->nr = (uint8_t) x[2];
             e->use = (uint8_t) x[3];
             e->latency = (uint8_t) x[4];

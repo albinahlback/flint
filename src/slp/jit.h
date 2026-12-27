@@ -847,15 +847,22 @@ void _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach
  * or copied without setting mach.cost again); time and latency are what
  * cost was rounded from: the cycles between two results of an op, and those
  * until a result is there.  Vectors of limbs of 32 bits are apart from words,
- * in limb, and the last column of time and latency; and their loads and stores of
- * narrower elements, as in slp_machine_struct, in narrow. */
+ * in limb, and column 3 of time and latency; and their loads and stores of
+ * narrower elements, as in slp_machine_struct, in narrow.  Those of limbs of 64 bits
+ * are in limb64, for the ops that there are on them, and column 4 (and what scalar
+ * limbs have besides words, with the words, if there are vectors), and products of two
+ * such below 2^32 in half, if the target has them. */
 typedef struct
 {
     slp_machine_struct mach;
     slp_op_cost_struct cost[SLP_OP_COUNT][3];
     slp_op_cost_struct limb[SLP_OP_COUNT];
-    double time[SLP_OP_COUNT][4];
-    double latency[SLP_OP_COUNT][4];
+    slp_op_cost_struct limb64[SLP_OP_COUNT];
+    slp_op_cost_struct half;
+    double time[SLP_OP_COUNT][5];
+    double latency[SLP_OP_COUNT][5];
+    double half_time;
+    double half_latency;
     slp_op_cost_struct narrow[4][2];
     double narrow_time[4][2];
     double narrow_latency[4][2];
@@ -868,18 +875,19 @@ slp_measure_struct;
 
 /* Measures the costs of ops in code for the target t (see measure.c), whose
  * features the host must have: of floats and doubles, scalars, or if vectors
- * is not 0, vectors, also of limbs of 32 bits, and of words with them.  It runs for a few seconds, in
- * which nothing else should, and on a machine with cores of several kinds,
+ * is not 0, vectors, also of limbs of 32 bits and of 64, and of words with them.  It
+ * runs for a few seconds, in which nothing else should, and on a machine with cores of several kinds,
  * measures the one that it runs on.  Where the machine slows down on the way,
  * it rests for a second and goes on, at most rests times (0 for a quick look;
  * 30 are plenty).  Not measured are the registers, the window and the
- * branches, which are left as t has them, and ops that only scalar limbs have.
+ * branches, which are left as t has them, and divisions of two limbs by one.
  * Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if t has no vectors of floats,
  * is not the host, or no code can be run. */
 int _slp_measure(slp_measure_struct * m, slp_compiler_t c, const slp_target_struct * t, int vectors, int rests);
 
 /* What a compiler has measured of its host, by each of the nr sizes of vectors
- * that it has: cost, vcost and narrow are the tables of mach. */
+ * that it has: cost, vcost, vcost64 and narrow are the tables of mach; and what a
+ * product of halves costs (nr = 0: not known). */
 typedef struct slp_costs_struct
 {
     int nr;
@@ -888,6 +896,8 @@ typedef struct slp_costs_struct
     slp_machine_struct mach[2];
     slp_op_cost_struct cost[2][SLP_OP_COUNT][3];
     slp_op_cost_struct vcost[2][SLP_OP_COUNT][3];
+    slp_op_cost_struct vcost64[2][SLP_OP_COUNT];
+    slp_op_cost_struct half[2];
     slp_op_cost_struct narrow[2][4][2];
 }
 slp_costs_struct;

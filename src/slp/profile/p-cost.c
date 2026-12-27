@@ -15,7 +15,7 @@
  *
  *     p-cost [bits]
  *
- * (words, floats, doubles, and in the comment vectors of 32-bit limbs) for
+ * (words, floats, doubles, and in the comment vectors of limbs of 32 and 64 bits) for
  * vectors of so many bits (0, the default, for those the target has, and
  * 1 for scalars), or if bits is avx2, for x86-64 as if it had no AVX-512; or
  *
@@ -101,7 +101,7 @@ main(int argc, char ** argv)
         if (m.cost[op][0].nr == 0 && m.cost[op][1].nr == 0 && m.cost[op][2].nr == 0)
         {
             /* (only of vectors of limbs) */
-            if (m.limb[op].nr == 0)
+            if (m.limb[op].nr == 0 && m.limb64[op].nr == 0)
                 continue;
         }
         flint_printf("    [SLP_OP_");
@@ -122,7 +122,19 @@ main(int argc, char ** argv)
             _print_cost(m.limb + op);
             flint_printf(" %.2f:%.1f", m.time[op][3], m.latency[op][3]);
         }
+        if (m.limb64[op].nr != 0)
+        {
+            flint_printf("; 64 ");
+            _print_cost(m.limb64 + op);
+            flint_printf(" %.2f:%.1f", m.time[op][4], m.latency[op][4]);
+        }
         flint_printf(" */\n");
+    }
+    if (m.half.nr != 0)
+    {
+        flint_printf("    /* products of halves */ ");
+        _print_cost(&m.half);
+        flint_printf(",  /* %.2f:%.1f */\n", m.half_time, m.half_latency);
     }
     for (op = 0; op < 4; op++)
     {

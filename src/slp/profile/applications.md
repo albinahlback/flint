@@ -290,14 +290,14 @@ throughput:
   the compiler then goes by that for its host; slp_compiler_fprint_costs and
   slp_compiler_fread_costs keep it in a file (`p-cost save FILE`, and
   `SLP_BENCH_COSTS=FILE` for p-bench).  Without that: the tables, and the
-  generic one for models that have none.  Takes 4 to 14 seconds on the M4, Zen 4
-  and the Xeon, with vectors of 32-bit limbs.  For the 7 float batch kernels slp_plan then chose as by the
+  generic one for models that have none.  Takes 5 seconds on the M4, 25 on the Xeon
+  and 53 on Zen 4, with vectors of limbs of 32 and 64 bits (2026-12-27).  For the 7 float batch kernels slp_plan then chose as by the
   tables, or as well, but for b_bschol (3% slower on the M4) and, after one of
   two measurements on Zen 4, b_bschol and b_raytri (17% and 18%, vectors of 256
   bits).  This is with the fewest lanes estimated within 5% of the best; with
   10%, b_lorenz and b_biquad got half the lanes on the Xeon, and were 36% and
   25% slower.  Not measured:
-  ops on scalar limbs, FMAs on words, the window, the registers and the cost of a
+  divisions of two limbs by one, the window, the registers and the cost of a
   branch.  The units of scalars and those of vectors are measured apart, and
   may not be numbered alike.  An op that keeps two units busy at once (rounding
   on the Xeon) is taken to need one.
@@ -463,8 +463,20 @@ model above:
   independent, and so are scalar, but for zdot50_v to zdot64_v (see "Loops of unknown
   length"; without AVX-512 they are left to scalars on Golden Cove, but for zdot50_v).  There, without AVX-512, b_zdotn60 is too (79.5; 63.0 by 4
   lanes): its scalar loop takes 2.4 cycles a term, and is thought to take 1.5.
-  Not measured at run time (slp_compiler_measure): compares, min and max are then taken
-  to cost what they do on limbs of 32 bits.  Elements of less than 64 bits beside others
+  Measured at run time too (slp_compiler_measure, 2026-12-27), as are products of scalar
+  limbs, with the sums they are made for: they were taken for additions, so that scalars
+  were chosen too often.  Of 14 kernels (zdot50_v to zdot64_v, and batches mod n of 50 and
+  60 bits) the code is then as fast as by the tables, within 6%, but for:
+
+  | | by the tables | measured |
+  |---|---|---|
+  | b_zmul50, M4 | 7.46 | 6.06 |
+  | b_zaxpy50, M4 | 9.12 | 7.65 |
+  | zdot50_v 256, Golden Cove | 0.48 | 0.52 |
+  | b_zsum50, Golden Cove | 2.40 | 3.08 |
+  | b_zadd60, Zen 4 | 1.35 | 1.65 |
+
+  Elements of less than 64 bits beside others
   of 64 are loaded and stored one by one.
 - **batches of few instances**: slp_plan_expect says how many there are, and the
   lanes are then chosen for that many, the padding of the last block counted

@@ -51,6 +51,8 @@
  * (256, or 512 where the host has AVX-512), else of the default of the host.
  * With SLP_BENCH_AVX2 set, the JIT's code, of loops and batches, is for the host
  * as if it had no AVX-512 (the C compilers' and references are as ever).
+ * With SLP_BENCH_COSTS set, it goes by the costs in that file, as p-cost save
+ * writes it (only without SLP_BENCH_AVX2), else by the tables of the target.
  * References outside FLINT are loaded where given: blst's field
  * multiplications from the shared library at SLP_BENCH_BLST (see _blst).
  *
@@ -4606,6 +4608,24 @@ _bench_target(slp_target_struct * t, const slp_compiler_struct * comp)
     }
 }
 
+/* The costs in the file SLP_BENCH_COSTS, if set, for comp. */
+static void
+_read_costs(slp_compiler_t comp)
+{
+    const char * name = getenv("SLP_BENCH_COSTS");
+    FILE * fp;
+
+    if (name == NULL)
+        return;
+    fp = fopen(name, "r");
+    if (fp == NULL || slp_compiler_fread_costs(comp, fp) != SLP_SUCCESS)
+    {
+        flint_printf("SLP_BENCH_COSTS: no costs of this machine\n");
+        flint_abort();
+    }
+    fclose(fp);
+}
+
 static void
 _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
 {
@@ -4626,6 +4646,7 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
     GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
     gr_ctx_init_ffloat(flt);
     slp_compiler_init(comp);
+    _read_costs(comp);
 
     if (ghz > 0)
         flint_printf("cycles per limb or element (loops, by n) or per call (fixed sizes), at %.2f GHz;\n", ghz);
@@ -5799,17 +5820,7 @@ _bench_batches(const char * dir, flint_rand_t state, int by_lanes, int nr_only, 
     slong ki;
 
     slp_compiler_init(comp);
-    if (getenv("SLP_BENCH_COSTS") != NULL)
-    {
-        FILE * fp = fopen(getenv("SLP_BENCH_COSTS"), "r");
-
-        if (fp == NULL || slp_compiler_fread_costs(comp, fp) != SLP_SUCCESS)
-        {
-            flint_printf("SLP_BENCH_COSTS: no costs of this machine\n");
-            flint_abort();
-        }
-        fclose(fp);
-    }
+    _read_costs(comp);
     flint_printf("batches: %s per instance", (ghz > 0) ? "cycles" : "nanoseconds");
     if (ghz > 0)
         flint_printf(", at %.2f GHz", ghz);
