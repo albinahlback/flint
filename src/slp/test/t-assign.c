@@ -117,10 +117,142 @@ _assign_code(slp_mir_ptr m, flint_rand_t state, slong nr, slong live, uint8_t * 
 #undef PICK
 }
 
+/* The same for x86-64, with what isel makes there: ops whose def is tied to a use,
+ * that a copy dying there gives, and rcx, rdx and rax pinned for rotations, products
+ * and divisions, one group closely after another.  (The ops need not make sense, as
+ * the code is not run.) */
+static void
+_assign_code_x86(slp_mir_ptr m, flint_rand_t state, slong nr, slong live, uint8_t * pin)
+{
+    static const uint8_t args[6] = { X86_RDI, X86_RSI, X86_RDX, X86_RCX, X86_R8, X86_R9 };
+    uint32_t pool[256], label = 0, cnt = 0, t, u, c, d, e;
+    slong nr_pool = 0, k, nr_args = 1 + n_randint(state, 10);
+    int in_loop = 0;
+
+#define NEWV() _slp_mir_vreg(m, SLP_RC_GPR)
+#define PICK() pool[n_randint(state, nr_pool)]
+#define PUT(v) pool[nr_pool < live ? nr_pool++ : n_randint(state, nr_pool)] = (v)
+#define OP(op, nd, nu, ...) _slp_mir_add(m, op, nd, nu, ((uint32_t []) { __VA_ARGS__ }))
+#define PINNED(v, r) do { v = NEWV(); m->vreg[v].reg = pin[v] = (r); } while (0)
+
+    for (k = 0; k < nr_args; k++)
+    {
+        t = NEWV();
+        d = NEWV();
+        if (k < 6)
+            m->vreg[t].reg = pin[t] = args[k];
+        OP(SLP_MIR_ARG, 1, 0, t)->imm = (k < 6) ? k : 58 + k;
+        OP(SLP_MIR_COPY, 1, 1, d, t);
+        pool[nr_pool++] = d;
+    }
+
+    for (k = 0; k < nr; k++)
+    {
+        slong which = n_randint(state, 16);
+
+        if (which == 0 && !in_loop)
+        {
+            cnt = NEWV();
+            OP(SLP_MIR_COPY, 1, 1, cnt, PICK());
+            label = _slp_mir_label(m);
+            _slp_mir_add(m, SLP_MIR_LABEL, 0, 0, NULL)->aux = label;
+            in_loop = 1;
+        }
+        else if (which == 1 && in_loop)
+        {
+            OP(X86M_SUBI, 1, 1, cnt, cnt)->imm = 1;
+            PINNED(c, X86_RCX);
+            OP(SLP_MIR_COPY, 1, 1, c, cnt);
+            OP(X86M_JRCXNZ, 0, 1, c)->aux = label;
+            in_loop = 0;
+        }
+        else if (which < 6)
+        {
+            /* a rotation, t copied before or after the count */
+            int first = (int) n_randint(state, 2);
+
+            t = NEWV();
+            u = NEWV();
+            if (first)
+                OP(SLP_MIR_COPY, 1, 1, t, PICK());
+            PINNED(c, X86_RCX);
+            OP(SLP_MIR_COPY, 1, 1, c, PICK());
+            if (!first)
+                OP(SLP_MIR_COPY, 1, 1, t, PICK());
+            OP(X86M_ROL, 1, 2, u, t, c);
+            PUT(u);
+        }
+        else if (which < 8)
+        {
+            t = NEWV();
+            u = NEWV();
+            PINNED(c, X86_RDX);
+            OP(SLP_MIR_COPY, 1, 1, c, PICK());
+            OP(X86M_MULX, 2, 2, t, u, c, PICK());
+            PUT(t);
+            PUT(u);
+        }
+        else if (which < 10)
+        {
+            int div = (int) n_randint(state, 2);
+
+            PINNED(t, X86_RAX);
+            OP(SLP_MIR_COPY, 1, 1, t, PICK());
+            if (div)
+            {
+                PINNED(u, X86_RDX);
+                OP(SLP_MIR_COPY, 1, 1, u, PICK());
+            }
+            PINNED(d, X86_RAX);
+            PINNED(e, X86_RDX);
+            if (div)
+                OP(X86M_DIV, 2, 3, d, e, t, u, PICK());
+            else
+                OP(X86M_MUL, 2, 2, d, e, t, PICK());
+            t = NEWV();
+            u = NEWV();
+            OP(SLP_MIR_COPY, 1, 1, t, d);
+            OP(SLP_MIR_COPY, 1, 1, u, e);
+            PUT(t);
+            PUT(u);
+        }
+        else
+        {
+            t = NEWV();
+            u = NEWV();
+            OP(SLP_MIR_COPY, 1, 1, t, PICK());
+            OP(n_randint(state, 2) ? X86M_ADD : X86M_SHLDI, 1, 2, u, t, PICK());
+            PUT(u);
+        }
+    }
+
+    if (in_loop)
+    {
+        PINNED(c, X86_RCX);
+        OP(SLP_MIR_COPY, 1, 1, c, cnt);
+        OP(X86M_JRCXNZ, 0, 1, c)->aux = label;
+    }
+    for (k = 1; k < nr_pool; k++)
+    {
+        t = NEWV();
+        u = NEWV();
+        OP(SLP_MIR_COPY, 1, 1, t, pool[k - 1]);
+        OP(X86M_XOR, 1, 2, u, t, pool[k]);
+        pool[k] = u;
+    }
+    OP(SLP_MIR_RET, 0, 1, pool[nr_pool - 1]);
+
+#undef NEWV
+#undef PICK
+#undef PUT
+#undef OP
+#undef PINNED
+}
+
 /* Whether the registers of m are valid for its live ranges: each value
  * with a range has a register, a register holds one value at a time (freed
  * at a last use before the defs there), uses find their values in their
- * registers, and pinned registers (pin[v] != SLP_NOREG, for the values
+ * registers, a def tied to a use has its register, and pinned registers (pin[v] != SLP_NOREG, for the values
  * there were before allocation, nr_old) are kept.  Prints why not. */
 static int
 _assign_valid(const slp_mir_struct * m, const uint8_t * pin, slong nr_old, slp_arena_ptr a)
@@ -163,6 +295,13 @@ _assign_valid(const slp_mir_struct * m, const uint8_t * pin, slong nr_old, slp_a
             }
         }
 
+        if (x->op >= SLP_MIR_TARGET && (_slp_mop_info(m, x->op)->flags & SLP_MOP_TIED)
+                && m->vreg[o[0]].reg != m->vreg[o[x->nr_def]].reg)
+        {
+            flint_printf("ins %wd: v%u not in the register of v%u\n", ix, o[0], o[x->nr_def]);
+            return 0;
+        }
+
         /* frees: those not defined here, then (pass 1) those defined here */
         for (pass = 0; pass < 3; pass++)
         {
@@ -203,23 +342,26 @@ _assign_valid(const slp_mir_struct * m, const uint8_t * pin, slong nr_old, slp_a
 
 TEST_FUNCTION_START(slp_assign, state)
 {
-    slong iter, nr_evicting = 0, nr_unsupported = 0;
+    slong iter, nr_evicting = 0;
 
-    for (iter = 0; iter < 2000 * flint_test_multiplier(); iter++)
+    for (iter = 0; iter < 4000 * flint_test_multiplier(); iter++)
     {
         slp_mir_struct m;
         slp_arena_struct a;
         uint8_t pin[4096];
         slong nr = n_randint(state, 300), live = 1 + n_randint(state, 40), nr_old, k;
-        int status;
+        int status, x86 = iter % 2;
 
         _slp_mir_init(&m);
         _slp_arena_init(&a);
-        _slp_mir_reset(&m, SLP_ARCH_ARM64);
+        _slp_mir_reset(&m, x86 ? SLP_ARCH_X86_64 : SLP_ARCH_ARM64);
 
         for (k = 0; k < 4096; k++)
             pin[k] = SLP_NOREG;
-        _assign_code(&m, state, nr, live, pin);
+        if (x86)
+            _assign_code_x86(&m, state, n_randint(state, 200), 1 + n_randint(state, 20), pin);
+        else
+            _assign_code(&m, state, nr, live, pin);
         nr_old = m.nr_vreg;
 
         /* as _slp_regalloc, counting evictions */
@@ -235,7 +377,7 @@ TEST_FUNCTION_START(slp_assign, state)
                 if (status != SLP_ASSIGN_EVICT)
                     break;
                 nr_evicting += (round == 0);
-                status = (round == 3) ? SLP_ERR_UNSUPPORTED : _slp_spill_evicted(&m, &L, &a);
+                status = _slp_spill_evicted(&m, &L, &a);
             }
         }
 
@@ -248,10 +390,11 @@ TEST_FUNCTION_START(slp_assign, state)
                 TEST_FUNCTION_FAIL("invalid allocation\n");
             }
         }
-        else if (status != SLP_ERR_UNSUPPORTED)
-            TEST_FUNCTION_FAIL("status %d\n", status);
         else
-            nr_unsupported++;
+        {
+            _slp_mir_print(&m);
+            TEST_FUNCTION_FAIL("status %d\n", status);
+        }
 
         for (k = 0; k < m.nr_vreg; k++)
             if (m.vreg[k].flags & SLP_VREG_EVICT)
@@ -260,10 +403,6 @@ TEST_FUNCTION_START(slp_assign, state)
         _slp_arena_clear(&a);
         _slp_mir_clear(&m);
     }
-
-    /* (it may give up, after a few rounds, but should hardly ever) */
-    if (nr_unsupported > 20 * flint_test_multiplier())
-        TEST_FUNCTION_FAIL("%wd unsupported\n", nr_unsupported);
 
     /* (that the second round is tried at all) */
     if (nr_evicting < 10 * flint_test_multiplier())
@@ -353,7 +492,9 @@ TEST_FUNCTION_START(slp_assign, state)
     /* a temporary tied to a value that gets no register: with N registers,
        z and N - 2 others live, t = copy of one finds only rcx free, which c
        (= z, dying there) is pinned to before t dies in u = rol t, c, with u
-       a temporary to be stored.  So t is spilled, and u waits for that */
+       a temporary to be stored.  So t is spilled, and u waits for that.  Then the same
+       with t the temporary, reloaded, and not u: one of the others is spilled for it */
+    for (iter = 0; iter < 2; iter++)
     {
         slp_mir_struct m;
         slp_arena_struct a;
@@ -377,9 +518,12 @@ TEST_FUNCTION_START(slp_assign, state)
         u = _slp_mir_vreg(&m, SLP_RC_GPR);
         s = _slp_mir_vreg(&m, SLP_RC_GPR);
         m.vreg[c].reg = X86_RCX;
-        m.vreg[u].flags |= SLP_VREG_TEMP;
+        m.vreg[iter ? t : u].flags |= SLP_VREG_TEMP;
         m.nr_slot = 1;
-        _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { t, o[0] });
+        if (iter)
+            _slp_mir_add(&m, SLP_MIR_RELOAD, 1, 0, &t)->imm = 0;
+        else
+            _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { t, o[0] });
         _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { c, z });
         _slp_mir_add(&m, X86M_ROL, 1, 2, (const uint32_t []) { u, t, c });
         _slp_mir_add(&m, SLP_MIR_SPILL, 0, 1, &u)->imm = 0;
@@ -391,12 +535,12 @@ TEST_FUNCTION_START(slp_assign, state)
         if (_slp_regalloc(&m, &a) != SLP_SUCCESS)
         {
             _slp_mir_print(&m);
-            TEST_FUNCTION_FAIL("tied temporary: not allocated\n");
+            TEST_FUNCTION_FAIL("tied temporary %wd: not allocated\n", iter);
         }
         if (m.nr_slot != 2)
         {
             _slp_mir_print(&m);
-            TEST_FUNCTION_FAIL("tied temporary: %wd slots\n", m.nr_slot);
+            TEST_FUNCTION_FAIL("tied temporary %wd: %wd slots\n", iter, m.nr_slot);
         }
 
         _slp_arena_clear(&a);

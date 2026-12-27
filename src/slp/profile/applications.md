@@ -1006,6 +1006,9 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
 - Spilled values whose ranges do not meet share a slot, and a frame may be of up to
   8 MiB (SLP_MAX_SLOTS), so that many lanes of a large program are slow, not refused:
   64 lanes of b_bschol take 65.8 cycles an instance on the Xeon, against 31.2 for 16.
+- The register allocator gives up only if one instruction needs more registers than there
+  are (that isel does not make).  Of 240000 random programs none evicted values in more than
+  two rounds, or had no register for a temporary (t-assign.c makes such a case).
 
 ### The width of elements in memory
 

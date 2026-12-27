@@ -49,6 +49,9 @@
  * its end, if that is later, as it is defined once), and it costs only its
  * uses, at half the weight.
  *
+ * (If then too few registers are left somewhere, as with more arrays than
+ * registers, no load is made again, and any base may be spilled.)
+ *
  * So is a constant (an op that the hook constant takes, as movi), defined
  * once, wherever it is: each instruction using it, and each copy of it,
  * makes it again, as its def did.  On x86-64 this keeps the zero that the
@@ -801,7 +804,8 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, nr_spill = 0, ix, k, v, c;
     _spill_struct S;
     slong * head, * next, * label, * depth, * dying, * remat;
-    double * cost, * w;
+    double * cost, * all, * w;
+    int again = 0;
 
     /* (most code spills nothing) */
     for (c = 0; c < 2; c++)
@@ -827,6 +831,7 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     remat = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
     w = _slp_arena_alloc(a, FLINT_MAX(nr_ins, 1) * sizeof(double));
     cost = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(double));
+    all = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(double));
     next = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
     dying = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
     head = _slp_arena_alloc(a, (nr_ins + 1) * sizeof(slong));
@@ -868,16 +873,33 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
         for (k = 0; k < x->nr_def + x->nr_use; k++)
             cost[m->opnd[x->opnd + k]] += w[ix];
     }
+    memcpy(all, cost, nr_vreg * sizeof(double));
     _remat(remat, S.keep, cost, m, L, w, a);
 
     for (c = 0; c < 2; c++)
     {
         slong n;
 
-        if (need[c] <= nr_reg[c])
+        /* (as the ranges of the bases kept are longer now) */
+        if (_max_need(m, L, cls[c], a) <= nr_reg[c])
             continue;
         S.cls = cls[c];
         n = _choose(&S, nr_reg[c], cost, head, next, dying);
+        if (n < 0 && !again)
+        {
+            /* the bases kept are too many: load nothing again */
+            again = 1;
+            for (v = 0; v < nr_vreg; v++)
+            {
+                S.spill[v] = S.keep[v] = 0;
+                cost[v] = all[v];
+                if (remat[v] >= 0 && _loads(m, m->ins + remat[v]))
+                    remat[v] = -1;
+            }
+            nr_spill = 0;
+            c = -1;
+            continue;
+        }
         if (n < 0)
             return SLP_ERR_UNSUPPORTED;
         nr_spill += n;

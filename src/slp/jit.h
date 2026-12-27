@@ -748,12 +748,12 @@ int _slp_spill_evicted(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a);
  * free for a value may all be pinned within its range: then it is marked
  * SLP_VREG_EVICT, and if any is, the registers not pinned are taken back
  * and SLP_ASSIGN_EVICT returned.  Else returns SLP_SUCCESS, or
- * SLP_ERR_UNSUPPORTED if a register is missing for a temporary of
- * _slp_spill or a pinned range. */
+ * SLP_ERR_UNSUPPORTED if a register is missing for a pinned range, or for a
+ * temporary of _slp_spill with nothing else left there to be spilled. */
 int _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a);
 
 /* Allocates the registers of m: _slp_live, _slp_spill, then _slp_assign,
- * spilling what it evicts and assigning again, for a few rounds.  Returns
+ * spilling what it evicts and assigning again, until all is assigned.  Returns
  * SLP_SUCCESS or SLP_ERR_UNSUPPORTED. */
 int _slp_regalloc(slp_mir_ptr m, slp_arena_ptr a);
 

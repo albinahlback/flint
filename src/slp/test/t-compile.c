@@ -2257,6 +2257,41 @@ TEST_FUNCTION_START(slp_compile, state)
         slp_clear(p);
     }
 
+    /* more input arrays than registers, all of whose words are loaded before any is
+       used: they would be loaded again instead of spilled, but for want of registers
+       for the arrays */
+    for (iter = 0; iter < 4; iter++)
+    {
+        slp_t p;
+        slp_val v[120], t;
+        slp_arr arr[40];
+        ulong xv[40][3];
+        void * args[40];
+        slong k, j, K = 10 * (iter + 1);
+
+        slp_init(p, limb);
+        slp_fit_length(p, 30 * K + 16, 30 * K + 16, 0);
+        for (k = 0; k < K; k++)
+        {
+            arr[k] = slp_input(p, SLP_MAIN);
+            args[k] = xv[k];
+            for (j = 0; j < 3; j++)
+                xv[k][j] = n_randtest(state);
+        }
+        for (k = 0; k < K; k++)
+            slp_arr_len(p, arr[k], slp_const_z64(p, 3));
+        for (k = 0; k < 3 * K; k++)
+            v[k] = slp_load(p, arr[k % K], slp_const_z64(p, 0), (int32_t) (k / K));
+        t = v[0];
+        for (k = 1; k < 3 * K; k++)
+            t = slp_add(p, slp_mul(p, t, v[k]), v[(k * 7 + 1) % (3 * K)]);
+        for (k = 3 * K - 1; k >= 0; k--)
+            t = slp_xor(p, slp_mul(p, t, slp_const_main(p, (ulong []) { 3 })), v[k]);
+        slp_return(p, t);
+        _compile_check_args(c, p, args, "many arrays");
+        slp_clear(p);
+    }
+
     /* slots are shared: 100 times K values live at once, those of one time
        dead at the next, take the slots of one time */
     {

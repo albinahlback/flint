@@ -25,6 +25,8 @@
  * another value only takes a register if no pinned range of it starts in
  * its own, and that may leave none for it.  Such a value is marked
  * SLP_VREG_EVICT, to be spilled before trying again (see _slp_regalloc).
+ * A temporary of _slp_spill has nothing to give, so if there is none for it
+ * another value live there is marked (see _make_room).
  *
  * A value that dies in a copy, or as the tied operand of a two-address op,
  * goes on in the def there, which wants its register: so a register is
@@ -172,6 +174,47 @@ _chain_ends(slong * gend, const slp_mir_struct * m, const slp_live_struct * L)
     }
 }
 
+/* Marks a value to be spilled, for the temporary t, that instruction ix
+ * defines and that finds no register: one that holds a register t could
+ * have, not pinned by others in its range, and that is no operand of the
+ * instruction t is for, if there is one; of those, the one live longest.
+ * holds[r] is the value in r, for the registers in busy.  Returns 0 if all
+ * are temporaries, pinned or marked already. */
+static int
+_make_room(slp_mir_ptr m, const slp_live_struct * L, _fixed_struct * F, const uint8_t * pinned,
+        const uint32_t * holds, uint64_t busy, const uint8_t * order, slong nr_order, uint32_t t, slong ix)
+{
+    slp_mins_srcptr x = m->ins + ((m->ins[ix].op == SLP_MIR_SPILL || m->ins[ix].op == SLP_MIR_RELOAD
+                || m->ins[ix].nr_use == 0 || m->ins[ix].op == SLP_MIR_COPY) ? L->end[t] : ix);
+    slong best = -1, j, k;
+    int brank = 0;
+
+    for (j = 0; j < nr_order; j++)
+    {
+        uint32_t v;
+        int rank = 2;
+
+        if (!((busy >> order[j]) & 1))
+            continue;
+        v = holds[order[j]];
+        if (pinned[v] || (m->vreg[v].flags & (SLP_VREG_TEMP | SLP_VREG_EVICT)))
+            continue;
+        for (k = 0; k < x->nr_def + x->nr_use; k++)
+            if (m->opnd[x->opnd + k] == v)
+                rank = 0;
+        rank += !_fixed_clash(F, m, order[j], t, ix, L->end[t]);
+        if (best < 0 || rank > brank || (rank == brank && L->end[v] > L->end[best]))
+        {
+            best = v;
+            brank = rank;
+        }
+    }
+    if (best < 0)
+        return 0;
+    m->vreg[best].flags |= SLP_VREG_EVICT;
+    return 1;
+}
+
 int
 _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
 {
@@ -183,6 +226,8 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
     uint8_t * pinned;
     _fixed_struct F;
     uint64_t busy = 0;
+    uint32_t holds[NR_REGS];
+    int missing = 0;
 
     if (nr_gorder == 0)
         return SLP_ERR_UNSUPPORTED;
@@ -247,8 +292,8 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
 
             if (L->start[def[k]] < ix)
             {
-                /* defined again, in its register (or evicted) */
-                FLINT_ASSERT(r->reg == SLP_NOREG ? (r->flags & SLP_VREG_EVICT) != 0
+                /* defined again, in its register (or to be tried again) */
+                FLINT_ASSERT(r->reg == SLP_NOREG ? (nr_evict != 0 || missing)
                                                  : ((busy >> r->reg) & 1) != 0);
                 continue;
             }
@@ -261,6 +306,7 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
                 if ((busy >> r->reg) & 1)
                     return SLP_ERR_UNSUPPORTED;
                 busy |= UINT64_C(1) << r->reg;
+                holds[r->reg] = def[k];
                 continue;
             }
 
@@ -303,16 +349,32 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
 
             if (r->reg == SLP_NOREG)
             {
-                /* to be spilled; temporaries live around one instruction
-                   and have nothing to give, but one tied to a value that is
-                   to be spilled itself only waits for it: then its operand
-                   is a temporary, in a register */
+                /* to be spilled; a temporary has nothing to give, but one
+                   tied to a value that is to be spilled itself only waits
+                   for it: then its operand is a temporary, in a register */
+                if (k == 0 && (info->flags & SLP_MOP_TIED) && m->vreg[use[0]].reg == SLP_NOREG
+                        && !(m->vreg[use[0]].flags & SLP_VREG_EVICT))
+                    continue;       /* (it waits for a temporary that waits) */
                 if (r->flags & SLP_VREG_TEMP)
                 {
-                    if (k == 0 && (info->flags & SLP_MOP_TIED)
-                            && (m->vreg[use[0]].flags & SLP_VREG_EVICT))
-                        continue;
-                    return SLP_ERR_UNSUPPORTED;
+                    if (k == 0 && (info->flags & SLP_MOP_TIED))
+                    {
+                        slp_vreg_struct * u = m->vreg + use[0];
+
+                        if (u->flags & SLP_VREG_EVICT)
+                            continue;
+                        if (!pinned[use[0]] && !(u->flags & SLP_VREG_TEMP))
+                        {
+                            u->flags |= SLP_VREG_EVICT;
+                            nr_evict++;
+                            continue;
+                        }
+                    }
+                    if (_make_room(m, L, &F, pinned, holds, busy, order, nr_order, def[k], ix))
+                        nr_evict++;
+                    else
+                        missing = 1;
+                    continue;
                 }
                 r->flags |= SLP_VREG_EVICT;
                 nr_evict++;
@@ -320,6 +382,7 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
             }
 
             busy |= UINT64_C(1) << r->reg;
+            holds[r->reg] = def[k];
         }
 
         /* ranges ending at a def (values never used) */
@@ -329,7 +392,7 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
     }
 
     if (nr_evict == 0)
-        return SLP_SUCCESS;
+        return missing ? SLP_ERR_UNSUPPORTED : SLP_SUCCESS;
 
     /* (to try again from the start) */
     for (v = 0; v < nr_vreg; v++)
@@ -339,27 +402,19 @@ _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a)
     return SLP_ASSIGN_EVICT;
 }
 
-/* Rounds of spilling and assigning before giving up. */
-#define SLP_REGALLOC_ROUNDS 4
-
 int
 _slp_regalloc(slp_mir_ptr m, slp_arena_ptr a)
 {
     slp_live_struct L;
-    int status, round;
+    int status;
 
     _slp_live(&L, m, a);
     status = _slp_spill(m, &L, a);
 
-    for (round = 0; status == SLP_SUCCESS; round++)
-    {
-        status = _slp_assign(m, &L, a);
-        if (status != SLP_ASSIGN_EVICT)
-            break;
-        if (round + 1 == SLP_REGALLOC_ROUNDS)
-            return SLP_ERR_UNSUPPORTED;
+    /* (each round puts a value more in a slot for good, so they end; most
+       code needs one, and hardly any more than two) */
+    while (status == SLP_SUCCESS && (status = _slp_assign(m, &L, a)) == SLP_ASSIGN_EVICT)
         status = _slp_spill_evicted(m, &L, a);
-    }
 
     return status;
 }
