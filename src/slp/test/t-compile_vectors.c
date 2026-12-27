@@ -1037,6 +1037,59 @@ _vec_nmod(slp_compiler_t c, int w, flint_rand_t state)
     gr_ctx_clear(ctx);
 }
 
+/* Which programs mod n are lowered to products of 52 bits alone: products of whole
+ * registers (w lanes) in a loop, but not with lanes put in or taken out there, on others,
+ * or outside loops. */
+static void
+_vec_nmod_ifma_best(slp_compiler_t c)
+{
+    enum { PLAIN, SUM, GATHER, SCATTER, HALF, TWICE, OUTSIDE, NR };
+    static const int want[NR] = { 1, 1, 0, 0, 0, 1, 0 };
+    int k, w;
+
+    (void) c;
+    for (w = 4; w <= 8; w += 4)
+        for (k = 0; k < NR; k++)
+        {
+            int m = (k == HALF) ? w / 2 : (k == TWICE) ? 2 * w : w, got;
+            gr_ctx_t ctx;
+            slp_t p;
+            slp_arr a;
+            slp_loop l;
+            slp_val i, x, y, s;
+
+            gr_ctx_init_nmod(ctx, UWORD(562949953421381));
+            slp_init(p, ctx);
+            a = slp_inplace(p, SLP_MAIN);
+            slp_arr_len(p, a, slp_const_z64(p, 64));
+            slp_fit_length(p, 40, 40, 20);
+            i = slp_const_z64(p, 0);
+            y = slp_load_lanes(p, a, i, 0, m);
+            s = y;
+            if (k == OUTSIDE)
+                s = slp_mul(p, y, y);
+            l = slp_loop_begin(p, slp_const_z64(p, 10), 10, 1, 1, &s);
+            x = slp_load_lanes(p, a, i, 16, m);
+            if (k == GATHER)
+                x = slp_insert(p, x, 1, slp_load(p, a, i, 40));
+            s = slp_fma(p, x, y, slp_loop_carried(l, 0));
+            if (k == SCATTER)
+                slp_store(p, a, i, 41, slp_extract(p, s, 1));
+            slp_loop_end(p, l, &s, &s);
+            if (k == SUM)
+                slp_store(p, a, i, 42, slp_extract(p, s, 1));
+            slp_store(p, a, i, 0, s);
+            got = _slp_ifma_best(p, w);
+            if (got != want[k])
+            {
+                slp_print(p);
+                flint_throw(FLINT_ERROR, "vectors: products of 52 bits alone: program %d, w = %d: %d\n", k, w, got);
+            }
+            slp_clear(p);
+            gr_ctx_clear(ctx);
+        }
+}
+
 /* A product and many sums mod n stay on limbs with AVX-512, whose sums take fewer
  * instructions than those of doubles. */
 static void
@@ -2395,6 +2448,8 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             TEST_FUNCTION_FAIL("conditions: _slp_cost saw no ops under a mask, target %d\n", tgt);
 
         _vec_perms(c, tgt >= 2);
+
+        _vec_nmod_ifma_best(c);
 
         /* (with IFMA, and with AVX-512 alone) */
         for (iter = 0; iter < 600 * mult; iter++)

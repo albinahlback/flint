@@ -396,7 +396,13 @@ model above:
 
   With AVX-512 IFMA and n of 33 to 50 bits, and many of 51, vectors are also lowered with
   products of 52 bits (vpmadd52luq and vpmadd52huq, see lower.c), and the one of the two
-  estimated to take less time is kept.  Sums of them, of a loop too, are two words, of the
+  estimated to take less time is kept.  Since 2026-12-27 the others are not even tried for
+  products in loops on whole registers, if no lanes are put in or taken out there
+  (_slp_ifma_best): the kernels are as fast by p-bench (but zdot50_v for n = 256 on the
+  Xeon, 0.52 for 0.48, though its code is the same), and compile times are 0.39 to 0.52 of
+  what they were for zdot50_v, b_zmul50 and b_zaxpy50, and 0.8 to 0.9 for other batches.
+  Doubles are still tried where vectors are put together from single elements: they are
+  loaded into place, and limbs go by general registers.  Sums of them, of a loop too, are two words, of the
   low halves and of the high ones: 2 operations a product, and a reduction every 2^11
   iterations.
 

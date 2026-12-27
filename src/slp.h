@@ -1175,6 +1175,14 @@ void _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a);
 #define SLP_LOWER_PIECE(k)  ((k) << 8)
 int _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr a);
 int _slp_lower_has_ifma(ulong n);
+
+/* Whether p, over Z/nZ and with products on vectors, is surely best lowered to products
+ * of 52 bits, of which a register holds w: the others are then not tried, as that takes
+ * most of the time to compile.  In loops, on whole registers, these were never estimated
+ * to take over 11% longer than by limbs or 3% than by doubles, nor seen to be slower.
+ * But doubles are cheaper to put together from elements, and to have fewer lanes of, and
+ * have fewer constants, that matter outside loops. */
+int _slp_ifma_best(const slp_t p, int w);
 int _slp_lower_has_doubles(ulong n);
 
 /* The limb ring, held by c, that p, over Z/nZ, is lowered to if vectors are

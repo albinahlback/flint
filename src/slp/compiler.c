@@ -345,16 +345,61 @@ _has_products(const slp_t p)
     return 0;
 }
 
+int
+_slp_ifma_best(const slp_t p, int w)
+{
+    slong ix;
+    int k, depth = 0;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+
+        switch (ins->op)
+        {
+            case SLP_OP_LOOP_BEGIN: case SLP_OP_DO_BEGIN:
+                depth++;
+                break;
+            case SLP_OP_LOOP_END: case SLP_OP_DO_END:
+                depth--;
+                break;
+            case SLP_OP_INSERT:
+                return 0;
+            case SLP_OP_EXTRACT:
+                /* (the lanes of a sum are added up after its loop) */
+                if (depth > 0)
+                    return 0;
+                break;
+            case SLP_OP_MUL: case SLP_OP_SQR: case SLP_OP_FMA:
+            case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP:
+                if (depth == 0 && p->vals[ins->out0].type == SLP_MAIN && p->vals[ins->out0].lanes > 1)
+                    return 0;
+                break;
+            default:
+                break;
+        }
+        for (k = 0; k < ins->nr_out; k++)
+        {
+            slp_val_info_srcptr v = p->vals + ins->out0 + k;
+
+            if (v->type == SLP_MAIN && v->lanes > 1 && v->lanes % w != 0)
+                return 0;
+        }
+    }
+    return 1;
+}
+
 /* c->work, if over Z/nZ, on those limbs and optimised, and then split (see _split).
  * Where the target has products of 52 bits that do for n, or n is so small that doubles
- * do, it is lowered with these too, and is what is estimated to take the least time. */
+ * do, it is lowered with these too, and is what is estimated to take the least time, but
+ * for where the first are taken at once (see _slp_ifma_best). */
 static int
 _lower_split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, gr_ctx_struct * limb)
 {
     const slp_machine_struct * mach = _slp_compiler_machine(c, t);
     enum { LIMBS, IFMA, DOUBLES, NR_WAYS };
     double x, best = 0;
-    int way[NR_WAYS] = { 1, 0, 0 }, k, status = SLP_SUCCESS;
+    int way[NR_WAYS] = { 1, 0, 0 }, k, nr, any = 0, status = SLP_SUCCESS;
 
     if (!_slp_ctx_nmod(c->work.ctx))
         return _split(c, B, t);
@@ -362,10 +407,13 @@ _lower_split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_st
     if (_slp_ctx_limb(limb) == 64 && _has_products(&c->work))
     {
         ulong n = NMOD_CTX(c->work.ctx).n;
+        int w = B->lanes(t, 0, 64, SLP_OP_MADD52LO);
 
-        way[IFMA] = (_slp_lower_has_ifma(n) && B->lanes(t, 0, 64, SLP_OP_MADD52LO) > 1);
-        way[DOUBLES] = (_slp_lower_has_doubles(n) && B->lanes(t, 64, 0, SLP_OP_FROM_WORD) > 1);
+        way[IFMA] = (_slp_lower_has_ifma(n) && w > 1);
+        way[LIMBS] = !(way[IFMA] && _slp_ifma_best(&c->work, w));
+        way[DOUBLES] = (way[LIMBS] && _slp_lower_has_doubles(n) && B->lanes(t, 64, 0, SLP_OP_FROM_WORD) > 1);
     }
+    nr = way[LIMBS] + way[IFMA] + way[DOUBLES];
     FLINT_SWAP(slp_struct, c->zn, c->work);
     for (k = 0; k < NR_WAYS && status == SLP_SUCCESS; k++)
     {
@@ -377,18 +425,19 @@ _lower_split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_st
             _optimize_again(c, 0);
             status = _split(c, B, t);
         }
-        if (status == SLP_SUCCESS && (way[IFMA] || way[DOUBLES]))
+        if (status == SLP_SUCCESS && nr > 1)
         {
             _slp_arena_reset(&c->arena);
             x = _slp_cost(&c->work, mach, &c->arena);
-            if (k == LIMBS || x < best)
+            if (!any || x < best)
             {
+                any = 1;
                 FLINT_SWAP(slp_struct, c->low, c->work);
                 best = x;
             }
         }
     }
-    if (status == SLP_SUCCESS && (way[IFMA] || way[DOUBLES]))
+    if (status == SLP_SUCCESS && nr > 1)
         FLINT_SWAP(slp_struct, c->low, c->work);
     /* (the ring may be gone when this is used next) */
     _slp_reset(&c->zn, c->limb);
