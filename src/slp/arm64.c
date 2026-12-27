@@ -390,7 +390,10 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
  * of an inner loop was mispredicted from 40 iterations on, at first now and
  * then, and always from about 60.  Chains of 3 to 8 products mod n overlapped as if
  * 170 instructions on words were in flight at once.  Loops of products of words
- * took 1.3 times as long by loads that move on their pointers as by offsets.  (Used
+ * took 1.3 times as long by loads that move on their pointers as by offsets.  Loops of
+ * m products of words and n - m additions, none waiting for another, took n / 8 + 0.07 m
+ * cycles (n = 33 to 49, m = 8 to 16), as if a product took 1.55 cycles of the eight
+ * units.  (Used
  * for all of arm64, until there are tables of others, or measurements at run
  * time.) */
 #define M4_INT     0x00ff
@@ -508,7 +511,7 @@ _machine(const slp_target_struct * t)
         { { 1, 1, 1, M4_INT }, { 1, 1, 2, M4_FP }, { 1, 1, 2, M4_FP } },
         _m4_cost, _m4_vcost, 0, 0, { { 0 }, { 0 } }, _m4_narrow, 1,
         /* (hardly slower than the caches) */
-        { { 16 * MIB, 28, 28 } }, _m4_vcost64
+        { { 16 * MIB, 28, 28 } }, _m4_vcost64, 0, { 0 }, 0.55
     };
 
     (void) t;

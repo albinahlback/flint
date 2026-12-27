@@ -39,6 +39,8 @@ _set_machine(slp_costs_struct * s, int k, const slp_target_struct * t)
     m->narrow = (const slp_op_cost_struct (*)[2]) s->narrow[k];
     m->vcost64 = s->vcost64[k];
     m->half = s->half[k];
+    /* (seen in the sets of units, which are of pairs of ops timed together) */
+    m->crowd = 0;
     /* (nor is this, of many instructions on words, most as additions are) */
     if (s->cost[k][SLP_OP_UDIVREM_2BY1][0].nr == 0)
     {

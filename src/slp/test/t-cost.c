@@ -128,9 +128,11 @@ _cost_units(const uint32_t * units, const slong * use, slong nr, int n)
 /* A straight run of nr[0] adds, nr[1] ands, nr[2] xors and nr[3]
  * products of words, none waiting for another, on a machine where units[k] do
  * those of kind k in use[k] cycles; or if trips is not 0, a loop of so many
- * iterations with this in it, each of which takes an add more. */
+ * iterations with this in it, each of which takes an add more.  Products take
+ * crowd times their cycles more of the units that they share, if there are
+ * only adds beside them and these have more units. */
 static void
-_cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const int * use, int n, slong trips)
+_cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const int * use, int n, slong trips, int crowd)
 {
     static const slp_op_t ops[4] = { SLP_OP_ADD, SLP_OP_AND, SLP_OP_XOR, SLP_OP_MUL };
     slp_op_cost_struct cost[SLP_OP_COUNT][3];
@@ -148,6 +150,7 @@ _cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const i
     m.nr_fregs = 32;
     m.nr_regs = 32;
     m.window = 1000;
+    m.crowd = crowd;
     for (k = 0; k < 3; k++)
     {
         m.rest[k].nr = m.rest[k].use = m.rest[k].latency = 1;
@@ -185,6 +188,13 @@ _cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const i
         slp_loop_end(p, l, NULL, NULL);
 
     expect = _cost_units(units, total, 4, n);
+    if (crowd != 0 && (units[3] & ~units[0]) == 0 && units[3] != units[0])
+    {
+        FLINT_ASSERT(nr[1] == 0 && nr[2] == 0);
+        for (k = 0, j = 0; k < 32; k++)
+            j += (units[0] >> k) & 1;
+        expect = FLINT_MAX(expect, (double) (total[0] + (1 + crowd) * total[3]) / j);
+    }
     expect = FLINT_MAX(expect, (double) (nr[0] + nr[1] + nr[2] + nr[3]) / m.issue);
     if (trips != 0)
         expect = (trips - 1) * expect + FLINT_MAX(expect, 1);
@@ -1622,13 +1632,13 @@ TEST_FUNCTION_START(slp_cost, state)
             { 12, 12, 0, 12 }, { 30, 12, 0, 12 } };
 
         for (iter = 0; iter < 5; iter++)
-            _cost_shared(c, nr[iter], units, use, 6, 0);
+            _cost_shared(c, nr[iter], units, use, 6, 0, 0);
     }
     for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
     {
         uint32_t units[4];
         slong nr[4], k;
-        int use[4], n = 1 + n_randint(state, 8);
+        int use[4], n = 1 + n_randint(state, 8), crowd = n_randint(state, 3);
 
         for (k = 0; k < 4; k++)
         {
@@ -1636,7 +1646,14 @@ TEST_FUNCTION_START(slp_cost, state)
             nr[k] = n_randint(state, 50);
             use[k] = 1 + n_randint(state, 4);
         }
-        _cost_shared(c, nr, units, use, n, n_randint(state, 2) ? 0 : 1 + n_randint(state, 100));
+        if (crowd != 0)
+        {
+            nr[1] = nr[2] = 0;
+            units[3] &= units[0];
+            if (units[3] == 0)
+                units[3] = units[0];
+        }
+        _cost_shared(c, nr, units, use, n, n_randint(state, 2) ? 0 : 1 + n_randint(state, 100), crowd);
     }
 
     if (FLINT_BITS == 64)

@@ -442,15 +442,16 @@ model above:
 
   | | Zen 4 | Golden Cove | M4 |
   |---|---|---|---|
-  | b_zmul50 | 15.8 -> 6.1 | 14.9 -> 6.1 | 7.7 |
-  | b_zaxpy50 | 19.3 -> 7.9 | 16.8 -> 7.6 | 9.2 |
+  | b_zmul50 | 15.8 -> 6.1 | 14.9 -> 6.1 | 7.7 -> 5.9 |
+  | b_zaxpy50 | 19.3 -> 7.9 | 16.8 -> 7.6 | 9.2 -> 6.8 |
   | b_zeval50 | 16.5 -> 5.7 | 16.9 -> 6.1 | 11.3 -> 6.4 |
   | b_zsum50 | 8.5 -> 4.7 | 10.9 -> 4.6 | 8.0 -> 4.8 |
   | b_zdot50 | 7.2 -> 5.7 | 7.7 -> 5.2 | 5.2 |
   | b_zdotn50 | 43 -> 40 | 42 | 57 -> 43 |
 
-  (On the M4 doubles would take 6.55 for b_zmul50, but are estimated to take nearly as long as
-  scalars, which are then chosen.)
+  (On the M4 the first two were left to scalars until 2026-12-27.  These were thought to be
+  faster than they are: beside a product of words the other integer ops do not get to
+  use all of the eight units, see crowd in slp_machine_struct.)
 
   Without AVX-512 products of greater n gain on Zen 4 alone, for n < 2^63 (b_zmul60
   20.2 -> 15.8, b_zmul63 25.5 -> 15.4, b_zdot60 11.3 -> 7.2, b_zaxpy60 24.8 -> 19.3, b_zeval60
@@ -458,8 +459,9 @@ model above:
   whose costs without it are those of all other processors of Intel too, scalar products
   are chosen, and sums gain (b_zadd60 6.11 -> 2.07).  There a mod n for a < 2 n < 2^64 is
   chosen by the sign of a - n (a blend), as a min takes six instructions.  On the M4
-  estimates are nearly equal, and choose wrongly by up to 15 % (b_zdot63 7.0 by one
-  lane, 8.1 as chosen).  Loops over one array (zmul62 and so on) are not marked
+  b_zdot63 is by scalars too (6.4; by lanes 6.8).  Of the 44 batches there the lanes chosen are
+  within 10 % of the fastest, but for b_zsum50 (17 %), b_chol (15 %), b_zeval50 (13 %) and
+  b_zdotn50 (12 %).  Loops over one array (zmul62 and so on) are not marked
   independent, and so are scalar, but for zdot50_v to zdot64_v (see "Loops of unknown
   length"; without AVX-512 they are left to scalars on Golden Cove, but for zdot50_v).  There, without AVX-512, b_zdotn60 is too (79.5; 63.0 by 4
   lanes): its scalar loop takes 2.4 cycles a term, and is thought to take 1.5.

@@ -276,6 +276,9 @@ typedef struct
                                            them are dear */
     slp_op_cost_struct half;            /* of a product of two such vectors below 2^32
                                            (see _slp_half_products), if its nr is not 0 */
+    double crowd;                       /* what a product of words takes more than a cycle
+                                           of the units that it shares with other ops,
+                                           where these are looked at together */
 }
 slp_machine_struct;
 

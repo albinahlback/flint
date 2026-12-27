@@ -52,7 +52,9 @@
  * shared evenly; the least time in which all can be done (if they may be
  * split at will) is the most that this is, over all groups.  Only the unions
  * of sets need be looked at, and only of sets that overlap: that of two that do
- * not takes no longer than the one of them that takes longer.
+ * not takes no longer than the one of them that takes longer.  (On the M4 products of
+ * words keep other ops from their units for longer than they take these: see crowd in
+ * slp_machine_struct.)
  *
  * Not seen are dependencies through memory, caches (but see _slp_memory_cost), how well a branch is
  * predicted, and what instruction selection makes of several ops together, but for
@@ -1123,6 +1125,7 @@ static double
 _cycles(const slp_cost_struct * o, const slp_cost_sum_struct * s)
 {
     double t = FLINT_MAX(s->nr / o->mach->issue, s->jumps) + s->lost;
+    uint32_t mul = o->mach->cost[SLP_OP_MUL][0].units;
     int i, k;
 
     for (i = 0; i < o->nr_group; i++)
@@ -1131,7 +1134,7 @@ _cycles(const slp_cost_struct * o, const slp_cost_sum_struct * s)
 
         for (k = 0; k < o->nr_set; k++)
             if (o->group[i].sets >> k & 1)
-                u += s->use[k];
+                u += s->use[k] * ((o->set[k] == mul && o->group[i].units != mul) ? 1 + o->mach->crowd : 1);
         t = FLINT_MAX(t, u / o->group[i].nr);
     }
     return t;
