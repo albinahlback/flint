@@ -402,7 +402,8 @@ model above:
 
   For 2^32 < n < 2^50, programs with products of vectors are lowered to doubles too
   (_lower_doubles), as another of these ways: elements are words in memory, made doubles after
-  each load.  Every product is reduced as it is made; to come: sums reduced late.
+  each load.  Each product has a quotient of its own, but a sum of them,
+  of a loop too, is only corrected at its end (or after every 2^k iterations).
 
   Cycles an instance by p-bench (2026-12-27; b_zadd60 and so on: 4 sums, products or
   fmas, a dot product of 4 terms, a polynomial of 4 coefficients, 7 sums and a
@@ -443,9 +444,9 @@ model above:
   | b_zmul50 | 15.8 -> 6.1 | 14.9 -> 6.1 | 7.7 |
   | b_zaxpy50 | 19.3 -> 7.9 | 16.8 -> 7.6 | 9.2 |
   | b_zeval50 | 16.5 -> 5.7 | 16.9 -> 6.1 | 11.3 -> 6.4 |
-  | b_zsum50 | 8.5 | 10.9 -> 6.9 | 8.0 |
-  | b_zdot50 | 7.2 | 7.7 -> 7.3 | 5.2 |
-  | b_zdotn50 | 43 | 42 | 57 |
+  | b_zsum50 | 8.5 -> 4.7 | 10.9 -> 4.6 | 8.0 -> 4.8 |
+  | b_zdot50 | 7.2 -> 5.7 | 7.7 -> 5.2 | 5.2 |
+  | b_zdotn50 | 43 -> 40 | 42 | 57 -> 43 |
 
   (On the M4 doubles would take 6.55 for b_zmul50, but are estimated to take nearly as long as
   scalars, which are then chosen.)

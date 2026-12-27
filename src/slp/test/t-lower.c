@@ -1263,6 +1263,57 @@ _lower_doubles_copy(void)
     gr_ctx_clear(dbl);
 }
 
+/* Over doubles a sum of products, and a loop that adds up some, is corrected once. */
+static void
+_lower_doubles_late(void)
+{
+    int kind, k;
+
+    for (kind = 0; kind < 2; kind++)
+    {
+        gr_ctx_t ctx, dbl;
+        slp_t p, q;
+        slp_arr a;
+        slp_val i, s, one[2];
+        slp_loop l;
+
+        gr_ctx_init_nmod(ctx, (UWORD(1) << 50) - 27);
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
+        slp_init(p, ctx);
+        slp_init(q, dbl);
+        a = slp_input(p, SLP_MAIN);
+        slp_arr_len(p, a, slp_const_z64(p, 16));
+        i = slp_const_z64(p, 0);
+        slp_fit_length(p, 40, 40, 16);
+        s = slp_load(p, a, i, 0);
+        if (kind == 1)
+        {
+            l = slp_loop_begin(p, slp_const_z64(p, 8), 1, 1, 1, &s);
+            s = slp_loop_carried(l, 0);
+            i = l.index;
+        }
+        for (k = 0; k < (kind ? 1 : 8); k++)
+        {
+            slp_val x = slp_load(p, a, i, k), y = slp_load(p, a, i, k + 8);
+
+            s = (k % 3 == 2) ? slp_sub(p, s, slp_mul(p, x, y)) : slp_fma(p, x, y, s);
+        }
+        if (kind == 1)
+        {
+            one[0] = s;
+            slp_loop_end(p, l, one, one + 1);
+            s = one[1];
+        }
+        slp_return(p, s);
+        if (_lower(q, p, 0) != SLP_SUCCESS || _lower_count(q, SLP_OP_SEL) != 1)
+            _lower_fail(p, q, NMOD_CTX(ctx).n, "doubles: a sum not reduced late");
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(ctx);
+        gr_ctx_clear(dbl);
+    }
+}
+
 TEST_FUNCTION_START(slp_lower, state)
 {
 #if FLINT_BITS == 64
@@ -1531,7 +1582,10 @@ TEST_FUNCTION_START(slp_lower, state)
         for (iter = 0; iter < 5000 * flint_test_multiplier() && k0 == 1; iter++)
             _lower_doubles(c, state, (int) (iter % 5));
         if (k0 == 1)
+        {
             _lower_doubles_copy();
+            _lower_doubles_late();
+        }
         if (k0 == 1 && (_slp_lower_has_doubles(UINT32_MAX) || !_slp_lower_has_doubles((UWORD(1) << 32) + 1)
                     || !_slp_lower_has_doubles((UWORD(1) << 50) - 1) || _slp_lower_has_doubles((UWORD(1) << 50) + 1)
                     || _slp_lower_has_doubles(UWORD(1) << 40)))
