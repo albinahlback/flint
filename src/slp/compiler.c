@@ -661,9 +661,11 @@ _least(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
 /* How to do the rests of the loops of c->base, by pieces of the v lanes of a
  * register: under masks, but only after whole pieces if v - 1 iterations in all are
  * estimated to take DEAR times that of scalars (c->one) or more, as where the lanes of
- * a sum are dear to add up.  (What loops of a few iterations take is estimated at about half, as the misprediction of their ends is
- * not seen.)  Where it is not known how often they run, _least says when. */
-#define DEAR 2.0
+ * a sum are dear to add up.  (What loops of a few iterations take is estimated too low,
+ * as the misprediction of their ends is not seen.  Sums of floats are estimated at up to
+ * 1.1 times that of scalars, and those over Z/nZ from 1.8 times on.)  Where it is not
+ * known how often they run, _least says when. */
+#define DEAR 1.5
 
 static int
 _rests(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, gr_ctx_struct * limb,

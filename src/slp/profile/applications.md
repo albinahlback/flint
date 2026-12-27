@@ -469,9 +469,31 @@ model above:
   within 10 % of the fastest, but for b_zsum50 (17 %), b_chol (15 %), b_zeval50 (13 %) and
   b_zdotn50 (12 %).  Loops over one array (zmul62 and so on) are not marked
   independent, and so are scalar, but for zdot50_v to zdot64_v (see "Loops of unknown
-  length"; without AVX-512 they are left to scalars on Golden Cove, but for zdot50_v).  There, without AVX-512, b_zdotn60 is too (79.5; 63.0 by 4
-  lanes).  The estimates are 97 and 100: that of 4 lanes is much too
-  high (on Zen 4 too: 101, and 58.0 measured), why is not known.
+  length"; without AVX-512 they are left to scalars on Golden Cove, but for zdot50_v).
+
+  There, without AVX-512, b_zdotn60 was by scalars until 2026-12-27 (79.5; 63.0 by 4 lanes).
+  Not the estimate of 4 lanes was too high (these are for n = 64, p-bench has n = 32),
+  but that of scalars too low.  Their loop had 4 copies of registers in 13 instructions,
+  as values carried by loops were only updated in place where they are vectors (now 73.2);
+  and not counted were the second instruction of a mulx and the steps of the pointers
+  into the arrays.  With these counted 8 lanes are chosen (63.3), and b_zdotn64 goes from 71.3
+  to 66.4, b_zdot64 with AVX-512 from 13.4 to 12.6.  For a given W the choice between scalars
+  and vectors is better too, before and after:
+
+  | | W | Zen 4 | AVX2 alone | Xeon | AVX2 alone |
+  |---|---|---|---|---|---|
+  | b_zdotn50 | 1 | - | - | 73.5 / 56.3 | 73.6 / 69.3 |
+  | b_zsum64 | 2 | 27.5 / 19.1 | 27.8 / 19.0 | - | - |
+  | b_zaxpy60 | 2 | - | - | 20.8 / 18.6 | 23.5 / 18.6 |
+  | b_zmul64 | 4 | - | - | 23.1 / 17.6 | - |
+  | b_zaxpy60 | 64 | - | 35.7 / 24.3 | - | - |
+  | b_zeval64 | 64 | - | 36.3 / 22.2 | - | - |
+
+  Two things more were not seen, and are now.  Where a few instances are worked on side by
+  side by scalars, a condition that a SEL reads is kept in a register while that of the next
+  is made, by three instructions.  And all lanes of a block of a fixed layout are done in
+  one body, which for W = 64 may be of more than the 32 KB of the instruction cache: Zen 4
+  does 4.5 instructions a cycle up to there, and 2.4 from there on (not known for the Xeon).
   Measured at run time too (slp_compiler_measure, 2026-12-27), as are products of scalar
   limbs, with the sums they are made for: they were taken for additions, so that scalars
   were chosen too often.  Of 14 kernels (zdot50_v to zdot64_v, and batches mod n of 50 and
@@ -1416,7 +1438,8 @@ consecutive elements (cut.c, widen.c).  Elsewhere they are split into ifs.
 For fewer than V iterations in all, a sum then sets up and adds up lanes for
 little.  Where that is dear, as over Z/nZ, these are done one by one, and only what
 whole pieces leave is under a mask (SLP_REST_AFTER): if V - 1 iterations are
-estimated to take more than twice as long by vectors (DEAR in compiler.c).  Cycles
+estimated to take more than 1.5 times as long by vectors (DEAR in compiler.c; twice, until
+the steps of pointers were counted for scalars too, 2026-12-27).  Cycles
 per call with the rest one by one, and as now, for W = V, the default width of each
 (8 lanes of 32 bits on Zen 4, 16 on the Xeon), medians over four offsets of the
 code; for n the same in all calls, and for n at random:

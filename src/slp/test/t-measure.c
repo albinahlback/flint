@@ -80,7 +80,8 @@ _costs_files(flint_rand_t state)
         {
             static const int ops[] = { SLP_OP_MULFULL, SLP_OP_MULHI, SLP_OP_MULLO, SLP_OP_FMA, SLP_OP_ADC, SLP_OP_ROTL };
 
-            if (_slp_compiler_machine(c, &t)->cost[ops[k]][0].nr == 0)
+            /* (mulx is two instructions for the machine) */
+            if (_slp_compiler_machine(c, &t)->cost[ops[k]][0].nr < ((t.arch == SLP_ARCH_X86_64 && k < 2) ? 2 : 1))
                 flint_throw(FLINT_ERROR, "costs: none for %s of scalars\n", slp_op_info[ops[k]].name);
         }
         /* those of limbs of 64 bits too, and products of halves where they are told apart */

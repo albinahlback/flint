@@ -874,6 +874,190 @@ _cost_gathers(slp_compiler_t c)
     }
 }
 
+/* What loops of words take on x86-64 besides their ops: a step of each pointer, once for
+ * all copies of a body that is unrolled later; three instructions for each condition
+ * that is kept as other flags are written before a SEL reads it, but not over floats; and
+ * more for each instruction if there are more than the instruction cache holds.  And a
+ * full product is two instructions. */
+static void
+_cost_steps(slp_compiler_t c)
+{
+    slp_target_struct t;
+    slp_machine_struct mach;
+    double x[4][2];
+    int m, k, j, n;
+
+    memset(&t, 0, sizeof(t));
+    t.arch = SLP_ARCH_X86_64;
+    t.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_BMI2;
+    for (m = 0; m < 2; m++)
+    {
+        t.model = m ? SLP_MODEL_GOLDEN_COVE : SLP_MODEL_ZEN4;
+        if (_slp_backend(t.arch)->machine(&t)->cost[SLP_OP_MULFULL][0].nr != 2)
+            flint_throw(FLINT_ERROR, "full products: model %d\n", (int) t.model);
+
+        /* a load from each of 6 arrays, at the index of the loop, or at another (which is
+           not unrolled); and two conditions apart, or at once */
+        for (k = 0; k < 4; k++)
+            for (j = 0; j < 2; j++)
+            {
+                slp_arr a[6];
+                slp_val i, s, u[2], v[2], z[2], cy[2];
+                slp_loop l;
+                slp_t p;
+
+                mach = *_slp_backend(t.arch)->machine(&t);
+                /* (but for issuing them, nothing takes long) */
+                mach.issue = 1;
+                if (k < 2)
+                    mach.pointers = j ? 2 : 0;
+                else
+                    mach.saved = j ? 3 : 0;
+                slp_init(p, c->limb);
+                slp_fit_length(p, 60, 60, 20);
+                for (n = 0; n < 6; n++)
+                {
+                    a[n] = (n == 0) ? slp_inplace(p, SLP_MAIN) : slp_input(p, SLP_MAIN);
+                    slp_arr_len(p, a[n], slp_const_z64(p, 2000));
+                }
+                l = slp_loop_begin(p, slp_const_z64(p, 1000), 1000, 1, 0, NULL);
+                i = l.index;
+                if (k < 2)
+                {
+                    if (k == 1)
+                        i = slp_add(p, i, slp_const_z64(p, 100));
+                    s = slp_load(p, a[0], i, 0);
+                    for (n = 1; n < 6; n++)
+                        s = slp_load(p, a[n], i, 0);
+                }
+                else
+                {
+                    for (n = 0; n < 2; n++)
+                    {
+                        u[n] = slp_load(p, a[0], i, n);
+                        v[n] = slp_load(p, a[1], i, n);
+                    }
+                    for (n = 0; n < 2; n++)
+                    {
+                        slp_sbb(p, &z[n], &cy[n], u[n], v[n], slp_const_carry(p, 0));
+                        if (k == 2)
+                            z[n] = slp_sel(p, cy[n], u[n], z[n]);
+                    }
+                    for (n = 0; n < 2 && k == 3; n++)
+                        z[n] = slp_sel(p, cy[n], u[n], z[n]);
+                    s = slp_xor(p, z[0], z[1]);
+                }
+                slp_store(p, a[0], i, 0, s);
+                slp_loop_end(p, l, NULL, NULL);
+                _slp_arena_reset(&c->arena);
+                x[k][j] = _slp_cost(p, &mach, &c->arena) / 1000;
+                slp_clear(p);
+            }
+        /* (6 pointers, of which the unrolled loop has 4 copies or 2 share a step; and the
+           first of two conditions is kept) */
+        if (!(fabs(x[1][1] - x[1][0] - 6) < 0.1 && x[0][1] - x[0][0] > 1.4 && x[0][1] - x[0][0] < 3.1))
+            flint_throw(FLINT_ERROR, "steps: model %d: %f and %f\n", (int) t.model,
+                    x[0][1] - x[0][0], x[1][1] - x[1][0]);
+        if (!(x[2][1] == x[2][0] && fabs(x[3][1] - x[3][0] - 3) < 0.1))
+            flint_throw(FLINT_ERROR, "conditions kept: model %d: %f and %f\n", (int) t.model,
+                    x[2][1] - x[2][0], x[3][1] - x[3][0]);
+    }
+
+    /* two conditions of doubles at once, which are masks: nothing is kept */
+    for (j = 0; j < 2; j++)
+    {
+        gr_ctx_t ctx;
+        slp_val u[3], cy[2];
+        slp_arr a;
+        slp_t p;
+
+        mach = *_slp_backend(t.arch)->machine(&t);
+        mach.issue = 1;
+        mach.saved = j ? 3 : 0;
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+        slp_init(p, ctx);
+        slp_fit_length(p, 20, 20, 20);
+        a = slp_inplace(p, SLP_MAIN);
+        slp_arr_len(p, a, slp_const_z64(p, 3));
+        for (n = 0; n < 3; n++)
+            u[n] = slp_load(p, a, slp_const_z64(p, 0), n);
+        for (n = 0; n < 2; n++)
+            cy[n] = slp_lt(p, u[n], u[n + 1]);
+        for (n = 0; n < 2; n++)
+            slp_store(p, a, slp_const_z64(p, 0), n, slp_sel(p, cy[n], u[n], u[n + 1]));
+        _slp_arena_reset(&c->arena);
+        x[0][j] = _slp_cost(p, &mach, &c->arena);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+    if (x[0][0] != x[0][1])
+        flint_throw(FLINT_ERROR, "conditions of doubles: %f, %f with flags kept\n", x[0][0], x[0][1]);
+
+    /* a short loop in a loop, which is not long for being run often */
+    t.model = SLP_MODEL_ZEN4;
+    for (j = 0; j < 2; j++)
+    {
+        slp_val s, i;
+        slp_loop l, l2;
+        slp_arr a;
+        slp_t p;
+
+        mach = *_slp_backend(t.arch)->machine(&t);
+        if (j == 0)
+            mach.body = 0;
+        else
+            mach.fetch = 10;
+        slp_init(p, c->limb);
+        slp_fit_length(p, 30, 30, 20);
+        a = slp_inplace(p, SLP_MAIN);
+        slp_arr_len(p, a, slp_const_z64(p, 5000));
+        i = slp_const_z64(p, 0);
+        l = slp_loop_begin(p, slp_const_z64(p, 100), 100, 1, 0, NULL);
+        s = slp_load(p, a, l.index, 0);
+        l2 = slp_loop_begin(p, slp_const_z64(p, 5000), 5000, 1, 1, &s);
+        s = slp_xor(p, slp_loop_carried(l2, 0), slp_load(p, a, l2.index, 0));
+        slp_loop_end(p, l2, &s, &s);
+        slp_store(p, a, i, 0, s);
+        slp_loop_end(p, l, NULL, NULL);
+        _slp_arena_reset(&c->arena);
+        x[0][j] = _slp_cost(p, &mach, &c->arena);
+        slp_clear(p);
+    }
+    if (x[0][0] != x[0][1])
+        flint_throw(FLINT_ERROR, "a loop in a loop: %f, %f as if it were long\n", x[0][0], x[0][1]);
+
+    /* loops of 1000, 4000 and 8000 sums, on Zen 4 */
+    for (k = 0; k < 3; k++)
+    {
+        int nr = (k == 0) ? 1000 : 4000 * k;
+        slp_val v[8];
+        slp_loop l;
+        slp_arr a;
+        slp_t p;
+
+        mach = *_slp_backend(t.arch)->machine(&t);
+        slp_init(p, c->limb);
+        slp_fit_length(p, nr + 40, nr + 40, 20);
+        a = slp_inplace(p, SLP_MAIN);
+        slp_arr_len(p, a, slp_const_z64(p, 2000));
+        l = slp_loop_begin(p, slp_const_z64(p, 1000), 1000, 1, 0, NULL);
+        for (n = 0; n < 8; n++)
+            v[n] = slp_load(p, a, l.index, n);
+        for (n = 0; n < nr; n++)
+            v[n % 8] = slp_add(p, v[n % 8], v[(n + 3) % 8]);
+        for (n = 0; n < 8; n++)
+            slp_store(p, a, l.index, n, v[n]);
+        slp_loop_end(p, l, NULL, NULL);
+        _slp_arena_reset(&c->arena);
+        x[0][k % 2] = _slp_cost(p, &mach, &c->arena) / 1000 / nr;
+        if (k == 0)
+            x[1][0] = x[0][0];
+        slp_clear(p);
+        if (k != 0 && (k == 1 ? !(x[0][1] < 1.1 * x[1][0]) : !(x[0][0] > 1.2 * x[1][0])))
+            flint_throw(FLINT_ERROR, "a loop of %d sums: %f each, of 1000: %f\n", nr, x[0][k % 2], x[1][0]);
+    }
+}
+
 /* A call takes as long as call jumps: on top of those of a loop, but not of what else
  * it does, if that is less, or if that is what takes the time. */
 static void
@@ -1323,9 +1507,11 @@ _cost_pairs(slp_compiler_t c, uint64_t features, int bits)
         }
 
         /* (in the loop an index and a branch each time, and the joins of what it leaves,
-           which are not counted: four; nothing takes long but to issue) */
+           which are not counted: four; nothing takes long but to issue; that the pointer moves
+           on is not on vectors) */
         mach = *_slp_backend(SLP_ARCH_X86_64)->machine(&t);
         mach.issue = 1;
+        mach.pointers = 0;
         memcpy(cost0, mach.cost, sizeof(cost0));
         memcpy(cost1, mach.vcost, sizeof(cost1));
         for (k = 0; k < SLP_OP_COUNT; k++)
@@ -1637,6 +1823,7 @@ TEST_FUNCTION_START(slp_cost, state)
     _cost_madds(c);
     _cost_carries(c);
     _cost_gathers(c);
+    _cost_steps(c);
     _cost_narrow(c);
     _cost_halves(c);
     _cost_zero_arms(c);
@@ -1689,7 +1876,8 @@ TEST_FUNCTION_START(slp_cost, state)
             lanes = plan->lanes;
             /* (fewer sums at once fill units that take two cycles for each) */
             ok = (kind == 0) ? (lanes >= ((zmm && t.model == SLP_MODEL_ZEN4) ? 2 : 4) * w)
-                    : (kind == 2 || (kind == 6 && iter < 4)) ? (lanes == 1)
+                    /* (scalars, of which a few at once share the steps of the pointers) */
+                    : (kind == 2 || (kind == 6 && iter < 4)) ? (lanes <= w)
                     : (kind == 4) ? (lanes == w) : (lanes >= w);
             if (!ok || slp_layout_equal(plan->args + 2, plan->args + 0) == 0 || plan->args[2].lanes != lanes)
                 TEST_FUNCTION_FAIL("%d lanes for program %d, ring %d\n", lanes, kind, ring);
@@ -1708,8 +1896,9 @@ TEST_FUNCTION_START(slp_cost, state)
                 slp_code_clear(f);
             }
 
-            /* lanes that do not pay are left as a loop of scalars */
-            if (kind == 2)
+            /* lanes that do not pay are left as a loop of scalars (on Zen 4 these take as
+               long as vectors) */
+            if (kind == 2 && (!x86 || t.model == SLP_MODEL_GOLDEN_COVE))
             {
                 slp_layout_t l;
 

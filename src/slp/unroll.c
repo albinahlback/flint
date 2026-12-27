@@ -12,7 +12,7 @@
 #include <string.h>
 #include "longlong.h"
 #include "gr.h"
-#include "slp.h"
+#include "jit.h"
 
 /* A loop whose body is straight (no loop, if or return) and short, and
  * uses its index only as the index of loads and stores, at small offsets,
@@ -1179,6 +1179,18 @@ _unrolled(slp_unroll_struct * o, slong ix, slong end, slong u)
         o->map[p->ins[fin].out0] = c[o->slot[o->mh]];
     flint_free(o->dix);
     flint_free(c);
+}
+
+int
+_slp_unroll_copies(const slp_t p, slong ix)
+{
+    slp_unroll_struct o;
+    slong end;
+
+    memset(&o, 0, sizeof(o));
+    o.p = p;
+    o.carries = -1;
+    return _factor(&o, ix, &end);
 }
 
 /* The signature of p, unchanged. */

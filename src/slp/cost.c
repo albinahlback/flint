@@ -58,7 +58,10 @@
  *
  * Not seen are dependencies through memory, caches (but see _slp_memory_cost), how well a branch is
  * predicted, and what instruction selection makes of several ops together, but for
- * products of pairs and ops under a mask (see _pairs and _masked). */
+ * products of pairs, ops under a mask, vectors put together from scalars, and conditions
+ * that are kept while other flags are written (see _pairs, _masked, _gathers and _saved).
+ * Of a loop the pointers to its arrays that it moves on are seen, those that there are no
+ * registers for too, and whether the instruction cache holds it (Zen 4). */
 
 #include <string.h>
 #include "gr.h"
@@ -1308,12 +1311,11 @@ _pointers(const slp_cost_struct * o, slong ix)
     return nr;
 }
 
-/* How many more pointers the loop at ix, but not a loop in it, needs than there are
- * general registers, with one for each index that changes into each array (128 at
- * most), as where the lanes of vectors are loaded one by one.  Its count, and what
- * a pointer from memory is loaded into, take two. */
+/* The pointers of the loop at ix, but not a loop in it, with one for each index that
+ * changes into each array (128 at most), as where the lanes of vectors are loaded one
+ * by one. */
 static int
-_pointers_over(const slp_cost_struct * o, slong ix)
+_pointers_at(const slp_cost_struct * o, slong ix)
 {
     slp_srcptr p = o->p;
     uint32_t arr[128], at[128];
@@ -1337,7 +1339,19 @@ _pointers_over(const slp_cost_struct * o, slong ix)
             at[nr++] = s[i];
         }
     }
-    return FLINT_MAX(nr + 2 - o->mach->nr_regs, 0);
+    return nr;
+}
+
+/* Whether there is a loop in the loop at ix. */
+static int
+_has_loop(const slp_cost_struct * o, slong ix)
+{
+    slong jx;
+
+    for (jx = ix + 1; jx < o->match[ix]; jx++)
+        if (o->p->ins[jx].op == SLP_OP_LOOP_BEGIN || o->p->ins[jx].op == SLP_OP_DO_BEGIN)
+            return 1;
+    return 0;
 }
 
 /* The loop beginning at ix, starting once all before it is done (as far as
@@ -1407,7 +1421,7 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     x[0].words += 1;
     x[0].jumps += 1;
     _use(o, x, o->step, 1);
-    if (o->mach->pointers)
+    if (o->mach->pointers == 1)
     {
         int nr_ptr = _pointers(o, ix);
 
@@ -1415,9 +1429,20 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
         x[0].words += nr_ptr;
         _use(o, x, o->step, nr_ptr);
     }
+    if (o->mach->pointers == 2)
+    {
+        /* (once for all copies of the body, if it is unrolled later) */
+        double nr_ptr = is_do ? 0 : _pointers_at(o, ix) / (double) _slp_unroll_copies(p, ix);
+
+        x[0].nr += nr_ptr;
+        x[0].words += nr_ptr;
+        _use(o, x, o->step, nr_ptr);
+    }
     if (o->mach->gather)
     {
-        int over = _pointers_over(o, ix);
+        /* those that there are no general registers for: the count of the loop, and what a
+           pointer from memory is loaded into, take two */
+        int over = FLINT_MAX(_pointers_at(o, ix) + 2 - o->mach->nr_regs, 0);
 
         /* (each is loaded, and stored when it has moved on) */
         x[0].nr += 2 * over;
@@ -1429,6 +1454,9 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     body = x[0].end - start;
     step = FLINT_MAX(step, _cycles(o, x));
     step = FLINT_MAX(step, body * _share(o->mach, x));
+    /* (x counts those of a loop in it as often as they run) */
+    if (o->mach->body != 0 && x[0].nr > o->mach->body && !_has_loop(o, ix))
+        step = FLINT_MAX(step, x[0].nr * o->mach->fetch);
 
     _add(s, x, trips);
     end = start;
@@ -1570,6 +1598,68 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
     }
 }
 
+/* Whether ins writes the flags, on words (sums are by lea, and full products by
+ * mulx). */
+static int
+_writes_flags(slp_srcptr p, slp_ins_srcptr ins)
+{
+    slong k;
+
+    if (ins->nr_out == 0 || p->vals[ins->out0].lanes > 1)
+        return 0;
+    for (k = 0; k < ins->nr_out; k++)
+        if (p->vals[ins->out0 + k].type == SLP_CARRY)
+            return 1;
+    return p->vals[ins->out0].type == SLP_MAIN && (ins->op == SLP_OP_SUB || ins->op == SLP_OP_MUL
+            || ins->op == SLP_OP_MULLO || ins->op == SLP_OP_MIN || ins->op == SLP_OP_MAX);
+}
+
+/* Sets o->own for ops that give a condition that is to be kept, as other flags are
+ * written before a SEL reads it: as where a few instances are worked on side by side by
+ * scalars.  (Not over floats, whose conditions are masks, nor for carries that ADCs and SBBs read: chains of them are put one after
+ * the other by instruction selection.) */
+static void
+_saved(slp_cost_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    uint32_t * def, * after;
+    slong ix, k;
+
+    if (o->mach->saved == 0 || o->fl != 0 || p->nr_ins == 0)
+        return;
+
+    /* by value, the instruction making it, or SLP_NONE; and by instruction, the first
+       after it that writes flags, or the end of its straight run */
+    def = _slp_arena_alloc(a, p->nr_vals * sizeof(uint32_t));
+    after = _slp_arena_alloc(a, p->nr_ins * sizeof(uint32_t));
+    for (k = 0; k < p->nr_vals; k++)
+        def[k] = SLP_NONE;
+    after[p->nr_ins - 1] = p->nr_ins;
+    for (ix = p->nr_ins - 2; ix >= 0; ix--)
+        after[ix] = _writes_flags(p, p->ins + ix + 1) ? (uint32_t) (ix + 1) : after[ix + 1];
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        slp_val c;
+
+        for (k = 0; k < ins->nr_out; k++)
+            if (p->vals[ins->out0 + k].type == SLP_CARRY && _writes_flags(p, ins))
+                def[ins->out0 + k] = ix;
+        if (ins->op != SLP_OP_SEL)
+            continue;
+        c = _slots(p, ins)[0];
+        if (def[c] != SLP_NONE && after[def[c]] < ix)
+        {
+            const slp_op_cost_struct * r = _ins_cost(o, p->ins + def[c]);
+
+            if (r->nr != 0)
+                _set_own(o, def[c], r, r->nr + o->mach->saved, r->latency + o->mach->saved - 1, a);
+            def[c] = SLP_NONE;
+        }
+    }
+}
+
 static double
 _cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
 {
@@ -1595,6 +1685,7 @@ _cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
     _zero_arms(&o, a);
     _halves(&o, a);
     _gathers(&o, a);
+    _saved(&o, a);
     _units(&o, 0);
     _match(&o, a);
     _folded(&o, a);

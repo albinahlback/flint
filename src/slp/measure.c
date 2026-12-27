@@ -468,7 +468,14 @@ _compile(loop_struct * o, slp_code_t f, const slp_t p)
     /* (copies are left out, as those of programs mostly go away) */
     o->nr = 0;
     for (k = 0; k < c->mir.nr_ins; k++)
-        o->nr += (c->mir.ins[k].op >= SLP_MIR_TARGET);
+    {
+        unsigned op = c->mir.ins[k].op;
+
+        o->nr += (op >= SLP_MIR_TARGET);
+        /* (it is two for the machine) */
+        if (o->t->arch == SLP_ARCH_X86_64)
+            o->nr += (op == X86M_MULX || op == X86M_MULXM);
+    }
     if (status == SLP_SUCCESS)
         status = _slp_regalloc(&c->mir, &c->arena);
     if (status != SLP_SUCCESS)
@@ -1327,8 +1334,8 @@ _ring(slp_measure_struct * m, loop_struct * o, int fl, int limb, const found_str
     {
         int op = _same_word[j].op, as = _same_word[j].as;
 
-        /* (one instruction makes both halves, or each its own, as a MUL) */
-        if (op == SLP_OP_MULHI && m->cost[as][0].nr > 1)
+        /* (one instruction makes both halves, as mulx, or each its own, as a MUL) */
+        if (op == SLP_OP_MULHI && m->cost[as][0].nr > 1 && o->t->arch != SLP_ARCH_X86_64)
             as = SLP_OP_MUL;
         m->cost[op][0] = m->cost[as][0];
         m->time[op][0] = m->time[as][0];

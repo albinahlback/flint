@@ -245,7 +245,10 @@ typedef struct
     int words;                          /* and of them, those on words but for
                                            loads and stores, or 0 if any number */
     int pointers;                       /* whether to count the adds by which a loop
-                                           moves on the pointers to its arrays */
+                                           moves on the pointers to its arrays: not (0),
+                                           as part of its loads and stores (1), one for
+                                           each array, or as instructions (2), one for
+                                           each index into each array */
     /* The cost of an op, not a control op, on Z64 (0), or on floats (1) or
        doubles (2): cost[op], or where its nr is 0 (not given), rest.  For a
        vector that a register holds, first vcost[op], unless vcost is NULL. */
@@ -283,6 +286,14 @@ typedef struct
     int gather;                         /* whether vectors are put together from scalars
                                            at once (see _slp_gathers), by one op as a PERM
                                            less than they have lanes */
+    int saved;                          /* the instructions by which a condition that a SEL
+                                           of scalars reads is kept, if other flags are
+                                           written before that */
+    int body;                           /* the instructions, as _slp_cost counts them, of
+                                           a loop that the instruction cache holds, or 0
+                                           if not known, */
+    double fetch;                       /* and the cycles that each takes at least in a
+                                           loop of more */
 }
 slp_machine_struct;
 
@@ -821,6 +832,10 @@ int _slp_assign(slp_mir_ptr m, const slp_live_struct * L, slp_arena_ptr a);
  * spilling what it evicts and assigning again, until all is assigned.  Returns
  * SLP_SUCCESS or SLP_ERR_UNSUPPORTED. */
 int _slp_regalloc(slp_mir_ptr m, slp_arena_ptr a);
+
+/* The copies that _slp_unroll makes of the body of the loop at instruction ix of p,
+ * for a target that keeps no carries in its flags around a loop. */
+int _slp_unroll_copies(const slp_t p, slong ix);
 
 /* How often a loop is taken to run if nothing is known of it. */
 #define SLP_TRIPS 64
