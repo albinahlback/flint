@@ -2491,6 +2491,12 @@ _mask(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             }
             x = o->inv[s[0]];
             a = _get(o, s[1 + x]);
+            if (_slp_zero_lanes(o->p, s[2 - x]))
+            {
+                d = _fpr(o);
+                _op(o, X86M_VANDPD, 1, 2, OPS(d, o->map[s[0]], a));
+                break;
+            }
             b = _get(o, s[2 - x]);
             if (o->evex)
             {

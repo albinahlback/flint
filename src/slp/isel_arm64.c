@@ -1298,6 +1298,12 @@ _mask(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_SEL:
             /* (bsl is into a copy of the mask) */
             a = _get(o, s[o->inv[s[0]] ? 2 : 1]);
+            if (_slp_zero_lanes(o->p, s[o->inv[s[0]] ? 1 : 2]))
+            {
+                d = _vec(o);
+                _op(o, A64M_VAND, 1, 2, OPS(d, o->map[s[0]], a));
+                break;
+            }
             b = _get(o, s[o->inv[s[0]] ? 1 : 2]);
             t = _vec(o);
             _op(o, SLP_MIR_COPY, 1, 1, OPS(t, o->map[s[0]]));

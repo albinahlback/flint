@@ -1006,6 +1006,24 @@ _vec_nmod(slp_compiler_t c, int w, flint_rand_t state)
             && _vec_target.arch == SLP_ARCH_X86_64 && (_vec_target.features & SLP_X86_AVX512IFMA)
             && _vec_count(c, X86M_VPMULUDQ) != 0)
         flint_throw(FLINT_ERROR, "vectors: mod n: no products of 52 bits, n = %wu\n", n);
+    /* over doubles only if they do for n, and then surely a product alone without the
+       other, by one AND for its correction and no blend (as all are sums of a value and
+       another or 0) */
+    {
+        int dbl = (_slp_ctx_float(c->work.ctx) != 0), arm = (_vec_target.arch == SLP_ARCH_ARM64);
+
+        if (dbl && !_slp_lower_has_doubles(n))
+            flint_throw(FLINT_ERROR, "vectors: mod n: over doubles, n = %wu\n", n);
+        if (!dbl && nr_op == 1 && nr_mul == 1 && w == _vec_lanes(0) && _slp_lower_has_doubles(n)
+                && _vec_count(c, X86M_VPMADD52HUQ) == 0)
+            flint_throw(FLINT_ERROR, "vectors: mod n: not over doubles, n = %wu\n", n);
+        if (dbl && w == _vec_lanes(0) && (arm ? _vec_count(c, A64M_VBSL) != 0 || _vec_count(c, A64M_VAND) == 0
+                    : _vec_count(c, X86M_VBLENDV) + _vec_count(c, X86M_VBSL) != 0 || _vec_count(c, X86M_VANDPD) == 0))
+        {
+            _slp_mir_print(&c->mir);
+            flint_throw(FLINT_ERROR, "vectors: mod n: blends of doubles, n = %wu\n", n);
+        }
+    }
     /* (all on vectors, if there are as many lanes) */
     if ((nr_mul == 0 || _slp_backend(_vec_target.arch)->lanes(&_vec_target, 0, 64, SLP_OP_MULFULL) > 1) && w == _vec_lanes(0) && _vec_has_64())
         for (k = 0; k < c->work.nr_vals; k++)
@@ -1014,6 +1032,49 @@ _vec_nmod(slp_compiler_t c, int w, flint_rand_t state)
                 slp_print(&c->work);
                 flint_throw(FLINT_ERROR, "vectors: mod n: a scalar, n = %wu\n", n);
             }
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
+/* A product and many sums mod n stay on limbs with AVX-512, whose sums take fewer
+ * instructions than those of doubles. */
+static void
+_vec_nmod_sums(slp_compiler_t c)
+{
+    int w = _vec_lanes(0), k;
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a;
+    slp_val i, x, y;
+    ulong xs[4 * 8];
+    void * args[1] = { xs };
+    size_t size[1] = { sizeof(xs) };
+
+    if (_vec_target.arch != SLP_ARCH_X86_64 || (_vec_target.features & SLP_X86_EVEX) != SLP_X86_EVEX)
+        return;
+    for (k = 0; k < 4 * 8; k++)
+        xs[k] = (UWORD(1) << 49) + k;
+    gr_ctx_init_nmod(ctx, (UWORD(1) << 50) - 27);
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    slp_arr_len(p, a, slp_const_z64(p, 4 * 8));
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 80, 80, 0);
+    x = slp_load_lanes(p, a, i, 0, w);
+    y = slp_load_lanes(p, a, i, w, w);
+    x = slp_mul(p, x, y);
+    for (k = 0; k < 30; k++)
+    {
+        slp_val t = slp_add(p, x, y);
+
+        y = x;
+        x = t;
+    }
+    slp_store(p, a, i, 0, x);
+    _vec_check(c, p, args, size, 1, "sums mod n");
+    if (_slp_ctx_float(c->work.ctx) != 0)
+        flint_throw(FLINT_ERROR, "vectors: sums mod n over doubles\n");
     slp_clear(p);
     _compile_drop(c, ctx);
     gr_ctx_clear(ctx);
@@ -2384,6 +2445,7 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             }
             if (nr_spill == 0 && _vec_has_64())
                 TEST_FUNCTION_FAIL("limbs of 64 bits: no vector spilled\n");
+            _vec_nmod_sums(c);
             for (iter = 0; iter < 2000 * mult; iter++)
             {
                 _vec_top_bits(c, (iter % 3) ? _vec_lanes(0) : 2 + (int) n_randint(state, 15), state);

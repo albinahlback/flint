@@ -570,6 +570,26 @@ _masked(slp_cost_struct * o, slp_arena_ptr a)
     }
 }
 
+/* Sets o->own for SELs of vectors, not by BITS, of a or 0: ANDs of a mask and a. */
+static void
+_zero_arms(slp_cost_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    slong ix;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const slp_op_cost_struct * c;
+
+        if (ins->op != SLP_OP_SEL || p->vals[ins->out0].lanes == 1 || !_slp_zero_lanes(p, ins->in[2])
+                || (p->vals[ins->in[0]].kind == SLP_VAL_INS && p->ins[p->vals[ins->in[0]].aux].op == SLP_OP_BITS))
+            continue;
+        c = _op_cost(o, SLP_OP_AND, 0, 1);
+        _set_own(o, ix, c, c->nr, c->latency, a);
+    }
+}
+
 /* Whether v is a vector that a LOAD makes of elements of 16 bits or less. */
 static int
 _narrow_load(slp_srcptr p, slp_val v)
@@ -1471,6 +1491,7 @@ _cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
     _half_products(&o, a);
     _pairs(&o, a);
     _masked(&o, a);
+    _zero_arms(&o, a);
     _halves(&o, a);
     _units(&o, 0);
     _match(&o, a);

@@ -398,7 +398,11 @@ model above:
   products of 52 bits (vpmadd52luq and vpmadd52huq, see lower.c), and the one of the two
   estimated to take less time is kept.  Sums of them, of a loop too, are two words, of the
   low halves and of the high ones: 2 operations a product, and a reduction every 2^11
-  iterations.  To come: doubles for processors without.
+  iterations.
+
+  For 2^32 < n < 2^50, programs with products of vectors are lowered to doubles too
+  (_lower_doubles), as another of these ways: elements are words in memory, made doubles after
+  each load.  Every product is reduced as it is made; to come: sums reduced late.
 
   Cycles an instance by p-bench (2026-12-27; b_zadd60 and so on: 4 sums, products or
   fmas, a dot product of 4 terms, a polynomial of 4 coefficients, 7 sums and a
@@ -431,7 +435,22 @@ model above:
   (zdot50_v by term; _nmod_vec_dot takes 0.46 and 0.29, or 3.3 and 2.4.  On Zen 4 the 16
   terms are 4 iterations, of a loop chosen for the 64 that are assumed.)
 
-  Without AVX-512 (SLP_BENCH_AVX2) products gain on Zen 4 alone, for n < 2^63 (b_zmul60
+  By doubles, for the same prime, before -> now, without AVX-512 (SLP_BENCH_AVX2) and on the
+  M4; with AVX-512 IFMA the products of 52 bits are still taken:
+
+  | | Zen 4 | Golden Cove | M4 |
+  |---|---|---|---|
+  | b_zmul50 | 15.8 -> 6.1 | 14.9 -> 6.1 | 7.7 |
+  | b_zaxpy50 | 19.3 -> 7.9 | 16.8 -> 7.6 | 9.2 |
+  | b_zeval50 | 16.5 -> 5.7 | 16.9 -> 6.1 | 11.3 -> 6.4 |
+  | b_zsum50 | 8.5 | 10.9 -> 6.9 | 8.0 |
+  | b_zdot50 | 7.2 | 7.7 -> 7.3 | 5.2 |
+  | b_zdotn50 | 43 | 42 | 57 |
+
+  (On the M4 doubles would take 6.55 for b_zmul50, but are estimated to take nearly as long as
+  scalars, which are then chosen.)
+
+  Without AVX-512 products of greater n gain on Zen 4 alone, for n < 2^63 (b_zmul60
   20.2 -> 15.8, b_zmul63 25.5 -> 15.4, b_zdot60 11.3 -> 7.2, b_zaxpy60 24.8 -> 19.3, b_zeval60
   22.4 -> 16.5), and for loops of products for every n (b_zdotn60 110 -> 63.5); on Golden Cove,
   whose costs without it are those of all other processors of Intel too, scalar products

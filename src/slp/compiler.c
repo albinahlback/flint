@@ -11,6 +11,7 @@
 
 #include "nmod.h"
 #include "gr.h"
+#include "dfloat.h"
 #include "jit.h"
 
 /* Arena *********************************************************************/
@@ -118,6 +119,7 @@ slp_compiler_init(slp_compiler_t c)
     c->caches = 0;
     gr_ctx_init_limb(c->limb);
     gr_ctx_init_uint(c->limb32, 32);
+    GR_MUST_SUCCEED(gr_ctx_init_dfloat(c->dbl, 1, 0));
 }
 
 void
@@ -136,6 +138,7 @@ slp_compiler_clear(slp_compiler_t c)
     flint_free(c->costs);
     gr_ctx_clear(c->limb);
     gr_ctx_clear(c->limb32);
+    gr_ctx_clear(c->dbl);
 }
 
 #if FLINT_WANT_ASSERT
@@ -320,7 +323,7 @@ _lower(slp_ptr q, slp_compiler_t c, slp_srcptr p, const slp_machine_struct * mac
     return status;
 }
 
-/* Whether p has products of vectors, which products of 52 bits may do. */
+/* Whether p has products of vectors, which products of 52 bits or doubles may do. */
 static int
 _has_products(const slp_t p)
 {
@@ -341,39 +344,50 @@ _has_products(const slp_t p)
 }
 
 /* c->work, if over Z/nZ, on those limbs and optimised, and then split (see _split).
- * Where the target has products of 52 bits that do for n, it is lowered both with
- * them and without, and is what is estimated to take less time. */
+ * Where the target has products of 52 bits that do for n, or n is so small that doubles
+ * do, it is lowered with these too, and is what is estimated to take the least time. */
 static int
 _lower_split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, gr_ctx_struct * limb)
 {
     const slp_machine_struct * mach = _slp_compiler_machine(c, t);
-    double x[2];
-    int k, two, status = SLP_SUCCESS;
+    enum { LIMBS, IFMA, DOUBLES, NR_WAYS };
+    double x, best = 0;
+    int way[NR_WAYS] = { 1, 0, 0 }, k, status = SLP_SUCCESS;
 
     if (!_slp_ctx_nmod(c->work.ctx))
         return _split(c, B, t);
 
-    two = (B->lanes(t, 0, _slp_ctx_limb(limb), SLP_OP_MADD52LO) > 1
-            && _slp_lower_has_ifma(NMOD_CTX(c->work.ctx).n) && _has_products(&c->work));
-    FLINT_SWAP(slp_struct, c->zn, c->work);
-    for (k = 0; k <= two && status == SLP_SUCCESS; k++)
+    if (_slp_ctx_limb(limb) == 64 && _has_products(&c->work))
     {
-        status = _lower(&c->work, c, &c->zn, mach, limb, k ? SLP_LOWER_IFMA : 0);
+        ulong n = NMOD_CTX(c->work.ctx).n;
+
+        way[IFMA] = (_slp_lower_has_ifma(n) && B->lanes(t, 0, 64, SLP_OP_MADD52LO) > 1);
+        way[DOUBLES] = (_slp_lower_has_doubles(n) && B->lanes(t, 64, 0, SLP_OP_FROM_WORD) > 1);
+    }
+    FLINT_SWAP(slp_struct, c->zn, c->work);
+    for (k = 0; k < NR_WAYS && status == SLP_SUCCESS; k++)
+    {
+        if (!way[k])
+            continue;
+        status = _lower(&c->work, c, &c->zn, mach, (k == DOUBLES) ? c->dbl : limb, (k == IFMA) ? SLP_LOWER_IFMA : 0);
         if (status == SLP_SUCCESS)
         {
             _optimize_again(c, 0);
             status = _split(c, B, t);
         }
-        if (status == SLP_SUCCESS && two)
+        if (status == SLP_SUCCESS && (way[IFMA] || way[DOUBLES]))
         {
             _slp_arena_reset(&c->arena);
-            x[k] = _slp_cost(&c->work, mach, &c->arena);
-            if (k == 0)
+            x = _slp_cost(&c->work, mach, &c->arena);
+            if (k == LIMBS || x < best)
+            {
                 FLINT_SWAP(slp_struct, c->low, c->work);
-            else if (x[1] >= x[0])
-                FLINT_SWAP(slp_struct, c->low, c->work);
+                best = x;
+            }
         }
     }
+    if (status == SLP_SUCCESS && (way[IFMA] || way[DOUBLES]))
+        FLINT_SWAP(slp_struct, c->low, c->work);
     /* (the ring may be gone when this is used next) */
     _slp_reset(&c->zn, c->limb);
     return status;

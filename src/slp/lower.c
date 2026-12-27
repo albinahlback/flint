@@ -123,6 +123,17 @@
  *
  * with the sums reduced after each; k is at least MIN_PIECE where that leaves out an H.
  *
+ * For 2^32 < n < 2^50, not a power of 2, a program can be one over doubles instead
+ * (_lower_doubles), for vectors: values are integers in [0, n) all the same, but
+ * held as doubles.  In memory they are words, made doubles after a load and words
+ * before a store (FROM_WORD and TO_WORD), and scalars given or returned are words too.
+ * With u = 2^-53, let x = a b + c <= n^2 - n, h be a b rounded, l = a b - h, exactly, by
+ * an fma, and m be 1 / n rounded.  The quotient q is (h + c) m rounded to an integer:
+ * there are four roundings, or without c three, so that (h + c) m is (x / n) (1 + e)
+ * with |e| < 4 u (1 + 4 u), and off by less than (n - 1) |e| < 1/2.  So |x - q n| < n, and one
+ * correction does, by its sign.  h - q n = (x - q n) - l - c is an integer below 2^52,
+ * and so are the sums made of it: they are exact.
+ *
  * For n = 2^k, the ring ops need nothing reduced: values are any limbs that
  * are right mod n, masked only where they are used otherwise.
  *
@@ -230,6 +241,7 @@ typedef struct
     int norm;               /* W less the bits of n */
     ulong ninv;             /* floor((2^(2 W) - 1) / (n 2^norm)) - 2^W */
     int red;                /* RED_* */
+    int dbl;                /* whether values are doubles: q is over these */
     int signs;              /* whether to select by top bits */
     int ifma;               /* whether to reduce products of vectors in 52 bits */
     int radix;              /* r of the columns, or 0 if there are none */
@@ -283,6 +295,12 @@ _scalar(slp_lower_struct * o, ulong x)
     uint64_t c;
 
     FLINT_ASSERT(x <= o->top);
+    if (o->dbl)
+    {
+        double d = (double) x;
+
+        return slp_const_main(o->q, &d);
+    }
     _slp_word_set(&c, x, o->w / 8);
     return slp_const_main(o->q, &c);
 }
@@ -1039,7 +1057,10 @@ _signature(slp_lower_struct * o)
             else slp_inplace(q, (slp_type_t) arr->type);
         }
         else
-            o->map[g->idx] = slp_scalar(q, (slp_type_t) p->vals[g->idx].type);
+            o->map[g->idx] = slp_scalar(q, (o->dbl && p->vals[g->idx].type == SLP_MAIN) ? SLP_Z64
+                    : (slp_type_t) p->vals[g->idx].type);
+        if (o->dbl)
+            continue;
 
         /* (in memory as they were, which may be narrower than the limbs; scalars
            of more bits have those of a limb as their low ones) */
@@ -2755,12 +2776,201 @@ _lower_loop_end(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
         n += _carried(o, begin, k, ins->out0 + k, t + n);
 }
 
+/* Doubles ********************************************************************/
+
+int
+_slp_lower_has_doubles(ulong n)
+{
+    return n > UINT32_MAX && n < (UWORD(1) << 50) && (n & (n - 1)) != 0;
+}
+
+static slp_val
+_double(slp_lower_struct * o, double x)
+{
+    return _lanes(o, slp_const_main(o->q, &x));
+}
+
+/* a mod n for -n <= a < n (by an AND and no blend, which can take more) */
+static slp_val
+_dbl_correct(slp_lower_struct * o, slp_val a)
+{
+    slp_val zero = _double(o, 0.0);
+
+    return slp_add(o->q, a, slp_sel(o->q, slp_lt(o->q, a, zero), _n(o), zero));
+}
+
+/* a b + c mod n, or a b if c is SLP_NONE; see the head of the file.  If b is the constant
+ * w, and w is not 0, a product alone has a quotient that is made of a. */
+static slp_val
+_dbl_muladd(slp_lower_struct * o, slp_val a, slp_val b, slp_val c, ulong w)
+{
+    slp_ptr q = o->q;
+    slp_val h = (a == b) ? slp_sqr(q, a) : slp_mul(q, a, b), l = slp_fma(q, a, b, slp_neg(q, h)), t;
+
+    if (c != SLP_NONE)
+        l = slp_add(q, l, c);
+    if (c == SLP_NONE && w != 0)
+        t = slp_mul(q, a, _double(o, (double) w / (double) o->n));
+    else
+        t = slp_mul(q, (c == SLP_NONE) ? h : slp_add(q, h, c), _double(o, 1.0 / (double) o->n));
+    t = slp_fma(q, slp_neg(q, slp_round(q, t)), _n(o), h);
+    return _dbl_correct(o, slp_add(q, t, l));
+}
+
+/* Instruction ix, not on the ring: MAIN values that it stores or returns as words (raw[v]
+ * is that of v, if it was loaded), and those that it loads made doubles. */
+static void
+_dbl_copy(slp_lower_struct * o, slong ix, uint32_t * t, slp_val * raw)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    slp_ins_srcptr ins = p->ins + ix;
+    const uint32_t * s = _slots(p, ins);
+    int store = (ins->op == SLP_OP_STORE || ins->op == SLP_OP_STORE_IF), ret = (ins->op == SLP_OP_RETURN), k;
+    slp_val old[2] = { SLP_NONE, SLP_NONE }, word[2];
+
+    for (k = 0; k < ins->nr_in && k < (ret ? 2 : store); k++)
+        if (s[k] != SLP_NONE && p->vals[s[k]].type == SLP_MAIN)
+        {
+            slp_fit_length(q, 4, 4, 0);
+            old[k] = _map(o, s[k]);
+            if (ret)
+                word[k] = slp_get_z64(q, old[k]);
+            else
+                word[k] = (raw[s[k]] != SLP_NONE) ? raw[s[k]] : _slp_to_word(q, old[k]);
+        }
+    for (k = 0; k < 2; k++)
+        if (old[k] != SLP_NONE)
+            o->map[s[k]] = word[k];
+    _copy(o, ix, t);
+    for (k = 0; k < 2; k++)
+        if (old[k] != SLP_NONE)
+            o->map[s[k]] = old[k];
+
+    if ((ins->op == SLP_OP_LOAD || ins->op == SLP_OP_LOAD_IF) && p->vals[ins->out0].type == SLP_MAIN)
+    {
+        slp_fit_length(q, 1, 1, 0);
+        raw[ins->out0] = o->map[ins->out0];
+        o->map[ins->out0] = _slp_from_word(q, raw[ins->out0]);
+    }
+}
+
+/* _slp_lower_nmod for q over doubles */
+static int
+_lower_doubles(slp_t q, const slp_t p, slp_arena_ptr ar)
+{
+    slp_lower_struct o;
+    slp_val * raw;
+    slong ix, k, nr_slots = 4;
+    uint32_t * t;
+
+    FLINT_ASSERT(_slp_ctx_nmod(p->ctx) == 64);
+    if (!_slp_lower_has_doubles(NMOD_CTX(p->ctx).n))
+        return SLP_ERR_UNSUPPORTED;
+
+    memset(&o, 0, sizeof(o));
+    o.q = q;
+    o.p = p;
+    o.w = 64;
+    o.lanes = 1;
+    o.top = UWORD_MAX;
+    o.n = NMOD_CTX(p->ctx).n;
+    o.nv = SLP_NONE;
+    o.dbl = 1;
+    o.ar = ar;
+    for (ix = 0; ix < p->nr_ins; ix++)
+        nr_slots = FLINT_MAX(nr_slots, slp_ins_nr_slots(p->ins + ix));
+    t = _slp_arena_alloc(ar, nr_slots * sizeof(uint32_t));
+    o.map = _slp_arena_alloc(ar, p->nr_vals * sizeof(slp_val));
+    raw = _slp_arena_alloc(ar, p->nr_vals * sizeof(slp_val));
+    o.ins = _slp_arena_alloc(ar, p->nr_ins * sizeof(uint32_t));
+    for (k = 0; k < p->nr_vals; k++)
+        o.map[k] = raw[k] = SLP_NONE;
+
+    slp_fit_length(q, 2 * p->nr_ins, 2 * p->nr_vals, p->nr_ext);
+    _signature(&o);
+    slp_fit_length(q, p->nr_args, p->nr_args, 0);
+    for (k = 0; k < p->nr_args; k++)
+        if (!p->args[k].is_array && p->vals[p->args[k].idx].type == SLP_MAIN)
+            o.map[p->args[k].idx] = slp_set_z64(q, o.map[p->args[k].idx]);
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = ins->in;
+        slp_val a, b;
+        ulong w;
+
+        if (ins->op < SLP_OP_ADD || ins->op >= SLP_OP_BROADCAST || p->vals[s[0]].type != SLP_MAIN
+                || ins->op == SLP_OP_EQ || ins->op == SLP_OP_NE)
+        {
+            if (ins->op == SLP_OP_SET_Z64)
+                return SLP_ERR_UNSUPPORTED;
+            _dbl_copy(&o, ix, t, raw);
+            continue;
+        }
+
+        /* (constants take of the same room) */
+        slp_fit_length(q, 40, 40, 0);
+        o.lanes = p->vals[s[0]].lanes;
+        a = _map(&o, s[0]);
+        switch (ins->op)
+        {
+            case SLP_OP_ADD:
+                /* (a - n is exact, and so is what b adds to it) */
+                a = _dbl_correct(&o, slp_sub(q, slp_add(q, a, _map(&o, s[1])), _n(&o)));
+                break;
+
+            case SLP_OP_SUB:
+                a = _dbl_correct(&o, slp_sub(q, a, _map(&o, s[1])));
+                break;
+
+            case SLP_OP_NEG:
+                a = _dbl_correct(&o, slp_sub(q, _double(&o, 0.0), a));
+                break;
+
+            case SLP_OP_SQR:
+                a = _dbl_muladd(&o, a, a, SLP_NONE, 0);
+                break;
+
+            case SLP_OP_MUL:
+            case SLP_OP_FMA:
+                b = _map(&o, s[1]);
+                w = _is_const(p, s[1]) ? _const(&o, s[1]) : 0;
+                if (w == 0 && _is_const(p, s[0]))
+                {
+                    w = _const(&o, s[0]);
+                    FLINT_SWAP(slp_val, a, b);
+                }
+                a = _dbl_muladd(&o, a, b, (ins->op == SLP_OP_FMA) ? _map(&o, s[2]) : SLP_NONE, w);
+                break;
+
+            case SLP_OP_MUL_2EXP:
+            case SLP_OP_DIV_2EXP:
+                if (!_power_of_2(&w, &o, s[1], ins->op == SLP_OP_DIV_2EXP))
+                    return SLP_ERR_UNSUPPORTED;
+                a = _dbl_muladd(&o, a, _limb(&o, w), SLP_NONE, w);
+                break;
+
+            /* INV and the divisions, which may fail */
+            default:
+                return SLP_ERR_UNSUPPORTED;
+        }
+        o.map[ins->out0] = a;
+    }
+
+    return SLP_SUCCESS;
+}
+
 int
 _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
 {
     slp_lower_struct o;
     slong ix, k, nr_slots = 4, nr_vals = p->nr_vals;
     uint32_t * t, * u;
+
+    if (_slp_ctx_float(q->ctx) == 64)
+        return _lower_doubles(q, p, ar);
 
     /* (the arguments of q are those of p) */
     FLINT_ASSERT(_slp_ctx_nmod(p->ctx) != 0);
@@ -2775,6 +2985,7 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
     o.p = p;
     o.w = _slp_ctx_limb(q->ctx);
     o.lanes = 1;
+    o.dbl = 0;
     o.top = UWORD_MAX >> (64 - o.w);
     o.n = NMOD_CTX(p->ctx).n;
     o.norm = o.w - FLINT_BIT_COUNT(o.n);

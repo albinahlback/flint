@@ -14,6 +14,7 @@
 #include "ulong_extras.h"
 #include "nmod.h"
 #include "gr.h"
+#include "dfloat.h"
 #include "slp.h"
 
 /* Elements in memory, of the width of those of the programs. */
@@ -1121,6 +1122,147 @@ _lower_ifma_sum(flint_rand_t state, slong nr, slong len, int elements, int more)
     gr_ctx_clear(limb);
 }
 
+/* A modulus that doubles do for, often close to an end of these. */
+static ulong
+_lower_doubles_modulus(flint_rand_t state)
+{
+    ulong n;
+
+    do
+    {
+        switch (n_randint(state, 4))
+        {
+            case 0: n = (UWORD(1) << 50) - 1 - n_randint(state, 100); break;
+            case 1: n = (UWORD(1) << 32) + n_randint(state, 100); break;
+            case 2: n = (UWORD(1) << (33 + n_randint(state, 17))) + n_randint(state, 9) - 4; break;
+            default: n = (n_randlimb(state) >> 14) >> n_randint(state, 17); break;
+        }
+    }
+    while (!_slp_lower_has_doubles(n));
+    return n;
+}
+
+/* The programs above over doubles: every op, on operands as for limbs, and with quotients
+ * close to a half (kind 0); loops of sums (1 to 3); and random ones (4). */
+static void
+_lower_doubles(slp_compiler_t c, flint_rand_t state, int kind)
+{
+    ulong n = _lower_doubles_modulus(state), x[3], cst[3];
+    slp_randtest_spec_t spec;
+    gr_ctx_t ctx, dbl;
+    slp_t p, q;
+    slong i, j;
+
+    gr_ctx_init_nmod(ctx, n);
+    GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
+    slp_init(q, dbl);
+    if (kind == 0)
+    {
+        _lower_operands(cst, n, state);
+        _lower_every_op(p, ctx, cst[n_randint(state, 3)], n_randint(state, 200), 1 << n_randint(state, 3));
+    }
+    else if (kind == 1) _lower_sums(p, ctx, state);
+    else if (kind == 2) _lower_wide(p, ctx, 2 + n_randint(state, 15), state);
+    else if (kind == 3) _lower_halved(p, ctx, 2 + (int) n_randint(state, 7), state);
+    else
+    {
+        slp_randtest_opts_struct o;
+
+        slp_randtest_opts_init(&o, ctx, n_randint(state, SLP_RAND_MIXED + 1));
+        o.nr_ins = 1 + n_randint(state, 100);
+        o.edge = n_randint(state, 1001);
+        o.w_op[SLP_OP_INV] = 0;
+        slp_randtest_spec_init(spec);
+        slp_init(p, ctx);
+        slp_randtest(p, spec, state, &o);
+        _slp_randtest_words(p, state);
+    }
+
+    if (_lower(q, p, 0) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+        _lower_fail(p, q, n, "doubles: not lowered");
+    if (n_randint(state, 2))
+    {
+        slp_simplify(q, q);
+        slp_dce(q, q);
+    }
+
+    for (i = 0; i < 20 && kind == 0; i++)
+    {
+        ulong y[2][_LOWER_OPS];
+        uint64_t ret[2][2];
+        void * args[4] = { NULL, x, x + 1, x + 2 };
+
+        _lower_operands(x, n, state);
+        /* (a b = (n +- 1) / 2 or so, mod n) */
+        if (i % 2 && x[0] != 0 && n_gcd(x[0], n) == 1)
+            x[1] = n_mulmod2(n_invmod(x[0], n), n / 2 + n_randint(state, 3), n);
+        if (i % 4 == 3)
+            x[2] = n - 1 - n_randint(state, 2);
+        for (j = 0; j < 2; j++)
+        {
+            args[0] = y[j];
+            if (slp_run(ret[j], j ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                _lower_fail(p, q, n, "doubles: slp_run failed");
+        }
+        for (j = 0; j < _LOWER_OPS; j++)
+            if (y[0][j] != y[1][j])
+            {
+                flint_printf("op %wd of %wu, %wu, %wu: %wu, expected %wu\n", j, x[0], x[1], x[2], y[1][j], y[0][j]);
+                _lower_fail(p, q, n, "doubles: a wrong result");
+            }
+        if (ret[0][0] != ret[1][0] || ret[0][1] != ret[1][1])
+            _lower_fail(p, q, n, "doubles: a wrong returned value");
+    }
+    if (kind == 0 && n_randint(state, 8) == 0)
+        _lower_compile_all(c, p, NULL, state, 20);
+    if (kind >= 1 && kind <= 3)
+    {
+        _lower_check_sums(NULL, p, q, state, 1, 0);
+        _lower_check_sums(NULL, p, q, state, 0, 0);
+        _lower_check_sums(n_randint(state, 8) ? NULL : c, p, q, state, 0, _LOWER_LEN);
+    }
+    if (kind == 4)
+    {
+        if (!_lower_agrees(p, q, NULL, spec, state, 5))
+            _lower_fail(p, q, n, "doubles: programs disagree");
+        slp_randtest_spec_clear(spec);
+    }
+
+    slp_clear(p);
+    slp_clear(q);
+    gr_ctx_clear(ctx);
+    gr_ctx_clear(dbl);
+}
+
+/* Over doubles an element that is loaded and stored as it is is not converted. */
+static void
+_lower_doubles_copy(void)
+{
+    gr_ctx_t ctx, dbl;
+    slp_t p, q;
+    slp_arr a;
+    slp_val i, x, y;
+
+    gr_ctx_init_nmod(ctx, (UWORD(1) << 50) - 27);
+    GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
+    slp_init(p, ctx);
+    slp_init(q, dbl);
+    a = slp_inplace(p, SLP_MAIN);
+    slp_arr_len(p, a, slp_const_z64(p, 8));
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 8, 8, 8);
+    x = slp_load_lanes(p, a, i, 0, 2);
+    y = slp_load_lanes(p, a, i, 2, 2);
+    slp_store(p, a, i, 4, x);
+    slp_store(p, a, i, 6, slp_mul(p, x, y));
+    if (_lower(q, p, 0) != SLP_SUCCESS || _lower_count(q, SLP_OP_FROM_WORD) != 2 || _lower_count(q, SLP_OP_TO_WORD) != 1)
+        _lower_fail(p, q, NMOD_CTX(ctx).n, "doubles: a copy converted");
+    slp_clear(p);
+    slp_clear(q);
+    gr_ctx_clear(ctx);
+    gr_ctx_clear(dbl);
+}
+
 TEST_FUNCTION_START(slp_lower, state)
 {
 #if FLINT_BITS == 64
@@ -1385,7 +1527,17 @@ TEST_FUNCTION_START(slp_lower, state)
         for (iter = 0; iter < 20 && k0 == 1; iter++)
             _lower_ifma_sum(state, 20 + n_randint(state, 60), 1 + n_randint(state, 400), 1, 0);
 
-        /* there, sums of products of halves, over blocks of a few iterations at times */
+        /* over doubles */
+        for (iter = 0; iter < 5000 * flint_test_multiplier() && k0 == 1; iter++)
+            _lower_doubles(c, state, (int) (iter % 5));
+        if (k0 == 1)
+            _lower_doubles_copy();
+        if (k0 == 1 && (_slp_lower_has_doubles(UINT32_MAX) || !_slp_lower_has_doubles((UWORD(1) << 32) + 1)
+                    || !_slp_lower_has_doubles((UWORD(1) << 50) - 1) || _slp_lower_has_doubles((UWORD(1) << 50) + 1)
+                    || _slp_lower_has_doubles(UWORD(1) << 40)))
+            TEST_FUNCTION_FAIL("doubles: the moduli\n");
+
+        /* on limbs of 64 bits, sums of products of halves, over blocks of a few iterations at times */
         for (iter = 0; iter < 3000 * flint_test_multiplier() && k0 == 1; iter++)
         {
             ulong n = n_randint(state, 4) ? _vec_columns_modulus(state) : _lower_modulus(state, e);

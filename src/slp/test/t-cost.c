@@ -12,6 +12,7 @@
 #include "test_helpers.h"
 #include "dfloat.h"
 #include "gr.h"
+#include "dfloat.h"
 #include "slp.h"
 #include "../jit.h"
 
@@ -1378,6 +1379,53 @@ _cost_halves(slp_compiler_t c)
         }
 }
 
+/* A SEL of a vector or 0 takes what an AND does, less than others without AVX-512. */
+static void
+_cost_zero_arms(slp_compiler_t c)
+{
+    slp_target_struct t;
+    const slp_machine_struct * mach;
+    double x[2], zero = 0;
+    gr_ctx_t ctx;
+    int k;
+
+    memset(&t, 0, sizeof(t));
+    t.arch = SLP_ARCH_X86_64;
+    t.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA;
+    t.model = SLP_MODEL_INTEL;
+    mach = _slp_backend(t.arch)->machine(&t);
+    GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+    for (k = 0; k < 2; k++)
+    {
+        slp_t p;
+        slp_arr a;
+        slp_val i, m, u, v, z;
+        slong j;
+
+        slp_init(p, ctx);
+        a = slp_inplace(p, SLP_MAIN);
+        slp_arr_len(p, a, slp_const_z64(p, 100));
+        i = slp_const_z64(p, 0);
+        slp_fit_length(p, 60, 60, 0);
+        z = slp_broadcast(p, slp_const_main(p, &zero), 4);
+        u = slp_load_lanes(p, a, i, 0, 4);
+        v = slp_load_lanes(p, a, i, 4, 4);
+        for (j = 0; j < 20; j++)
+        {
+            m = slp_sel(p, slp_lt(p, u, v), v, k ? u : z);
+            u = v;
+            v = m;
+        }
+        slp_store(p, a, i, 0, v);
+        _slp_arena_reset(&c->arena);
+        x[k] = _slp_cost(p, mach, &c->arena);
+        slp_clear(p);
+    }
+    if (!(x[0] < 0.8 * x[1]))
+        flint_throw(FLINT_ERROR, "selects of 0: %f, of others %f\n", x[0], x[1]);
+    gr_ctx_clear(ctx);
+}
+
 /* The time that memory takes goes up with the size, and with the bytes; there is
  * none for arrays that the first caches hold. */
 static void
@@ -1430,6 +1478,7 @@ TEST_FUNCTION_START(slp_cost, state)
     _cost_madds(c);
     _cost_narrow(c);
     _cost_halves(c);
+    _cost_zero_arms(c);
     _cost_widths(c);
     memset(&t, 0, sizeof(t));
     opts.target = &t;
