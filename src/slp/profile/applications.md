@@ -270,6 +270,10 @@ Found by the kernels in p-bench, in code the compiler can already make
 - **x86 loop ends by dec and jnz** where no flags live across the back
   edge, and the order of products on Zen 4 (see "nmod kernels in
   p-bench").
+- **large blocks as subroutines**: all lanes of a block of a fixed layout are done in
+  one body, which for W = 64 may be larger than the instruction cache (see
+  "Batch kernels in p-bench").  Find the subroutines that are of most use, such that the
+  code fits in the cache.
 - **one-limb sums in several registers**, added at the end (zdot21_m, see
   "Programs over Z/nZ in p-bench"): done only by vectors, of 32-bit limbs.
 - **constants of straight-line code made once**: a constant used several
@@ -528,9 +532,15 @@ model above:
   for V the lanes of a register (more are in vectors of V, see "The rest of a
   loop" below).  With AVX-512 by masks: one piece of which only the first lanes
   count takes 8 cycles for 15 floats, where scalars take 22 (by hand).
-- **moves in sums of two limbs on x86**: the code of a scalar dot product has
-  four moves an iteration that adding in place would not need (1.9 cycles an
-  iteration on Zen 4, where the chain takes 1).
+- **sums of two and three limbs on x86**: the moves that the code of a scalar dot
+  product had are gone (2026-12-27: values carried by loops are updated in place), which
+  made dot 4% and nm_dot2 7% slower on the Xeon for n = 256.  Nothing is wrong with
+  the code: with nops for the moves it takes as long as before, and each port gets as
+  many instructions with the moves as without.  So it is when they run that differs, perhaps
+  as ports are given to instructions as they are issued, by their place in the cycle (see
+  uiCA, arXiv 2107.14210); that was not shown.  The chain of carries (one step a
+  product) has no slack for any delay.  To be done: add up the products of the copies of
+  an unrolled loop first, and only that to the sum, which takes as many instructions.
 - **the mark of independence proved**, instead of only trusted
   (slp_loop_independent; slp_run checks it when debugging), at least in
   simple cases.
