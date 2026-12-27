@@ -311,6 +311,28 @@ _top_bits(slp_cost_struct * o, slp_arena_ptr a)
                 _set_own(o, ix, _ins_cost(o, p->ins + ix), 0, 0, a);
 }
 
+/* Sets o->own for products of halves of limbs of 64 bits, and the ANDs that these do
+ * without. */
+static void
+_half_products(slp_cost_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    uint8_t * half;
+    slong ix;
+
+    if (o->mach->half.nr == 0 || p->nr_ins == 0 || _slp_ctx_limb(p->ctx) != 64)
+        return;
+    half = _slp_arena_alloc(a, p->nr_ins);
+    if (_slp_half_products(half, p))
+        for (ix = 0; ix < p->nr_ins; ix++)
+        {
+            if (half[ix] == 1)
+                _set_own(o, ix, &o->mach->half, o->mach->half.nr, o->mach->half.latency, a);
+            else if (half[ix] == 2)
+                _set_own(o, ix, _ins_cost(o, p->ins + ix), 0, 0, a);
+        }
+}
+
 /* What a value of a pair is needed as: one vector (JOINED), and as a half of
  * numbers of 64 bits in two vectors (APART). */
 enum { JOINED = 1, APART = 2 };
@@ -1444,6 +1466,7 @@ _cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
     o.pair_lo = NULL;
     _carries(&o, a);
     _top_bits(&o, a);
+    _half_products(&o, a);
     _pairs(&o, a);
     _masked(&o, a);
     _halves(&o, a);

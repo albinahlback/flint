@@ -224,6 +224,7 @@ typedef struct
                                    are not SLP_NONE; or NULL */
     uint8_t * top;          /* by instruction: whether it is an LT not made, as SELs go
                                by the top bits (see _slp_top_tests), or NULL */
+    uint8_t * half;         /* the same, of products of halves (_slp_half_products) */
 }
 x86_isel_struct;
 
@@ -3019,6 +3020,14 @@ _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_ADD: mop = X86M_VPADDD; goto rrr;
         case SLP_OP_SUB: mop = X86M_VPSUBD; goto rrr;
         case SLP_OP_MUL:
+            if (o->half != NULL && o->half[ins - o->p->ins] == 1)
+            {
+                /* (of the low halves) */
+                a = _get(o, _slp_half_of(o->p, s[0]));
+                d = _vop(o, X86M_VPMULUDQ, a, _get(o, _slp_half_of(o->p, s[1])));
+                break;
+            }
+            /* fall through */
         case SLP_OP_MULLO: d = _mul_low(o, s[0], s[1]); break;
         case SLP_OP_MIN:
         case SLP_OP_MAX:
@@ -4206,6 +4215,12 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
             o.nr_mul[ins->in[0]]++;
             o.nr_mul[ins->in[3]]++;
         }
+    }
+    o.half = NULL;
+    if (o.vlimb && o.limb == 64 && p->nr_ins != 0)
+    {
+        o.half = _slp_arena_alloc(a, p->nr_ins);
+        _slp_half_products(o.half, p);
     }
     o.top = NULL;
     if (o.vlimb && o.limb == 64 && !o.evex && p->nr_ins != 0)

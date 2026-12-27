@@ -303,7 +303,8 @@ _lower(slp_ptr q, slp_compiler_t c, slp_srcptr p, const slp_machine_struct * mac
 
     _slp_arena_reset(&c->arena);
     _slp_reset(q, limb);
-    status = _slp_lower_nmod(q, p, mach->signs, &c->arena);
+    status = _slp_lower_nmod(q, p, (mach->signs ? SLP_LOWER_SIGNS : 0)
+            | (mach->half.nr != 0 ? SLP_LOWER_HALVES : 0), &c->arena);
     if (status == SLP_SUCCESS)
         _check(q, "_slp_lower_nmod");
     return status;

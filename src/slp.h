@@ -1135,12 +1135,15 @@ void _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a);
  * Z/nZ with elements of W bits (see _slp_ctx_nmod), or of 32 where W = 64, or
  * of 64 where W = 32 if n is less than 2^32 and no array of p has elements of
  * more than 32, its arithmetic written out on limbs (see
- * lower.c), with scratch memory from a.  If signs is not 0, vectors of limbs of 64
- * bits are reduced by selecting by their top bits, for n < 2^63, instead of by MINs.  The arguments, arrays and returned
+ * lower.c), with scratch memory from a.  how says what suits vectors of limbs of 64 bits
+ * of the target: with SLP_LOWER_SIGNS to select by their top bits, for n < 2^63, instead
+ * of by MINs, and with SLP_LOWER_HALVES to sum products of halves of them.  The arguments, arrays and returned
  * values of q are those of p, as words, of the size they have in p.  Returns SLP_SUCCESS, or
  * SLP_ERR_UNSUPPORTED for an op that has no such form, with q then only good
  * for being cleared or reset. */
-int _slp_lower_nmod(slp_t q, const slp_t p, int signs, slp_arena_ptr a);
+#define SLP_LOWER_SIGNS     1
+#define SLP_LOWER_HALVES    2
+int _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr a);
 
 /* The limb ring, held by c, that p, over Z/nZ, is lowered to if vectors are
  * used, or if it has values of several lanes, while else it is lowered to limbs

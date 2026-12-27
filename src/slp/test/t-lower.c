@@ -844,7 +844,7 @@ TEST_FUNCTION_START(slp_lower, state)
             _lower_every_op(p, ctx, cst[n_randint(state, 3)], n_randint(state, 200), 1 << n_randint(state, 3));
             slp_init(q, limb);
 
-            if (_lower(q, p, n_randint(state, 2)) != SLP_SUCCESS)
+            if (_lower(q, p, n_randint(state, 4)) != SLP_SUCCESS)
                 _lower_fail(p, q, n, "not lowered");
 
             for (i = 0; i < 20; i++)
@@ -1108,6 +1108,40 @@ TEST_FUNCTION_START(slp_lower, state)
                 gr_ctx_clear(ctx);
                 gr_ctx_clear(limb);
             }
+        }
+
+        /* sums of products of vectors, in columns or not */
+        for (iter = 0; iter < 1000 * flint_test_multiplier() && k0 == 1; iter++)
+        {
+            ulong n = _vec_columns_modulus(state), x[2][32];
+            gr_ctx_t ctx, limb;
+            slp_t p, q;
+            slong i, j;
+
+            _lower_ctx(ctx, limb, n, e, w);
+            _vec_columns_program(p, ctx, n, 2, state);
+            slp_init(q, limb);
+            if (_lower(q, p, SLP_LOWER_HALVES | n_randint(state, 2)) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+                _lower_fail(p, q, n, "not lowered");
+            for (i = 0; i < 4; i++)
+            {
+                for (j = 0; j < 32; j++)
+                    x[0][j] = x[1][j] = (i == 0 || n_randint(state, 3) == 0) ? n - 1 - n_randint(state, 1 + i)
+                        : n_randlimb(state) % n;
+                for (j = 0; j < 2; j++)
+                {
+                    void * args[1] = { x[j] };
+
+                    if (slp_run(NULL, j ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                        _lower_fail(p, q, n, "slp_run failed");
+                }
+                if (memcmp(x[0], x[1], sizeof(x[0])) != 0)
+                    _lower_fail(p, q, n, "wrong sums of products");
+            }
+            slp_clear(p);
+            slp_clear(q);
+            gr_ctx_clear(ctx);
+            gr_ctx_clear(limb);
         }
 
         /* random programs, as they are and simplified before and after; those with

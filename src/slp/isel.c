@@ -132,6 +132,78 @@ _slp_top_tests(uint8_t * top, const slp_t p)
     return 1;
 }
 
+/* v, or if that is x AND 2^32 - 1, x */
+slp_val
+_slp_half_of(const slp_t p, slp_val v)
+{
+    slp_ins_srcptr ins;
+    uint64_t w;
+    int k;
+
+    if (p->vals[v].kind != SLP_VAL_INS)
+        return v;
+    ins = p->ins + p->vals[v].aux;
+    if (ins->op == SLP_OP_AND && p->vals[v].type == SLP_MAIN)
+        for (k = 0; k < 2; k++)
+            if (_const_lanes(p, ins->in[k], &w) && w == UINT32_MAX)
+                return ins->in[1 - k];
+    return v;
+}
+
+/* Whether v of p, a vector of limbs of 64 bits, is seen to be below 2^32. */
+static int
+_is_half(slp_srcptr p, slp_val v)
+{
+    slp_ins_srcptr ins;
+    uint64_t w;
+
+    if (_const_lanes(p, v, &w))
+        return w <= UINT32_MAX;
+    if (p->vals[v].kind != SLP_VAL_INS)
+        return 0;
+    ins = p->ins + p->vals[v].aux;
+    if (ins->op == SLP_OP_AND)
+        return (_const_lanes(p, ins->in[0], &w) && w <= UINT32_MAX)
+            || (_const_lanes(p, ins->in[1], &w) && w <= UINT32_MAX);
+    return ins->op == SLP_OP_DIV_2EXP && _const(p, ins->in[1], &w) && w >= 32 && w < 64;
+}
+
+int
+_slp_half_products(uint8_t * half, const slp_t p)
+{
+    slong ix, k;
+    int any = 0;
+
+    memset(half, 0, p->nr_ins);
+    if (_slp_ctx_limb(p->ctx) != 64)
+        return 0;
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+
+        if (ins->op == SLP_OP_MUL && p->vals[ins->out0].type == SLP_MAIN && p->vals[ins->out0].lanes > 1
+                && _is_half(p, ins->in[0]) && _is_half(p, ins->in[1]))
+        {
+            half[ix] = any = 1;
+            for (k = 0; k < 2; k++)
+                if (_slp_half_of(p, ins->in[k]) != ins->in[k])
+                    half[p->vals[ins->in[k]].aux] = 2;
+        }
+    }
+    if (!any)
+        return 0;
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
+
+        for (k = 0; k < ins->nr_in && half[ix] != 1; k++)
+            if (s[k] != SLP_NONE && p->vals[s[k]].kind == SLP_VAL_INS && half[p->vals[s[k]].aux] == 2)
+                half[p->vals[s[k]].aux] = 0;
+    }
+    return 1;
+}
+
 /* Pairs *********************************************************************/
 
 /* (the constant shift count v of p) */

@@ -387,7 +387,10 @@ model above:
   full one 1.45 cycles a lane on the M4, for 2.08 by pieces).  For n near 2^62 and on
   scalars are reduced by UDIVREM_2BY1, and vectors by Barrett's reduction with two
   corrections, or that division written out where these do not do, as for n > 2^63.
-  To come: dot products by halves, then doubles and IFMA for n of up to about 50 bits.
+  Sums of two products or more for n < 2^62 are kept in columns of products of halves
+  of them (see lower.c), but not where a loop carries them: for those, and for greater n,
+  the products are still made whole.  To come: loops, then doubles and IFMA for n of up
+  to about 50 bits.
 
   Cycles an instance by p-bench (2026-12-27; b_zadd60 and so on: 4 sums, products or
   fmas, a dot product of 4 terms, a polynomial of 4 coefficients, and 7 sums and a
@@ -399,12 +402,12 @@ model above:
   | b_zadd | 6.16 -> 1.34 | 6.20 -> 1.34 | 7.75 -> 1.95 | 6.11 -> 0.99 | 6.11 -> 0.98 | 6.78 -> 1.52 |
   | b_zmul | 20.1 -> 11.6 | 25.2 -> 11.2 | 23.0 -> 14.7 | 14.9 -> 11.0 | 19.8 -> 10.9 | 16.6 -> 13.8 |
   | b_zaxpy | 24.8 -> 13.4 | 29.1 -> 13.0 | 26.3 -> 16.8 | 16.8 -> 12.6 | 23.2 -> 12.4 | 19.0 -> 15.5 |
-  | b_zdot | 11.3 | 14.4 -> 9.4 | 16.8 -> 12.6 | 7.7 | 10.4 | 13.5 |
+  | b_zdot | 11.3 -> 5.5 | 14.4 -> 9.4 | 16.8 -> 12.6 | 7.7 -> 5.3 | 10.4 | 13.5 |
   | b_zeval | 22.4 -> 13.1 | 17.7 -> 12.7 | 21.8 -> 17.2 | 16.9 -> 12.7 | 15.9 -> 12.5 | 19.8 -> 16.1 |
   | b_zsum | 15.3 -> 5.9 | 17.5 -> 5.8 | 16.4 -> 9.0 | 12.6 -> 5.3 | 13.9 -> 5.2 | 14.1 -> 7.2 |
 
   Without AVX-512 (SLP_BENCH_AVX2) products gain on Zen 4 alone, for n < 2^63 (b_zmul60
-  20.2 -> 15.8, b_zmul63 25.5 -> 15.4), and b_zaxpy60 is left to scalars; on Golden Cove,
+  20.2 -> 15.8, b_zmul63 25.5 -> 15.4, b_zdot60 11.3 -> 7.2), and b_zaxpy60 is left to scalars; on Golden Cove,
   whose costs without it are those of all other processors of Intel too, scalar products
   are chosen, and sums gain (b_zadd60 6.11 -> 2.07).  There a mod n for a < 2 n < 2^64 is
   chosen by the sign of a - n (a blend), as a min takes six instructions.  On the M4

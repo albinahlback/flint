@@ -83,6 +83,14 @@
  * take more than 2 limbs is instead kept below n 2^W, in 2: with a term of at
  * most n 2^W added, its high limb is less than 2 n, and is reduced.
  *
+ * On vectors of limbs of 64 bits that have only products of halves of them, a sum of
+ * two products or more, for n < 2^62 and outside such chains, is kept in columns
+ * instead: as c0 + c1 2^r + c2 2^(2 r) + ..., where r is half the bits of n, or 24 if
+ * that is more.  A product of x0 + x1 2^r and y0 + y1 2^r adds x0 y0, x0 y1 + x1 y0 and
+ * x1 y1 to them.  These are below 2^62, or 2^63 for the sum, so that carries, from bit r
+ * of a column to the next one, are needed only every few terms, where the bound of a
+ * column says so, and to make limbs of them in the end.
+ *
  * For n = 2^k, the ring ops need nothing reduced: values are any limbs that
  * are right mod n, masked only where they are used otherwise.
  *
@@ -108,10 +116,11 @@
 #define NR_ROOM_VALS 720
 
 /* A value not reduced, of nr limbs, and at most bound; if fold, that of a
- * chain whose high limb is kept below n. */
+ * chain whose high limb is kept below n.  Or in nr columns, at most col[k] each. */
 typedef struct
 {
     ulong bound[NR_BOUND];
+    ulong col[MAX_WIDE];
     slp_val limb[MAX_WIDE];
     int nr;
     int fold;
@@ -150,6 +159,7 @@ typedef struct
     ulong ninv;             /* floor((2^(2 W) - 1) / (n 2^norm)) - 2^W */
     int red;                /* RED_* */
     int signs;              /* whether to select by top bits */
+    int radix;              /* r of the columns, or 0 if there are none */
     int max_wide;           /* the most limbs of a wide value */
     slp_val nv;             /* n, or SLP_NONE before its first use */
     slp_arena_ptr ar;
@@ -161,6 +171,8 @@ typedef struct
     uint8_t * slot;         /* the operand it is there */
     uint8_t * nr_use;       /* its uses, 2 if more */
     uint8_t * other;        /* whether a use is not by a ring op */
+    uint8_t * cols;         /* whether what it is wide in, or summed in to be
+                               reduced, is columns, if radix is not 0 */
     int64_t * most;         /* of a Z64: the most it is known to be here */
 
     /* by instruction of p: the one that began the block it is in */
@@ -1244,6 +1256,47 @@ _bound_product(ulong * b, const slp_lower_struct * o, slp_val x, slp_val y)
     umul_ppmm(b[1], b[0], n - 1, w);
 }
 
+/* Sets o->cols: sums of two products or more, but those that chains or what loops
+ * leave are in. */
+static void
+_columns(slp_lower_struct * o)
+{
+    slp_srcptr p = o->p;
+    int32_t * nr = _slp_arena_alloc(o->ar, FLINT_MAX(p->nr_vals, 1) * sizeof(int32_t));
+    slong ix, k;
+
+    for (k = 0; k < p->nr_vals; k++)
+    {
+        /* (never enough, if not made by a ring op) */
+        nr[k] = (o->wide[k] == NULL) ? 0 : INT32_MIN / 2;
+        o->cols[k] = 0;
+    }
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+
+        if (!_is_ring(p, ins))
+            continue;
+        if (o->acc[ins->out0] != NULL && o->wide[ins->out0] != NULL)
+            continue;
+        nr[ins->out0] = (ins->op == SLP_OP_MUL || ins->op == SLP_OP_SQR || ins->op == SLP_OP_FMA);
+        for (k = 0; k < ins->nr_in; k++)
+            if (o->wide[ins->in[k]] != NULL)
+                nr[ins->out0] = FLINT_MAX(nr[ins->out0] + nr[ins->in[k]], INT32_MIN / 2);
+    }
+    /* (all terms as the sum they are of) */
+    for (ix = p->nr_ins - 1; ix >= 0; ix--)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        slp_val v = ins->out0;
+
+        if (!_is_ring(p, ins) || (o->acc[v] != NULL && o->wide[v] != NULL))
+            continue;
+        o->cols[v] = (o->wide[v] != NULL) ? o->cols[p->ins[o->use[v]].out0]
+            : (nr[v] >= 2 && p->vals[v].lanes > 1);
+    }
+}
+
 /* Sets o->wide for the values not to be reduced. */
 static void
 _analyse(slp_lower_struct * o)
@@ -1357,6 +1410,233 @@ _operand(slp_lower_struct * o, slp_val v, _wide_struct * w)
     return w;
 }
 
+static void _col_add(slp_lower_struct * o, _wide_struct * w, int k, slp_val v, ulong b);
+
+/* The carry of column k into the next. */
+static void
+_col_carry(slp_lower_struct * o, _wide_struct * w, int k)
+{
+    ulong m = (UWORD(1) << o->radix) - 1, b = w->col[k];
+    slp_val v = w->limb[k];
+
+    if (b <= m)
+        return;
+    w->limb[k] = slp_and(o->q, v, _limb(o, m));
+    w->col[k] = m;
+    _col_add(o, w, k + 1, _shr(o, v, o->radix), b >> o->radix);
+}
+
+/* Adds v, at most b, to column k. */
+static void
+_col_add(slp_lower_struct * o, _wide_struct * w, int k, slp_val v, ulong b)
+{
+    FLINT_ASSERT(k < MAX_WIDE && b <= UWORD_MAX - ((UWORD(1) << o->radix) - 1));
+
+    for ( ; w->nr <= k; w->nr++)
+        w->col[w->nr] = 0;
+    if (w->col[k] == 0)
+    {
+        w->limb[k] = v;
+        w->col[k] = b;
+        return;
+    }
+    if (w->col[k] > UWORD_MAX - b)
+        _col_carry(o, w, k);
+    w->limb[k] = slp_add(o->q, w->limb[k], v);
+    w->col[k] += b;
+}
+
+/* Adds y, whose columns may be carried. */
+static void
+_cols_add(slp_lower_struct * o, _wide_struct * w, _wide_struct * y)
+{
+    int k;
+
+    for (k = 0; k < y->nr; k++)
+    {
+        if (y->col[k] == 0)
+            continue;
+        if (y->col[k] > UWORD_MAX - ((UWORD(1) << o->radix) - 1))
+            _col_carry(o, y, k);
+        _col_add(o, w, k, y->limb[k], y->col[k]);
+    }
+    mpn_add_n(w->bound, w->bound, y->bound, NR_BOUND);
+}
+
+/* w = m - w for a multiple m of n, whose columns are no less than those of w. */
+static void
+_cols_negate(slp_lower_struct * o, _wide_struct * w)
+{
+    ulong m = (UWORD(1) << o->radix) - 1, t = 0, p[NR_BOUND];
+    int k;
+
+    /* (a multiple of n less than 2^(2 r) is what is added to the most they may be) */
+    for (k = 0; k < 2; k++)
+    {
+        for ( ; w->nr <= k; w->nr++)
+            w->col[w->nr] = 0;
+        if (w->col[k] > UWORD_MAX - m)
+            _col_carry(o, w, k);
+    }
+    for (k = w->nr - 1; k >= 0; k--)
+        t = n_addmod(n_mulmod2(t, m + 1, o->n), w->col[k] % o->n, o->n);
+    t = (t == 0) ? 0 : o->n - t;
+
+    _bound_set_ui(w->bound, 0);
+    for (k = w->nr - 1; k >= 0; k--)
+    {
+        int zero = (w->col[k] == 0);
+        slp_val c;
+
+        w->col[k] += (k == 0) ? (t & m) : (k == 1) ? (t >> o->radix) : 0;
+        c = _limb(o, w->col[k]);
+        w->limb[k] = zero ? c : slp_sub(o->q, c, w->limb[k]);
+
+        mpn_lshift(p, w->bound, NR_BOUND, o->radix);
+        mpn_add_1(w->bound, p, NR_BOUND, w->col[k]);
+    }
+}
+
+/* The halves of the operand v of a product, and the most they may be.  (The high one
+ * is below 2^32, which the mask, that takes nothing, says: see _slp_half_products.) */
+static void
+_halves(slp_lower_struct * o, slp_val * h, ulong * b, slp_val v)
+{
+    ulong m = (UWORD(1) << o->radix) - 1;
+
+    if (_is_const(o->p, v))
+    {
+        ulong c = _const(o, v);
+
+        b[0] = c & m;
+        b[1] = c >> o->radix;
+        h[0] = _limb(o, b[0]);
+        h[1] = _limb(o, b[1]);
+        return;
+    }
+    v = _map(o, v);
+    b[0] = m;
+    b[1] = (o->n - 1) >> o->radix;
+    h[0] = slp_and(o->q, v, _limb(o, m));
+    h[1] = slp_and(o->q, _shr(o, v, o->radix), _limb(o, UINT32_MAX));
+}
+
+/* w = x y, for x and y of p. */
+static void
+_cols_product(slp_lower_struct * o, _wide_struct * w, slp_val x, slp_val y)
+{
+    slp_val a[2], b[2];
+    ulong ab[2], bb[2];
+    int i, j;
+
+    _halves(o, a, ab, x);
+    if (x == y)
+    {
+        b[0] = a[0], b[1] = a[1];
+        bb[0] = ab[0], bb[1] = ab[1];
+    }
+    else
+        _halves(o, b, bb, y);
+
+    w->nr = 0;
+    _bound_product(w->bound, o, x, y);
+    for (i = 0; i < 2; i++)
+        for (j = (x == y) ? i : 0; j < 2; j++)
+        {
+            int twice = (x == y && i != j);
+
+            if (ab[i] != 0 && bb[j] != 0)
+                _col_add(o, w, i + j, _shl(o, slp_mul(o->q, a[i], b[j]), twice), (ab[i] * bb[j]) << twice);
+        }
+}
+
+/* w = v of p, in columns. */
+static void
+_cols_operand(slp_lower_struct * o, _wide_struct * w, slp_val v)
+{
+    if (o->wide[v] != NULL)
+    {
+        *w = *o->wide[v];
+        return;
+    }
+    _bound_set_ui(w->bound, o->n - 1);
+    w->nr = 0;
+    _col_add(o, w, 0, _map(o, v), o->n - 1);
+}
+
+/* w mod n */
+static slp_val
+_cols_reduce(slp_lower_struct * o, _wide_struct * w)
+{
+    slp_ptr q = o->q;
+    int r = o->radix, k, nr;
+    slp_val c[MAX_WIDE], x[3];
+
+    for (k = 0; k < MAX_WIDE; k++)
+        c[k] = SLP_NONE;
+
+    /* the low limb needs no carries, */
+    for (k = 0; k < w->nr && k * r < 64; k++)
+        if (w->col[k] != 0)
+            c[0] = (c[0] == SLP_NONE) ? _shl(o, w->limb[k], k * r) : slp_add(q, c[0], _shl(o, w->limb[k], k * r));
+    x[0] = (c[0] == SLP_NONE) ? _limb(o, 0) : c[0];
+    nr = _bound_size(o, w->bound);
+    if (nr == 1)
+        return _reduce(o, x, 1, w->bound);
+
+    /* the others are of the columns from 2 on, as 2 r < 64 < 3 r */
+    for (k = 0; k < 2 && k < w->nr; k++)
+    {
+        ulong b = w->col[k] >> r;
+
+        if (b != 0)
+            _col_add(o, w, k + 1, _shr(o, w->limb[k], r), b);
+    }
+    if (w->nr > 3)
+        _col_carry(o, w, 2);
+    x[1] = (w->nr > 2) ? _shr(o, w->limb[2], 64 - 2 * r) : _limb(o, 0);
+    if (w->nr > 3)
+    {
+        x[1] = slp_add(q, x[1], _shl(o, w->limb[3], 3 * r - 64));
+        x[2] = _shr(o, w->limb[3], 128 - 3 * r);
+    }
+    else
+        x[2] = _limb(o, 0);
+    return _reduce(o, x, nr, w->bound);
+}
+
+/* A sum, or a term of one, in columns. */
+static void
+_lower_cols(slp_lower_struct * o, slp_ins_srcptr ins)
+{
+    const uint32_t * s = ins->in;
+    _wide_struct w, y;
+
+    if (ins->op == SLP_OP_ADD || ins->op == SLP_OP_SUB)
+    {
+        _cols_operand(o, &w, s[0]);
+        _cols_operand(o, &y, s[1]);
+        if (ins->op == SLP_OP_SUB)
+            _cols_negate(o, &y);
+        _cols_add(o, &w, &y);
+    }
+    else
+    {
+        _cols_product(o, &w, s[0], s[(ins->op == SLP_OP_SQR) ? 0 : 1]);
+        if (ins->op == SLP_OP_FMA)
+        {
+            _cols_operand(o, &y, s[2]);
+            _cols_add(o, &w, &y);
+        }
+    }
+
+    w.fold = 0;
+    if (o->wide[ins->out0] != NULL)
+        *o->wide[ins->out0] = w;
+    else
+        o->map[ins->out0] = _cols_reduce(o, &w);
+}
+
 /* A sum with operands or a result not reduced. */
 static void
 _lower_sum(slp_lower_struct * o, slp_ins_srcptr ins)
@@ -1365,6 +1645,12 @@ _lower_sum(slp_lower_struct * o, slp_ins_srcptr ins)
     const uint32_t * s = ins->in;
     _wide_struct t[3], * r;
     const _wide_struct * x, * y = NULL;
+
+    if (o->radix != 0 && o->cols[ins->out0])
+    {
+        _lower_cols(o, ins);
+        return;
+    }
 
     if (ins->op == SLP_OP_ADD || ins->op == SLP_OP_SUB)
     {
@@ -1525,7 +1811,7 @@ _lower_loop(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
 }
 
 int
-_slp_lower_nmod(slp_t q, const slp_t p, int signs, slp_arena_ptr ar)
+_slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
 {
     slp_lower_struct o;
     slong ix, k, nr_slots = 4, nr_vals = p->nr_vals;
@@ -1550,7 +1836,9 @@ _slp_lower_nmod(slp_t q, const slp_t p, int signs, slp_arena_ptr ar)
     o.ninv = NMOD_CTX(p->ctx).ninv >> (64 - o.w);
     o.max_wide = (o.w == 64) ? 3 : 4;
     o.nv = SLP_NONE;
-    o.signs = (signs && o.w == 64 && o.norm != 0);
+    o.signs = ((how & SLP_LOWER_SIGNS) && o.w == 64 && o.norm != 0);
+    o.radix = ((how & SLP_LOWER_HALVES) && o.w == 64 && o.norm >= 2 && o.n > UINT32_MAX && (o.n & (o.n - 1)) != 0)
+        ? FLINT_MAX((65 - o.norm) / 2, 24) : 0;
     o.ar = ar;
     _choose(&o);
 
@@ -1575,6 +1863,11 @@ _slp_lower_nmod(slp_t q, const slp_t p, int signs, slp_arena_ptr ar)
     o.mark = _slp_arena_alloc(ar, p->nr_ins * sizeof(slong));
     o.nr_facts = 0;
     _analyse(&o);
+    if (o.radix != 0)
+    {
+        o.cols = _slp_arena_alloc(ar, FLINT_MAX(nr_vals, 1));
+        _columns(&o);
+    }
 
     for (k = 0; k < p->nr_vals; k++)
         o.map[k] = SLP_NONE;

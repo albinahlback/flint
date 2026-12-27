@@ -274,6 +274,8 @@ typedef struct
     int signs;                          /* whether a SEL of such vectors can go by their
                                            top bits (see _slp_top_tests), and MINs of
                                            them are dear */
+    slp_op_cost_struct half;            /* of a product of two such vectors below 2^32
+                                           (see _slp_half_products), if its nr is not 0 */
 }
 slp_machine_struct;
 
@@ -503,6 +505,13 @@ int _slp_carry_kind(slp_val * x, slp_val * y, const slp_t p, slp_ins_srcptr ins)
  * that only SELs of such vectors use, so that where these go by the top bit of each
  * lane, as vblendvpd does, they can go by x itself.  Returns 0 if there are none. */
 int _slp_top_tests(uint8_t * top, const slp_t p);
+
+/* Sets half[ix] to 1 for each MUL ix of p of vectors of limbs of 64 bits whose operands
+ * are seen to be below 2^32, so that it is one product of 32 bits by 32, and to 2 for
+ * each AND with 2^32 - 1 that only these use: as they read no more than the low halves,
+ * they can read what it is of (see _slp_half_of).  Returns 0 if there are none. */
+int _slp_half_products(uint8_t * half, const slp_t p);
+slp_val _slp_half_of(const slp_t p, slp_val v);
 
 /* A product of vectors of limbs of 32 bits is made on x86-64 as two vectors of
  * 64-bit products, and joining those into its high and low halves takes four

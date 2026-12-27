@@ -954,6 +954,107 @@ _vec_nmod(slp_compiler_t c, int w, flint_rand_t state)
     gr_ctx_clear(ctx);
 }
 
+/* a, of 16 elements for each of w lanes, and 4 more -> these: sums of products of
+ * vectors, of a few terms or many, added and subtracted, with squares, products by
+ * constants, elements alone, and sums of sums among them. */
+static void
+_vec_columns_program(slp_t p, gr_ctx_t ctx, ulong n, int w, flint_rand_t state)
+{
+    slp_arr a;
+    slp_val i, v[12], x, y;
+    ulong cst;
+    slong k, j, t, nr;
+
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    slp_arr_len(p, a, slp_const_z64(p, 16 * w));
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 40, 40, 40);
+    for (k = 0; k < 12; k++)
+        v[k] = slp_load_lanes(p, a, i, (int32_t) (w * k), w);
+    for (j = 0; j < 4; j++)
+    {
+        x = SLP_NONE;
+        /* (sometimes with what a loop leaves, that adds one or two products to it each
+           time, and that is not reduced after it) */
+        if (n_randint(state, 3) == 0)
+        {
+            slp_loop l;
+
+            slp_fit_length(p, 20, 20, 20);
+            y = v[n_randint(state, 12)];
+            l = slp_loop_begin(p, slp_const_z64(p, 1 + n_randint(state, 6)), 1, 1, 1, &y);
+            x = slp_loop_carried(l, 0);
+            y = slp_load_lanes(p, a, l.index, (int32_t) (w * n_randint(state, 5)), w);
+            if (n_randint(state, 2))
+                x = slp_add(p, x, slp_fma(p, y, v[n_randint(state, 12)], slp_mul(p, y, y)));
+            else
+                x = slp_fma(p, y, v[n_randint(state, 12)], x);
+            slp_loop_end(p, l, &x, &y);
+            x = y;
+        }
+        /* (many products of few values, that are kept for the next sums, take more
+           than the most slots there may be if they are of many lanes) */
+        nr = 1 + n_randint(state, (w > 8 || n_randint(state, 4)) ? 8 : 60);
+        slp_fit_length(p, 6 * nr + 8, 6 * nr + 8, 6 * nr + 8);
+        for (t = 0; t < nr; t++)
+        {
+            slp_val b = v[n_randint(state, 12)], c = v[n_randint(state, 12)];
+            int sub = (n_randint(state, 4) == 0);
+
+            cst = n_randint(state, 2) ? n - 1 : n_randlimb(state) % n;
+            switch (n_randint(state, 8))
+            {
+                case 0: y = slp_sqr(p, b); break;
+                case 1: y = slp_mul(p, b, slp_broadcast(p, slp_const_main(p, &cst), w)); break;
+                case 2: y = b; break;
+                case 3: y = slp_fma(p, b, c, slp_mul(p, c, v[n_randint(state, 12)])); break;
+                case 4: y = slp_sub(p, slp_mul(p, b, c), slp_mul(p, b, v[n_randint(state, 12)])); break;
+                default:
+                    if (x != SLP_NONE && !sub)
+                    {
+                        x = slp_fma(p, b, c, x);
+                        continue;
+                    }
+                    y = slp_mul(p, b, c);
+            }
+            x = (x == SLP_NONE) ? y : sub ? slp_sub(p, x, y) : n_randint(state, 2) ? slp_add(p, x, y) : slp_add(p, y, x);
+        }
+        slp_store(p, a, i, (int32_t) (w * (12 + j)), x);
+    }
+}
+
+/* A modulus of 33 to 64 bits, mostly up to 62, and near a power of 2. */
+static ulong
+_vec_columns_modulus(flint_rand_t state)
+{
+    ulong b = n_randint(state, 8) ? 33 + n_randint(state, 30) : 64, n;
+
+    n = (b == 64) ? UWORD_MAX : (UWORD(1) << b) - 1;
+    return n_randint(state, 2) ? n - n_randint(state, 100) : n - (n_randlimb(state) & (n >> 1));
+}
+
+static void
+_vec_columns(slp_compiler_t c, int w, flint_rand_t state)
+{
+    gr_ctx_t ctx;
+    slp_t p;
+    ulong n = _vec_columns_modulus(state), xs[16 * 16];
+    void * args[1] = { xs };
+    size_t size[1] = { sizeof(xs) };
+    slong k;
+    int high = (int) n_randint(state, 2);
+
+    for (k = 0; k < 16 * 16; k++)
+        xs[k] = (high || n_randint(state, 3) == 0) ? n - 1 - n_randint(state, 3) : n_randlimb(state) % n;
+    gr_ctx_init_nmod(ctx, n);
+    _vec_columns_program(p, ctx, n, w, state);
+    _vec_check(c, p, args, size, 1, "sums of products mod n");
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
 /* x < 2^63 on vectors of w limbs of 64 bits, for selects alone, which may go by the
  * top bits, and for others too, that need all of a mask. */
 static void
@@ -2058,6 +2159,8 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
                 _vec_top_bits(c, (iter % 3) ? _vec_lanes(0) : 2 + (int) n_randint(state, 15), state);
                 _vec_nmod(c, (iter % 3) ? _vec_lanes(0) : 2 + (int) n_randint(state, 15), state);
             }
+            for (iter = 0; iter < 500 * mult; iter++)
+                _vec_columns(c, (iter % 3) ? _vec_lanes(0) : 2 + (int) n_randint(state, 15), state);
             for (iter = 0; iter < 60; iter++)
                 _vec_wide_narrow(c, 8 << iter % 3, (iter % 4) ? _vec_lanes(0) : 2 + (int) n_randint(state, 15), state);
             for (iter = 0; iter < 16; iter++)
