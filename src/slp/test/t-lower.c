@@ -1005,6 +1005,122 @@ _lower_ifma(flint_rand_t state)
     gr_ctx_clear(limb);
 }
 
+/* Sums of products of 52 bits, as great as they may be: nr terms one after the other, or
+ * nr in each of len iterations of a loop, added or subtracted, with all elements n - 1 or
+ * n - 2, or a subtracted factor 0, or a product whose low half is nearly 2^52; and more
+ * elements added in the end, or if less than 0, -more before the products, which are then
+ * all added, with n of 50 bits. */
+static void
+_lower_ifma_sum(flint_rand_t state, slong nr, slong len, int elements, int more)
+{
+    static const int size[6] = { 33, 47, 48, 49, 50, 51 };
+    int bits = size[n_randint(state, 6)], sub = (int) n_randint(state, 3), two, j;
+    ulong n = (UWORD(1) << bits) - 1 - n_randint(state, 200), x[2][8];
+    gr_ctx_t ctx, limb;
+    slp_t p, q;
+    slp_arr ap;
+    slp_val i, a, b, s;
+    slp_loop l;
+    slong k;
+
+    if (n_randint(state, 3) == 0)
+        n = (UWORD(1) << (bits - 1)) + 1 + n_randint(state, 200);
+    while (!_slp_lower_has_ifma(n))
+        n = (UWORD(1) << 50) - 1 - n_randint(state, 200);
+    if (more < 0)
+    {
+        n = (UWORD(1) << 50) - 1 - n_randint(state, 200);
+        sub = 0;
+    }
+
+    gr_ctx_init_nmod(ctx, n);
+    gr_ctx_init_limb(limb);
+    slp_init(p, ctx);
+    ap = slp_inplace(p, SLP_MAIN);
+    slp_arr_len(p, ap, slp_const_z64(p, 8));
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 3 * nr + 16, 3 * nr + 16, 16);
+    a = slp_load_lanes(p, ap, i, 0, 2);
+    b = slp_load_lanes(p, ap, i, 2, 2);
+    s = slp_load_lanes(p, ap, i, 4, 2);
+    for (k = more; k < 0; k++)
+        s = slp_add(p, s, a);
+    if (len != 0)
+    {
+        l = slp_loop_begin(p, slp_const_z64(p, len), 1, 1, 1, &s);
+        s = slp_loop_carried(l, 0);
+    }
+    for (k = 0; k < nr; k++)
+    {
+        int minus = (sub == 1 || (sub == 2 && n_randint(state, 2)));
+
+        if (minus)
+            s = slp_sub(p, s, slp_mul(p, a, b));
+        else if (elements && n_randint(state, 4) == 0)
+            s = slp_add(p, slp_add(p, s, a), slp_sqr(p, a));
+        else
+            s = slp_fma(p, a, b, s);
+    }
+    if (len != 0)
+        slp_loop_end(p, l, &s, &s);
+    for (k = 0; k < more; k++)
+        s = slp_add(p, s, a);
+    slp_store(p, ap, i, 6, s);
+
+    slp_init(q, limb);
+    if (_lower(q, p, SLP_LOWER_IFMA) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+        _lower_fail(p, q, n, "sums of products of 52 bits: not lowered");
+    /* (reduced once, but for more than 4096 terms: by products of 52 bits alone, two at
+       most for each term, seven to reduce them) */
+    two = _lower_count(q, SLP_OP_MADD52LO) + _lower_count(q, SLP_OP_MADD52HI);
+    if ((len == 0 && nr <= 4096) || (len != 0 && nr <= 32))
+        if (two > 2 * (_lower_count(p, SLP_OP_MUL) + _lower_count(p, SLP_OP_FMA) + _lower_count(p, SLP_OP_SQR)) + 7
+                || _lower_count(q, SLP_OP_MULFULL) + _lower_count(q, SLP_OP_MULHI) + _lower_count(q, SLP_OP_MUL) != 0)
+            _lower_fail(p, q, n, "sums of products of 52 bits: more or other products");
+
+    for (k = 0; k < 8; k++)
+    {
+        for (j = 0; j < 8; j++)
+            x[0][j] = x[1][j] = (k == 0) ? n - 1 : (k == 1 && j / 2 == 1) ? 0 : (k == 3) ? n_randlimb(state) % n
+                    : n - 1 - n_randint(state, 2);
+        /* (a b = -d mod 2^52 for a small d, if there is such b < n) */
+        for (j = 0; j < 40 && k >= 4; j++)
+        {
+            ulong u = (n - 1 - n_randint(state, n / 8)) | 1, d = 1 + j / 20, v = u, y;
+            int i1;
+
+            for (i1 = 0; i1 < 5; i1++)
+                v *= 2 - u * v;
+            y = (-d * v) & ((UWORD(1) << 52) - 1);
+            if (u < n && y < n)
+            {
+                x[0][0] = x[1][0] = x[0][1] = x[1][1] = u;
+                x[0][2] = x[1][2] = x[0][3] = x[1][3] = y;
+                break;
+            }
+        }
+        for (j = 0; j < 2; j++)
+        {
+            void * args[1] = { x[j] };
+
+            if (slp_run(NULL, j ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                _lower_fail(p, q, n, "slp_run failed");
+        }
+        if (memcmp(x[0], x[1], sizeof(x[0])) != 0)
+        {
+            flint_printf("%wd terms, %wd iterations, n = %wu\n", nr, len, n);
+            if (nr <= 40)
+                _lower_fail(p, q, n, "wrong sums of products of 52 bits");
+            flint_throw(FLINT_ERROR, "slp_lower: wrong sums of products of 52 bits\n");
+        }
+    }
+
+    slp_clear(p);
+    slp_clear(q);
+    gr_ctx_clear(ctx);
+    gr_ctx_clear(limb);
+}
+
 TEST_FUNCTION_START(slp_lower, state)
 {
 #if FLINT_BITS == 64
@@ -1255,6 +1371,19 @@ TEST_FUNCTION_START(slp_lower, state)
         /* products of vectors in 52 bits: for n of 33 to 52 bits, by those alone if they do */
         for (iter = 0; iter < 3000 * flint_test_multiplier() && k0 == 1; iter++)
             _lower_ifma(state);
+        for (iter = 0; iter < 1500 * flint_test_multiplier() && k0 == 1; iter++)
+            _lower_ifma_sum(state, 1 + n_randint(state, 40), 0, 1, n_randint(state, 4));
+        for (iter = 0; iter < 60 && k0 == 1; iter++)
+            _lower_ifma_sum(state, 4093 + iter % 6, 0, iter % 5 == 0, n_randint(state, 5));
+        /* (a low half of nearly 2^64, which what the high one leaves is added to) */
+        for (iter = 0; iter < 10 && k0 == 1; iter++)
+            _lower_ifma_sum(state, 4095, 0, 0, -3);
+        /* (blocks of 2^11 iterations, 2^10 of two products, and so on) */
+        for (iter = 0; iter < 200 && k0 == 1; iter++)
+            _lower_ifma_sum(state, 1 + iter % 5, (iter % 2) ? 1 + n_randint(state, 5000)
+                : (WORD(4096) >> n_randint(state, 3)) + 1 - (slong) n_randint(state, 3), iter % 3 == 0, 0);
+        for (iter = 0; iter < 20 && k0 == 1; iter++)
+            _lower_ifma_sum(state, 20 + n_randint(state, 60), 1 + n_randint(state, 400), 1, 0);
 
         /* there, sums of products of halves, over blocks of a few iterations at times */
         for (iter = 0; iter < 3000 * flint_test_multiplier() && k0 == 1; iter++)

@@ -72,7 +72,11 @@
  * P + c - q n is less than n + (2^s - 1) + t rho / 2^52 + c.  It is made mod 2^52, as
  * the low parts of a b, with c added, and of q (2^52 - n).  If it is known to be at most
  * 2^52, 2 n or 4 n, that and one correction, or two, do.  For a constant w, the
- * quotient is the high part of a floor(w 2^52 / n), and a w - q n is less than 2 n.
+ * quotient is the high part of a floor(w 2^52 / n), and a w - q n is less than 2 n.  So are
+ * sums with products, below, kept as L + H 2^52: a product adds its low part to L and its
+ * high one to H, which fit limbs for some 2^12 of them.  Where such a sum is less than
+ * 2^(52 + s) it is reduced as a product is, with t = H 2^(52 - s) + floor(L / 2^s), else H
+ * (2^52 mod n) is first, to less than 2 n, and added to L.
  *
  * a mod n for a < 2 n is by a subtraction and its borrow, or for W = 32 and for
  * vectors the least of a and a - n mod 2^W.  Where vectors have no least of two limbs
@@ -111,7 +115,8 @@
  * another, H.  With less than 2^31 such t, the sum of their low halves is
  * L - H 2^32, exactly, so that nothing needs a carry in the loop.  H is left out where
  * L does not overflow.  What is subtracted is x (n - y).  If the loop is not known to
- * run seldom enough, it is made one of blocks of 2^k iterations,
+ * run seldom enough (or with products of 52 bits, some 2^12 times), it is made one of
+ * blocks of 2^k iterations,
  *
  *     loop ((len - 1) >> k) + 1: with b = i << k,
  *         loop min(len - b, 2^k): with j = b + l, body at j
@@ -189,11 +194,14 @@ typedef struct
     ulong inc[NR_BOUND];        /* the most it adds, */
     ulong most[3][2];           /* and to each column, */
     ulong nr[3];                /* in so many t */
-    int products;               /* and how many products */
+    int products;               /* and how many products (of 52 bits: from two on they
+                                   are first added up by themselves, in t52, as
+                                   the sums then wait for an addition alone) */
     int fits;                   /* whether that is all right */
     /* while being made: t, and the most it may be (none if 0) */
     slp_val t[3];
     ulong b[3];
+    slp_val t52[2];
     /* the sums, SLP_NONE if left out */
     slp_val lo[3], hi[3];
     int has_lo[3], has_hi[3];
@@ -512,33 +520,43 @@ _divide(slp_lower_struct * o, slp_val hi, slp_val lo)
     return _shr(o, r, o->norm);
 }
 
+/* Sets v = floor(2^(52 + s) / n), for n > 2^s, and most to what x - q n is at most, or one
+ * more, for x less than (t + 1) 2^s + c and t < 2^52; returns the corrections that takes, or
+ * 0 if it may not fit 52 bits or be 4 n or more. */
+static int
+_ifma_fit(ulong * v, ulong * most, ulong n, int s, ulong t, ulong c)
+{
+    int norm = flint_clz(n);
+    ulong p1, p0, rho;
+
+    udiv_qrnnd(*v, rho, UWORD(1) << (s - 12 + norm), UWORD(0), n << norm);
+    umul_ppmm(p1, p0, t, rho >> norm);
+    *most = n + (UWORD(1) << s) + ((p1 << 12) | (p0 >> 52)) + c;
+    if (*most > (UWORD(1) << 52) || *most > 4 * n)
+        return 0;
+    return (*most <= 2 * n) ? 1 : 2;
+}
+
 /* Products in 52 bits: the corrections that a b + c takes, for a, b < n and at most c
  * added, with s and v of the head of the file, or 0 if these do not do. */
 static int
 _ifma_ok(int * s, ulong * v, ulong n, ulong c)
 {
-    int bits = FLINT_BIT_COUNT(n), norm = 64 - bits, k, nr, best = 0;
+    int bits = FLINT_BIT_COUNT(n), k, nr, best = 0;
 
     if (n <= UINT32_MAX || bits > 51 || (n & (n - 1)) == 0)
         return 0;
 
     for (k = bits - 2; k < bits; k++)
     {
-        ulong p1, p0, t, q, rho, most;
+        ulong p1, p0, most, q;
 
         /* (a 2^i and b 2^j are to be below 2^52) */
         if (2 * bits - k > 52)
             continue;
-        udiv_qrnnd(q, rho, UWORD(1) << (k - 12 + norm), UWORD(0), n << norm);
-        rho >>= norm;
         umul_ppmm(p1, p0, n - 1, n - 1);
-        t = (p1 << (64 - k)) | (p0 >> k);
-        umul_ppmm(p1, p0, t, rho);
-        most = n + (UWORD(1) << k) + ((p1 << 12) | (p0 >> 52)) + c;
-        if (most > (UWORD(1) << 52) || most > 4 * n)
-            continue;
-        nr = (most <= 2 * n) ? 1 : 2;
-        if (best == 0 || nr < best)
+        nr = _ifma_fit(&q, &most, n, k, (p1 << (64 - k)) | (p0 >> k), c);
+        if (nr != 0 && (best == 0 || nr < best))
         {
             best = nr;
             *s = k;
@@ -557,7 +575,8 @@ _slp_lower_has_ifma(ulong n)
     return _ifma_ok(&s, &v, n, 0) != 0;
 }
 
-/* lo - q n mod 2^52, which is less than 2 n, or if nr = 2 than 4 n, mod n */
+/* lo - x n mod 2^52, which is less than 2 n, or if nr = 2 than 4 n, mod n; or that itself if
+ * nr = 0 */
 static slp_val
 _ifma_rest(slp_lower_struct * o, slp_val lo, slp_val x, int nr)
 {
@@ -565,6 +584,8 @@ _ifma_rest(slp_lower_struct * o, slp_val lo, slp_val x, int nr)
 
     x = _slp_madd52lo(q, x, _limb(o, (UWORD(1) << 52) - o->n), lo);
     x = slp_and(q, x, _limb(o, (UWORD(1) << 52) - 1));
+    if (nr == 0)
+        return x;
     if (nr == 2)
         x = slp_min(q, x, slp_sub(q, x, _limb(o, 2 * o->n)));
     return slp_min(q, x, slp_sub(q, x, _n(o)));
@@ -606,6 +627,75 @@ _ifma_mul_const(slp_lower_struct * o, slp_val a, ulong w, slp_val c)
     t = _slp_madd52hi(q, a, _limb(o, n_mulmod_precomp_shoup(w, o->n) >> 12), zero);
     lo = _slp_madd52lo(q, a, _limb(o, w), (c == SLP_NONE) ? zero : c);
     return _ifma_rest(o, lo, t, (c == SLP_NONE) ? 1 : 2);
+}
+
+/* x mod n, for x at most b; or if reduced = 0, something that is x mod n and at most
+ * 2^52 - 1, for b >= n */
+static slp_val
+_ifma_word(slp_lower_struct * o, slp_val x, ulong b, int reduced)
+{
+    int s = FLINT_BIT_COUNT(o->n) - 2, nr;
+    ulong v, most;
+
+    if (b < o->n)
+        return x;
+    if (reduced && b < 2 * o->n)
+        return _correct(o, x);
+
+    nr = _ifma_fit(&v, &most, o->n, s, b >> s, 0);
+    FLINT_ASSERT(nr != 0);
+    return _ifma_rest(o, x, _slp_madd52hi(o->q, _shr(o, x, s), _limb(o, v), _limb(o, 0)), reduced ? nr : 0);
+}
+
+/* l + h 2^52 mod n, for l and h at most bl and bh, and the sum at most b */
+static slp_val
+_ifma_reduce(slp_lower_struct * o, slp_val l, ulong bl, slp_val h, ulong bh, const ulong * b)
+{
+    slp_ptr q = o->q;
+    ulong n = o->n, m = (UWORD(1) << 52) - 1, v, most, w;
+    slp_val t, u;
+    int bits = FLINT_BIT_COUNT(n), k, nr, s = 0, best = 0;
+
+    FLINT_ASSERT(b[2] == 0);
+    if (bh == 0)
+        return _ifma_word(o, l, bl, 1);
+
+    /* by one quotient, if floor(x / 2^s) < 2^52 */
+    for (k = bits - 2; k < bits; k++)
+    {
+        ulong x = (b[1] << (64 - k)) | (b[0] >> k);
+
+        if ((b[1] >> k) != 0 || x > m)
+            continue;
+        nr = _ifma_fit(&v, &most, n, k, x, 0);
+        if (nr != 0 && (best == 0 || nr < best))
+        {
+            best = nr;
+            s = k;
+        }
+    }
+    if (best != 0)
+    {
+        _ifma_fit(&v, &most, n, s, 0, 0);
+        t = slp_add(q, _shl(o, h, 52 - s), _shr(o, l, s));
+        return _ifma_rest(o, l, _slp_madd52hi(q, t, _limb(o, v), _limb(o, 0)), best);
+    }
+
+    /* or h (2^52 mod n) first, less than 2 n, for h < 2^52 */
+    if (bl > UWORD_MAX - 2 * n)
+    {
+        h = slp_add(q, h, _shr(o, l, 52));
+        bh += bl >> 52;
+        l = slp_and(q, l, _limb(o, m));
+        bl = m;
+    }
+    if (bh > m)
+        h = _ifma_word(o, h, bh, 0);
+    w = (UWORD(1) << 52) % n;
+    t = _slp_madd52hi(q, h, _limb(o, n_mulmod_precomp_shoup(w, n) >> 12), _limb(o, 0));
+    u = _slp_madd52lo(q, h, _limb(o, w), _limb(o, 0));
+    u = _ifma_rest(o, u, t, 0);
+    return _ifma_word(o, slp_add(q, l, u), bl + 2 * n - 1, 1);
 }
 
 /* a b + c mod n; a b if c is SLP_NONE */
@@ -1418,6 +1508,37 @@ _halved_operand(slp_lower_struct * o, slp_val * x, ulong * b, slp_val v, int neg
     return most;
 }
 
+/* A product of 52 bits by 52, x y or if neg x (n - y), for x and y of p: its operands,
+ * if make, and the most it may be, its low half and its high one. */
+static void
+_ifma_operands(slp_lower_struct * o, slp_val * a, ulong * b, ulong * bl, ulong * bh, slp_val x, slp_val y,
+        int neg, int make)
+{
+    ulong c[2];
+    slp_val v[2];
+    int k;
+
+    if (neg && _is_const(o->p, x))
+        FLINT_SWAP(slp_val, x, y);
+
+    v[0] = x;
+    v[1] = y;
+    for (k = 0; k < 2; k++)
+    {
+        int minus = (neg && k == 1), is = _is_const(o->p, v[k]);
+
+        c[k] = is ? _const(o, v[k]) : o->n - !minus;
+        if (is && minus)
+            c[k] = (c[k] == 0) ? 0 : o->n - c[k];
+        if (make)
+            a[k] = !minus ? _map(o, v[k]) : is ? _limb(o, c[k]) : slp_sub(o->q, _n(o), _map(o, v[k]));
+    }
+    _bound_set_ui(b, 0);
+    umul_ppmm(b[1], b[0], c[0], c[1]);
+    *bh = (b[1] << 12) | (b[0] >> 52);
+    *bl = (*bh != 0) ? (UWORD(1) << 52) - 1 : b[0];
+}
+
 /* Adds x y to h, or -x y if neg, for x and y of p. */
 static void
 _halved_product(slp_lower_struct * o, _halved_struct * h, slp_val x, slp_val y, int neg, int make)
@@ -1425,6 +1546,26 @@ _halved_product(slp_lower_struct * o, _halved_struct * h, slp_val x, slp_val y, 
     slp_val a[2], b[2];
     ulong ab[2], bb[2], m[NR_BOUND], ma, mb;
     int i, j, twice = (x == y && !neg);
+
+    if (o->ifma)
+    {
+        slp_val * s = (h->products > 1) ? h->t52 : h->lo;
+        ulong bl, bh;
+
+        _ifma_operands(o, a, m, &bl, &bh, x, y, neg, make);
+        if (make)
+        {
+            s[0] = _slp_madd52lo(o->q, a[0], a[1], (s[0] == SLP_NONE) ? _limb(o, 0) : s[0]);
+            s[1] = _slp_madd52hi(o->q, a[0], a[1], (s[1] == SLP_NONE) ? _limb(o, 0) : s[1]);
+            return;
+        }
+        h->fits &= (mpn_add_n(h->inc, h->inc, m, NR_BOUND) == 0);
+        h->products++;
+        add_ssaaaa(h->most[0][1], h->most[0][0], h->most[0][1], h->most[0][0], 0, bl);
+        add_ssaaaa(h->most[1][1], h->most[1][0], h->most[1][1], h->most[1][0], 0, bh);
+        h->nr[0] = h->nr[1] = 1;
+        return;
+    }
 
     if (neg && _is_const(o->p, x))
         FLINT_SWAP(slp_val, x, y);
@@ -1539,12 +1680,19 @@ _halved_terms(slp_lower_struct * o, _halved_struct * h, slp_ins_srcptr ins, int 
 }
 
 /* The most iterations that a chain h may be summed over for the sums of low halves to
- * be right, if it has all H. */
+ * be right, if it has all H; or of 52 bits, for the two sums to fit limbs. */
 static ulong
-_halved_trip(const _halved_struct * h)
+_halved_trip(const slp_lower_struct * o, const _halved_struct * h)
 {
     ulong nr = FLINT_MAX(h->nr[0], FLINT_MAX(h->nr[1], h->nr[2]));
 
+    if (o->ifma)
+    {
+        ulong lo = (UWORD_MAX - (o->n - 1)) / FLINT_MAX(h->most[0][0], 1);
+
+        return (h->most[0][1] != 0 || h->most[1][1] != 0) ? 0
+            : FLINT_MIN(lo, UWORD_MAX / FLINT_MAX(h->most[1][0], 1));
+    }
     return ((UWORD(1) << 31) - 1) / FLINT_MAX(nr, 1);
 }
 
@@ -1592,7 +1740,7 @@ _halved_chains(slp_lower_struct * o, slong b, slong ix, ulong trip)
         for (j = 0; j < 3; j++)
             _halved_flush(o, h, j, 0);
 
-        most = _halved_trip(h);
+        most = _halved_trip(o, h);
         if (!h->fits || h->products == 0 || most < (UWORD(1) << MIN_PIECE_ANY))
             continue;
 
@@ -1600,7 +1748,7 @@ _halved_chains(slp_lower_struct * o, slong b, slong ix, ulong trip)
         {
             int m = FLINT_BIT_COUNT(most) - 1;
 
-            for (j = 0; j < 3; j++)
+            for (j = 0; j < 3 && !o->ifma; j++)
             {
                 int i = m;
 
@@ -1637,7 +1785,7 @@ _halved_chains(slp_lower_struct * o, slong b, slong ix, ulong trip)
         for (j = 0; j < 3; j++)
         {
             h->has_lo[j] = (j == 0 || h->nr[j] != 0);
-            h->has_hi[j] = h->has_lo[j] && !_halved_low(o, h, j, trip);
+            h->has_hi[j] = !o->ifma && h->has_lo[j] && !_halved_low(o, h, j, trip);
         }
         for (v = c; (v = _chain_next(o, v, b)) != SLP_NONE; )
             o->halved[v] = h;
@@ -1754,7 +1902,7 @@ _bound_product(ulong * b, const slp_lower_struct * o, slp_val x, slp_val y)
 }
 
 /* Sets o->cols: sums of two products or more, but those that chains or what loops
- * leave are in. */
+ * leave are in.  Of 52 bits, of one or more, but at most 4096, for two columns to do. */
 static void
 _columns(slp_lower_struct * o)
 {
@@ -1790,7 +1938,7 @@ _columns(slp_lower_struct * o)
         if (!_is_ring(p, ins) || (o->acc[v] != NULL && (o->wide[v] != NULL || o->halved[v] != NULL)))
             continue;
         o->cols[v] = (o->wide[v] != NULL) ? o->cols[p->ins[o->use[v]].out0]
-            : (nr[v] >= 2 && p->vals[v].lanes > 1);
+            : (nr[v] >= (o->ifma ? 1 : 2) && (!o->ifma || nr[v] <= 4096) && p->vals[v].lanes > 1);
     }
 }
 
@@ -1847,7 +1995,8 @@ _analyse(slp_lower_struct * o)
             case SLP_OP_SUB:
                 /* where the sum ends with it, a product alone with a term that
                    is reduced is reduced first where that costs less: if it
-                   is by a constant, or subtracted, or reduced in 52 bits */
+                   is by a constant, or subtracted (but where sums are of
+                   products of 52 bits) */
                 for (k = 0; k < 2 && !_is_term(o, ins->out0, o->block[ix]); k++)
                 {
                     slp_val x = s[k], y = s[1 - k];
@@ -1857,10 +2006,8 @@ _analyse(slp_lower_struct * o)
                         continue;
                     d = p->ins + p->vals[x].aux;
                     if ((d->op == SLP_OP_MUL && (_is_const(p, d->in[0]) || _is_const(p, d->in[1])))
-                            || (ins->op == SLP_OP_SUB && k == 1
-                                && (d->op == SLP_OP_MUL || d->op == SLP_OP_SQR))
-                            || (o->ifma && p->vals[x].lanes > 1 && (d->op == SLP_OP_MUL || d->op == SLP_OP_SQR
-                                    || (d->op == SLP_OP_FMA && o->wide[d->in[2]] == NULL))))
+                            || (ins->op == SLP_OP_SUB && k == 1 && !(o->ifma && p->vals[x].lanes > 1)
+                                && (d->op == SLP_OP_MUL || d->op == SLP_OP_SQR)))
                         o->wide[x] = NULL;
                 }
                 wide = (o->wide[s[0]] != NULL || o->wide[s[1]] != NULL);
@@ -2063,6 +2210,67 @@ _cols_operand(slp_lower_struct * o, _wide_struct * w, slp_val v)
     _col_add(o, w, 0, _map(o, v), o->n - 1);
 }
 
+/* Adds x y to w, or -x y if neg, by products of 52 bits, for x and y of p. */
+static void
+_ifma_add_product(slp_lower_struct * o, _wide_struct * w, slp_val x, slp_val y, int neg)
+{
+    slp_val a[2];
+    ulong m[NR_BOUND], b[2];
+    int k;
+
+    _ifma_operands(o, a, m, b, b + 1, x, y, neg, 1);
+    for (k = 0; k < 2; k++)
+    {
+        slp_val c;
+
+        for ( ; w->nr <= k; w->nr++)
+            w->col[w->nr] = 0;
+        if (b[k] == 0)
+            continue;
+        /* (_cols_add, by which all but products come, leaves room for one) */
+        FLINT_ASSERT(w->col[k] <= UWORD_MAX - b[k]);
+        c = (w->col[k] == 0) ? _limb(o, 0) : w->limb[k];
+        w->limb[k] = (k == 0) ? _slp_madd52lo(o->q, a[0], a[1], c) : _slp_madd52hi(o->q, a[0], a[1], c);
+        w->col[k] += b[k];
+    }
+    mpn_add_n(w->bound, w->bound, m, NR_BOUND);
+}
+
+/* Whether v of p is a product left for the sum it is a term of to make. */
+static int
+_ifma_waits(const slp_lower_struct * o, slp_val v)
+{
+    return o->wide[v] != NULL && o->wide[v]->nr == 0;
+}
+
+/* Adds v of p to w, or -v if neg. */
+static void
+_ifma_add_term(slp_lower_struct * o, _wide_struct * w, slp_val v, int neg)
+{
+    _wide_struct y;
+
+    if (_ifma_waits(o, v))
+    {
+        slp_ins_srcptr d = o->p->ins + o->p->vals[v].aux;
+
+        _ifma_add_product(o, w, d->in[0], d->in[(d->op == SLP_OP_SQR) ? 0 : 1], neg);
+        return;
+    }
+    if (o->wide[v] != NULL)
+    {
+        y = *o->wide[v];
+        if (neg)
+            _cols_negate(o, &y);
+    }
+    else
+    {
+        _bound_set_ui(y.bound, o->n - !neg);
+        y.nr = 0;
+        _col_add(o, &y, 0, neg ? slp_sub(o->q, _n(o), _map(o, v)) : _map(o, v), o->n - !neg);
+    }
+    _cols_add(o, w, &y);
+}
+
 /* w mod n */
 static slp_val
 _cols_reduce(slp_lower_struct * o, _wide_struct * w)
@@ -2070,6 +2278,19 @@ _cols_reduce(slp_lower_struct * o, _wide_struct * w)
     slp_ptr q = o->q;
     int r = o->radix, k, nr;
     slp_val c[MAX_WIDE], x[3];
+
+    if (o->ifma)
+    {
+        FLINT_ASSERT(w->nr <= 2);
+        for (k = 0; k < 2; k++)
+        {
+            for ( ; w->nr <= k; w->nr++)
+                w->col[w->nr] = 0;
+            if (w->col[k] == 0)
+                w->limb[k] = _limb(o, 0);
+        }
+        return _ifma_reduce(o, w->limb[0], w->col[0], w->limb[1], w->col[1], w->bound);
+    }
 
     for (k = 0; k < MAX_WIDE; k++)
         c[k] = SLP_NONE;
@@ -2111,7 +2332,26 @@ _lower_cols(slp_lower_struct * o, slp_ins_srcptr ins)
     const uint32_t * s = ins->in;
     _wide_struct w, y;
 
-    if (ins->op == SLP_OP_ADD || ins->op == SLP_OP_SUB)
+    if (o->ifma)
+    {
+        _bound_set_ui(w.bound, 0);
+        w.nr = 0;
+        if (ins->op == SLP_OP_ADD || ins->op == SLP_OP_SUB)
+        {
+            /* (products last, as they are added to what there is) */
+            int k = _ifma_waits(o, s[0]);
+
+            _ifma_add_term(o, &w, s[k], k == 1 && ins->op == SLP_OP_SUB);
+            _ifma_add_term(o, &w, s[1 - k], k == 0 && ins->op == SLP_OP_SUB);
+        }
+        else if (ins->op == SLP_OP_FMA)
+        {
+            _ifma_add_term(o, &w, s[2], 0);
+            _ifma_add_product(o, &w, s[0], s[1], 0);
+        }
+        /* (else a product, which waits) */
+    }
+    else if (ins->op == SLP_OP_ADD || ins->op == SLP_OP_SUB)
     {
         _cols_operand(o, &w, s[0]);
         _cols_operand(o, &y, s[1]);
@@ -2178,6 +2418,7 @@ _halved_start(slp_lower_struct * o, _halved_struct * h, slp_val v)
     for (k = 0; k < 3; k++)
         h->lo[k] = h->hi[k] = _limb(o, 0);
     h->lo[0] = v;
+    h->t52[0] = h->t52[1] = SLP_NONE;
     if (h->has_hi[0])
         h->hi[0] = _shr(o, v, 32);
 }
@@ -2194,6 +2435,10 @@ _halved_reduce(slp_lower_struct * o, _halved_struct * h)
     w.fold = 0;
     mpn_mul_1(w.bound, h->inc, NR_BOUND, h->trip);
     mpn_add_1(w.bound, w.bound, NR_BOUND, o->n - 1);
+
+    if (o->ifma)
+        return _ifma_reduce(o, h->lo[0], h->most[0][0] * h->trip + o->n - 1, h->lo[1],
+            h->most[1][0] * h->trip, w.bound);
 
     o->radix = 32;
     for (k = 0; k < 3; k++)
@@ -2462,6 +2707,8 @@ _lower_loop_end(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
             slp_fit_length(q, NR_ROOM_INS, NR_ROOM_VALS, 0);
             for (i = 0; i < 3; i++)
                 _halved_flush(o, h, i, 1);
+            for (i = 0; i < 2 && h->t52[0] != SLP_NONE; i++)
+                h->lo[i] = slp_add(q, h->lo[i], h->t52[i]);
             n += _halved_get(t + n, h);
         }
         else if (w == NULL)
@@ -2535,10 +2782,9 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
     o.max_wide = (o.w == 64) ? 3 : 4;
     o.nv = SLP_NONE;
     o.signs = ((how & SLP_LOWER_SIGNS) && o.w == 64 && o.norm != 0);
-    o.radix = ((how & SLP_LOWER_HALVES) && o.w == 64 && o.norm >= 2 && o.n > UINT32_MAX && (o.n & (o.n - 1)) != 0)
-        ? FLINT_MAX((65 - o.norm) / 2, 24) : 0;
     o.ifma = ((how & SLP_LOWER_IFMA) && o.w == 64 && _slp_lower_has_ifma(o.n));
-    o.halves = ((how & SLP_LOWER_HALVES) && o.w == 64 && o.n > UINT32_MAX && (o.n & (o.n - 1)) != 0);
+    o.halves = ((how & SLP_LOWER_HALVES) && o.w == 64 && o.n > UINT32_MAX && (o.n & (o.n - 1)) != 0) || o.ifma;
+    o.radix = o.ifma ? 52 : (o.halves && o.norm >= 2) ? FLINT_MAX((65 - o.norm) / 2, 24) : 0;
     o.piece = (how >> 8) & 31;
     o.halved = NULL;
     o.pieces = NULL;
