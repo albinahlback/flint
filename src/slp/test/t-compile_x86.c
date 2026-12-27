@@ -262,6 +262,196 @@ _cx_same(slp_compiler_t c, const slp_t p, void * const * args, uint64_t f)
     return ok;
 }
 
+/* The copies between two registers in the loops of the code of c: from a label to the
+ * last branch back to it.  (Not those to rdx, which mulx reads.) */
+static slong
+_cx_copies(const slp_compiler_t c)
+{
+    slp_mir_srcptr m = &c->mir;
+    slong ix, jx, end = -1, n = 0, k;
+
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        if (x->op == SLP_MIR_LABEL)
+            for (jx = ix + 1; jx < m->nr_ins; jx++)
+                if ((_slp_mop_info(m, m->ins[jx].op)->flags & SLP_MOP_BRANCH) && m->ins[jx].aux == x->aux)
+                    end = FLINT_MAX(end, jx);
+        if (ix >= end)
+            continue;
+        if (x->op == SLP_MIR_COPY)
+            for (k = 0; k < x->nr_def; k++)
+            {
+                int r = m->vreg[m->opnd[x->opnd + k]].reg;
+
+                n += (r != X86_RDX && r != m->vreg[m->opnd[x->opnd + x->nr_def + k]].reg);
+            }
+    }
+    return n;
+}
+
+/* A value carried by a loop is added to and so on in its register, whichever operand
+ * it is.  Kinds: a product, or an element, and the op. */
+static int
+_cx_accumulate(slp_compiler_t c, gr_ctx_t ctx, int kind, flint_rand_t state)
+{
+    static const slp_op_t ops[5] = { SLP_OP_ADD, SLP_OP_XOR, SLP_OP_AND, SLP_OP_OR, SLP_OP_MUL };
+    ulong z[20];
+    int64_t n = n_randint(state, 21);
+    void * args[2] = { z, &n };
+    slp_op_t op = ops[kind / 4];
+    slp_val nv, s, x, y;
+    slp_arr a;
+    slp_loop l;
+    slp_t p;
+    slong k;
+    int ok;
+
+    for (k = 0; k < 20; k++)
+        z[k] = n_randlimb(state);
+    slp_init(p, ctx);
+    slp_fit_length(p, 30, 30, 10);
+    a = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, a, nv);
+    s = slp_const_main(p, (ulong []) { 3 });
+    l = slp_loop_begin(p, nv, 0, 1, 1, &s);
+    s = slp_loop_carried(l, 0);
+    x = slp_load(p, a, l.index, 0);
+    if (kind & 1)
+        x = slp_mulhi(p, x, slp_const_main(p, (ulong []) { UWORD(0x9e3779b97f4a7c15) }));
+    y = (kind & 2) ? x : s;
+    x = (kind & 2) ? s : x;
+    s = (op == SLP_OP_ADD) ? slp_add(p, y, x) : (op == SLP_OP_XOR) ? slp_xor(p, y, x)
+      : (op == SLP_OP_AND) ? slp_and(p, y, x) : (op == SLP_OP_OR) ? slp_or(p, y, x) : slp_mul(p, y, x);
+    slp_loop_end(p, l, &s, &s);
+    slp_return(p, s);
+
+    ok = _cx_same(c, p, args, SLP_X86_BMI2);
+    if (ok && _cx_copies(c) != 0)
+    {
+        _slp_mir_print(&c->mir);
+        flint_printf("%wd copies in the loop\n", _cx_copies(c));
+        ok = 0;
+    }
+    slp_clear(p);
+    return ok;
+}
+
+/* The same of a sum of three words, that products are added to. */
+static int
+_cx_accumulate3(slp_compiler_t c, gr_ctx_t ctx, int swap, flint_rand_t state)
+{
+    ulong z[20];
+    int64_t n = n_randint(state, 21);
+    void * args[2] = { z, &n };
+    slp_val nv, s[3], x[3], cy;
+    slp_arr a;
+    slp_loop l;
+    slp_t p;
+    slong k;
+    int ok;
+
+    for (k = 0; k < 20; k++)
+        z[k] = n_randlimb(state);
+    slp_init(p, ctx);
+    slp_fit_length(p, 40, 40, 10);
+    a = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, a, nv);
+    s[0] = s[1] = s[2] = slp_const_main(p, (ulong []) { 0 });
+    l = slp_loop_begin(p, nv, 0, 1, 3, s);
+    x[1] = slp_load(p, a, l.index, 0);
+    slp_mulfull(p, &x[0], &x[1], x[1], x[1]);
+    x[2] = slp_const_main(p, (ulong []) { 0 });
+    cy = slp_const_carry(p, 0);
+    for (k = 0; k < 3; k++)
+    {
+        s[k] = slp_loop_carried(l, k);
+        if (swap >> k & 1)
+            slp_adc(p, &s[k], &cy, s[k], x[k], cy);
+        else
+            slp_adc(p, &s[k], &cy, x[k], s[k], cy);
+    }
+    slp_loop_end(p, l, s, s);
+    slp_return(p, slp_xor(p, slp_xor(p, slp_mul(p, s[0], slp_const_main(p, (ulong []) { 1000003 })), s[1]),
+                slp_mul(p, s[2], slp_const_main(p, (ulong []) { 77777 }))));
+
+    ok = _cx_same(c, p, args, SLP_X86_BMI2);
+    if (ok && _cx_copies(c) != 0)
+    {
+        _slp_mir_print(&c->mir);
+        flint_printf("%wd copies in the loop\n", _cx_copies(c));
+        ok = 0;
+    }
+    slp_clear(p);
+    return ok;
+}
+
+/* Loops of a few ops on carried values, elements and each other, the next values being
+ * any of these: carried values are read after what is made of them, passed around, or
+ * made by several ops one after the other. */
+static int
+_cx_carried(slp_compiler_t c, gr_ctx_t ctx, uint64_t f, flint_rand_t state)
+{
+    ulong z[40];
+    int64_t n = n_randint(state, 12);
+    void * args[2] = { z, &n };
+    slong k, nr = 1 + n_randint(state, 3), nr_v = 0, nr_op = 1 + n_randint(state, 6);
+    slp_val nv, s[3], v[16];
+    slp_arr a;
+    slp_loop l;
+    slp_t p;
+    int ok;
+
+    for (k = 0; k < 40; k++)
+        z[k] = n_randlimb(state);
+    slp_init(p, ctx);
+    slp_fit_length(p, 60, 60, 20);
+    a = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, a, slp_const_z64(p, 40));
+    for (k = 0; k < nr; k++)
+        s[k] = slp_load(p, a, slp_const_z64(p, 30 + k), 0);
+    l = slp_loop_begin(p, nv, 0, 1, nr, s);
+    for (k = 0; k < nr; k++)
+        v[nr_v++] = slp_loop_carried(l, k);
+    v[nr_v++] = slp_load(p, a, l.index, 0);
+    for (k = 0; k < nr_op; k++)
+    {
+        slp_val x = v[n_randint(state, nr_v)], y = v[n_randint(state, nr_v)];
+
+        switch (n_randint(state, 6))
+        {
+            case 0: x = slp_add(p, x, y); break;
+            case 1: x = slp_xor(p, x, y); break;
+            case 2: x = slp_mul(p, x, y); break;
+            case 3: x = slp_sub(p, x, y); break;
+            case 4: x = slp_mulhi(p, x, y); break;
+            default:
+            {
+                slp_val cy;
+
+                slp_adc(p, &x, &cy, x, y, slp_const_carry(p, 0));
+                v[nr_v++] = x;
+                slp_adc(p, &x, &cy, v[n_randint(state, nr_v)], v[n_randint(state, nr_v)], cy);
+                break;
+            }
+        }
+        v[nr_v++] = x;
+    }
+    for (k = 0; k < nr; k++)
+        s[k] = v[n_randint(state, 4) ? nr_v - 1 - n_randint(state, FLINT_MIN(nr_v, 3)) : n_randint(state, nr_v)];
+    slp_loop_end(p, l, s, s);
+    for (k = 1; k < nr; k++)
+        s[0] = slp_add(p, slp_mul(p, s[0], slp_const_main(p, (ulong []) { 1000003 })), s[k]);
+    slp_return(p, s[0]);
+    ok = _cx_same(c, p, args, f);
+    slp_clear(p);
+    return ok;
+}
+
 TEST_FUNCTION_START(slp_compile_x86, state)
 {
     slp_compiler_t c;
@@ -1196,6 +1386,16 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             TEST_FUNCTION_FAIL("many loads live at once, limbs of %wd bits\n", 8 * sz);
         slp_clear(p);
     }
+
+    for (k = 0; k < 20; k++)
+        if (!_cx_accumulate(c, limb, (int) k, state))
+            TEST_FUNCTION_FAIL("carried value and an op, kind %wd\n", k);
+    for (k = 0; k < 8; k++)
+        if (!_cx_accumulate3(c, limb, (int) k, state))
+            TEST_FUNCTION_FAIL("carried sum of three words, %wd\n", k);
+    for (iter = 0; iter < 3000 * flint_test_multiplier(); iter++)
+        if (!_cx_carried(c, limb, _cx_features(state, host), state))
+            TEST_FUNCTION_FAIL("ops on carried values\n");
 
     /* a pointer starting at a variable element, of every size */
     {

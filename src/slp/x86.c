@@ -118,23 +118,24 @@ enum
 #define CL SLP_MOP_CLOBBER
 #define CC SLP_MOP_CC
 #define CA SLP_MOP_CARRY
+#define CO SLP_MOP_COMMUTES
 
 const slp_mop_info_struct _slp_x86_mop_info[] = {
-    { "add",   X86_ADD,   F_ALU,   1, 2, TI | CL },
+    { "add",   X86_ADD,   F_ALU,   1, 2, TI | CO | CL },
     { "sub",   X86_SUB,   F_ALU,   1, 2, TI | CL },
-    { "and",   X86_AND,   F_ALU,   1, 2, TI | CL },
-    { "or",    X86_OR,    F_ALU,   1, 2, TI | CL },
-    { "xor",   X86_XOR,   F_ALU,   1, 2, TI | CL },
-    { "imul",  X86_IMUL,  F_RM,    1, 2, TI | CL },
-    { "adds",  X86_ADD,   F_ALU,   2, 2, TI | FL },
+    { "and",   X86_AND,   F_ALU,   1, 2, TI | CO | CL },
+    { "or",    X86_OR,    F_ALU,   1, 2, TI | CO | CL },
+    { "xor",   X86_XOR,   F_ALU,   1, 2, TI | CO | CL },
+    { "imul",  X86_IMUL,  F_RM,    1, 2, TI | CO | CL },
+    { "adds",  X86_ADD,   F_ALU,   2, 2, TI | CO | FL },
     { "subs",  X86_SUB,   F_ALU,   2, 2, TI | FL },
-    { "ands",  X86_AND,   F_ALU,   2, 2, TI | FL },
-    { "adc",   X86_ADC,   F_ALU,   1, 3, TI | FL | CL | CA },
+    { "ands",  X86_AND,   F_ALU,   2, 2, TI | CO | FL },
+    { "adc",   X86_ADC,   F_ALU,   1, 3, TI | CO | FL | CL | CA },
     { "sbb",   X86_SBB,   F_ALU,   1, 3, TI | FL | CL | CA },
-    { "adcs",  X86_ADC,   F_ALU,   2, 3, TI | FL | CA },
+    { "adcs",  X86_ADC,   F_ALU,   2, 3, TI | CO | FL | CA },
     { "sbbs",  X86_SBB,   F_ALU,   2, 3, TI | FL | CA },
-    { "adcx",  X86_ADCX,  F_RM,    2, 3, TI | FL | CA | SLP_MOP_ONLYCARRY },
-    { "adox",  X86_ADOX,  F_RM,    2, 3, TI | FL | CA | SLP_MOP_ONLYOVER },
+    { "adcx",  X86_ADCX,  F_RM,    2, 3, TI | CO | FL | CA | SLP_MOP_ONLYCARRY },
+    { "adox",  X86_ADOX,  F_RM,    2, 3, TI | CO | FL | CA | SLP_MOP_ONLYOVER },
     { "cmp",   X86_CMP,   F_CMP,   1, 2, FL },
     { "test",  X86_TEST,  F_CMP,   1, 2, FL },
     { "addi",  X86_ADDI,  F_ALUI,  1, 1, TI | CL },

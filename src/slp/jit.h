@@ -163,6 +163,7 @@ slp_mir_pseudo_t;
                                    which is its base, into the op (as
                                    _slp_x86_fold makes them), instead of
                                    the register use 1 of the op it was */
+#define SLP_MOP_COMMUTES    65536   /* does the same with uses 0 and 1 swapped */
 
 /* The aux of a load or store (SLP_MOP_LOAD, SLP_MOP_STORE) is 1 + the array
  * of the program it accesses, or 0 if that is not known. */
@@ -186,7 +187,7 @@ typedef struct
     uint8_t fmt;                /* how operands go in it, by target */
     uint8_t nr_def;
     uint8_t nr_use;
-    uint16_t flags;             /* SLP_MOP_* */
+    uint32_t flags;             /* SLP_MOP_* */
 }
 slp_mop_info_struct;
 
