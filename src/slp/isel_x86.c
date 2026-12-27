@@ -2144,6 +2144,7 @@ _float_op(slp_op_t op)
         case SLP_OP_MIN: case SLP_OP_MAX: case SLP_OP_SQR: case SLP_OP_INV:
         case SLP_OP_NEG: case SLP_OP_ABS: case SLP_OP_SQRT: case SLP_OP_FMA:
         case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
+        case SLP_OP_FROM_WORD: case SLP_OP_TO_WORD:
         case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP:
         case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
             return 1;
@@ -2243,6 +2244,22 @@ _float(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             d = _fpr(o);
             _op(o, X86M_VROUNDSD, 1, 1, OPS(d, _get(o, s[0])))->imm = (op == SLP_OP_ROUND)
                 ? X86_ROUND_NEAREST : (op == SLP_OP_FLOOR) ? X86_ROUND_DOWN : X86_ROUND_UP;
+            break;
+
+        case SLP_OP_FROM_WORD:
+        case SLP_OP_TO_WORD:
+            a = _get(o, s[0]);
+            if (o->evex)
+            {
+                d = _fpr(o);
+                _op(o, (op == SLP_OP_FROM_WORD) ? X86M_VCVTUQQ2PD : X86M_VCVTTPD2UQQ, 1, 1, OPS(d, a));
+                break;
+            }
+            /* (the bits of 2^52 + a, for an integer a below 2^52, are those of 2^52
+               with those of a below) */
+            t = _makef(o, UINT64_C(0x4330000000000000));
+            d = (op == SLP_OP_FROM_WORD) ? _vop(o, X86M_VSUBSD, _vop(o, X86M_VORPD, a, t), t)
+                : _vop(o, X86M_VXORPD, _vop(o, X86M_VADDSD, a, t), t);
             break;
 
         case SLP_OP_FMA:

@@ -14,6 +14,7 @@
 #include "gr.h"
 #include "dfloat.h"
 #include "slp.h"
+#include "../jit.h"
 
 /* Returns 1 (after printing p) if slp_verify does not give code and where. */
 static int
@@ -676,6 +677,32 @@ TEST_FUNCTION_START(slp_verify, state)
             slp_clear(p);
         }
         gr_ctx_clear(dd);
+    }
+
+    /* FROM_WORD and TO_WORD, only over doubles */
+    {
+        gr_ctx_t r[3];
+        int k, j;
+
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(r[0], 1, 0));
+        gr_ctx_init_ffloat(r[1]);
+        gr_ctx_init_limb(r[2]);
+        for (j = 0; j < 3; j++)
+        {
+            for (k = 0; k < 2; k++)
+            {
+                slp_val x;
+
+                slp_init(p, r[j]);
+                slp_fit_length(p, 2, 4, 0);
+                x = slp_scalar(p, SLP_MAIN);
+                slp_return(p, k ? _slp_from_word(p, x) : _slp_to_word(p, x));
+                if (_check_verify(p, (j == 0) ? SLP_SUCCESS : SLP_ERR_TYPE, (j == 0) ? -1 : 0, "from_word and to_word"))
+                    TEST_FUNCTION_FAIL("ring %d\n", j);
+                slp_clear(p);
+            }
+            gr_ctx_clear(r[j]);
+        }
     }
 
     /* SLP_INS_EXACT or relaxations on ops MOVE to GET_Z64 only, not both,

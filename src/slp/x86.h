@@ -206,6 +206,10 @@ x86_cond_t;
 #define X86_VROUNDSD (X86_OP(1, 3, 0x0b, 0) | X86_VEX)    /* of rm, to an integer by imm8;
                                                              in EVEX vrndscalesd, the same
                                                              for imm8 < 16 */
+/* (of whole registers, in EVEX alone, with vvvv 0) */
+#define X86_VCVTUQQ2PD (X86_OP(2, 1, 0x7a, 1) | X86_EVEX) /* reg = the integers that the lanes of
+                                                             rm are, as doubles, */
+#define X86_VCVTTPD2UQQ (X86_OP(1, 1, 0x78, 1) | X86_EVEX)        /* and back, toward 0 */
 #define X86_VPSLLQ  (X86_OP(1, 1, 0x73, 0) | X86_VEX | X86_EXT(6))
 #define X86_VPSRLQ  (X86_OP(1, 1, 0x73, 0) | X86_VEX | X86_EXT(2))
 
@@ -719,6 +723,11 @@ x86_packed(uint32_t op, int single)
     if (map == 2)                                       /* FMA, vscalef */
         return (op - 1) | X86_L256;
     FLINT_ASSERT(map == 1);
+    if (opc == 0x7a || opc == 0x78)                     /* vcvtuqq2pd, vcvttpd2uqq */
+    {
+        FLINT_ASSERT(!single);
+        return op | X86_L256;
+    }
     if (opc == 0x73)                                    /* vpsllq, vpsrlq */
         return (op - (single != 0)) | X86_L256;
     FLINT_ASSERT(pp == 3 || (pp == 1 && (opc == 0x54 || opc == 0x56 || opc == 0x57)));

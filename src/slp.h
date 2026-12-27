@@ -171,6 +171,11 @@ slp_type_t;
  * below and that above, with the sign of the operand if it is 0.  GET_BITS
  * is the representation of a double as a Z64 (of a float, in [0, 2^32)), and
  * SET_BITS the double of the representation a (the float of a mod 2^32).
+ * FROM_WORD and TO_WORD, over doubles alone, are for arrays of integers of 64
+ * bits: a loaded element, which stands for the double of its bits, is made the
+ * number it is, and back.  Both are undefined unless the integer is in [0, 2^52)
+ * (or -0, taken as 0).  The compiler makes them, and there are no functions
+ * to append them.
  * Which NaN a result is (sign and payload) is unspecified, and so are the
  * GET_BITS of a NaN.  Values are stored as
  * doubles (floats), in arrays too.  Ops flagged SLP_OP_FLOAT_ONLY act on MAIN only
@@ -248,6 +253,9 @@ typedef enum
     SLP_OP_CEIL,
     SLP_OP_GET_BITS,        /* (a) -> the bits of the float a as Z64 */
     SLP_OP_SET_BITS,        /* (Z64 a) -> the float of bits a */
+    SLP_OP_FROM_WORD,       /* (a) -> the double equal to the integer whose 64
+                             * bits are those of a */
+    SLP_OP_TO_WORD,         /* (a) -> the double whose bits are the integer a */
 
     SLP_OP_BROADCAST,       /* (a) -> a in every lane */
     SLP_OP_INSERT,          /* (v, a)           imm: lane
@@ -676,6 +684,7 @@ void slp_unpack(gr_ptr x, slong stride, const void * r, const slp_layout_t l, sl
                                not, whatever their other flags) */
 #define SLP_OP_FLOAT_ONLY 8 /* on MAIN, only over a float ring */
 #define SLP_OP_LIMB64   16  /* on MAIN, only over the limb ring of width 64 */
+#define SLP_OP_FLOAT64  64  /* on MAIN, only over the ring of doubles */
 #define SLP_OP_SHIFT    32  /* the second operand is a count, which may be a
                                scalar where the first has several lanes */
 
@@ -785,7 +794,8 @@ typedef struct
     uint8_t nr_out;
     uint8_t types;
     uint8_t flags;          /* SLP_OP_LIMB, SLP_OP_ORDERED, SLP_OP_FLOAT,
-                               SLP_OP_FLOAT_ONLY, SLP_OP_LIMB64, SLP_OP_SHIFT */
+                               SLP_OP_FLOAT_ONLY, SLP_OP_LIMB64, SLP_OP_SHIFT,
+                               SLP_OP_FLOAT64 */
 }
 slp_op_info_struct;
 

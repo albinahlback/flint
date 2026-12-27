@@ -477,6 +477,11 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
         snprintf(s, n, "fcsel %c%u, %c%u, %c%u, %s", fc, RD, fc, RN, fc, RM, _cond[(w >> 12) & 15]);
         return 1;
     }
+    if ((w & 0xfffffc00) == 0x7e61d800 || (w & 0xfffffc00) == 0x7ee1b800)
+    {
+        snprintf(s, n, "%s d%u, d%u", ((w >> 23) & 1) ? "fcvtzu" : "ucvtf", RD, RN);
+        return 1;
+    }
     if ((w & 0xffbffc00) == 0x9e220000)
     {
         snprintf(s, n, "scvtf %c%u, %s", fc, RD, _x(&nm, RN, 0));
@@ -519,7 +524,8 @@ _slp_arm64_disasm(char * s, size_t n, uint32_t w)
     {
         static const struct { uint32_t w; const char * s; } name[] = {
             { 0x4ea0f800, "fabs" }, { 0x6ea0f800, "fneg" }, { 0x6ea1f800, "fsqrt" },
-            { 0x4e218800, "frintn" }, { 0x4ea18800, "frintp" }, { 0x4e219800, "frintm" } };
+            { 0x4e218800, "frintn" }, { 0x4ea18800, "frintp" }, { 0x4e219800, "frintm" },
+            { 0x6e21d800, "ucvtf" }, { 0x6ea1b800, "fcvtzu" } };
         const char * t = ((w >> 22) & 1) ? "2d" : "4s";
         size_t k;
 

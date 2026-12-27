@@ -763,6 +763,56 @@ _run_limb_rand(flint_rand_t state, int w)
     }
 }
 
+/* FROM_WORD and TO_WORD, at both ends of what they are defined on, and outside. */
+static int
+_run_words(void)
+{
+    static const struct { uint64_t word, dbl; } t[] = {
+        { 0, 0 }, { 1, UINT64_C(0x3ff0000000000000) }, { 3, UINT64_C(0x4008000000000000) },
+        { UINT64_C(0x8000000000000), UINT64_C(0x4320000000000000) },
+        { UINT64_C(0xfffffffffffff), UINT64_C(0x432ffffffffffffe) } };
+    /* 2^52, 1/2, -1 and NaN are not there; nor the bits of 1 and of 2^-1022 */
+    static const uint64_t no[2][4] = { { UINT64_C(0x4330000000000000), UINT64_C(0x3fe0000000000000),
+        UINT64_C(0xbff0000000000000), UINT64_C(0x7ff8000000000000) },
+        { UINT64_C(0x3ff0000000000000), UINT64_C(0x10000000000000), UINT64_C(0x8000000000000001),
+            UINT64_C(0x8000000000000000) } };
+    gr_ctx_t ctx;
+    uint64_t r[2], x, minus = UINT64_C(1) << 63;
+    void * args[1] = { &x };
+    int from, ok = 1;
+    size_t k;
+
+    GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+    for (from = 0; from < 2; from++)
+    {
+        slp_t p;
+        slp_val v;
+
+        slp_init(p, ctx);
+        slp_fit_length(p, 4, 4, 0);
+        v = slp_scalar(p, SLP_MAIN);
+        slp_return(p, from ? _slp_from_word(p, v) : _slp_to_word(p, v));
+        for (k = 0; k < sizeof(t) / sizeof(t[0]); k++)
+        {
+            x = from ? t[k].word : t[k].dbl;
+            ok &= (slp_run(r, p, args, SLP_RUN_DEBUG) == GR_SUCCESS && r[0] == (from ? t[k].dbl : t[k].word));
+        }
+        if (!from)
+        {
+            x = minus;
+            ok &= (slp_run(r, p, args, SLP_RUN_DEBUG) == GR_SUCCESS && r[0] == 0);
+        }
+        for (k = 0; k < 4; k++)
+        {
+            x = no[from][k];
+            ok &= _run_throws(p, args);
+        }
+        slp_clear(p);
+    }
+    gr_ctx_clear(ctx);
+    return ok;
+}
+
 TEST_FUNCTION_START(slp_run, state)
 {
     gr_ctx_t limb, zz;
@@ -770,6 +820,8 @@ TEST_FUNCTION_START(slp_run, state)
     slong iter;
 
     flint_set_throw(_run_throw);
+    if (!_run_words())
+        TEST_FUNCTION_FAIL("from_word or to_word\n");
 
     gr_ctx_init_limb(limb);
     gr_ctx_init_fmpz(zz);

@@ -1009,6 +1009,59 @@ TEST_FUNCTION_START(slp_simplify, state)
         gr_ctx_clear(limb);
     }
 
+    /* FROM_WORD and TO_WORD: of a constant they are folded only if they are defined
+       of it, and they move out of a loop only if it runs at least once */
+    {
+        /* (what each is of: no word, and then one) */
+        static const uint64_t at[2][2] = { { UINT64_C(1) << 52, 3 },
+            { UINT64_C(0x3fe0000000000000), UINT64_C(0x4008000000000000) } };
+        gr_ctx_t ctx;
+        int to, m;
+
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0));
+        for (to = 0; to < 2; to++)
+            for (m = 0; m < 2; m++)
+            {
+                slp_op_t op = to ? SLP_OP_TO_WORD : SLP_OP_FROM_WORD;
+                slp_t p, q;
+                slp_arr a;
+                slp_val n, x;
+                slp_loop l;
+                slong k, left = 0;
+
+                slp_init(p, ctx);
+                slp_init(q, ctx);
+                slp_fit_length(p, 4, 4, 0);
+                x = slp_const_main(p, at[to] + m);
+                slp_return(p, to ? _slp_to_word(p, x) : _slp_from_word(p, x));
+                slp_simplify(q, p);
+                slp_dce(q, q);
+                for (k = 0; k < q->nr_ins; k++)
+                    left += (q->ins[k].op == op);
+                if (left != !m)
+                    TEST_FUNCTION_FAIL("%s of a constant (%d): %wd left\n", slp_op_info[op].name, m, left);
+                slp_clear(p);
+                slp_clear(q);
+
+                slp_init(p, ctx);
+                slp_init(q, ctx);
+                a = slp_inplace(p, SLP_MAIN);
+                n = slp_scalar(p, SLP_Z64);
+                x = slp_scalar(p, SLP_MAIN);
+                slp_arr_len(p, a, slp_const_z64(p, 8));
+                slp_fit_length(p, 8, 8, 8);
+                l = slp_loop_begin(p, n, m, 1, 0, NULL);
+                slp_store(p, a, slp_loop_index(l), 0, to ? _slp_to_word(p, x) : _slp_from_word(p, x));
+                slp_loop_end(p, l, NULL, NULL);
+                slp_simplify(q, p);
+                if (_simplify_depth(q, op, 0) != !m)
+                    TEST_FUNCTION_FAIL("licm of %s (min %d)\n", slp_op_info[op].name, m);
+                slp_clear(p);
+                slp_clear(q);
+            }
+        gr_ctx_clear(ctx);
+    }
+
     /* an exact instruction is merged with an exact one, not with one that
        may be relaxed */
     {

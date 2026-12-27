@@ -174,6 +174,14 @@ _lanes_draw(void ** out, void ** in, int keep, slp_op_t op, const uint8_t * t, f
         *(ulong *) in[0] %= d;
         *(ulong *) in[3] = n_preinvert_limb(d);
     }
+    /* (which hardly any double is an operand of) */
+    if (op == SLP_OP_FROM_WORD || op == SLP_OP_TO_WORD)
+    {
+        uint64_t a = n_randint(state, 4) ? n_randbits(state, 1 + n_randint(state, 52)) : (UINT64_C(1) << 52) - 1;
+        double d = (double) a;
+
+        memcpy(in[0], (op == SLP_OP_FROM_WORD) ? (void *) &a : (void *) &d, 8);
+    }
     /* (unspecified) */
     if (op == SLP_OP_GET_BITS && !_lanes_equal(in[0], in[0], ctx))
         return 0;

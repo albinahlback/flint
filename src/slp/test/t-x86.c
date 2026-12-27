@@ -573,6 +573,14 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 5, { 0xc4, 0x41, 0x1d, 0xf4, 0xcb }, "vpmuludq ymm9, ymm12, ymm11" },
     { 6, { 0x62, 0xe1, 0xed, 0x28, 0xf4, 0xcb }, "vpmuludq ymm17, ymm2, ymm3" },
     { 6, { 0x62, 0xf1, 0xcd, 0x40, 0xf4, 0xcb }, "vpmuludq zmm1, zmm22, zmm3" },
+    { 6, { 0x62, 0xf1, 0xfe, 0x08, 0x7a, 0xca }, "vcvtuqq2pd xmm1, xmm2" },
+    { 6, { 0x62, 0x81, 0xfe, 0x08, 0x7a, 0xce }, "vcvtuqq2pd xmm17, xmm30" },
+    { 6, { 0x62, 0x31, 0xfd, 0x08, 0x78, 0xca }, "vcvttpd2uqq xmm9, xmm18" },
+    { 6, { 0x62, 0xf1, 0xfe, 0x28, 0x7a, 0xca }, "vcvtuqq2pd ymm1, ymm2" },
+    { 6, { 0x62, 0xc1, 0xfe, 0x28, 0x7a, 0xe3 }, "vcvtuqq2pd ymm20, ymm11" },
+    { 6, { 0x62, 0x11, 0xfd, 0x28, 0x78, 0xcf }, "vcvttpd2uqq ymm9, ymm31" },
+    { 6, { 0x62, 0x11, 0xfe, 0x48, 0x7a, 0xc6 }, "vcvtuqq2pd zmm8, zmm30" },
+    { 6, { 0x62, 0xe1, 0xfd, 0x48, 0x78, 0xcb }, "vcvttpd2uqq zmm17, zmm3" },
     { 6, { 0x62, 0xf2, 0xed, 0x28, 0xb4, 0xcb }, "vpmadd52luq ymm1, ymm2, ymm3" },
     { 6, { 0x62, 0x52, 0x9d, 0x28, 0xb5, 0xcb }, "vpmadd52huq ymm9, ymm12, ymm11" },
     { 6, { 0x62, 0x12, 0xed, 0x40, 0xb4, 0xc6 }, "vpmadd52luq zmm8, zmm18, zmm30" },
@@ -1784,6 +1792,22 @@ _x86_encode(uint8_t * out, unsigned * len)
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx(s, x86_zmm(X86_VPMULUDQ), 1, 22, 3);
     s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VCVTUQQ2PD, 1, 0, 2);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VCVTUQQ2PD, 17, 0, 30);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VCVTTPD2UQQ, 9, 0, 18);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_packed(X86_VCVTUQQ2PD, 0), 1, 0, 2);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_packed(X86_VCVTUQQ2PD, 0), 20, 0, 11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_packed(X86_VCVTTPD2UQQ, 0), 9, 0, 31);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_zmm(x86_packed(X86_VCVTUQQ2PD, 0)), 8, 0, 30);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_zmm(x86_packed(X86_VCVTTPD2UQQ, 0)), 17, 0, 3);
+    s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx(s, X86_VPMADD52LUQ, 1, 2, 3);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx(s, X86_VPMADD52HUQ, 9, 12, 11);
@@ -2122,6 +2146,11 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 5, { 0xc4, 0xe1, 0xed, 0xfe, 0xcb } },    /* (W 1) */
     { 6, { 0x62, 0xf1, 0x6d, 0xa9, 0xfe, 0xcb } },    /* vpaddd under a mask, zeroing */
     { 6, { 0x62, 0xf1, 0xed, 0x29, 0xf4, 0xcb } },    /* vpmuludq under a mask */
+    { 6, { 0x62, 0xf1, 0x7e, 0x28, 0x7a, 0xca } },    /* vcvtudq2ps */
+    { 6, { 0x62, 0xf1, 0xfe, 0x29, 0x7a, 0xca } },    /* vcvtuqq2pd under a mask */
+    { 6, { 0x62, 0xf1, 0xee, 0x28, 0x7a, 0xca } },    /* (vvvv not 0) */
+    { 6, { 0x62, 0xf1, 0xfd, 0x28, 0x78, 0x0a } },    /* vcvttpd2uqq from memory */
+    { 6, { 0x62, 0xf1, 0xfd, 0x09, 0x78, 0xca } },    /* (of xmm registers, under a mask) */
     { 6, { 0x62, 0xf2, 0xed, 0xc9, 0xb4, 0xcb } },    /* vpmadd52luq under a mask, zeroing */
     { 6, { 0x62, 0xf2, 0xed, 0x28, 0xb4, 0x08 } },    /* vpmadd52luq from memory */
     { 6, { 0x62, 0xf2, 0x6d, 0x28, 0xb4, 0xcb } },    /* (W 0) */

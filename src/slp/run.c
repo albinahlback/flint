@@ -863,11 +863,15 @@ _fmax(double a, double b)
 #define FLOAT_OPS(X) \
     X(ADD) X(SUB) X(NEG) X(MUL) X(SQR) X(FMA) X(MUL_2EXP) X(DIV_2EXP) X(MIN) \
     X(MAX) X(EQ) X(NE) X(LT) X(LE) X(DIV) X(INV) X(ABS) X(SQRT) X(SET_Z64) \
-    X(GET_Z64) X(ROUND) X(FLOOR) X(CEIL) X(GET_BITS) X(SET_BITS)
+    X(GET_Z64) X(ROUND) X(FLOOR) X(CEIL) X(GET_BITS) X(SET_BITS) \
+    X(FROM_WORD) X(TO_WORD)
 
 /* Whether GET_Z64 is defined on a: it rounds toward zero into
  * [-2^63, 2^63), with no NaN.  (-2^63 - 1 is no double.) */
 static int _float_z64_ok(double a) { return a >= -0x1p63 && a < 0x1p63; }
+
+/* Whether a is an integer in [0, 2^52), as TO_WORD takes it. */
+static int _float_word_ok(double a) { return a >= 0 && a < 0x1p52 && a == floor(a); }
 
 /* a b + c rounded once to a float.  The product is exact in a double; the
  * sum, rounded to odd in a double (by its error, from TwoSum), rounds to
@@ -990,6 +994,14 @@ _op_double(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r,
             CHECK(_float_z64_ok(a), "double not in the range of Z64");
             /* (a C conversion out of range is undefined) */
             W(r) = _float_z64_ok(a) ? (uint64_t) (int64_t) a : UINT64_C(1) << 63;
+            break;
+        case SLP_OP_FROM_WORD:
+            CHECK(W(s[0]) >> 52 == 0, "bits of a double not an integer below 2^52");
+            W(r) = _bits((double) W(s[0]));
+            break;
+        case SLP_OP_TO_WORD:
+            CHECK(_float_word_ok(a), "double not an integer in [0, 2^52)");
+            W(r) = _float_word_ok(a) ? (uint64_t) a : 0;
             break;
         default:
             flint_throw(FLINT_ERROR, "slp_run: bad float op %d\n", (int) op);
@@ -1865,6 +1877,10 @@ _defined(slp_op_t op, int cls, int flt, const uint64_t * x)
 
     if (cls == CLS_FLOAT && op == SLP_OP_GET_Z64)
         return _float_z64_ok((flt == 32) ? (double) _flt(x[0]) : _dbl(x[0]));
+    if (op == SLP_OP_FROM_WORD)
+        return x[0] >> 52 == 0;
+    if (op == SLP_OP_TO_WORD)
+        return _float_word_ok(_dbl(x[0]));
 
     return 1;
 }

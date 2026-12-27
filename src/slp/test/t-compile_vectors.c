@@ -1019,6 +1019,71 @@ _vec_nmod(slp_compiler_t c, int w, flint_rand_t state)
     gr_ctx_clear(ctx);
 }
 
+/* Integers below 2^52 in memory, made doubles and back, on w lanes: 0, the ends, and
+ * others, also by loads and stores of some lanes; or n scalars of them, if w = 1. */
+static void
+_vec_words(slp_compiler_t c, int w, flint_rand_t state)
+{
+    static const uint64_t e[6] = { 0, 1, 2, (UINT64_C(1) << 51) + 1, (UINT64_C(1) << 52) - 2, (UINT64_C(1) << 52) - 1 };
+    int arm = (_vec_target.arch == SLP_ARCH_ARM64), k, some = n_randint(state, 2);
+    int evex = !arm && (_vec_target.features & SLP_X86_EVEX) == SLP_X86_EVEX;
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a;
+    slp_val i, q, x[4], top;
+    uint64_t xs[4 * 16];
+    double t = 4503599627370495.0;
+    int64_t qs = (int64_t) n_randlimb(state);
+    void * args[2] = { xs, &qs };
+    size_t size[1] = { sizeof(xs) };
+
+    for (k = 0; k < 4 * 16; k++)
+        xs[k] = n_randint(state, 2) ? e[n_randint(state, 6)] : n_randlimb(state) >> (12 + n_randint(state, 52));
+
+    _vec_ring(ctx, 0);
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    q = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, a, slp_const_z64(p, 4 * 16));
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 60, 60, 60);
+    top = slp_const_main(p, &t);
+    if (w > 1)
+        top = slp_broadcast(p, top, w);
+    for (k = 0; k < 4; k++)
+        x[k] = _slp_from_word(p, (some && w > 1 && k == 1) ? slp_load_if(p, a, i, w, slp_bits(p, q, w), w)
+                : slp_load_lanes(p, a, i, (int32_t) (w * k), w));
+    /* (2^52 - 1 - x, and the least and the greatest of two) */
+    for (k = 0; k < 4; k++)
+    {
+        slp_val y = (k == 0) ? slp_sub(p, top, x[0]) : (k == 1) ? slp_min(p, x[1], x[2]) : (k == 2)
+            ? slp_max(p, x[2], x[3]) : x[3];
+
+        y = _slp_to_word(p, y);
+        if (some && w > 1 && k == 2)
+            slp_store_if(p, a, i, (int32_t) (w * k), slp_bits(p, q, w), y);
+        else
+            slp_store(p, a, i, (int32_t) (w * k), y);
+    }
+    _vec_check(c, p, args, size, 1, "integers as doubles");
+
+    /* (each one instruction, but without AVX-512) */
+    if (w == 1 || w == _vec_lanes(0))
+    {
+        slong from = _vec_count(c, arm ? (w == 1 ? A64M_UCVTF : A64M_VUCVTF) : X86M_VCVTUQQ2PD);
+        slong to = _vec_count(c, arm ? (w == 1 ? A64M_FCVTZU : A64M_VFCVTZU) : X86M_VCVTTPD2UQQ);
+
+        if ((arm || evex) ? (from != 4 || to != 4) : (from + to != 0))
+        {
+            _slp_mir_print(&c->mir);
+            flint_throw(FLINT_ERROR, "vectors: integers as doubles: %wd and %wd\n", from, to);
+        }
+    }
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
 /* a, of 16 elements for each of w lanes, and 4 more -> these: sums of products of
  * vectors, of a few terms or many, added and subtracted, with squares, products by
  * constants, elements alone, and sums of sums among them. */
@@ -2280,6 +2345,8 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             _vec_madds(c, (iter % 3) ? _vec_lanes(0) : 1 + (int) n_randint(state, 15), state);
             _vec_target.features = had;
         }
+        for (iter = 0; iter < 200 * mult; iter++)
+            _vec_words(c, (iter % 3 == 0) ? 1 : (iter % 3 == 1) ? _vec_lanes(0) : 2 + (int) n_randint(state, 15), state);
         for (iter = 0; iter < 90; iter++)
             _vec_carry(c, (iter & 1) ? 64 : 32, iter / 2 % 4, iter / 8 % 10, state);
 

@@ -656,12 +656,13 @@ TEST_FUNCTION_START(slp_disasm, state)
         {
             static const uint32_t f2[] = { A64_FADD, A64_FSUB, A64_FMUL, A64_FDIV, A64_FMAX, A64_FMIN };
             static const uint32_t f1[] = { A64_FMOV, A64_FABS, A64_FNEG, A64_FSQRT, A64_SCVTF, A64_FCVTZS,
-                A64_FRINTN, A64_FRINTP, A64_FRINTM, A64_CNT_8B, A64_ADDV_8B, A64_CTZ, A64_CNT };
+                A64_FRINTN, A64_FRINTP, A64_FRINTM, A64_CNT_8B, A64_ADDV_8B, A64_CTZ, A64_CNT,
+                A64_UCVTF, A64_FCVTZU, A64_VUCVTF, A64_VFCVTZU };
             static const uint32_t fm[] = { A64_LDURD, A64_STURD, A64_LDRD_POST, A64_STRD_POST };
             static const uint32_t fp[] = { A64_LDPD, A64_STPD, A64_LDPD_POST, A64_STPD_POST };
 
             w[nw++] = a64_rrr(f2[n_randint(state, 6)], d, a, b);
-            w[nw++] = a64_rr(f1[n_randint(state, 13)], d, a);
+            w[nw++] = a64_rr(f1[n_randint(state, 17)], d, a);
             w[nw++] = a64_rrrr(A64_FMADD, d, a, b, k % 32);
             w[nw++] = a64_rrr(A64_FCMP, 0, a, b);
             {

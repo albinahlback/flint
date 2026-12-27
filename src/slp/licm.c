@@ -90,8 +90,8 @@ _word_const(slp_srcptr p, slp_val v, int limb, uint64_t * w)
  * ring, or whether they are not 0).  Over other rings gr may fail, so that only
  * MOVE and SEL are counted, but for Z/nZ, where sums, products, comparisons
  * and shifts by constants do not.  Over a float ring nothing
- * fails, and only a negative 2^k count and GET_Z64 out of range are
- * undefined. */
+ * fails, and only a negative 2^k count and GET_Z64, FROM_WORD and TO_WORD out
+ * of range are undefined. */
 int
 _slp_safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int flt)
 {
@@ -104,7 +104,7 @@ _slp_safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int fl
 
     if (type == SLP_MAIN && flt)
     {
-        if (ins->op == SLP_OP_GET_Z64)
+        if (ins->op == SLP_OP_GET_Z64 || ins->op == SLP_OP_FROM_WORD || ins->op == SLP_OP_TO_WORD)
             return 0;
         if (ins->op != SLP_OP_MUL_2EXP && ins->op != SLP_OP_DIV_2EXP)
             return 1;

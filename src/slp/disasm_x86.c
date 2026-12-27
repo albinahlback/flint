@@ -832,6 +832,11 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
         _out(s, n, "vpmuludq %s, %s, %s", r[reg], r[vvvv], r[rm]);
         return 1;
     }
+    if (map == 1 && evex && w && !mem && k[0] == 0 && vvvv == 0 && ((pp == 2 && op == 0x7a) || (pp == 1 && op == 0x78)))
+    {
+        _out(s, n, "%s %s, %s", (op == 0x7a) ? "vcvtuqq2pd" : "vcvttpd2uqq", r[reg], r[rm]);
+        return 1;
+    }
     if (map == 1 && pp == 2 && (op == 0x12 || op == 0x16) && !w && !mem && k[0] == 0 && vvvv == 0)
     {
         _out(s, n, "vmovs%cdup %s, %s", (op == 0x16) ? 'h' : 'l', r[reg], r[rm]);
@@ -1176,6 +1181,8 @@ _evex(_dis * d, char * s, size_t n)
     else if (map == 1 && ((pp == 1 && w) || (pp == 0 && !w)) && (op == 0x54 || op == 0x56 || op == 0x57))
         _out(s, n, "%s%s %s, %s, %s", (op == 0x54) ? "vand" : (op == 0x56) ? "vor" : "vxor",
                 pp ? "pd" : "ps", _xmm[reg], _xmm[vvvv], _xmm[rm]);
+    else if (map == 1 && w && !mem && vvvv == 0 && ((pp == 2 && op == 0x7a) || (pp == 1 && op == 0x78)))
+        _out(s, n, "%s %s, %s", (op == 0x7a) ? "vcvtuqq2pd" : "vcvttpd2uqq", _xmm[reg], _xmm[rm]);
     else if (map == 1 && pp == 1 && ((op == 0x73 && w) || (op == 0x72 && !w)) && (reg == 6 || reg == 2))
     {
         imm = _byte(d);

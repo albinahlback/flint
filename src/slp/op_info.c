@@ -94,6 +94,8 @@ const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
     [SLP_OP_CEIL]          = {"ceil",          0, 1, 1, M,         FO},
     [SLP_OP_GET_BITS]      = {"get_bits",      0, 1, 1, M,         FO},
     [SLP_OP_SET_BITS]      = {"set_bits",      0, 1, 1, M,         FO},
+    [SLP_OP_FROM_WORD]     = {"from_word",     0, 1, 1, M,         FO | SLP_OP_FLOAT64},
+    [SLP_OP_TO_WORD]       = {"to_word",       0, 1, 1, M,         FO | SLP_OP_FLOAT64},
 
     [SLP_OP_BROADCAST]     = {"broadcast",     0, 1, 1, Z | C | M, F},
     [SLP_OP_INSERT]        = {"insert",        1, 2, 1, Z | C | M, F},

@@ -78,7 +78,7 @@ _ring(gr_ctx_t ctx)
 
 /* Whether the generator can emit op on operands of type t over the ring. */
 static int
-_op_ok(slp_op_t op, int t, int ring, int field, int limb)
+_op_ok(slp_op_t op, int t, int ring, int field, int limb, int flt)
 {
     slp_op_info_srcptr info = slp_op_info + op;
 
@@ -89,6 +89,9 @@ _op_ok(slp_op_t op, int t, int ring, int field, int limb)
         return 0;
 
     if (t == SLP_MAIN && (info->flags & SLP_OP_LIMB64) && limb != 64)
+        return 0;
+
+    if (t == SLP_MAIN && (info->flags & SLP_OP_FLOAT64) && flt != 64)
         return 0;
 
     if (!(SLP_TYPE_MASK(t) & info->types))
@@ -155,7 +158,7 @@ slp_randtest_opts_init(slp_randtest_opts_ptr o, gr_ctx_t ctx, int preset)
 
     for (op = SLP_OP_MOVE; op < SLP_OP_COUNT; op++)
         for (t = 0; t < SLP_TYPE_COUNT; t++)
-            if (_op_ok(op, t, ring, field, _slp_ctx_limb(ctx)))
+            if (_op_ok(op, t, ring, field, _slp_ctx_limb(ctx), _slp_ctx_float(ctx)))
                 o->w_op[op] = 10;
 
     o->w_op[SLP_OP_MOVE] = 2;
@@ -1062,6 +1065,29 @@ _gen_main(slp_gen * g, slp_op_t op)
                 _res(g, slp_get_bits(p, a), 0, UINT32_MAX);
             break;
 
+        case SLP_OP_FROM_WORD:
+        case SLP_OP_TO_WORD:
+            /* of an integer 0 <= a < 2^52, else (NaN too) of 0; and there and back,
+               as nearly no double has the bits of such an integer */
+            _room(g);
+            a = _res(g, slp_floor(p, a), 0, 0);
+            _room(g);
+            c = _res(g, slp_le(p, _float_const(g, 0.0), a), 0, 1);
+            _room(g);
+            r = _res(g, slp_lt(p, a, _float_const(g, 0x1p52)), 0, 1);
+            _room(g);
+            c = _res(g, slp_and(p, c, r), 0, 1);
+            _room(g);
+            a = _res(g, slp_sel(p, c, a, _float_const(g, 0.0)), 0, 0);
+            _room(g);
+            a = _res(g, _slp_to_word(p, a), 0, 0);
+            if (op == SLP_OP_FROM_WORD)
+            {
+                _room(g);
+                _res(g, _slp_from_word(p, a), 0, 0);
+            }
+            break;
+
         case SLP_OP_GET_Z64:
             if (g->ring == RING_LIMB)
             {
@@ -1678,7 +1704,7 @@ _cand_init(slp_gen * g)
     {
         any = 0;
         for (t = 0; t < SLP_TYPE_COUNT; t++)
-            if (_op_ok(op, t, g->ring, g->field, _slp_ctx_limb(g->ctx)) && w[op] != 0
+            if (_op_ok(op, t, g->ring, g->field, _slp_ctx_limb(g->ctx), _slp_ctx_float(g->ctx)) && w[op] != 0
                     && g->o->w_type[t] != 0)
             {
                 g->cand_op[nr] = op;

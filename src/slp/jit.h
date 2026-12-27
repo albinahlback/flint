@@ -513,6 +513,25 @@ int _slp_top_tests(uint8_t * top, const slp_t p);
 int _slp_half_products(uint8_t * half, const slp_t p);
 slp_val _slp_half_of(const slp_t p, slp_val v);
 
+/* Append a FROM_WORD or TO_WORD to p, over doubles.  They are not for users either. */
+FLINT_FORCE_INLINE slp_val
+_slp_from_word(slp_t p, slp_val a)
+{
+    slp_val r = slp_round(p, a);
+
+    p->ins[p->nr_ins - 1].op = SLP_OP_FROM_WORD;
+    return r;
+}
+
+FLINT_FORCE_INLINE slp_val
+_slp_to_word(slp_t p, slp_val a)
+{
+    slp_val r = slp_round(p, a);
+
+    p->ins[p->nr_ins - 1].op = SLP_OP_TO_WORD;
+    return r;
+}
+
 /* Append a MADD52LO or MADD52HI to p, over limbs of 64 bits, as slp_fma does an FMA:
  * c plus the low, or high, 52 bits of the product of a mod 2^52 and b mod 2^52.  They are
  * not for users: only with AVX-512 IFMA, and on vectors, are they one instruction (see
@@ -968,6 +987,8 @@ typedef enum
     A64M_FMSUB, A64M_FNMADD, A64M_FNMSUB,   /* da - dn dm, -da - dn dm, -da + dn dm */
     A64M_FMOV, A64M_FABS, A64M_FNEG, A64M_FSQRT,    /* dd; dn */
     A64M_FRINTN, A64M_FRINTP, A64M_FRINTM,  /* dd; dn: to nearest, up, down */
+    A64M_UCVTF, A64M_FCVTZU,                /* dd; dn: of the integer that its bits are,
+                                               and to it, toward zero */
     A64M_SCVTF,                             /* dd; xn */
     A64M_FCVTZS,                            /* xd; dn */
     A64M_FMOVDX,                            /* dd; xn: the bits */
@@ -981,6 +1002,7 @@ typedef enum
     A64M_VFMLA, A64M_VFMLS,                 /* vd; vd, vn, vm: vd +- vn vm */
     A64M_VFABS, A64M_VFNEG, A64M_VFSQRT,    /* vd; vn */
     A64M_VFRINTN, A64M_VFRINTP, A64M_VFRINTM,   /* vd; vn */
+    A64M_VUCVTF, A64M_VFCVTZU,              /* vd; vn: as A64M_UCVTF, A64M_FCVTZU */
     A64M_VFMOVI,                            /* vd; imm the imm8 of fmov */
     A64M_VDUP,                              /* vd; vn: its lane imm in all */
     A64M_VGET,                              /* dd; vn: its lane imm */
@@ -1163,6 +1185,8 @@ typedef enum
     X86M_VSQRTSD,                           /* fd; fa */
     X86M_VROUNDSD,                          /* fd; fa: to an integer, imm how
                                                (X86_ROUND_...) */
+    X86M_VCVTUQQ2PD, X86M_VCVTTPD2UQQ,      /* fd; fa: of the integer that its bits are,
+                                               and to it, toward 0 (AVX-512) */
     X86M_VFMADD,                            /* fd; fd, fa, fb: fd + fa fb, rounded
                                                once (vfmadd231sd) */
     X86M_VFMSUB, X86M_VFNMADD, X86M_VFNMSUB, /* fa fb - fd, -fa fb + fd, -fa fb - fd */

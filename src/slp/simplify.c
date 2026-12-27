@@ -598,7 +598,7 @@ _may_simplify(slp_op_t op, const uint32_t * t, unsigned c)
         return 1;
     if (op == SLP_OP_SEL)
         return (c & 1) || t[1] == t[2];
-    return ((_binary_identities >> op) & 1) && ((c & 2) || t[0] == t[1]);
+    return op < 64 && ((_binary_identities >> op) & 1) && ((c & 2) || t[0] == t[1]);
 }
 
 /* Folds the instruction ins of p, as op with nr_in operands t of q, all
@@ -1132,7 +1132,7 @@ _canonical(const slp_simplify_struct * o, slp_op_t op, uint32_t * t, unsigned * 
 {
     unsigned c01 = *c & 3;
 
-    if (!((_commutes >> op) & 1))
+    if (op >= 64 || !((_commutes >> op) & 1))
         return;
 
     if (c01 == 1 || (c01 == 0 && t[0] > t[1])

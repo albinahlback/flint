@@ -186,6 +186,8 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_FRINTM  UINT32_C(0x1e654000)   /* down */
 #define A64_FCMP    UINT32_C(0x1e602000)
 #define A64_FCSEL   UINT32_C(0x1e600c00)   /* c ? dn : dm */
+#define A64_UCVTF   UINT32_C(0x7e61d800)   /* dd = the integer that the bits of dn are */
+#define A64_FCVTZU  UINT32_C(0x7ee1b800)   /* and to it, rounded toward zero */
 #define A64_SCVTF   UINT32_C(0x9e620000)   /* dd = xn, rounded to nearest */
 #define A64_FCVTZS  UINT32_C(0x9e780000)   /* xd = dn, rounded toward zero */
 #define A64_FMOVI   UINT32_C(0x1e601000)   /* fmov dd, #imm8 */
@@ -211,6 +213,8 @@ typedef enum { A64_LSL, A64_LSR, A64_ASR, A64_ROR } a64_shift_t;
 #define A64_VFRINTN UINT32_C(0x4e618800)
 #define A64_VFRINTP UINT32_C(0x4ee18800)
 #define A64_VFRINTM UINT32_C(0x4e619800)
+#define A64_VUCVTF  UINT32_C(0x6e61d800)   /* as A64_UCVTF and A64_FCVTZU */
+#define A64_VFCVTZU UINT32_C(0x6ee1b800)
 /* all ones where vn = vm, vn >= vm, vn > vm, else 0 */
 #define A64_VFCMEQ  UINT32_C(0x4e60e400)
 #define A64_VFCMGE  UINT32_C(0x6e60e400)

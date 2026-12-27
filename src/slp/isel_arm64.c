@@ -1661,6 +1661,8 @@ _vector(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_ROUND: mop = A64M_VFRINTN; goto rr;
         case SLP_OP_FLOOR: mop = A64M_VFRINTM; goto rr;
         case SLP_OP_CEIL: mop = A64M_VFRINTP; goto rr;
+        case SLP_OP_FROM_WORD: mop = A64M_VUCVTF; goto rr;
+        case SLP_OP_TO_WORD: mop = A64M_VFCVTZU; goto rr;
         rr:
             _op(o, mop, 1, 1, OPS(d, _get(o, s[0])));
             break;
@@ -1732,6 +1734,8 @@ _float(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_ROUND: mop = A64M_FRINTN; goto rr;
         case SLP_OP_FLOOR: mop = A64M_FRINTM; goto rr;
         case SLP_OP_CEIL: mop = A64M_FRINTP; goto rr;
+        case SLP_OP_FROM_WORD: mop = A64M_UCVTF; goto rr;
+        case SLP_OP_TO_WORD: mop = A64M_FCVTZU; goto rr;
         rr:
             _op(o, mop, 1, 1, OPS(d, _get(o, s[0])));
             break;
@@ -2554,6 +2558,8 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_ROUND:
         case SLP_OP_FLOOR:
         case SLP_OP_CEIL:
+        case SLP_OP_FROM_WORD:
+        case SLP_OP_TO_WORD:
             if (o->fl && type == SLP_MAIN)
                 return _float(o, ins, s);
             if (op != SLP_OP_INV)

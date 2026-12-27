@@ -70,6 +70,7 @@ static const _op_struct _ops[] = {
     { SLP_OP_ADD, 1, 1 }, { SLP_OP_MUL, 1, 1 }, { SLP_OP_FMA, 1, 1 },
     { SLP_OP_DIV, 1, 1 }, { SLP_OP_INV, 1, 1 }, { SLP_OP_SQRT, 1, 1 },
     { SLP_OP_NEG, 1, 1 }, { SLP_OP_ABS, 1, 1 }, { SLP_OP_ROUND, 1, 1 },
+    { SLP_OP_FROM_WORD, 1, 1 }, { SLP_OP_TO_WORD, 1, 1 },
     { SLP_OP_SEL, 1, 1 }, { SLP_OP_LT, 1, 1 },
     { SLP_OP_GET_BITS, 0, 0 }, { SLP_OP_SET_BITS, 1, 0 },
     { SLP_OP_GET_Z64, 0, 0 }, { SLP_OP_SET_Z64, 1, 0 },
@@ -129,6 +130,8 @@ _find(int op, int fl)
 static int
 _in_ring(const _op_struct * d, int fl)
 {
+    if (slp_op_info[d->op].flags & SLP_OP_FLOAT64)
+        return fl == 64;
     /* (from floats to words) */
     if (d->op == SLP_OP_GET_BITS || d->op == SLP_OP_GET_Z64)
         return fl != 0;
@@ -282,6 +285,8 @@ _put(loop_struct * o, slp_t p, const _op_struct * d)
         case SLP_OP_NEG: slp_neg(p, x[0]); break;
         case SLP_OP_ABS: slp_abs(p, x[0]); break;
         case SLP_OP_ROUND: slp_round(p, x[0]); break;
+        case SLP_OP_FROM_WORD: _slp_from_word(p, x[0]); break;
+        case SLP_OP_TO_WORD: _slp_to_word(p, x[0]); break;
         case SLP_OP_MUL_2EXP: slp_mul_2exp(p, x[0], (d->fl == 1) ? o->k[2] : o->three); break;
         case SLP_OP_ROTL: slp_rotl(p, x[0], o->three); break;
         case SLP_OP_MULHI: slp_mulhi(p, x[0], x[1]); break;
@@ -332,6 +337,7 @@ _link(loop_struct * o, slp_t p, const _op_struct * d, slp_val v)
         case SLP_OP_NEG: return slp_neg(p, v);
         case SLP_OP_ABS: return slp_abs(p, v);
         case SLP_OP_ROUND: return slp_round(p, v);
+        case SLP_OP_FROM_WORD: case SLP_OP_TO_WORD: return _slp_from_word(p, _slp_to_word(p, v));
         case SLP_OP_MUL_2EXP: return slp_mul_2exp(p, v, (d->fl == 1) ? o->k[2] : o->three);
         case SLP_OP_ROTL: return slp_rotl(p, v, o->three);
         case SLP_OP_MULHI: return slp_mulhi(p, v, x[1]);
@@ -938,6 +944,7 @@ _latency(found_struct * r, int k)
             break;
         /* (there and back) */
         case SLP_OP_BROADCAST: case SLP_OP_EXTRACT:
+        case SLP_OP_FROM_WORD: case SLP_OP_TO_WORD:
         case SLP_OP_GET_BITS: case SLP_OP_SET_BITS:
         case SLP_OP_GET_Z64: case SLP_OP_SET_Z64: t /= 2; break;
         default: break;

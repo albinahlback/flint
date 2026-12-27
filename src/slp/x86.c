@@ -229,6 +229,8 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vxorpd", X86_VXORPD, F_VRRR, 1, 2, 0 },
     { "vsqrtsd", X86_VSQRTSD, F_VSQRT, 1, 1, 0 },
     { "vroundsd", X86_VROUNDSD, F_VROUND, 1, 1, 0 },
+    { "vcvtuqq2pd", X86_VCVTUQQ2PD, F_VRR, 1, 1, 0 },
+    { "vcvttpd2uqq", X86_VCVTTPD2UQQ, F_VRR, 1, 1, 0 },
     { "vfmadd", X86_VFMADD231SD, F_VFMA, 1, 3, TI },
     { "vfmsub", X86_VFMSUB231SD, F_VFMA, 1, 3, TI },
     { "vfnmadd", X86_VFNMADD231SD, F_VFMA, 1, 3, TI },
@@ -533,6 +535,7 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
         case SLP_OP_FMA: case SLP_OP_DIV: case SLP_OP_INV:
         case SLP_OP_MIN: case SLP_OP_MAX: case SLP_OP_NEG: case SLP_OP_ABS:
         case SLP_OP_SQRT: case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
+        case SLP_OP_FROM_WORD: case SLP_OP_TO_WORD:
         case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
         case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
         case SLP_OP_PERM:
@@ -586,6 +589,9 @@ static const slp_op_cost_struct _zen4_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_DIVREM] = { { 1, 7, 12, Z4_DIV }, { 0 }, { 0 } },
     /* (13, and the moves, where the quotient is not used, as in the arithmetic of Z/nZ) */
     [SLP_OP_UDIVREM_2BY1] = { { 16, 13, 16, Z4_INT }, { 0 }, { 0 } },
+    /* (with AVX-512, else two instructions) */
+    [SLP_OP_FROM_WORD] = { { 0 }, { 0 }, { 1, 1, 3, Z4_FADD } },
+    [SLP_OP_TO_WORD] = { { 0 }, { 0 }, { 1, 1, 3, Z4_FADD } },
     [SLP_OP_SQRT] = { { 0 }, { 1, 5, 15, Z4_FDIV }, { 1, 8, 21, Z4_FDIV } },
     /* made as IEEE 754-2019 has them */
     /* (of words, a compare and a cmov) */
@@ -618,6 +624,8 @@ static const slp_op_cost_struct _zen4_cost[SLP_OP_COUNT][3] = {
 };
 
 static const slp_op_cost_struct _zen4_ymm_cost[SLP_OP_COUNT][3] = {
+    [SLP_OP_FROM_WORD] = { { 0 }, { 0 }, { 2, 1, 4, Z4_FADD } },
+    [SLP_OP_TO_WORD] = { { 0 }, { 0 }, { 2, 1, 4, Z4_FADD } },
     [SLP_OP_SEL] = { { 1, 1, 1, Z4_FMUL }, { 1, 1, 1, Z4_FMUL }, { 1, 1, 1, Z4_FMUL } },
     /* (only of limbs) */
     [SLP_OP_LOAD] = { { 1, 1, 7, Z4_VLOAD } },
@@ -705,6 +713,8 @@ static const slp_op_cost_struct _zen4_zmm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_ROUND] = { { 0 }, { 1, 2, 3, Z4_FADD }, { 1, 2, 3, Z4_FADD } },
     [SLP_OP_FLOOR] = { { 0 }, { 1, 2, 3, Z4_FADD }, { 1, 2, 3, Z4_FADD } },
     [SLP_OP_CEIL] = { { 0 }, { 1, 2, 3, Z4_FADD }, { 1, 2, 3, Z4_FADD } },
+    [SLP_OP_FROM_WORD] = { { 0 }, { 0 }, { 1, 2, 3, Z4_FADD } },
+    [SLP_OP_TO_WORD] = { { 0 }, { 0 }, { 1, 2, 3, Z4_FADD } },
     [SLP_OP_MUL] = { { 1, 2, 3, Z4_FMUL }, { 1, 2, 3, Z4_FMUL }, { 1, 2, 3, Z4_FMUL } },
     [SLP_OP_SQR] = { { 1, 2, 3, Z4_FMUL }, { 1, 2, 3, Z4_FMUL }, { 1, 2, 3, Z4_FMUL } },
     [SLP_OP_FMA] = { { 2, 2, 4, Z4_FMUL }, { 1, 2, 4, Z4_FMUL }, { 1, 2, 4, Z4_FMUL } },
@@ -795,6 +805,9 @@ static const slp_op_cost_struct _gc_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_SBB] = { { 1, 1, 1, GC_CMOV }, { 0 }, { 0 } },
     [SLP_OP_NEG] = { { 0 }, { 2, 3, 1, GC_FP }, { 2, 3, 1, GC_FP } },
     [SLP_OP_ABS] = { { 0 }, { 2, 3, 1, GC_FP }, { 2, 3, 1, GC_FP } },
+    /* (with AVX-512, else two instructions) */
+    [SLP_OP_FROM_WORD] = { { 0 }, { 0 }, { 1, 1, 4, GC_FMUL } },
+    [SLP_OP_TO_WORD] = { { 0 }, { 0 }, { 1, 1, 4, GC_FMUL } },
     [SLP_OP_BROADCAST] = { { 0 }, { 1, 1, 3, GC_P5 }, { 1, 1, 3, GC_P5 } },
     [SLP_OP_EXTRACT] = { { 0 }, { 2, 2, 3, GC_P5 }, { 2, 2, 3, GC_P5 } },
     [SLP_OP_PERM] = { { 0 }, { 1, 1, 3, GC_P5 }, { 1, 1, 3, GC_P5 } },
@@ -858,6 +871,8 @@ static const slp_op_cost_struct _gc_ymm_cost[SLP_OP_COUNT][3] = {
  * instructions, and floats are scaled by many.  (Measured on that Xeon, with these
  * instructions alone.  Scalars are taken to be as with AVX-512.) */
 static const slp_op_cost_struct _gc_avx2_cost[SLP_OP_COUNT][3] = {
+    [SLP_OP_FROM_WORD] = { { 0 }, { 0 }, { 2, 1, 4, GC_FMUL } },
+    [SLP_OP_TO_WORD] = { { 0 }, { 0 }, { 2, 1, 4, GC_FMUL } },
     [SLP_OP_DIV] = { { 0 }, { 1, 5, 11, GC_FDIV }, { 1, 8, 14, GC_FDIV } },
     [SLP_OP_INV] = { { 0 }, { 1, 5, 11, GC_FDIV }, { 1, 8, 14, GC_FDIV } },
     [SLP_OP_SQRT] = { { 0 }, { 1, 6, 12, GC_FDIV }, { 1, 12, 18, GC_FDIV } },
@@ -910,6 +925,8 @@ static const slp_op_cost_struct _gc_zmm_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_ROUND] = { { 0 }, { 1, 2, 8, GC_ZFP }, { 1, 2, 8, GC_ZFP } },
     [SLP_OP_FLOOR] = { { 0 }, { 1, 2, 8, GC_ZFP }, { 1, 2, 8, GC_ZFP } },
     [SLP_OP_CEIL] = { { 0 }, { 1, 2, 8, GC_ZFP }, { 1, 2, 8, GC_ZFP } },
+    [SLP_OP_FROM_WORD] = { { 0 }, { 0 }, { 1, 1, 4, GC_ZFP } },
+    [SLP_OP_TO_WORD] = { { 0 }, { 0 }, { 1, 1, 4, GC_ZFP } },
     [SLP_OP_MIN] = { { 1, 1, 1, GC_P0 }, { 3, 3, 8, GC_ZFP }, { 3, 3, 8, GC_ZFP } },
     [SLP_OP_MAX] = { { 1, 1, 1, GC_P0 }, { 4, 5, 12, GC_ZFP }, { 4, 5, 12, GC_ZFP } },
     [SLP_OP_MUL_2EXP] = { { 1, 1, 1, GC_P0 }, { 2, 4, 4, GC_ZFP }, { 2, 2, 4, GC_ZFP } },

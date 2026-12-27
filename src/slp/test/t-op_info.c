@@ -43,11 +43,14 @@ TEST_FUNCTION_START(slp_op_info, state)
             TEST_FUNCTION_FAIL("%s has flags but does not act on main\n", info->name);
 
         if ((info->flags & ~(SLP_OP_LIMB | SLP_OP_ORDERED | SLP_OP_FLOAT | SLP_OP_FLOAT_ONLY
-                             | SLP_OP_LIMB64 | SLP_OP_SHIFT)) != 0)
+                             | SLP_OP_LIMB64 | SLP_OP_SHIFT | SLP_OP_FLOAT64)) != 0)
             TEST_FUNCTION_FAIL("%s has an unknown flag\n", info->name);
 
         if ((info->flags & SLP_OP_LIMB64) && !(info->flags & SLP_OP_LIMB))
             TEST_FUNCTION_FAIL("%s is of width 64 but not a limb op\n", info->name);
+
+        if ((info->flags & SLP_OP_FLOAT64) && !(info->flags & SLP_OP_FLOAT_ONLY))
+            TEST_FUNCTION_FAIL("%s is of doubles but not only for floats\n", info->name);
 
         if ((info->flags & SLP_OP_FLOAT_ONLY) && !(info->flags & SLP_OP_FLOAT))
             TEST_FUNCTION_FAIL("%s is only for floats but not for them\n", info->name);

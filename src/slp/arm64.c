@@ -161,6 +161,8 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "frintn", A64_FRINTN, F_RR, 1, 1, 0 },
     { "frintp", A64_FRINTP, F_RR, 1, 1, 0 },
     { "frintm", A64_FRINTM, F_RR, 1, 1, 0 },
+    { "ucvtf", A64_UCVTF, F_RR,   1, 1, 0 },
+    { "fcvtzu", A64_FCVTZU, F_RR, 1, 1, 0 },
     { "scvtf", A64_SCVTF, F_RR,   1, 1, 0 },
     { "fcvtzs", A64_FCVTZS, F_RR, 1, 1, 0 },
     { "fmovdx", A64_FMOV_DX, F_RR, 1, 1, 0 },
@@ -182,6 +184,8 @@ const slp_mop_info_struct _slp_arm64_mop_info[] = {
     { "frintn.2d", A64_VFRINTN, F_RR, 1, 1, 0 },
     { "frintp.2d", A64_VFRINTP, F_RR, 1, 1, 0 },
     { "frintm.2d", A64_VFRINTM, F_RR, 1, 1, 0 },
+    { "ucvtf.2d", A64_VUCVTF, F_RR, 1, 1, 0 },
+    { "fcvtzu.2d", A64_VFCVTZU, F_RR, 1, 1, 0 },
     { "fmovi.2d", 0,       F_VMOVI, 1, 0, 0 },
     { "dup.2d", 0,         F_VDUP, 1, 1, 0 },
     { "get.2d", 0,         F_VGET, 1, 1, 0 },
@@ -368,6 +372,7 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
         case SLP_OP_FMA: case SLP_OP_DIV: case SLP_OP_INV:
         case SLP_OP_MIN: case SLP_OP_MAX: case SLP_OP_NEG: case SLP_OP_ABS:
         case SLP_OP_SQRT: case SLP_OP_ROUND: case SLP_OP_FLOOR: case SLP_OP_CEIL:
+        case SLP_OP_FROM_WORD: case SLP_OP_TO_WORD:
         case SLP_OP_SEL: case SLP_OP_EQ: case SLP_OP_NE: case SLP_OP_LT: case SLP_OP_LE:
         case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
         case SLP_OP_PERM:
@@ -420,6 +425,8 @@ static const slp_op_cost_struct _m4_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_ROUND] = { { 0 }, { 1, 1, 3, M4_FP }, { 1, 1, 3, M4_FP } },
     [SLP_OP_FLOOR] = { { 0 }, { 1, 1, 3, M4_FP }, { 1, 1, 3, M4_FP } },
     [SLP_OP_CEIL] = { { 0 }, { 1, 1, 3, M4_FP }, { 1, 1, 3, M4_FP } },
+    [SLP_OP_FROM_WORD] = { { 0 }, { 0 }, { 1, 1, 3, M4_FP } },
+    [SLP_OP_TO_WORD] = { { 0 }, { 0 }, { 1, 1, 3, M4_FP } },
     [SLP_OP_DIV] = { { 1, 2, 7, M4_DIV }, { 1, 1, 8, M4_FDIV }, { 1, 1, 10, M4_FDIV } },
     [SLP_OP_INV] = { { 1, 2, 7, M4_DIV }, { 1, 1, 8, M4_FDIV }, { 1, 1, 10, M4_FDIV } },
     [SLP_OP_REM] = { { 2, 2, 10, M4_DIV }, { 0 }, { 0 } },

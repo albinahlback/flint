@@ -183,6 +183,10 @@ static const struct { uint32_t ref; const char * as; } _a64_golden[] = {
     { 0x4e618bfe, "frintn v30.2d, v31.2d" },
     { 0x4ee18841, "frintp v1.2d, v2.2d" },
     { 0x4e619883, "frintm v3.2d, v4.2d" },
+    { 0x7e61d841, "ucvtf d1, d2" },
+    { 0x7ee1b93e, "fcvtzu d30, d9" },
+    { 0x6e61dbe3, "ucvtf v3.2d, v31.2d" },
+    { 0x6ee1b891, "fcvtzu v17.2d, v4.2d" },
     { 0x4ea18841, "frintp v1.4s, v2.4s" },
     { 0x6f03f605, "fmov v5.2d, #1.0" },
     { 0x6f06f406, "fmov v6.2d, #-0.125" },
@@ -440,6 +444,10 @@ _a64_encode(uint32_t * w)
     w[n++] = a64_rr(A64_VFRINTN, 30, 31);
     w[n++] = a64_rr(A64_VFRINTP, 1, 2);
     w[n++] = a64_rr(A64_VFRINTM, 3, 4);
+    w[n++] = a64_rr(A64_UCVTF, 1, 2);
+    w[n++] = a64_rr(A64_FCVTZU, 30, 9);
+    w[n++] = a64_rr(A64_VUCVTF, 3, 31);
+    w[n++] = a64_rr(A64_VFCVTZU, 17, 4);
     w[n++] = a64_rr(A64_VFRINTP, 1, 2) & ~A64_SINGLE;
     w[n++] = a64_vfmov_imm(5, a64_fp_imm8(UINT64_C(0x3ff0000000000000)), 0);
     w[n++] = a64_vfmov_imm(6, a64_fp_imm8(UINT64_C(0xbfc0000000000000)), 0);
