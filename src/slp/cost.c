@@ -108,6 +108,8 @@ typedef struct
                                in the table: some ADCs and SBBs on vectors, ops
                                on pairs (see _slp_pairs), and ops under a mask
                                (see _masked); or NULL */
+    uint8_t * early;        /* ADC or SBB on vectors -> the cycles until its sum is
+                               there, before the carry out; others -> 0; or NULL */
     slp_val * pair_lo;      /* instruction that makes a sum of pairs -> its low
                                half, others -> SLP_NONE; or NULL */
     char * fold;            /* value -> whether it is a NEG that is only made
@@ -243,6 +245,8 @@ _set_own(slp_cost_struct * o, slong ix, const slp_op_cost_struct * c, int nr, in
         for (k = 0; k < o->p->nr_ins; k++)
             o->own[k] = NULL;
     }
+    if (o->early != NULL)
+        o->early[ix] = 0;
     r->nr = (uint8_t) nr;
     r->use = (uint8_t) ((c->use * nr + c->nr - 1) / c->nr);
     r->latency = (uint8_t) latency;
@@ -252,7 +256,8 @@ _set_own(slp_cost_struct * o, slong ix, const slp_op_cost_struct * c, int nr, in
 
 /* Sets o->own for ADCs and SBBs.  The table has what an ADC takes for any operands and carry in:
  * two sums, and the carry out by two compares and an op, or as with AVX-512, by
- * two ops for any. */
+ * two ops for any.  What is carried from one iteration of a sum to the next is often
+ * the sum alone, which does not wait for the carry out. */
 static void
 _carries(slp_cost_struct * o, slp_arena_ptr a)
 {
@@ -265,7 +270,7 @@ _carries(slp_cost_struct * o, slp_arena_ptr a)
         slp_ins_srcptr ins = p->ins + ix;
         const slp_op_cost_struct * c;
         slp_val x, y;
-        int kind, out, nr;
+        int kind, out, nr, add;
 
         if ((ins->op != SLP_OP_ADC && ins->op != SLP_OP_SBB) || p->vals[ins->out0].lanes == 1)
             continue;
@@ -274,6 +279,8 @@ _carries(slp_cost_struct * o, slp_arena_ptr a)
         {
             used = _slp_arena_alloc(a, p->nr_vals);
             memset(used, 0, p->nr_vals);
+            o->early = _slp_arena_alloc(a, p->nr_ins);
+            memset(o->early, 0, p->nr_ins);
             for (k = 0; k < p->nr_ins; k++)
             {
                 const uint32_t * s = _slots(p, p->ins + k);
@@ -291,8 +298,10 @@ _carries(slp_cost_struct * o, slp_arena_ptr a)
         kind = _slp_carry_kind(&x, &y, p, ins);
         out = !used[ins->out0 + 1] ? 0
             : (kind == SLP_CARRY_ANY || c->nr == 4) ? c->nr - 2 : (c->nr - 3) / 2;
-        nr = out + ((kind == SLP_CARRY_NONE || kind == SLP_CARRY_ZERO) ? 1 : 2);
+        add = (kind == SLP_CARRY_NONE || kind == SLP_CARRY_ZERO) ? 1 : 2;
+        nr = out + add;
         _set_own(o, ix, c, nr, FLINT_MIN(c->latency, nr), a);
+        o->early[ix] = (uint8_t) FLINT_MIN(add * _op_cost(o, SLP_OP_ADD, o->fl, 1)->latency, o->own[ix]->latency);
     }
 }
 
@@ -1466,6 +1475,8 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
         t = _latest(o, ix, in, ins->nr_in) + c->latency;
         for (k = 0; k < ins->nr_out; k++)
             o->time[ins->out0 + k] = t;
+        if (o->early != NULL && o->early[ix] != 0)
+            o->time[ins->out0] = t - c->latency + o->early[ix];
         /* (a low sum made with this) */
         if (o->pair_lo != NULL && o->pair_lo[ix] != SLP_NONE)
             o->time[o->pair_lo[ix]] = t;
@@ -1489,6 +1500,7 @@ _cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
         o.time[k] = 0;
     o.own = NULL;
     o.pair_lo = NULL;
+    o.early = NULL;
     _carries(&o, a);
     _top_bits(&o, a);
     _half_products(&o, a);
@@ -1623,6 +1635,7 @@ _slp_guards(uint8_t * guard, const slp_t p, const slp_machine_struct * mach,
     o.match = _slp_arena_alloc(a, nr_ins * sizeof(slong));
     o.own = NULL;
     o.pair_lo = NULL;
+    o.early = NULL;
     _units(&o, 1);
     _match(&o, a);
     /* (of the ifs in the loop around the instruction: at depth k > 0) */

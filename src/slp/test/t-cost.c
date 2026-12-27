@@ -725,6 +725,56 @@ _cost_madds(slp_compiler_t c)
         }
 }
 
+/* A loop s = s + a on vectors of limbs of 64 bits, the carries counted, without
+ * AVX-512: the sum does not wait for the carry out, that takes a compare, but if
+ * that goes into the next sum, it does. */
+static void
+_cost_carries(slp_compiler_t c)
+{
+    slp_target_struct t;
+    int k, in;
+
+    memset(&t, 0, sizeof(t));
+    t.arch = SLP_ARCH_X86_64;
+    t.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_BMI2;
+    for (k = 0; k < 2; k++)
+        for (in = 0; in < 2; in++)
+        {
+            const slp_machine_struct * mach;
+            slp_val i, a, zero, no, v[3];
+            slp_arr z;
+            slp_loop l;
+            slp_t p;
+            double x;
+
+            t.model = k ? SLP_MODEL_GOLDEN_COVE : SLP_MODEL_ZEN4;
+            mach = _slp_backend(t.arch)->machine(&t);
+            slp_init(p, c->limb);
+            slp_fit_length(p, 60, 80, 40);
+            z = slp_inplace(p, SLP_MAIN);
+            slp_arr_len(p, z, slp_const_z64(p, 16));
+            i = slp_const_z64(p, 0);
+            zero = slp_broadcast(p, slp_const_main(p, (ulong []) { 0 }), 4);
+            no = slp_broadcast(p, slp_const_carry(p, 0), 4);
+            v[0] = slp_load_lanes(p, z, i, 0, 4);
+            v[1] = zero;
+            v[2] = no;
+            l = slp_loop_begin(p, slp_const_z64(p, 1000), 1000, 1, 2 + in, v);
+            a = slp_load_lanes(p, z, i, 4, 4);
+            slp_adc(p, v, v + 2, slp_loop_carried(l, 0), a, in ? slp_loop_carried(l, 2) : no);
+            slp_adc(p, v + 1, &a, slp_loop_carried(l, 1), zero, v[2]);
+            slp_loop_end(p, l, v, v);
+            slp_store(p, z, i, 8, v[0]);
+            slp_store(p, z, i, 12, v[1]);
+
+            _slp_arena_reset(&c->arena);
+            x = _slp_cost(p, mach, &c->arena) / 1000;
+            if (in ? x < mach->vcost64[SLP_OP_LT].latency : x > 3)
+                flint_throw(FLINT_ERROR, "carries: model %d, carry in %d: %f cycles\n", (int) t.model, in, x);
+            slp_clear(p);
+        }
+}
+
 /* A call takes as long as call jumps: on top of those of a loop, but not of what else
  * it does, if that is less, or if that is what takes the time. */
 static void
@@ -1486,6 +1536,7 @@ TEST_FUNCTION_START(slp_cost, state)
                 (kind == 2) ? 512 : 256);
     _cost_512(c);
     _cost_madds(c);
+    _cost_carries(c);
     _cost_narrow(c);
     _cost_halves(c);
     _cost_zero_arms(c);

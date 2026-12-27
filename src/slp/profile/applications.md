@@ -464,7 +464,8 @@ model above:
   b_zdotn50 (12 %).  Loops over one array (zmul62 and so on) are not marked
   independent, and so are scalar, but for zdot50_v to zdot64_v (see "Loops of unknown
   length"; without AVX-512 they are left to scalars on Golden Cove, but for zdot50_v).  There, without AVX-512, b_zdotn60 is too (79.5; 63.0 by 4
-  lanes): its scalar loop takes 2.4 cycles a term, and is thought to take 1.5.
+  lanes).  The estimates are 97 and 100: that of 4 lanes is much too
+  high (on Zen 4 too: 101, and 58.0 measured), why is not known.
   Measured at run time too (slp_compiler_measure, 2026-12-27), as are products of scalar
   limbs, with the sums they are made for: they were taken for additions, so that scalars
   were chosen too often.  Of 14 kernels (zdot50_v to zdot64_v, and batches mod n of 50 and
@@ -1537,6 +1538,19 @@ Cycles a term by p-bench, before and after:
 | | 256 | 1.42 | 1.37 | 2.28 | 1.59 | 1.58 | 1.45 | 1.58 | 1.59 |
 | zdot64_v | 16 | 5.12 | 3.04 | 2.89 | 3.27 | 2.41 | 2.56 | 2.40 | 2.44 |
 | | 256 | 1.46 | 1.45 | 2.20 | 1.59 | 1.57 | 1.49 | 1.57 | 1.57 |
+
+Sums of one array without AVX-512 were left to scalars, as each was thought to wait for the
+carry out of the one before, by a compare; only the count of carries does.  Since 2026-12-27:
+
+| n = 256 | Zen 4 | after | Xeon | after |
+|---|---|---|---|---|
+| zsum50_v | 1.21 | 0.69 | 1.11 | 0.72 |
+| zsum62_v | 1.21 | 0.68 | 1.11 | 0.72 |
+| zsum64_v | 1.20 | 0.75 | 1.11 | 0.81 |
+
+(For n = 16 they take 1.0 for 1.6 mod n of 50 bits, and up to 8% longer than before of 62
+and 64.)  Dots mod n of 60 bits or more are rightly left to scalars on the Xeon then:
+4 lanes, when forced, were slower for n = 1000.
 
 On the M4 these change by 4% at most.  Loops of which something is said, and batches, are
 as before.  To compile a loop of unknown length takes 1.1 to 2.1 times as long.

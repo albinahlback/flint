@@ -2008,6 +2008,29 @@ static void _build_zn_dot(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_
 static void _build_zn_dot_m(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_dot_max(p, ctx, INT64_C(1) << 20, 0); }
 static void _build_zn_dot_v(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_dot_max(p, ctx, 0, 1); }
 
+/* ap, n -> the sum of ap, its loop marked independent */
+static void
+_build_zn_sum_v(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr ap;
+    slp_val nv, s;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 8);
+    ap = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, ap, nv);
+    s = slp_const_main(p, (ulong []) { 0 });
+
+    l = slp_loop_begin(p, nv, 1, 1, 1, &s);
+    slp_loop_independent(p, l);
+    s = slp_add(p, slp_loop_carried(l, 0), slp_load(p, ap, l.index, 0));
+    slp_loop_end(p, l, &s, &s);
+    slp_return(p, s);
+}
+
 /* cp, n, x -> the sum of cp[i] x^i, by Horner */
 static void
 _build_zn_horner(slp_t p, gr_ctx_t ctx, slong n)
@@ -4070,6 +4093,8 @@ static const kernel kernels[] = {
         0, "nmod_vec_addmul", _ref_zn_axpy_##b, 0, NULL, 0, 0, _nm##b, 0, 1 }
 #define ZN_DOT(b, m) { "zdot" #b #m, _build_zn_dot##m, 0, 3, { { ARG_RED, 1 }, { ARG_RED, 1 }, { ARG_N, 0 } }, \
         1, "_nmod_vec_dot", _ref_zn_dot_##b, 1, NULL, 0, 0, _nm##b, 0, 1 }
+#define ZN_SUM(b) { "zsum" #b "_v", _build_zn_sum_v, 0, 2, { { ARG_RED, 1 }, { ARG_N, 0 } }, \
+        1, NULL, NULL, 0, NULL, 0, 0, _nm##b, 0, 1 }
 #define ZN_EVAL(b) { "zeval" #b, _build_zn_horner, 0, 3, { { ARG_RED, 1 }, { ARG_N, 0 }, { ARG_RLIMB, 0 } }, \
         1, "nmod_poly_evaluate", _ref_zn_eval_##b, 1, NULL, 0, 0, _nm##b, 0, 1 }
     ZN_VEC3(32), ZN_VEC3(62), ZN_VEC3(63), ZN_VEC3(64),
@@ -4077,6 +4102,7 @@ static const kernel kernels[] = {
     ZN_AXPY(32), ZN_AXPY(62), ZN_AXPY(63), ZN_AXPY(64),
     ZN_DOT(21, ), ZN_DOT(21, _m), ZN_DOT(32, ), ZN_DOT(50, ), ZN_DOT(50, _m), ZN_DOT(62, ), ZN_DOT(63, ), ZN_DOT(64, ),
     ZN_DOT(50, _v), ZN_DOT(62, _v), ZN_DOT(63, _v), ZN_DOT(64, _v),
+    ZN_SUM(50), ZN_SUM(62), ZN_SUM(64),
     ZN_EVAL(32), ZN_EVAL(62), ZN_EVAL(63), ZN_EVAL(64),
     { "zmat50", _build_zn_mat, 1, 3, { { ARG_OUT, 4 }, { ARG_RED, 4 }, { ARG_RED, 4 } },
         0, "nmod_mat_mul", _ref_zn_mat_50, 0, four, 0, 0, _nm50, 0, 1 },
