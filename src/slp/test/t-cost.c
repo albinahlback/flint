@@ -775,6 +775,105 @@ _cost_carries(slp_compiler_t c)
         }
 }
 
+/* Vectors of the lanes of a register put together from limbs: at once, an op less than
+ * there are lanes, and not a few for each; and a move more for each limb that is not
+ * loaded for it alone.  And a loop with more pointers than registers takes the loads and
+ * stores of those over, that one with fewer does not. */
+static void
+_cost_gathers(slp_compiler_t c)
+{
+    slp_target_struct t;
+    int m, k, j, n;
+
+    memset(&t, 0, sizeof(t));
+    t.arch = SLP_ARCH_X86_64;
+    t.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_BMI2;
+    for (m = 0; m < 2; m++)
+    {
+        slp_machine_struct mach;
+        double x[3], y[2];
+
+        t.model = m ? SLP_MODEL_GOLDEN_COVE : SLP_MODEL_ZEN4;
+        for (k = 0; k < 3; k++)
+        {
+            slp_val i, r, s;
+            slp_arr a, b;
+            slp_t p;
+
+            mach = *_slp_backend(t.arch)->machine(&t);
+            if (!mach.gather)
+                flint_throw(FLINT_ERROR, "gathers: model %d\n", (int) t.model);
+            mach.gather = (k != 0);
+            slp_init(p, c->limb);
+            slp_fit_length(p, 120, 120, 20);
+            a = slp_input(p, SLP_MAIN);
+            b = slp_output(p, SLP_MAIN);
+            slp_arr_len(p, a, slp_const_z64(p, 32));
+            slp_arr_len(p, b, slp_const_z64(p, 32));
+            i = slp_const_z64(p, 0);
+            for (n = 0; n < 8; n++)
+            {
+                for (j = 0; j < 4; j++)
+                {
+                    s = slp_load(p, a, i, 4 * j + n);
+                    /* (used as a word too) */
+                    if (k == 2)
+                        s = slp_add(p, s, s);
+                    r = (j == 0) ? slp_broadcast(p, s, 4) : slp_insert(p, r, j, s);
+                }
+                slp_store(p, b, i, 4 * n, r);
+            }
+            _slp_arena_reset(&c->arena);
+            x[k] = _slp_cost(p, &mach, &c->arena);
+            slp_clear(p);
+        }
+        if (!(x[1] < 0.75 * x[0] && x[2] > 1.2 * x[1]))
+            flint_throw(FLINT_ERROR, "gathers: model %d: %f one by one, %f at once, %f with moves\n",
+                    (int) t.model, x[0], x[1], x[2]);
+
+        /* loops of 6 or 24 loads, each at an index of its own */
+        for (k = 0; k < 2; k++)
+        {
+            int nr = k ? 24 : 6;
+            slp_val s, i, v[24];
+            slp_arr a;
+            slp_loop l;
+            slp_t p;
+            double z[2];
+
+            for (j = 0; j < 2; j++)
+            {
+                mach = *_slp_backend(t.arch)->machine(&t);
+                mach.gather = j;
+                slp_init(p, c->limb);
+                slp_fit_length(p, 200, 200, 20);
+                a = slp_input(p, SLP_MAIN);
+                slp_arr_len(p, a, slp_const_z64(p, 100000));
+                s = slp_const_main(p, (ulong []) { 0 });
+                l = slp_loop_begin(p, slp_const_z64(p, 1000), 1000, 1, 1, &s);
+                for (n = 0; n < nr; n++)
+                {
+                    i = slp_add(p, l.index, slp_const_z64(p, 1000 * n));
+                    v[n] = slp_load(p, a, i, 0);
+                }
+                /* (by pairs, as a chain of them would take the time) */
+                for (n = 1; n < nr; n *= 2)
+                    for (i = 0; (slong) i + n < nr; i += 2 * n)
+                        v[i] = slp_xor(p, v[i], v[i + n]);
+                s = slp_xor(p, slp_loop_carried(l, 0), v[0]);
+                slp_loop_end(p, l, &s, &s);
+                slp_return(p, s);
+                _slp_arena_reset(&c->arena);
+                z[j] = _slp_cost(p, &mach, &c->arena) / 1000;
+                slp_clear(p);
+            }
+            y[k] = z[1] - z[0];
+        }
+        if (y[0] != 0 || y[1] < 1)
+            flint_throw(FLINT_ERROR, "pointers: model %d: %f more for 6, %f for 24\n", (int) t.model, y[0], y[1]);
+    }
+}
+
 /* A call takes as long as call jumps: on top of those of a loop, but not of what else
  * it does, if that is less, or if that is what takes the time. */
 static void
@@ -1537,6 +1636,7 @@ TEST_FUNCTION_START(slp_cost, state)
     _cost_512(c);
     _cost_madds(c);
     _cost_carries(c);
+    _cost_gathers(c);
     _cost_narrow(c);
     _cost_halves(c);
     _cost_zero_arms(c);

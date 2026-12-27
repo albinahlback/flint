@@ -279,6 +279,9 @@ typedef struct
     double crowd;                       /* what a product of words takes more than a cycle
                                            of the units that it shares with other ops,
                                            where these are looked at together */
+    int gather;                         /* whether vectors are put together from scalars
+                                           at once (see _slp_gathers), by one op as a PERM
+                                           less than they have lanes */
 }
 slp_machine_struct;
 
@@ -514,6 +517,23 @@ int _slp_top_tests(uint8_t * top, const slp_t p);
  * each AND with 2^32 - 1 that only these use: as they read no more than the low halves,
  * they can read what it is of (see _slp_half_of).  Returns 0 if there are none. */
 int _slp_half_products(uint8_t * half, const slp_t p);
+
+/* Finds the vectors of p put together from scalars: by a chain of INSERTs of MAIN values in
+ * a straight run, each used by the next alone, that set every lane, or at least half
+ * of them, in a BROADCAST.  Sets gather[ix] to SLP_GATHER_END for the last INSERT of each,
+ * SLP_GATHER_PART for the others, and for a BROADCAST that only such chains use, else 0.
+ * Returns 0 if there are none. */
+enum { SLP_GATHER_NONE, SLP_GATHER_PART, SLP_GATHER_END };
+int _slp_gathers(uint8_t * gather, const slp_t p, slp_arena_ptr a);
+
+/* Sets x[l], for each lane l, to the scalar there of what INSERT ix, a
+ * SLP_GATHER_END, makes. */
+void _slp_gather_lanes(slp_val * x, const slp_t p, slong ix);
+
+/* Sets lane[v] for each limb v of p that a LOAD makes, of an element as large as it is,
+ * and that only goes into lanes, by INSERTs and BROADCASTs: so that it may be loaded
+ * into a register for vectors.  Else sets it to 0. */
+void _slp_lane_loads(uint8_t * lane, const slp_t p);
 slp_val _slp_half_of(const slp_t p, slp_val v);
 
 /* Append a FROM_WORD or TO_WORD to p, over doubles.  They are not for users either. */
@@ -1239,6 +1259,11 @@ typedef enum
     X86M_VHIGH,                             /* fd (xmm); fa, imm: its 128 bits imm (> 0) */
     X86M_VLANE,                             /* fd (xmm); fa, imm: the low half with
                                                its lanes chosen by imm */
+    X86M_VUNPCKS, X86M_VUNPCKD,             /* fd; fa, fb (xmm, without vec): fa[0],
+                                               fb[0], fa[1], fb[1] of 32 bits; fa[0],
+                                               fb[0] of 64 */
+    X86M_VINSERT,                           /* fd; fa, fb, imm: fa, with the xmm fb for
+                                               its 128 bits imm (> 0) */
     X86M_VBLEND,                            /* fd; fa, fb, imm: lane l of fb if bit l
                                                of imm is set, else of fa (AVX2) */
     X86M_VBCASTK,                           /* fd; fd, fa, rc: the float fa in the

@@ -219,6 +219,12 @@ x86_cond_t;
 #define X86_VEXTRACTF128 (X86_OP(1, 3, 0x19, 0) | X86_VEX | X86_L256)   /* xmm rm = the 128 bits
                                                                imm8 of ymm reg (in EVEX
                                                                vextractf64x2) */
+#define X86_VINSERTF128 (X86_OP(1, 3, 0x18, 0) | X86_VEX | X86_L256)    /* ymm reg = vvvv, with
+                                                               xmm rm for its 128 bits imm8
+                                                               (in EVEX vinsertf64x2) */
+#define X86_VUNPCKLPD (X86_OP(1, 1, 0x14, 0) | X86_VEX)     /* xmm reg = lane 0 of vvvv, of rm */
+#define X86_VUNPCKLPS (X86_OP(0, 1, 0x14, 0) | X86_VEX)     /* ... lanes 0, 0, 1, 1 of vvvv,
+                                                               rm, vvvv, rm, of 32 bits */
 #define X86_VPERMILPD (X86_OP(1, 3, 0x05, 0) | X86_VEX)     /* xmm reg = the lanes of rm chosen
                                                                by imm8 */
 #define X86_VBLENDPD (X86_OP(1, 3, 0x0d, 0) | X86_VEX | X86_L256)       /* reg = rm in the lanes
@@ -715,7 +721,7 @@ x86_packed(uint32_t op, int single)
             return op - (single != 0);
         if (opc == 0x25)                                /* vpternlogd */
             return op | X86_L256;
-        FLINT_ASSERT(opc == 0x19);
+        FLINT_ASSERT(opc == 0x19 || opc == 0x18);       /* vextractf128, vinsertf128 */
         return op;
     }
     if (map == 2 && opc == 0x19)                        /* vbroadcastsd */

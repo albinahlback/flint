@@ -601,6 +601,51 @@ _zero_arms(slp_cost_struct * o, slp_arena_ptr a)
     }
 }
 
+/* Sets o->own for INSERTs that make a vector at once (see _slp_gathers), and where limbs are
+ * loaded into lanes: there is no move from a general register then. */
+static void
+_gathers(slp_cost_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    uint8_t * gather, * lane;
+    slong ix;
+
+    for (ix = 0; ix < p->nr_ins && p->ins[ix].op != SLP_OP_INSERT; ix++) ;
+    if (!o->mach->gather || ix == p->nr_ins)
+        return;
+    gather = _slp_arena_alloc(a, p->nr_ins);
+    lane = _slp_arena_alloc(a, p->nr_vals);
+    _slp_gathers(gather, p, a);
+    _slp_lane_loads(lane, p);
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const slp_op_cost_struct * c, * move;
+        slp_val x[64];
+        int k, n, nr;
+
+        if ((ins->op != SLP_OP_INSERT && ins->op != SLP_OP_BROADCAST) || p->vals[ins->out0].type != SLP_MAIN)
+            continue;
+        c = _ins_cost(o, ins);
+        if (gather[ix] == SLP_GATHER_PART)
+            _set_own(o, ix, c, 0, 0, a);
+        else if (gather[ix] == SLP_GATHER_END)
+        {
+            /* (a move for each limb that is not loaded) */
+            n = p->vals[ins->out0].lanes;
+            _slp_gather_lanes(x, p, ix);
+            for (k = nr = 0; o->fl == 0 && k < n; k++)
+                nr += !lane[x[k]] && p->vals[x[k]].kind != SLP_VAL_CONST;
+            c = _op_cost(o, SLP_OP_PERM, o->fl, 1);
+            move = _op_cost(o, SLP_OP_BROADCAST, o->fl, 1);
+            _set_own(o, ix, c, (n - 1 + nr) * c->nr, c->latency + 1 + (nr != 0) * move->latency, a);
+        }
+        else if (lane[ins->in[ins->op == SLP_OP_INSERT]] && c->nr > 1)
+            _set_own(o, ix, c, c->nr - 1, c->latency, a);
+    }
+}
+
 /* Whether v is a vector that a LOAD makes of elements of 16 bits or less. */
 static int
 _narrow_load(slp_srcptr p, slp_val v)
@@ -1263,6 +1308,38 @@ _pointers(const slp_cost_struct * o, slong ix)
     return nr;
 }
 
+/* How many more pointers the loop at ix, but not a loop in it, needs than there are
+ * general registers, with one for each index that changes into each array (128 at
+ * most), as where the lanes of vectors are loaded one by one.  Its count, and what
+ * a pointer from memory is loaded into, take two. */
+static int
+_pointers_over(const slp_cost_struct * o, slong ix)
+{
+    slp_srcptr p = o->p;
+    uint32_t arr[128], at[128];
+    slong jx;
+    int nr = 0, k;
+
+    for (jx = ix + 1; jx < o->match[ix]; jx++)
+    {
+        slp_ins_srcptr ins = p->ins + jx;
+        const uint32_t * s = _slots(p, ins);
+        int i = _slp_op_index(ins->op);
+
+        if (ins->op == SLP_OP_LOOP_BEGIN || ins->op == SLP_OP_DO_BEGIN)
+            jx = o->match[jx];
+        if (i < 0 || p->vals[s[i]].kind != SLP_VAL_INS || (slong) p->vals[s[i]].aux < ix)
+            continue;
+        for (k = 0; k < nr && !(arr[k] == s[ins->nr_in] && at[k] == s[i]); k++) ;
+        if (k == nr && nr < 128)
+        {
+            arr[nr] = s[ins->nr_in];
+            at[nr++] = s[i];
+        }
+    }
+    return FLINT_MAX(nr + 2 - o->mach->nr_regs, 0);
+}
+
 /* The loop beginning at ix, starting once all before it is done (as far as
  * iterations of a loop around it overlap, so do these). */
 static void
@@ -1337,6 +1414,15 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
         /* (they are part of the loads and stores) */
         x[0].words += nr_ptr;
         _use(o, x, o->step, nr_ptr);
+    }
+    if (o->mach->gather)
+    {
+        int over = _pointers_over(o, ix);
+
+        /* (each is loaded, and stored when it has moved on) */
+        x[0].nr += 2 * over;
+        _use(o, x, o->load[KIND_WORD], over);
+        _use(o, x, o->store[KIND_WORD], over);
     }
     _moves(o, x, o->match[ix]);
     _moves(o, s, ix);
@@ -1508,6 +1594,7 @@ _cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
     _masked(&o, a);
     _zero_arms(&o, a);
     _halves(&o, a);
+    _gathers(&o, a);
     _units(&o, 0);
     _match(&o, a);
     _folded(&o, a);

@@ -1180,8 +1180,8 @@ int _slp_lower_has_ifma(ulong n);
  * of 52 bits, of which a register holds w: the others are then not tried, as that takes
  * most of the time to compile.  In loops, on whole registers, these were never estimated
  * to take over 11% longer than by limbs or 3% than by doubles, nor seen to be slower.
- * But doubles are cheaper to put together from elements, and to have fewer lanes of, and
- * have fewer constants, that matter outside loops. */
+ * But doubles are cheaper to have fewer lanes of, and have fewer constants, that matter
+ * outside loops; and where vectors are put together from elements, all are tried. */
 int _slp_ifma_best(const slp_t p, int w);
 int _slp_lower_has_doubles(ulong n);
 

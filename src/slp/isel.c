@@ -168,6 +168,148 @@ _is_half(slp_srcptr p, slp_val v)
     return ins->op == SLP_OP_DIV_2EXP && _const(p, ins->in[1], &w) && w >= 32 && w < 64;
 }
 
+void
+_slp_gather_lanes(slp_val * x, const slp_t p, slong ix)
+{
+    slp_ins_srcptr ins = p->ins + ix;
+    int l, n = p->vals[ins->out0].lanes;
+
+    for (l = 0; l < n; l++)
+        x[l] = SLP_NONE;
+    for ( ; ins->op == SLP_OP_INSERT; ins = p->ins + p->vals[ins->in[0]].aux)
+    {
+        if (x[ins->in[2]] == SLP_NONE)
+            x[ins->in[2]] = ins->in[1];
+        for (l = 0; l < n && x[l] != SLP_NONE; l++) ;
+        if (l == n)
+            return;
+    }
+    FLINT_ASSERT(ins->op == SLP_OP_BROADCAST);
+    for (l = 0; l < n; l++)
+        if (x[l] == SLP_NONE)
+            x[l] = ins->in[0];
+}
+
+int
+_slp_gathers(uint8_t * gather, const slp_t p, slp_arena_ptr a)
+{
+    slong ix, jx, k, top = 0;
+    uint32_t * nr_use, * nr_in;
+    slong * next;               /* value -> the last INSERT into it */
+    int any = 0;
+
+    memset(gather, SLP_GATHER_NONE, p->nr_ins);
+    for (ix = 0; ix < p->nr_ins && p->ins[ix].op != SLP_OP_INSERT; ix++) ;
+    if (ix == p->nr_ins)
+        return 0;
+
+    nr_use = _slp_arena_alloc(a, p->nr_vals * sizeof(uint32_t));
+    nr_in = _slp_arena_alloc(a, p->nr_vals * sizeof(uint32_t));
+    next = _slp_arena_alloc(a, p->nr_vals * sizeof(slong));
+    for (k = 0; k < p->nr_vals; k++)
+    {
+        nr_use[k] = nr_in[k] = 0;
+        next[k] = -1;
+    }
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        const uint32_t * s = _slots(p, p->ins + ix);
+
+        for (k = 0; k < p->ins[ix].nr_in; k++)
+            if (s[k] != SLP_NONE)
+                nr_use[s[k]]++;
+        if (p->ins[ix].op == SLP_OP_INSERT)
+            next[s[0]] = ix;
+    }
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix, x;
+        uint64_t set = 0;
+        slp_val v;
+        slong nr = 0, low;
+        int n, all;
+
+        if (ins->op <= SLP_OP_FI)
+        {
+            top = ix + 1;
+            continue;
+        }
+        if (ins->op != SLP_OP_INSERT || p->vals[ins->out0].type != SLP_MAIN)
+            continue;
+        /* (not the last; if a control op comes before the next, it is) */
+        if (nr_use[ins->out0] == 1 && next[ins->out0] >= 0)
+        {
+            for (jx = ix + 1; jx < next[ins->out0] && p->ins[jx].op > SLP_OP_FI; jx++) ;
+            if (jx == next[ins->out0])
+                continue;
+        }
+
+        n = p->vals[ins->out0].lanes;
+        FLINT_ASSERT(n <= 64);
+        for (jx = low = ix; ; )
+        {
+            x = p->ins + jx;
+            low = jx;
+            set |= UINT64_C(1) << x->in[2];
+            for (nr = 0; nr < n && ((set >> nr) & 1); nr++) ;
+            all = (nr == n);
+            v = x->in[0];
+            if (all || p->vals[v].kind != SLP_VAL_INS)
+                break;
+            jx = p->vals[v].aux;
+            if (p->ins[jx].op != SLP_OP_INSERT || jx < top || nr_use[v] != 1)
+                break;
+        }
+        if (!all)
+        {
+            for (nr = 0, k = 0; k < n; k++)
+                nr += (set >> k) & 1;
+            if (2 * nr < n || p->vals[v].kind != SLP_VAL_INS || p->ins[p->vals[v].aux].op != SLP_OP_BROADCAST)
+                continue;
+            nr_in[v]++;
+        }
+        for (jx = ix; jx != low; jx = p->vals[p->ins[jx].in[0]].aux)
+            gather[jx] = SLP_GATHER_PART;
+        gather[low] = SLP_GATHER_PART;
+        gather[ix] = SLP_GATHER_END;
+        any = 1;
+    }
+
+    for (k = 0; k < p->nr_vals; k++)
+        if (nr_in[k] != 0 && nr_in[k] == nr_use[k])
+            gather[p->vals[k].aux] = SLP_GATHER_PART;
+    return any;
+}
+
+void
+_slp_lane_loads(uint8_t * lane, const slp_t p)
+{
+    slong ix, k;
+
+    memset(lane, 0, p->nr_vals);
+    if (_slp_ctx_limb(p->ctx) == 0)
+        return;
+    /* (one that nothing uses too, which takes nothing) */
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_LOAD)
+        {
+            slp_val r = p->ins[ix].out0;
+
+            lane[r] = (p->vals[r].type == SLP_MAIN && p->vals[r].lanes == 1
+                    && 8 * _slp_elem_size(p, _slots(p, p->ins + ix)[1]) == _slp_ctx_limb(p->ctx));
+        }
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        const uint32_t * s = _slots(p, p->ins + ix);
+        slp_op_t op = (slp_op_t) p->ins[ix].op;
+
+        for (k = 0; k < p->ins[ix].nr_in; k++)
+            if (s[k] != SLP_NONE && !(op == SLP_OP_BROADCAST || (op == SLP_OP_INSERT && k == 1)))
+                lane[s[k]] = 0;
+    }
+}
+
 int
 _slp_half_products(uint8_t * half, const slp_t p)
 {

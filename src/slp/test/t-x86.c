@@ -479,6 +479,16 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 6, { 0xc4, 0xe3, 0x7d, 0x19, 0xdc, 0x01 }, "vextractf128 xmm4, ymm3, 1" },
     { 7, { 0x62, 0xe3, 0xfd, 0x28, 0x19, 0xdc, 0x01 }, "vextractf64x2 xmm4, ymm19, 1" },
     { 7, { 0x62, 0xb3, 0x7d, 0x28, 0x19, 0xdc, 0x01 }, "vextractf32x4 xmm20, ymm3, 1" },
+    { 4, { 0xc5, 0xe9, 0x14, 0xcb }, "vunpcklpd xmm1, xmm2, xmm3" },
+    { 5, { 0xc4, 0x41, 0x19, 0x14, 0xcb }, "vunpcklpd xmm9, xmm12, xmm11" },
+    { 6, { 0x62, 0x81, 0xed, 0x08, 0x14, 0xce }, "vunpcklpd xmm17, xmm2, xmm30" },
+    { 4, { 0xc5, 0xe8, 0x14, 0xcb }, "vunpcklps xmm1, xmm2, xmm3" },
+    { 6, { 0x62, 0xf1, 0x34, 0x00, 0x14, 0xe6 }, "vunpcklps xmm4, xmm25, xmm6" },
+    { 6, { 0xc4, 0xe3, 0x6d, 0x18, 0xcb, 0x01 }, "vinsertf128 ymm1, ymm2, xmm3, 1" },
+    { 6, { 0xc4, 0x43, 0x1d, 0x18, 0xcb, 0x01 }, "vinsertf128 ymm9, ymm12, xmm11, 1" },
+    { 7, { 0x62, 0xe3, 0xed, 0x28, 0x18, 0xcb, 0x01 }, "vinsertf64x2 ymm17, ymm2, xmm3, 1" },
+    { 7, { 0x62, 0xf3, 0xed, 0x48, 0x18, 0xcb, 0x03 }, "vinsertf64x2 zmm1, zmm2, xmm3, 3" },
+    { 7, { 0x62, 0xa3, 0xd5, 0x40, 0x18, 0xe6, 0x02 }, "vinsertf64x2 zmm20, zmm21, xmm22, 2" },
     { 5, { 0xc5, 0xf5, 0x73, 0xf1, 0x3f }, "vpsllq ymm1, ymm1, 63" },
     { 7, { 0x62, 0xb1, 0x55, 0x20, 0x72, 0xd5, 0x01 }, "vpsrld ymm21, ymm21, 1" },
     { 4, { 0xc5, 0xfc, 0x28, 0xca }, "vmovaps ymm1, ymm2" },
@@ -1604,6 +1614,26 @@ _x86_encode(uint8_t * out, unsigned * len)
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx_i8(s, x86_packed(X86_VEXTRACTF128, 1), 3, 0, 20, 1);
     s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VUNPCKLPD, 1, 2, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VUNPCKLPD, 9, 12, 11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VUNPCKLPD, 17, 2, 30);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VUNPCKLPS, 1, 2, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VUNPCKLPS, 4, 25, 6);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_packed(X86_VINSERTF128, 0), 1, 2, 3, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_packed(X86_VINSERTF128, 0), 9, 12, 11, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_packed(X86_VINSERTF128, 0), 17, 2, 3, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_zmm(x86_packed(X86_VINSERTF128, 0)), 1, 2, 3, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx_i8(s, x86_zmm(x86_packed(X86_VINSERTF128, 0)), 20, 21, 22, 2);
+    s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx_shift(s, x86_packed(X86_VPSLLQ, 0), 1, 1, 63);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx_shift(s, x86_packed(X86_VPSRLQ, 1), 21, 21, 1);
@@ -2136,6 +2166,9 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 5, { 0xc4, 0xe1, 0xf8, 0x98, 0xc9 } },  /* kortestq k1, k1 */
     { 6, { 0x62, 0xf1, 0xed, 0x68, 0x58, 0xcb } },  /* vaddpd, L'L 3 */
     { 7, { 0x62, 0xf3, 0xfd, 0x48, 0x19, 0xdc, 0x04 } },    /* vextractf64x2 from zmm, 4 */
+    { 7, { 0x62, 0xf3, 0xed, 0x48, 0x18, 0xcb, 0x04 } },    /* vinsertf64x2 into zmm, 4 */
+    { 6, { 0xc4, 0xe3, 0x6d, 0x18, 0xcb, 0x02 } },  /* vinsertf128, 2 */
+    { 6, { 0x62, 0xf1, 0x6d, 0x08, 0x14, 0xcb } },  /* vunpcklpd, W 0 */
     { 6, { 0x62, 0xc2, 0xfe, 0x28, 0x38, 0xd9 } },  /* (k1 with a high bit) */
     { 10, { 0x62, 0xe1, 0xff, 0x08, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00 } },  /* vmovsd [rip] */
     { 6, { 0x62, 0xe1, 0xf5, 0x08, 0x54, 0x02 } },  /* vandpd from memory */

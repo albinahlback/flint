@@ -864,6 +864,15 @@ _vec_op(_dis * d, char * s, size_t n, int evex, int zmm, unsigned map, unsigned 
         return 1;
     }
 
+    if (map == 3 && pp == 1 && !mem && k[0] == 0 && op == 0x18 && w == (unsigned) evex)
+    {
+        imm = _byte(d);
+        if (imm >= (zmm ? 4u : 2u))
+            d->ok = 0;
+        _out(s, n, "%s %s, %s, %s, %u", evex ? "vinsertf64x2" : "vinsertf128", r[reg], r[vvvv], _xmm[rm], imm);
+        return 1;
+    }
+
     /* W is that of the size of the lanes for the FMAs, and with EVEX for all
        (vpternlogd as one on floats); else it is 0 */
     f = (map == 1) ? (pp == 0 || op == 0x72) : (!(op & 1) || (map == 3 && op == 0x25));
@@ -1062,6 +1071,8 @@ _vex(_dis * d, char * s, size_t n, int two)
         _out(s, n, "%s%s %s, %s, %s", (op == 0x54) ? "vand" : (op == 0x56) ? "vor"
                 : (op == 0x76) ? "vpcmpeqd" : "vxor", (op == 0x76) ? "" : pp ? "pd" : "ps",
                 _xmm[d->reg], _xmm[vvvv], _xmm[d->rm]);
+    else if (map == 1 && !w && pp <= 1 && op == 0x14)
+        _out(s, n, "vunpcklp%s %s, %s, %s", pp ? "d" : "s", _xmm[d->reg], _xmm[vvvv], _xmm[d->rm]);
     else if (map == 1 && pp == 1 && !w && (op == 0x73 || op == 0x72) && (d->reg == 6 || d->reg == 2))
     {
         imm = _byte(d);
@@ -1181,6 +1192,8 @@ _evex(_dis * d, char * s, size_t n)
     else if (map == 1 && ((pp == 1 && w) || (pp == 0 && !w)) && (op == 0x54 || op == 0x56 || op == 0x57))
         _out(s, n, "%s%s %s, %s, %s", (op == 0x54) ? "vand" : (op == 0x56) ? "vor" : "vxor",
                 pp ? "pd" : "ps", _xmm[reg], _xmm[vvvv], _xmm[rm]);
+    else if (map == 1 && pp <= 1 && w == pp && op == 0x14)
+        _out(s, n, "vunpcklp%s %s, %s, %s", pp ? "d" : "s", _xmm[reg], _xmm[vvvv], _xmm[rm]);
     else if (map == 1 && w && !mem && vvvv == 0 && ((pp == 2 && op == 0x7a) || (pp == 1 && op == 0x78)))
         _out(s, n, "%s %s, %s", (op == 0x7a) ? "vcvtuqq2pd" : "vcvttpd2uqq", _xmm[reg], _xmm[rm]);
     else if (map == 1 && pp == 1 && ((op == 0x73 && w) || (op == 0x72 && !w)) && (reg == 6 || reg == 2))

@@ -401,8 +401,8 @@ model above:
   (_slp_ifma_best): the kernels are as fast by p-bench (but zdot50_v for n = 256 on the
   Xeon, 0.52 for 0.48, though its code is the same), and compile times are 0.39 to 0.52 of
   what they were for zdot50_v, b_zmul50 and b_zaxpy50, and 0.8 to 0.9 for other batches.
-  Doubles are still tried where vectors are put together from single elements: they are
-  loaded into place, and limbs go by general registers.  Sums of them, of a loop too, are two words, of the
+  Doubles are still tried where vectors are put together from single elements.  Sums of
+  products of 52 bits, of a loop too, are two words, of the
   low halves and of the high ones: 2 operations a product, and a reduction every 2^11
   iterations.
 
@@ -1322,6 +1322,28 @@ as long, up to 0.12 ms, as each W is tried.
 Batches of a fixed layout with W = 1 are loops of m instances, and get vectors
 so too: b_lorenz 1287 to 430 cycles (M4), 1725 to 387 (Zen 4), 1652 to 240 (Xeon);
 b_zeval30 91 to 31, 157 to 20 and 122 to 27.
+
+There the lanes of a vector lie apart in memory.  On x86-64 they were put in one by one, a
+limb by way of a general register, and each under a mask with AVX-512.  Since 2026-12-27
+they are loaded into xmm registers and joined by pairs, 7 instructions for 4 lanes of 64
+bits (_slp_gathers), and cost.c knows this, and that each lane needs a pointer into each
+array, which is loaded and stored where there are more than registers.  Cycles an instance
+for W = 1 (p-bench lanes), before and after; "-" where the code is of scalars as before:
+
+| | Zen 4 | AVX2 alone | Xeon | AVX2 alone |
+|---|---|---|---|---|
+| b_zeval50 | 10.2 / 4.2 | 9.4 / 8.0 | 8.9 / 4.4 | 9.6 / 8.4 |
+| b_zdot50 | 11.2 / 4.9 | 14.0 / 11.8 | - | - |
+| b_zsum50 | 15.2 / 5.8 | 24.7 / 8.6 | - | - |
+| b_zdotn50 | 108 / 43 | 118 / 62 | - | - |
+| b_zeval60 | 22.0 / 11.1 | - | - | - |
+| b_zdot60 | 11.1 / 8.2 | 16.9 / 10.5 | - | - |
+| b_zsum60 | 15.0 / 7.4 | 15.1 / 8.7 | - | - |
+| b_zdotn60 | 106 / 80 | - | - | - |
+| b_zeval64 | 22.4 / 14.0 | - | - | - |
+| b_zsum64 | 16.1 / 8.9 | - | - | - |
+| b_zdot30 | 79 / 56 | 78 / 55 | - | - |
+| b_raytri | 15.0 / 8.2 | 11.3 / 9.5 | 20.6 / 11.0 | 13.8 / 12.3 |
 
 For this cost.c learnt that what follows a loop does not wait for it to end (it
 had put 48 cycles too much on the pieces and the rest); and for the M4, that

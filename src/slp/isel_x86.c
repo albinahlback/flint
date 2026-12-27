@@ -224,7 +224,11 @@ typedef struct
                                    are not SLP_NONE; or NULL */
     uint8_t * top;          /* by instruction: whether it is an LT not made, as SELs go
                                by the top bits (see _slp_top_tests), or NULL */
-    uint8_t * half;         /* the same, of products of halves (_slp_half_products) */
+    uint8_t * gather;       /* by instruction: its part in a vector put together
+                               from scalars (see _slp_gathers), or NULL */
+    uint8_t * lane;         /* value of p -> whether it is a limb that is loaded and
+                               only goes into lanes: in an xmm register then */
+    uint8_t * half;         /* the same as top, of products of halves (_slp_half_products) */
 }
 x86_isel_struct;
 
@@ -271,11 +275,12 @@ _unneg(const x86_isel_struct * o, slp_val v, int * neg)
     return o->p->ins[info->aux].in[0];
 }
 
-/* Whether v of p is a float (a double, or one of single precision). */
+/* Whether v of p is a float (a double, or one of single precision), or a limb
+ * that is in an xmm register as one. */
 static int
 _isf(const x86_isel_struct * o, slp_val v)
 {
-    return o->fl && o->p->vals[v].type == SLP_MAIN;
+    return (o->fl && o->p->vals[v].type == SLP_MAIN) || o->lane[v];
 }
 
 /* A new register for v of p (not for flags). */
@@ -3169,6 +3174,38 @@ _perm(x86_isel_struct * o, uint32_t a, const uint8_t * ix, int w)
     return _vunary(o, X86M_VPERMPD, a, (0xe4e4 >> (2 * k)) & 0xff);
 }
 
+/* The vector of the n scalars s of p: by pairs up to 128 bits, and then these. */
+static uint32_t
+_gather(x86_isel_struct * o, const slp_val * s, int n)
+{
+    uint32_t e[64], d;
+    int l, k, q = o->single ? 4 : 2;
+
+    FLINT_ASSERT(n == q * o->bytes / 16);
+    for (l = 0; l < n; l++)
+    {
+        for (k = 0; k < l && s[k] != s[l]; k++) ;
+        e[l] = (k < l) ? e[k] : _lane(o, s[l]);
+    }
+    for ( ; q > 1; q /= 2, n /= 2)
+        for (l = 0; l < n; l += 2)
+        {
+            d = _fpr(o);
+            _op(o, (q == 4) ? X86M_VUNPCKS : X86M_VUNPCKD, 1, 2, OPS(d, e[l], e[l + 1]))->single = 0;
+            e[l / 2] = d;
+        }
+    o->vec = o->bytes;
+    for (l = 1; l < n; l++)
+    {
+        d = _fpr(o);
+        _op(o, X86M_VINSERT, 1, 2, OPS(d, e[0], e[l]))->imm = l;
+        o->m->ins[o->m->nr_ins - 1].single = 0;
+        e[0] = d;
+    }
+    o->vec = 0;
+    return e[0];
+}
+
 /* An instruction ins of p (operands s) that makes a vector, or is an EXTRACT
  * from one. */
 static int
@@ -3246,6 +3283,8 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             return SLP_SUCCESS;
 
         case SLP_OP_BROADCAST:
+            if (o->gather != NULL && o->gather[o->ix] != SLP_GATHER_NONE)
+                return SLP_SUCCESS;
             if (_const(o, s[0], &c))
             {
                 o->vec = o->bytes;
@@ -3271,7 +3310,18 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_INSERT:
             /* the scalar in every lane, taken in the one, by an immediate, or
                with AVX-512, whose registers from 16 on that does not reach,
-               under a mask */
+               under a mask; or all lanes at once */
+            if (o->gather != NULL && o->gather[o->ix] != SLP_GATHER_NONE)
+            {
+                slp_val x[64];
+
+                if (o->gather[o->ix] == SLP_GATHER_END)
+                {
+                    _slp_gather_lanes(x, o->p, o->ix);
+                    o->map[r] = _gather(o, x, o->p->vals[r].lanes);
+                }
+                return SLP_SUCCESS;
+            }
             a = _get(o, s[0]);
             b = _lane(o, s[1]);
             o->vec = o->bytes;
@@ -3799,7 +3849,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 x->width = (uint8_t) (8 * sz);
                 x->single = 0;
             }
-            else if (o->fl || p->vals[load ? r : s[0]].lanes > 1)
+            else if (o->fl || p->vals[load ? r : s[0]].lanes > 1 || (load && o->lane[r]))
                 x->single = (sz == 4);
             else
                 x->width = (sz < 8) ? (uint8_t) (8 * sz) : 0;
@@ -4248,6 +4298,17 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
             o.nr_mul[ins->in[3]]++;
         }
     }
+    o.gather = NULL;
+    if ((o.fl || o.vlimb) && p->nr_ins != 0)
+    {
+        o.gather = _slp_arena_alloc(a, p->nr_ins);
+        if (!_slp_gathers(o.gather, p, a))
+            o.gather = NULL;
+    }
+    o.lane = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1));
+    memset(o.lane, 0, FLINT_MAX(p->nr_vals, 1));
+    if (o.vlimb)
+        _slp_lane_loads(o.lane, p);
     o.half = NULL;
     if (o.vlimb && o.limb == 64 && p->nr_ins != 0)
     {

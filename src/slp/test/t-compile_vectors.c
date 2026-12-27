@@ -1090,6 +1090,146 @@ _vec_nmod_ifma_best(slp_compiler_t c)
         }
 }
 
+/* Vectors put together from scalars by INSERTs into a BROADCAST, or a vector that is
+ * loaded: at once on x86-64, if that sets all lanes or half of them, by INSERTs that
+ * nothing comes between; limbs loaded only for that never being in general
+ * registers.  Kinds of ring: doubles, floats, limbs of 64 bits and of 32. */
+static void
+_vec_gathers(slp_compiler_t c, int ring, flint_rand_t state)
+{
+    int single = ring % 2, w = _vec_lanes(single), x86 = (_vec_target.arch == SLP_ARCH_X86_64);
+    int nr = (int) n_randint(state, w + 1), into = (int) n_randint(state, 2), plain = (int) n_randint(state, 2);
+    int split = (nr > 1 && n_randint(state, 4) == 0) ? 1 + (int) n_randint(state, nr - 1) : 0;
+    int k, order[16], nr128 = _vec_lanes(0) / 2;
+    double z[96];
+    void * args[1] = { z };
+    size_t size[1] = { sizeof(z) };
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a;
+    slp_val i, r, x;
+    slp_loop l;
+
+    if (ring < 2)
+        _vec_ring(ctx, single);
+    else
+        gr_ctx_init_uint(ctx, single ? 32 : 64);
+    _vec_rand(z, single ? 192 : 96, single, state);
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 100, 100, 20);
+    a = slp_inplace(p, SLP_MAIN);
+    slp_arr_len(p, a, slp_const_z64(p, 96));
+    i = slp_const_z64(p, 0);
+    for (k = 0; k < w; k++)
+        order[k] = k;
+    for (k = w - 1; k > 0; k--)
+    {
+        int j = (int) n_randint(state, k + 1);
+
+        FLINT_SWAP(int, order[k], order[j]);
+    }
+    r = into ? slp_load_lanes(p, a, i, 0, w) : slp_broadcast(p, slp_load(p, a, i, 95), w);
+    /* (which something else may read too) */
+    if (!plain && n_randint(state, 2))
+        slp_store(p, a, i, 76, r);
+    for (k = 0; k < nr; k++)
+    {
+        /* (the others are set in a loop, that ends at once) */
+        if (split != 0 && k == split)
+        {
+            l = slp_loop_begin(p, slp_const_z64(p, 1), 1, 1, 1, &r);
+            r = slp_loop_carried(l, 0);
+        }
+        x = slp_load(p, a, i, 20 + 3 * k);
+        if (!plain && n_randint(state, 3) == 0)
+            x = slp_add(p, x, x);
+        else if (!plain && n_randint(state, 4) == 0 && split == 0)
+            slp_store(p, a, i, 70 + k, x);
+        r = slp_insert(p, r, order[k], x);
+        /* (what is there so far, for something else) */
+        if (!plain && k + 1 < nr && split == 0 && n_randint(state, 6) == 0)
+            slp_store(p, a, i, w, r);
+    }
+    if (split != 0)
+        slp_loop_end(p, l, &r, &r);
+    slp_store(p, a, i, 0, r);
+    _vec_check(c, p, args, size, 1, "gathers");
+
+    if (x86 && plain && split == 0 && nr != 0)
+    {
+        int whole = (nr == w || (!into && 2 * nr >= w));
+
+        if (_vec_count(c, X86M_VINSERT) != (whole ? nr128 - 1 : 0)
+                || _vec_count(c, X86M_VUNPCKS) + _vec_count(c, X86M_VUNPCKD) != (whole ? w - nr128 : 0)
+                || _vec_count(c, X86M_VBCASTK) + _vec_count(c, X86M_VBLEND) != (whole ? 0 : nr)
+                || _vec_count(c, X86M_VMOVQ_XR) != 0 || _vec_count(c, X86M_LOAD) != 0)
+        {
+            slp_print(p);
+            _slp_mir_print(&c->mir);
+            flint_throw(FLINT_ERROR, "vectors: gathers: %d of %d lanes, ring %d: not as expected\n", nr, w, ring);
+        }
+    }
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
+/* All lanes but the last set, and then that, where the vector before it is stored too, or
+ * in a loop: the first are put together at once, before the loop, and the last is put in
+ * by itself. */
+static void
+_vec_gathers_apart(slp_compiler_t c, int ring, int loop, flint_rand_t state)
+{
+    int single = ring % 2, w = _vec_lanes(single), k;
+    double z[96];
+    void * args[1] = { z };
+    size_t size[1] = { sizeof(z) };
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a;
+    slp_val i, r;
+    slp_loop l;
+
+    if (ring < 2)
+        _vec_ring(ctx, single);
+    else
+        gr_ctx_init_uint(ctx, single ? 32 : 64);
+    _vec_rand(z, single ? 192 : 96, single, state);
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 60, 60, 20);
+    a = slp_inplace(p, SLP_MAIN);
+    slp_arr_len(p, a, slp_const_z64(p, 96));
+    i = slp_const_z64(p, 0);
+    r = slp_broadcast(p, slp_load(p, a, i, 60), w);
+    for (k = 1; k < w - 1; k++)
+        r = slp_insert(p, r, k, slp_load(p, a, i, 60 + 2 * k));
+    if (loop)
+    {
+        l = slp_loop_begin(p, slp_const_z64(p, 3), 3, 1, 0, NULL);
+        i = l.index;
+    }
+    else
+        slp_store(p, a, i, 16, r);
+    r = slp_insert(p, r, w - 1, slp_load(p, a, i, 92));
+    slp_store(p, a, i, 0, r);
+    if (loop)
+        slp_loop_end(p, l, NULL, NULL);
+    _vec_check(c, p, args, size, 1, "gathers apart");
+
+    if (_vec_target.arch == SLP_ARCH_X86_64 && (_vec_count(c, X86M_VINSERT) != _vec_lanes(0) / 2 - 1
+                || _vec_count(c, X86M_VBCASTK) + _vec_count(c, X86M_VBLEND) != 1))
+    {
+        slp_print(p);
+        _slp_mir_print(&c->mir);
+        flint_throw(FLINT_ERROR, "vectors: gathers apart: ring %d, loop %d: not as expected\n", ring, loop);
+    }
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
 /* A product and many sums mod n stay on limbs with AVX-512, whose sums take fewer
  * instructions than those of doubles. */
 static void
@@ -2450,6 +2590,10 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
         _vec_perms(c, tgt >= 2);
 
         _vec_nmod_ifma_best(c);
+        for (iter = 0; iter < 1000 * mult; iter++)
+            _vec_gathers(c, iter % 4, state);
+        for (iter = 0; iter < 8; iter++)
+            _vec_gathers_apart(c, iter % 4, iter / 4, state);
 
         /* (with IFMA, and with AVX-512 alone) */
         for (iter = 0; iter < 600 * mult; iter++)
