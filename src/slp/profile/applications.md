@@ -550,9 +550,11 @@ model above:
   | nm_dot3 | 1.34 / 1.09 | 2.22 / 2.20 | 1.61 / 1.55 |
 
   With it, an adc of a constant in a loop stays an adc on Zen 4 (submul_1 4% faster, but
-  poly1305 3% slower).  To be done: sums of two words that are known not to overflow by
-  adcx and adox in turns, for even and odd products, which keeps the additions off the
-  ports of the products.  By hand that was the fastest on Zen 4.
+  poly1305 3% slower).  Sums of two words of which an ASSUME says that they do not
+  overflow are, on Zen 4, instead added to by adcx and adox in turns, for even and odd
+  products (nm_dot2 from 1.87 to 1.58 for n = 256, and from 2.55 to 2.33 for n = 16).  On the
+  Xeon that takes 1.66, against 1.54, as such a loop cannot end by dec and jnz.  To be
+  done: such ASSUMEs for the sums that programs over Z/nZ are lowered to.
 - **the mark of independence proved**, instead of only trusted
   (slp_loop_independent; slp_run checks it when debugging), at least in
   simple cases.

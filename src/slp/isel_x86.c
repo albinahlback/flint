@@ -4357,6 +4357,15 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
         if ((ins->op == SLP_OP_ADC || ins->op == SLP_OP_SBB) && p->vals[ins->out0].lanes == 1)
             o.cin[ins->in[2]] |= (ins->op == SLP_OP_ADC) ? 1 : 2;
     }
+    /* (and what a SEAM passes on to one) */
+    for (k = p->nr_ins - 1; k >= 0; k--)
+        if (p->ins[k].op == SLP_OP_SEAM)
+        {
+            slong j;
+
+            for (j = 0; j < p->ins[k].nr_in; j++)
+                o.cin[_slots(p, p->ins + k)[j]] |= o.cin[p->ins[k].out0 + j];
+        }
 
     /* the arguments, as SysV passes them: the first six words in rdi,
        rsi, rdx, rcx, r8 and r9 (ARG imm 0 to 5), the first eight floats

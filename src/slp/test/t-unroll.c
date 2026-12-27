@@ -463,7 +463,7 @@ TEST_FUNCTION_START(slp_unroll, state)
         _slp_arena_reset(&a);
         _ut_p = &c->work;
         _ut_q = q;
-        nr = _slp_unroll(q, &c->work, 1, 4, _ut_budget(state), &a);
+        nr = _slp_unroll(q, &c->work, 1, 4, _ut_budget(state), 0, &a);
 
         if (nr == 0)
         {
@@ -539,7 +539,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, 1, 4, budget, &a);
+            nr = _slp_unroll(q, p, 1, 4, budget, 0, &a);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
                 TEST_FUNCTION_FAIL("add_n: %wd loops unrolled, or invalid\n", nr);
 
@@ -616,7 +616,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, 1, 4, _ut_budget(state), &a);
+            nr = _slp_unroll(q, p, 1, 4, _ut_budget(state), 0, &a);
             seamed += (_ut_count(q, SLP_OP_SEAM) != 0);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
             {
@@ -698,7 +698,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, adx ? 2 : 1, adx ? 8 : 4, _ut_budget(state), &a);
+            nr = _slp_unroll(q, p, adx ? 2 : 1, adx ? 8 : 4, _ut_budget(state), 0, &a);
             seamed += (_ut_count(q, SLP_OP_SEAM) != 0);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
             {
@@ -797,7 +797,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, carries, (carries >= 2) ? 8 : 4, _ut_budget(state), &a);
+            nr = _slp_unroll(q, p, carries, (carries >= 2) ? 8 : 4, _ut_budget(state), 0, &a);
             seamed += (_ut_count(q, SLP_OP_SEAM) != 0);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
             {
@@ -862,22 +862,25 @@ TEST_FUNCTION_START(slp_unroll, state)
        only read after the last product; and they are as before for every n */
     {
         gr_ctx_t limb;
-        slong nr_seen[2][2] = { { 0, 0 }, { 0, 0 } };
+        slong nr_seen[2][2] = { { 0, 0 }, { 0, 0 } }, nr_turns = 0;
 
         gr_ctx_init_limb(limb);
         for (iter = 0; iter < 400 * flint_test_multiplier(); iter++)
         {
             slp_t p, q;
-            slong nr, where, j, ix = -1, last = -1, first = -1;
+            slong nr, where, j, k, ix = -1, last = -1, first = -1;
+            int ones = (n_randint(state, 3) == 0);
             int m = 2 + (int) n_randint(state, 4), zeros = (int) n_randint(state, m - 1);
             int kind = (int) n_randint(state, 6), extra, seams, apart, carried, is;
             int64_t n = (int64_t) n_randint(state, 21);
             ulong r[2][6], x[20], b;
             void * args[4];
 
+            int may = (int) n_randint(state, 2), turns, carries = 1 + (int) n_randint(state, 2);
+
             /* (the fact holds if the last word stays small) */
             if (kind == 4 && zeros == 0)
-                kind = 0;
+                m = 2;
             if (kind != 0 && m > 4)
                 m = 4, zeros = FLINT_MIN(zeros, 2);
             extra = (kind == 2 || kind == 5);
@@ -888,7 +891,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             _slp_arena_reset(&a);
             _ut_p = p;
             _ut_q = q;
-            nr = _slp_unroll(q, p, 1, 4, n_randint(state, 2) ? 32 : 0, &a);
+            nr = _slp_unroll(q, p, carries, 4, n_randint(state, 2) ? 32 : 0, may, &a);
             if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
             {
                 _ut_print();
@@ -904,6 +907,16 @@ TEST_FUNCTION_START(slp_unroll, state)
                     last = j;
             }
             carried = q->ins[ix].nr_in - 1;
+            /* (two chains in turns: the carry of each goes around the loop) */
+            turns = (seams && may && carries == 2 && kind == 4 && m == 2);
+            nr_turns += turns;
+            for (j = 1, k = 0; j <= carried; j++)
+                k += (q->vals[q->ins[ix].out0 + j].type == SLP_CARRY);
+            if (k != 2 * turns || (turns && (_ut_count(q, SLP_OP_ADC) != 8 || carried != 4)))
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("sum of two words: %d carried, %wd of them carries\n", carried, k);
+            }
             if (seams)
                 is = (carried > m + extra);
             else
@@ -925,9 +938,16 @@ TEST_FUNCTION_START(slp_unroll, state)
                         m, zeros, kind, carried, is);
             }
 
-            b = n_randtest(state);
+            /* (words all B - 1 at times, which carry out of the sum) */
+            b = ones ? UWORD_MAX : n_randtest(state);
             for (j = 0; j < 20; j++)
-                x[j] = n_randtest(state);
+                x[j] = ones ? UWORD_MAX : n_randtest(state);
+            if (kind == 4 && m == 2)
+            {
+                b >>= 8;
+                for (j = 0; j < 20; j++)
+                    x[j] >>= 8;
+            }
             for (j = 0; j < 6; j++)
                 r[0][j] = r[1][j] = (kind == 4 && j == m - 1) ? 0 : n_randtest(state);
             for (j = 0; j < 2; j++)
@@ -946,7 +966,7 @@ TEST_FUNCTION_START(slp_unroll, state)
             slp_clear(q);
             slp_clear(p);
         }
-        if (nr_seen[0][0] == 0 || nr_seen[0][1] == 0 || nr_seen[1][0] == 0 || nr_seen[1][1] == 0)
+        if (nr_seen[0][0] == 0 || nr_seen[0][1] == 0 || nr_seen[1][0] == 0 || nr_seen[1][1] == 0 || nr_turns == 0)
             TEST_FUNCTION_FAIL("sums of words: not all kinds seen\n");
         gr_ctx_clear(limb);
     }

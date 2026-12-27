@@ -415,6 +415,81 @@ _cx_accumulate3(slp_compiler_t c, gr_ctx_t ctx, int swap, flint_rand_t state)
     return ok;
 }
 
+/* A sum of two words that carries nothing out, on Zen 4 with ADX: added to by adcx and
+ * adox in turns, whose carries stay in the flags. */
+static int
+_cx_turns(slp_compiler_t c, gr_ctx_t ctx, const slp_target_struct * host, flint_rand_t state)
+{
+    ulong z[20];
+    int64_t n = n_randint(state, 21);
+    void * args[2] = { z, &n };
+    slp_val nv, s[2], lo, hi, cy;
+    slp_target_struct t;
+    slp_opts_struct opts;
+    slp_code_t code;
+    slp_arr a;
+    slp_loop l;
+    slp_t p;
+    slong k, nr[3] = { 0, 0, 0 };
+    int ok;
+
+    for (k = 0; k < 20; k++)
+        z[k] = n_randtest(state) >> 4;
+    slp_init(p, ctx);
+    slp_fit_length(p, 40, 40, 10);
+    a = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, a, nv);
+    s[0] = slp_const_main(p, (ulong []) { UWORD_MAX });
+    s[1] = slp_const_main(p, (ulong []) { 5 });
+    l = slp_loop_begin(p, nv, 0, 1, 2, s);
+    hi = slp_load(p, a, l.index, 0);
+    slp_mulfull(p, &lo, &hi, hi, hi);
+    slp_adc(p, &s[0], &cy, slp_loop_carried(l, 0), lo, slp_const_carry(p, 0));
+    slp_adc(p, &s[1], &cy, slp_loop_carried(l, 1), hi, cy);
+    slp_assume(p, slp_not(p, cy));
+    slp_loop_end(p, l, s, s);
+    slp_return2(p, s[0], s[1]);
+
+    _cx_target(&t, &opts, SLP_X86_BMI2 | SLP_X86_ADX);
+    t.model = SLP_MODEL_ZEN4;
+    slp_code_init(code);
+    ok = (slp_compile(code, c, p, &opts) == SLP_SUCCESS);
+    for (k = 0; ok && k < c->mir.nr_ins; k++)
+    {
+        nr[0] += (c->mir.ins[k].op == X86M_ADCX);
+        nr[1] += (c->mir.ins[k].op == X86M_ADOX);
+        nr[2] += (c->mir.ins[k].op == X86M_ADDS || c->mir.ins[k].op == X86M_SETCC);
+    }
+    ok = ok && nr[0] == 4 && nr[1] == 4 && nr[2] == 0;
+    if (ok && _CX_RUNS && (host->features & t.features) == t.features)
+    {
+        uint64_t ra[2], rb[2];
+
+        if (slp_run(ra, p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+            flint_throw(FLINT_ERROR, "slp_run failed\n");
+        ((_cx_boxed_fn) code->boxed)(rb, args);
+        ok = (ra[0] == rb[0] && ra[1] == rb[1]);
+    }
+    if (!ok)
+    {
+        _slp_mir_print(&c->mir);
+        flint_printf("%wd adcx, %wd adox, %wd others, n = %wd\n", nr[0], nr[1], nr[2], (slong) n);
+    }
+    /* (not on Golden Cove, where that is slower) */
+    t.model = SLP_MODEL_GOLDEN_COVE;
+    ok = ok && (slp_compile(code, c, p, &opts) == SLP_SUCCESS);
+    for (k = 0; ok && k < c->mir.nr_ins; k++)
+        if (c->mir.ins[k].op == X86M_ADOX)
+        {
+            flint_printf("adox on Golden Cove\n");
+            ok = 0;
+        }
+    slp_code_clear(code);
+    slp_clear(p);
+    return ok;
+}
+
 /* Loops of a few ops on carried values, elements and each other, the next values being
  * any of these: carried values are read after what is made of them, passed around, or
  * made by several ops one after the other. */
@@ -1419,6 +1494,9 @@ TEST_FUNCTION_START(slp_compile_x86, state)
     for (k = 0; k < 8; k++)
         if (!_cx_accumulate3(c, limb, (int) k, state))
             TEST_FUNCTION_FAIL("carried sum of three words, %wd\n", k);
+    for (k = 0; k < 100; k++)
+        if (!_cx_turns(c, limb, host, state))
+            TEST_FUNCTION_FAIL("two chains in turns\n");
     for (iter = 0; iter < 3000 * flint_test_multiplier(); iter++)
         if (!_cx_carried(c, limb, _cx_features(state, host), state))
             TEST_FUNCTION_FAIL("ops on carried values\n");

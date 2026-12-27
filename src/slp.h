@@ -1222,8 +1222,10 @@ int _slp_safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, in
  * one there is unrolled wide times (4 or 8), for what its end costs.  A
  * loop may be made one entered between its copies if the target can
  * enter one so and its copies need at most budget registers (0: never).
+ * With turns, two such chains, each with its carry in the flags, add in turns to a sum
+ * of two words that carries nothing out.
  * Scratch memory comes from a.  q must be empty and not p. */
-slong _slp_unroll(slp_t q, const slp_t p, int carries, int wide, int budget, slp_arena_ptr a);
+slong _slp_unroll(slp_t q, const slp_t p, int carries, int wide, int budget, int turns, slp_arena_ptr a);
 
 /* Sets q to p with its carry networks summed again in chains (see
  * columns.c), for a target that keeps carries apart (as _slp_unroll),

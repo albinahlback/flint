@@ -969,6 +969,8 @@ int _slp_cpu_id(char s[SLP_CPU_ID]);
 #define SLP_TUNE_SHIFT_OF_ADD 8 /* a shift takes longer if its count or value was
                                    made by a 64-bit add or lea of a constant from
                                    -1024 to 1023, not by a 32-bit one */
+#define SLP_TUNE_TURNS      16  /* products are added to a sum of two words by two
+                                   chains in turns, in CF and OF (see unroll.c) */
 
 /* Those of model. */
 unsigned _slp_tune(slp_model_t model);

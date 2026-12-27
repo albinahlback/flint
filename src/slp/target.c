@@ -392,7 +392,7 @@ _slp_tune(slp_model_t model)
     switch (model)
     {
         case SLP_MODEL_ZEN4:
-            return SLP_TUNE_ONES_WAIT | SLP_TUNE_ADCX_BY_MULX;
+            return SLP_TUNE_ONES_WAIT | SLP_TUNE_ADCX_BY_MULX | SLP_TUNE_TURNS;
         case SLP_MODEL_GOLDEN_COVE:
             return SLP_TUNE_ONES_WAIT | SLP_TUNE_MASK_WAITS | SLP_TUNE_SHIFT_OF_ADD;
         default:

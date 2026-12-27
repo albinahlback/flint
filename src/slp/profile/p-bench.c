@@ -1642,6 +1642,8 @@ _build_nmod_dot(slp_t p, gr_ctx_t ctx, int limbs)
     slp_adc(p, &next[1], &c, s[1], hi, c);
     if (limbs == 3)
         slp_adc(p, &next[2], &u, s[2], m->zl, c);
+    else
+        slp_assume(p, slp_not(p, c));
     slp_loop_end(p, l, next, res);
 
     if (limbs == 2)
