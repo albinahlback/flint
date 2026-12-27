@@ -71,6 +71,17 @@ _vec_clean(const slp_compiler_t c)
     return nr_and == slots;
 }
 
+/* The number of instructions of op in the code last made. */
+static slong
+_vec_count(const slp_compiler_t c, unsigned op)
+{
+    slong k, n = 0;
+
+    for (k = 0; k < c->mir.nr_ins; k++)
+        n += (c->mir.ins[k].op == op);
+    return n;
+}
+
 /* Compiles p for the target and, where that runs, checks that it leaves in the
  * arrays, the first nr_arr arguments, of size[k] bytes, what slp_run does. */
 static void
@@ -945,7 +956,7 @@ _vec_nmod(slp_compiler_t c, int w, flint_rand_t state)
     slp_arr a;
     slp_val i, v[8], x, y;
     ulong n = n_randint(state, 4) ? mod[n_randint(state, 14)]
-            : (n_randlimb(state) | (UWORD(1) << (32 + n_randint(state, 32))));
+            : (n_randlimb(state) >> n_randint(state, 32)) | (UWORD(1) << (32 + n_randint(state, 32)));
     ulong xs[8 * 16], cst;
     void * args[1] = { xs };
     size_t size[1] = { sizeof(xs) };
@@ -986,6 +997,15 @@ _vec_nmod(slp_compiler_t c, int w, flint_rand_t state)
         slp_store(p, a, i, (int32_t) (w * k), v[k]);
 
     _vec_check(c, p, args, size, 1, "mod n");
+    /* (by products of 52 bits, where the target has them and n is such: surely a
+       product alone, as sums of several may be faster otherwise) */
+    if (_vec_count(c, X86M_VPMADD52HUQ) != 0 && (_vec_target.arch != SLP_ARCH_X86_64
+                || !(_vec_target.features & SLP_X86_AVX512IFMA) || !_slp_lower_has_ifma(n)))
+        flint_throw(FLINT_ERROR, "vectors: mod n: products of 52 bits, n = %wu\n", n);
+    if (_vec_count(c, X86M_VPMADD52HUQ) == 0 && nr_mul == nr_op && nr_op == 1 && w == _vec_lanes(0) && _slp_lower_has_ifma(n)
+            && _vec_target.arch == SLP_ARCH_X86_64 && (_vec_target.features & SLP_X86_AVX512IFMA)
+            && _vec_count(c, X86M_VPMULUDQ) != 0)
+        flint_throw(FLINT_ERROR, "vectors: mod n: no products of 52 bits, n = %wu\n", n);
     /* (all on vectors, if there are as many lanes) */
     if ((nr_mul == 0 || _slp_backend(_vec_target.arch)->lanes(&_vec_target, 0, 64, SLP_OP_MULFULL) > 1) && w == _vec_lanes(0) && _vec_has_64())
         for (k = 0; k < c->work.nr_vals; k++)
@@ -1241,17 +1261,6 @@ _vec_arm_products(slp_compiler_t c, int bits, int run, int other, flint_rand_t s
     slp_clear(p);
     _compile_drop(c, ctx);
     gr_ctx_clear(ctx);
-}
-
-/* The number of instructions of op in the code last made. */
-static slong
-_vec_count(const slp_compiler_t c, unsigned op)
-{
-    slong k, n = 0;
-
-    for (k = 0; k < c->mir.nr_ins; k++)
-        n += (c->mir.ins[k].op == op);
-    return n;
 }
 
 /* Vectors of w limbs of 32 bits from and to arrays with elements of 8 or 16, as

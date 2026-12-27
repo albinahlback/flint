@@ -1077,6 +1077,8 @@ typedef struct
     slp_struct work;            /* the program being transformed */
     slp_struct tmp;             /* the output of a pass, before work */
     slp_struct alt;             /* work done in another way */
+    slp_struct zn;              /* work over Z/nZ, before it is lowered in two ways, */
+    slp_struct low;             /* and after the first */
     slp_struct base;            /* work before its loops are widened, */
     slp_struct best;            /* and as widened in the best way so far */
     slp_mir_struct mir;
@@ -1145,15 +1147,19 @@ void _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a);
  * more than 32, its arithmetic written out on limbs (see
  * lower.c), with scratch memory from a.  how says what suits vectors of limbs of 64 bits
  * of the target: with SLP_LOWER_SIGNS to select by their top bits, for n < 2^63, instead
- * of by MINs, and with SLP_LOWER_HALVES to sum products of halves of them (for tests also
- * with SLP_LOWER_PIECE(k), 0 < k < 32, to do so over at most 2^k iterations of a loop).  The arguments, arrays and returned
- * values of q are those of p, as words, of the size they have in p.  Returns SLP_SUCCESS, or
- * SLP_ERR_UNSUPPORTED for an op that has no such form, with q then only good
- * for being cleared or reset. */
+ * of by MINs, and with SLP_LOWER_HALVES to sum products of halves of them (for tests
+ * also with SLP_LOWER_PIECE(k), 0 < k < 32, to do so over at most 2^k iterations of a
+ * loop), and with SLP_LOWER_IFMA to reduce products of them by MADD52LO and MADD52HI,
+ * if n is such that _slp_lower_has_ifma(n).  The arguments, arrays and returned
+ * values of q are those of p, as words, of the size they have in p.  Returns
+ * SLP_SUCCESS, or SLP_ERR_UNSUPPORTED for an op that has no such form, with q then
+ * only good for being cleared or reset. */
 #define SLP_LOWER_SIGNS     1
 #define SLP_LOWER_HALVES    2
+#define SLP_LOWER_IFMA      4
 #define SLP_LOWER_PIECE(k)  ((k) << 8)
 int _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr a);
+int _slp_lower_has_ifma(ulong n);
 
 /* The limb ring, held by c, that p, over Z/nZ, is lowered to if vectors are
  * used, or if it has values of several lanes, while else it is lowered to limbs

@@ -392,7 +392,12 @@ model above:
   every n, each column in a sum mod 2^64 and one of high halves, with no carries: 16
   operations a product for n < 2^63, or 18.  A loop not known to run less than about 2^31
   times is cut into blocks, reduced one by one.  In straight-line sums for greater n the
-  products are still made whole.  To come: doubles and IFMA for n of up to about 50 bits.
+  products are still made whole.
+
+  With AVX-512 IFMA and n of 33 to 50 bits, and many of 51, vectors are also lowered with
+  products of 52 bits (vpmadd52luq and vpmadd52huq, see lower.c), and the one of the two
+  estimated to take less time is kept.  To come: sums of two products or more, and loops of
+  them, by these too, and doubles for processors without.
 
   Cycles an instance by p-bench (2026-12-27; b_zadd60 and so on: 4 sums, products or
   fmas, a dot product of 4 terms, a polynomial of 4 coefficients, 7 sums and a
@@ -409,6 +414,20 @@ model above:
   | b_zdotn | 101 -> 44.7 | 100 -> 44.7 | 98.5 -> 46.1 | 79.5 -> 43.9 | 79.5 -> 43.1 | 78.2 -> 44.3 |
   | b_zsum | 15.3 -> 5.9 | 17.5 -> 5.8 | 16.4 -> 9.0 | 12.6 -> 5.3 | 13.9 -> 5.2 | 14.1 -> 7.2 |
 
+  For the first prime above 2^49, one lane -> before products of 52 bits -> with them:
+
+  | | Zen 4 | Golden Cove |
+  |---|---|---|
+  | b_zmul50 | 20.5 -> 11.7 -> 3.0 | 14.9 -> 11.1 -> 2.4 |
+  | b_zaxpy50 | 25.1 -> 13.5 -> 3.6 | 16.8 -> 12.6 -> 2.9 |
+  | b_zeval50 | 10.4 -> 13.1 -> 3.1 | 16.9 -> 12.8 -> 2.6 |
+  | b_zsum50 | 15.6 -> 5.9 -> 2.8 | 12.7 -> 5.3 -> 2.4 |
+  | b_zdot50 | 11.5 -> 5.5 | 7.6 -> 5.3 |
+  | b_zdotn50 | 110 -> 31 | 80 -> 28.4 |
+
+  On Golden Cove zdot50_v is now in vectors with AVX-512 too: 0.97 cycles a term for 1.58 of 256
+  terms, but 3.4 for 2.5 of 16.
+
   Without AVX-512 (SLP_BENCH_AVX2) products gain on Zen 4 alone, for n < 2^63 (b_zmul60
   20.2 -> 15.8, b_zmul63 25.5 -> 15.4, b_zdot60 11.3 -> 7.2, b_zaxpy60 24.8 -> 19.3, b_zeval60
   22.4 -> 16.5), and for loops of products for every n (b_zdotn60 110 -> 63.5); on Golden Cove,
@@ -420,7 +439,7 @@ model above:
   independent, and so are scalar, but for zdot50_v to zdot64_v.  Of 256 terms those take
   1.5 cycles a term on Zen 4, for 2.3 (zdot50_v 1.2), but of 16 terms 4.9 to 5.3, for 3.1, as 64
   are assumed if slp_loop_expect does not say; on Golden Cove they are left to scalars (1.58),
-  but for zdot50_v without AVX-512 (1.25).  There, without AVX-512, b_zdotn60 is too (79.5; 63.0 by 4
+  but for zdot50_v (without AVX-512 1.25).  There, without AVX-512, b_zdotn60 is too (79.5; 63.0 by 4
   lanes): its scalar loop takes 2.4 cycles a term, and is thought to take 1.5.
   Not measured at run time (slp_compiler_measure): compares, min and max are then taken
   to cost what they do on limbs of 32 bits.  Elements of less than 64 bits beside others

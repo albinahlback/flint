@@ -105,6 +105,8 @@ slp_compiler_init(slp_compiler_t c)
     slp_init(&c->work, NULL);
     slp_init(&c->tmp, NULL);
     slp_init(&c->alt, NULL);
+    slp_init(&c->zn, NULL);
+    slp_init(&c->low, NULL);
     slp_init(&c->base, NULL);
     slp_init(&c->best, NULL);
     _slp_mir_init(&c->mir);
@@ -125,6 +127,8 @@ slp_compiler_clear(slp_compiler_t c)
     slp_clear(&c->work);
     slp_clear(&c->tmp);
     slp_clear(&c->alt);
+    slp_clear(&c->zn);
+    slp_clear(&c->low);
     slp_clear(&c->base);
     slp_clear(&c->best);
     _slp_mir_clear(&c->mir);
@@ -301,36 +305,77 @@ _slp_compiler_limb(slp_compiler_t c, const slp_t p)
     return c->limb32;
 }
 
-/* q set to p, over Z/nZ, on the limbs of a ring held by c. */
+/* q set to p, over Z/nZ, on the limbs of a ring held by c; how: SLP_LOWER_IFMA or 0. */
 static int
-_lower(slp_ptr q, slp_compiler_t c, slp_srcptr p, const slp_machine_struct * mach, gr_ctx_struct * limb)
+_lower(slp_ptr q, slp_compiler_t c, slp_srcptr p, const slp_machine_struct * mach, gr_ctx_struct * limb, int how)
 {
     int status;
 
     _slp_arena_reset(&c->arena);
     _slp_reset(q, limb);
-    status = _slp_lower_nmod(q, p, (mach->signs ? SLP_LOWER_SIGNS : 0)
+    status = _slp_lower_nmod(q, p, how | (mach->signs ? SLP_LOWER_SIGNS : 0)
             | (mach->half.nr != 0 ? SLP_LOWER_HALVES : 0), &c->arena);
     if (status == SLP_SUCCESS)
         _check(q, "_slp_lower_nmod");
     return status;
 }
 
-/* c->work, if over Z/nZ, on those limbs, and optimised. */
+/* Whether p has products of vectors, which products of 52 bits may do. */
 static int
-_lower_work(slp_compiler_t c, const slp_machine_struct * mach, gr_ctx_struct * limb)
+_has_products(const slp_t p)
 {
-    int status;
+    slong ix;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        switch (p->ins[ix].op)
+        {
+            case SLP_OP_MUL: case SLP_OP_SQR: case SLP_OP_FMA:
+            case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP:
+                if (p->vals[p->ins[ix].out0].type == SLP_MAIN && p->vals[p->ins[ix].out0].lanes > 1)
+                    return 1;
+                break;
+            default:
+                break;
+        }
+    return 0;
+}
+
+/* c->work, if over Z/nZ, on those limbs and optimised, and then split (see _split).
+ * Where the target has products of 52 bits that do for n, it is lowered both with
+ * them and without, and is what is estimated to take less time. */
+static int
+_lower_split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, gr_ctx_struct * limb)
+{
+    const slp_machine_struct * mach = _slp_compiler_machine(c, t);
+    double x[2];
+    int k, two, status = SLP_SUCCESS;
 
     if (!_slp_ctx_nmod(c->work.ctx))
-        return SLP_SUCCESS;
+        return _split(c, B, t);
 
-    status = _lower(&c->tmp, c, &c->work, mach, limb);
-    if (status == SLP_SUCCESS)
+    two = (B->lanes(t, 0, _slp_ctx_limb(limb), SLP_OP_MADD52LO) > 1
+            && _slp_lower_has_ifma(NMOD_CTX(c->work.ctx).n) && _has_products(&c->work));
+    FLINT_SWAP(slp_struct, c->zn, c->work);
+    for (k = 0; k <= two && status == SLP_SUCCESS; k++)
     {
-        FLINT_SWAP(slp_struct, c->work, c->tmp);
-        _optimize_again(c, 0);
+        status = _lower(&c->work, c, &c->zn, mach, limb, k ? SLP_LOWER_IFMA : 0);
+        if (status == SLP_SUCCESS)
+        {
+            _optimize_again(c, 0);
+            status = _split(c, B, t);
+        }
+        if (status == SLP_SUCCESS && two)
+        {
+            _slp_arena_reset(&c->arena);
+            x[k] = _slp_cost(&c->work, mach, &c->arena);
+            if (k == 0)
+                FLINT_SWAP(slp_struct, c->low, c->work);
+            else if (x[1] >= x[0])
+                FLINT_SWAP(slp_struct, c->low, c->work);
+        }
     }
+    /* (the ring may be gone when this is used next) */
+    _slp_reset(&c->zn, c->limb);
     return status;
 }
 
@@ -352,7 +397,7 @@ _guards(slp_compiler_t c, slp_srcptr p, const slp_machine_struct * mach, const u
         return guard;
     }
 
-    if (_lower(&c->alt, c, p, mach, limb) != SLP_SUCCESS)
+    if (_lower(&c->alt, c, p, mach, limb, 0) != SLP_SUCCESS)
         return NULL;
     _slp_arena_reset(&c->arena);
     guard = _slp_arena_alloc(&c->arena, p->nr_ins);
@@ -450,7 +495,7 @@ _widened(double * cost, slp_compiler_t c, const slp_backend_struct * B, const sl
 
     FLINT_SWAP(slp_struct, c->work, c->tmp);
     _optimize_again(c, fp);
-    if (_lower_work(c, mach, limb) != SLP_SUCCESS || _split(c, B, t) != SLP_SUCCESS)
+    if (_lower_split(c, B, t, limb) != SLP_SUCCESS)
         return 0;
     _slp_arena_reset(&c->arena);
     *cost = _slp_cost(&c->work, mach, &c->arena);
@@ -503,7 +548,7 @@ _rests(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
         _slp_arena_reset(&c->arena);
         _slp_reset(&c->work, p->ctx);
         _slp_dce(&c->work, p, &c->arena);
-        if (_lower_work(c, _slp_compiler_machine(c, t), scalar) == SLP_SUCCESS && _split(c, B, t) == SLP_SUCCESS)
+        if (_lower_split(c, B, t, scalar) == SLP_SUCCESS)
         {
             _slp_arena_reset(&c->arena);
             y = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena);
@@ -537,10 +582,7 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
 
     v = B->lanes(t, _slp_ctx_float(wide), _slp_ctx_limb(wide), SLP_OP_BROADCAST);
     if (v == 1 || !_has_independent(&c->work))
-    {
-        status = _lower_work(c, _slp_compiler_machine(c, t), scalar);
-        return (status == SLP_SUCCESS) ? _split(c, B, t) : status;
-    }
+        return _lower_split(c, B, t, scalar);
 
     /* the loops of a constant count that can be widened as they are, then those
        of n iterations too, by one to four registers of lanes (eight were as
@@ -557,9 +599,7 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
 
     /* and as it was */
     FLINT_SWAP(slp_struct, c->work, c->base);
-    status = _lower_work(c, _slp_compiler_machine(c, t), scalar);
-    if (status == SLP_SUCCESS)
-        status = _split(c, B, t);
+    status = _lower_split(c, B, t, scalar);
     if (any && status == SLP_SUCCESS)
     {
         const slp_machine_struct * mach = _slp_compiler_machine(c, t);

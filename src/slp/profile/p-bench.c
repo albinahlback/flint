@@ -5194,7 +5194,7 @@ static const batch_kernel batch_kernels[] = {
         1, 0, 0, 0, _nm##b, 0, NULL, NULL, 0 }, \
     { "b_zsum" #b, _build_zn_sums_few, 4, 256, 2, { { BATCH_IN, 1 }, { BATCH_IN, 1 } }, \
         1, 0, 0, 0, _nm##b, 0, NULL, NULL, 0 }
-    ZN_FEW(60), ZN_FEW(63), ZN_FEW(64),
+    ZN_FEW(50), ZN_FEW(60), ZN_FEW(63), ZN_FEW(64),
 #undef ZN_FEW
 };
 

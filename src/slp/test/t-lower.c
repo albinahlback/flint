@@ -926,6 +926,85 @@ _lower_edge(slong bits, slong nr)
     return (x >= 18446744073709549568.0) ? UWORD_MAX : (ulong) x;
 }
 
+/* Products of vectors, with something added or not, modulo n of 33 to 52 bits, by
+ * products of 52 bits alone if n is such that these do, as all of up to 50 bits are. */
+static void
+_lower_ifma(flint_rand_t state)
+{
+    int bits = n_randint(state, 2) ? 49 + (int) n_randint(state, 4) : 33 + (int) n_randint(state, 20), has;
+    ulong n = (UWORD(1) << bits) - 1, x[2][24], c[2];
+    gr_ctx_t ctx, limb;
+    slp_t p, q;
+    slp_arr ap;
+    slp_val i, a, b, y, u, v, r[8];
+    slong k, j;
+
+    switch (n_randint(state, 4))
+    {
+        case 0: n -= n_randint(state, 100); break;
+        case 1: n = (n >> 1) + 2 + n_randint(state, 100); break;
+        default: n -= n_randlimb(state) & (n >> 1);
+    }
+    if ((n & (n - 1)) == 0)
+        n++;
+    has = _slp_lower_has_ifma(n);
+    if (bits <= 50 ? !has : (bits == 52 && has))
+        flint_throw(FLINT_ERROR, "slp_lower: products of 52 bits: %d for n = %wu\n", has, n);
+
+    gr_ctx_init_nmod(ctx, n);
+    gr_ctx_init_limb(limb);
+    c[0] = n_randint(state, 2) ? n - 1 - n_randint(state, 3) : 1 + n_randlimb(state) % (n - 1);
+    slp_init(p, ctx);
+    ap = slp_inplace(p, SLP_MAIN);
+    slp_arr_len(p, ap, slp_const_z64(p, 24));
+    i = slp_const_z64(p, 0);
+    u = slp_const_main(p, c);
+    slp_fit_length(p, 40, 40, 40);
+    u = slp_broadcast(p, u, 2);
+    a = slp_load_lanes(p, ap, i, 0, 2);
+    b = slp_load_lanes(p, ap, i, 2, 2);
+    y = slp_load_lanes(p, ap, i, 4, 2);
+    r[0] = slp_mul(p, a, b);
+    r[1] = slp_sqr(p, a);
+    r[2] = slp_fma(p, a, b, y);
+    r[3] = slp_mul(p, a, u);
+    r[4] = slp_fma(p, u, b, y);
+    r[5] = slp_sub(p, slp_mul(p, a, y), b);
+    r[6] = slp_sub(p, a, slp_mul(p, b, y));
+    v = slp_mul(p, b, b);
+    r[7] = slp_add(p, a, v);
+    for (k = 0; k < 8; k++)
+        slp_store(p, ap, i, 8 + 2 * (int) k, r[k]);
+
+    slp_init(q, limb);
+    if (_lower(q, p, SLP_LOWER_IFMA) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+        _lower_fail(p, q, n, "products of 52 bits: not lowered");
+    if ((_lower_count(q, SLP_OP_MADD52HI) != 0) != has
+            || (has && _lower_count(q, SLP_OP_MULHI) + _lower_count(q, SLP_OP_MULFULL) + _lower_count(q, SLP_OP_MUL) != 0))
+        _lower_fail(p, q, n, "products of 52 bits: others made");
+
+    for (k = 0; k < 20; k++)
+    {
+        for (j = 0; j < 24; j++)
+            x[0][j] = x[1][j] = n_randint(state, 3) ? n_randlimb(state) % n
+                    : n_randint(state, 4) ? n - 1 - n_randint(state, 3) : n_randint(state, 3);
+        for (j = 0; j < 2; j++)
+        {
+            void * args[1] = { x[j] };
+
+            if (slp_run(NULL, j ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                _lower_fail(p, q, n, "slp_run failed");
+        }
+        if (memcmp(x[0], x[1], sizeof(x[0])) != 0)
+            _lower_fail(p, q, n, "wrong products of 52 bits");
+    }
+
+    slp_clear(p);
+    slp_clear(q);
+    gr_ctx_clear(ctx);
+    gr_ctx_clear(limb);
+}
+
 TEST_FUNCTION_START(slp_lower, state)
 {
 #if FLINT_BITS == 64
@@ -1163,7 +1242,7 @@ TEST_FUNCTION_START(slp_lower, state)
             _lower_ctx(ctx, limb, n, e, w);
             _lower_wide(p, ctx, 2 + n_randint(state, 15), state);
             slp_init(q, limb);
-            if (_lower(q, p, 0) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+            if (_lower(q, p, (iter % 2 && w == 64) ? SLP_LOWER_IFMA : 0) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
                 _lower_fail(p, q, n, "lanes not lowered");
             _lower_check_sums(c, p, q, state, 1, 0);
             _lower_check_sums(c, p, q, state, 0, 0);
@@ -1173,11 +1252,15 @@ TEST_FUNCTION_START(slp_lower, state)
             gr_ctx_clear(limb);
         }
 
+        /* products of vectors in 52 bits: for n of 33 to 52 bits, by those alone if they do */
+        for (iter = 0; iter < 3000 * flint_test_multiplier() && k0 == 1; iter++)
+            _lower_ifma(state);
+
         /* there, sums of products of halves, over blocks of a few iterations at times */
         for (iter = 0; iter < 3000 * flint_test_multiplier() && k0 == 1; iter++)
         {
             ulong n = n_randint(state, 4) ? _vec_columns_modulus(state) : _lower_modulus(state, e);
-            int how = SLP_LOWER_HALVES | (int) n_randint(state, 2);
+            int how = SLP_LOWER_HALVES | (int) n_randint(state, 2) | (n_randint(state, 2) ? SLP_LOWER_IFMA : 0);
             gr_ctx_t ctx, limb;
             slp_t p, q;
 
@@ -1307,7 +1390,7 @@ TEST_FUNCTION_START(slp_lower, state)
             _lower_ctx(ctx, limb, n, e, w);
             _vec_columns_program(p, ctx, n, 2, state);
             slp_init(q, limb);
-            if (_lower(q, p, SLP_LOWER_HALVES | n_randint(state, 2)) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+            if (_lower(q, p, SLP_LOWER_HALVES | n_randint(state, 2) | (iter % 2 ? SLP_LOWER_IFMA : 0)) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
                 _lower_fail(p, q, n, "not lowered");
             for (i = 0; i < 4; i++)
             {
