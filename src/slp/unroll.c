@@ -103,7 +103,21 @@
  * loop that keeps more than one carry in the flags so is unrolled by the
  * factor the target asks for that (wide, 8 on x86-64, where such a loop
  * ends by jrcxz, which is slow on Zen 4, as GMP's mpn_addmul_1 runs it
- * once every 8 limbs). */
+ * once every 8 limbs).
+ *
+ * A sum of words s_0, ..., s_(m - 1), 2 <= m <= UNROLL_SUM, carried by a loop that
+ * only adds words x_0, ..., x_(m - 1) to it, by a chain of ADCs, waits for itself in
+ * each copy.  The copies then add up their words apart, in t_0, ..., t_(m - 1), and only
+ * the last adds these to the sum, by as many ADCs in all:
+ *
+ *     copy 0: t = x;  copy j > 0: t = t + x;  after the last: s = s + t
+ *
+ * modulo B^m, as before.  The last words, if their x are the constant 0, have no t: the
+ * carries go into s in each copy (a register less, and faster on Zen 4).  A loop entered between its copies carries t as well, from 0
+ * on, for the copies that it enters at: copy 0 does not read it. */
+
+/* The most words of a sum added up apart in the copies. */
+#define UNROLL_SUM      4
 
 /* The most instructions of a body that is unrolled, and the most it may
  * have for 4 copies (else 2).  ASSUMEs, and NOTs only feeding ASSUMEs, are
@@ -150,6 +164,12 @@ typedef struct
                                    than one there */
     int budget;                 /* the registers for a loop entered between
                                    its copies, or 0 if none is */
+    slong ns;                   /* the words of the sum that the copies add up
+                                   apart, or 0, */
+    slong nt;                   /* the first of them that have a t; */
+    slong sk[UNROLL_SUM];       /* its carried values, */
+    slong sa[UNROLL_SUM];       /* the ADCs that add to them, */
+    slp_val sx[UNROLL_SUM];     /* and what these add, of p */
     int seams;                  /* the loop unrolled is so entered: */
     slp_loop sl;                /* that loop of q, */
     slp_val shift, t;           /* log2(u) and t (above), of q */
@@ -842,6 +862,79 @@ _deferral(const slp_unroll_struct * o, slong ix, slong end, slong j, slong kept,
     return (kept + n <= o->carries) ? n : 0;
 }
 
+/* Finds a sum that the copies of the loop at instruction ix of p (to end) add up
+ * apart (see above), among the carried values neither merged nor deferred.  What only
+ * the first copy leaves out has skip 2: the ADCs, and facts on the last carry (which
+ * hold for a part of the sum if they do for all of it). */
+static void
+_sum(slp_unroll_struct * o, slong ix, slong end)
+{
+    slp_srcptr p = o->p;
+    slp_ins_srcptr B = p->ins + ix;
+    const uint32_t * e = _slots(p, p->ins + end);
+    slong nr = B->nr_in - 1, first, k, m, at, sl, x, y;
+
+    o->ns = o->nt = 0;
+    if (_slp_ctx_limb(p->ctx) == 0)
+        return;
+    for (first = 0; first < nr; first++)
+    {
+        slp_val cy = SLP_NONE;
+
+        for (m = 0, k = first; m < UNROLL_SUM; m++)
+        {
+            slp_val h = B->out0 + 1 + (slp_val) k;
+            slp_ins_srcptr A;
+
+            /* h is only read by an ADC, whose sum is only the next h */
+            if (o->slot[k] < 0 || o->ndef[k] != 0 || p->vals[h].type != SLP_MAIN || p->vals[h].lanes > 1
+                    || _uses_of(p, h, ix + 1, end, &at, &sl) != 1 || at == end || sl > 1)
+                break;
+            A = p->ins + at;
+            if (A->op != SLP_OP_ADC || e[k] != A->out0 || A->in[1 - sl] == h
+                    || (m == 0 ? !_is_zero(p, A->in[2]) : A->in[2] != cy)
+                    || _uses_of(p, A->out0, ix + 1, end, &x, &y) != 1)
+                break;
+            o->sk[m] = k;
+            o->sa[m] = at;
+            o->sx[m] = A->in[1 - sl];
+            cy = A->out0 + 1;
+
+            /* the next: that which takes the carry */
+            if (_uses_of(p, cy, ix + 1, end, &at, &sl) != 1 || at == end || sl != 2 || p->ins[at].op != SLP_OP_ADC)
+            {
+                m++;
+                break;
+            }
+            for (k = 0; k < nr && e[k] != p->ins[at].out0; k++)
+                ;
+            if (k == nr)
+            {
+                m = 0;
+                break;
+            }
+        }
+        if (m >= 2 && o->sa[m - 1] >= 0 && cy == p->ins[o->sa[m - 1]].out0 + 1 && _only_facts(p, cy, ix + 1, end))
+            break;
+    }
+    if (first == nr)
+        return;
+
+    o->ns = m;
+    for (o->nt = m; o->nt > 1 && _is_zero(p, o->sx[o->nt - 1]); o->nt--)
+        ;
+    for (k = 0; k < m; k++)
+        o->skip[o->sa[k]] = 2;
+    for (x = ix + 1; x < end; x++)
+        if (p->ins[x].op == SLP_OP_NOT && p->ins[x].in[0] == p->ins[o->sa[m - 1]].out0 + 1)
+        {
+            o->skip[x] = 2;
+            for (y = x + 1; y < end; y++)
+                if (p->ins[y].op == SLP_OP_ASSUME && p->ins[y].in[0] == p->ins[x].out0)
+                    o->skip[y] = 2;
+        }
+}
+
 /* Whether the loop at instruction ix of p (to end), its carried values
  * kept, deferred or split as o has it (nothing merged), may be entered
  * between its copies: whether the registers its copies need at most fit
@@ -874,6 +967,9 @@ _entered(const slp_unroll_struct * o, slong ix, slong end)
     }
     if (carries > o->carries)
         words += 2 * carries;
+    /* (the words of a sum added up apart are never read late, and are in two registers
+       each if they have a t) */
+    words -= o->ns - o->nt;
 
     for (x = ix + 1; x < end; x++)
     {
@@ -881,7 +977,7 @@ _entered(const slp_unroll_struct * o, slong ix, slong end)
         const uint32_t * s = _slots(p, ins);
         int i = (_slp_op_index(ins->op) < 0) ? -1 : ins->nr_in;
 
-        if (o->skip[x])
+        if (o->skip[x] == 1)
             continue;
 
         /* (an array once, a value from before the loop once) */
@@ -913,7 +1009,7 @@ _entered(const slp_unroll_struct * o, slong ix, slong end)
             {
                 slp_ins_srcptr di = p->ins + d;
 
-                if (o->skip[d])
+                if (o->skip[d] == 1)
                     continue;
                 for (k = 0; k < di->nr_out; k++)
                 {
@@ -935,7 +1031,8 @@ _entered(const slp_unroll_struct * o, slong ix, slong end)
  * from carried values c of q (the deferred carries after the others), with
  * its index at i, or if o->seams, each copy making its own and the copies
  * split by SEAMs (see above); the next values of the last are written to
- * next. */
+ * next.  With a sum added up apart (if u > 1), its words t are next after the
+ * others: from c if o->seams, else only written here. */
 static void
 _copies(slp_unroll_struct * o, slong ix, slong end, const slp_val * c, slp_val i,
         slong u, slp_val * next)
@@ -943,26 +1040,33 @@ _copies(slp_unroll_struct * o, slong ix, slong end, const slp_val * c, slp_val i
     slp_srcptr p = o->p;
     slp_ins_srcptr B = p->ins + ix;
     const uint32_t * e = _slots(p, p->ins + end);
-    slong nr = o->nr, nc = 0, j, k, x, y;
+    slong nr = o->nr, nc = 0, ns = (u > 1) ? o->ns : 0, nt = (u > 1) ? o->nt : 0, j, k, x, y;
+    slp_val * t;
 
     for (k = 0; k < nr; k++)
         nc += (o->slot[k] >= 0);
-    for (k = 0; k < nc + o->nd; k++)
+    nc += o->nd;
+    t = next + nc;
+    if (o->seams)
+        nc += nt;
+    for (k = 0; k < nc; k++)
         next[k] = c[k];
     for (j = 0; j < u; j++)
     {
         if (o->seams)
         {
-            slp_fit_length(o->q, 3, 2 + nc + o->nd, 1 + nc + o->nd);
+            slp_fit_length(o->q, 3, 2 + nc, 1 + nc);
             if (j > 0)
                 slp_seam(o->q, o->sl, next, next);
             i = slp_add(o->q, slp_mul_2exp(o->q, slp_loop_index(o->sl), o->shift), o->t);
         }
         for (k = 0; k < nr; k++)
             o->map[B->out0 + 1 + k] = (o->slot[k] >= 0) ? next[o->slot[k]] : o->zc;
+        for (k = 0; k < nt && j > 0; k++)
+            o->map[B->out0 + 1 + o->sk[k]] = t[k];
         for (x = ix + 1; x < end; x++)
         {
-            if (o->skip[x])
+            if (o->skip[x] == 1 || (o->skip[x] == 2 && ns != 0 && j == 0))
                 continue;
             _copy_ins(o, x, B->out0, i, (int32_t) j);
             /* (h + y + 0 adds x + y + c, and A_i adds c_i) */
@@ -971,10 +1075,18 @@ _copies(slp_unroll_struct * o, slong ix, slong end, const slp_val * c, slp_val i
                     if (o->eix[UNROLL_SPLIT * k + y] == x)
                         o->q->ins[o->q->nr_ins - 1].in[2] = next[o->pos[UNROLL_SPLIT * k + y]];
         }
+        for (k = 0; k < nt; k++)
+            t[k] = _map(o, (j == 0) ? o->sx[k] : e[o->sk[k]]);
+        for (k = nt; k < ns && j > 0; k++)
+            next[o->slot[o->sk[k]]] = _map(o, e[o->sk[k]]);
         /* (all read before the carried values change) */
         for (k = 0; k < nr; k++)
         {
             if (o->slot[k] < 0)
+                continue;
+            for (y = 0; y < ns && o->sk[y] != k; y++)
+                ;
+            if (y < ns)
                 continue;
             if (k == o->mh)
             {
@@ -1002,6 +1114,16 @@ _copies(slp_unroll_struct * o, slong ix, slong end, const slp_val * c, slp_val i
                         = _map(o, p->ins[o->dix[UNROLL_SPLIT * k + y]].in[2]);
             }
         }
+    }
+
+    if (ns != 0)
+    {
+        slp_val cy = slp_const_carry(o->q, 0), zero = slp_const_main(o->q, (ulong []) { 0 });
+
+        slp_fit_length(o->q, ns, 2 * ns, 0);
+        for (k = 0; k < ns; k++)
+            slp_adc(o->q, next + o->slot[o->sk[k]], &cy, next[o->slot[o->sk[k]]],
+                    (k < nt) ? t[k] : zero, cy);
     }
 }
 
@@ -1076,9 +1198,12 @@ _unrolled(slp_unroll_struct * o, slong ix, slong end, slong u)
         }
     }
     nc = nk + o->nd;
+    o->ns = o->nt = 0;
+    if (o->mh < 0)
+        _sum(o, ix, end);
 
-    c = flint_malloc(2 * FLINT_MAX(nc, 1) * sizeof(slp_val));
-    next = c + FLINT_MAX(nc, 1);
+    c = flint_malloc(2 * (nc + UNROLL_SUM) * sizeof(slp_val));
+    next = c + nc + UNROLL_SUM;
     for (k = 0; k < nr; k++)
         if (o->slot[k] >= 0)
             c[o->slot[k]] = _map(o, s[1 + k]);
@@ -1091,6 +1216,8 @@ _unrolled(slp_unroll_struct * o, slong ix, slong end, slong u)
     o->seams = _entered(o, ix, end);
     if (o->seams)
     {
+        for (k = 0; k < o->nt; k++)
+            c[nc++] = slp_const_main(q, (ulong []) { 0 });
         o->shift = slp_const_z64(q, sh);
         if (cn)
         {

@@ -68,7 +68,11 @@
  * that also has a mulx are made adcx, where the flags they define are
  * only read as the carry: there adc is slower than adcx (mpn_mul_1 takes
  * 1.8 cycles a limb with adc, 1.57 with adcx, as GMP has it), while
- * without a mulx it is not (mpn_add_n), and adc is the shorter.  So
+ * without a mulx it is not (mpn_add_n), and adc is the shorter.  But in loops, an adc of a
+ * constant stays one, if no adox is in the run: it takes an immediate, for which adcx
+ * needs a mov (a sum of three words, that products are added to, takes 2.04 cycles a
+ * product with adc r, 0, and 2.31 with adcx; not in straight code, where mul 4 took 6%
+ * longer).  So
  * _slp_flags knows that they write the carry alone.
  *
  * _slp_x86_peep comes after _slp_flags, before register allocation:
@@ -248,13 +252,49 @@ _slp_x86_adcx_by_mulx(const slp_mir_struct * m)
 /* The adds with carry of each straight run of m with a mulx made adcx,
  * where the flags they define are only read as the carry (see above). */
 static void
-_adcx(slp_mir_ptr m)
+_adcx(slp_mir_ptr m, slp_arena_ptr a)
 {
     slong ix, top, j;
+    char * cst = _slp_arena_alloc(a, FLINT_MAX(m->nr_vreg, 1));
+    slong * depth = _slp_arena_alloc(a, (m->nr_ins + 1) * sizeof(slong)), * at, nr = 0;
+
+    /* the loops that each instruction is in: from a label to a branch back to it */
+    memset(depth, 0, (m->nr_ins + 1) * sizeof(slong));
+    for (ix = 0; ix < m->nr_ins; ix++)
+        if (m->ins[ix].op == SLP_MIR_LABEL)
+            nr = FLINT_MAX(nr, (slong) m->ins[ix].aux + 1);
+    at = _slp_arena_alloc(a, FLINT_MAX(nr, 1) * sizeof(slong));
+    for (j = 0; j < nr; j++)
+        at[j] = -1;
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+
+        if (x->op == SLP_MIR_LABEL)
+            at[x->aux] = ix;
+        else if (x->op >= SLP_MIR_TARGET && (_slp_mop_info(m, x->op)->flags & SLP_MOP_BRANCH)
+                && (slong) x->aux < nr && at[x->aux] >= 0)
+        {
+            depth[at[x->aux]]++;
+            depth[ix]--;
+        }
+    }
+    for (ix = 0; ix < m->nr_ins; ix++)
+        depth[ix + 1] += depth[ix];
+
+    /* the registers that are only a small constant */
+    memset(cst, 0, FLINT_MAX(m->nr_vreg, 1));
+    for (ix = 0; ix < m->nr_ins; ix++)
+        for (j = 0; j < m->ins[ix].nr_def; j++)
+        {
+            uint32_t v = m->opnd[m->ins[ix].opnd + j];
+
+            cst[v] = (m->ins[ix].op == X86M_MOVI && m->ins[ix].imm == (int32_t) m->ins[ix].imm && cst[v] == 0) ? 1 : 2;
+        }
 
     for (top = 0; top < m->nr_ins; top = ix + 1)
     {
-        int mulx = 0;
+        int mulx = 0, adox = 0;
 
         for (ix = top; ix < m->nr_ins; ix++)
         {
@@ -264,6 +304,7 @@ _adcx(slp_mir_ptr m)
                     && (_slp_mop_info(m, op)->flags & SLP_MOP_BRANCH)))
                 break;
             mulx |= (op == X86M_MULX);
+            adox |= (op == X86M_ADOX);
         }
         if (!mulx)
             continue;
@@ -273,6 +314,9 @@ _adcx(slp_mir_ptr m)
             unsigned op = m->ins[j].op;
             const uint32_t * o = m->opnd + m->ins[j].opnd;
 
+            if ((op == X86M_ADCS || op == X86M_ADC) && !adox && depth[j] > 0
+                    && cst[o[m->ins[j].nr_def + 1]] == 1)
+                continue;
             if (op == X86M_ADCS && _slp_flags_read(m, o[1]) == SLP_FLAGS_CARRY)
                 m->ins[j].op = X86M_ADCX;
             else if (op == X86M_ADC)
@@ -658,7 +702,7 @@ _slp_x86_fold(slp_mir_ptr m, slp_arena_ptr a)
     int any = 0;
 
     if (_slp_x86_adcx_by_mulx(m))
-        _adcx(m);
+        _adcx(m, a);
 
     _count(m, a, &nr_use, &at, &nr_def, &def, &dead);
 

@@ -539,8 +539,20 @@ model above:
   many instructions with the moves as without.  So it is when they run that differs, perhaps
   as ports are given to instructions as they are issued, by their place in the cycle (see
   uiCA, arXiv 2107.14210); that was not shown.  The chain of carries (one step a
-  product) has no slack for any delay.  To be done: add up the products of the copies of
-  an unrolled loop first, and only that to the sum, which takes as many instructions.
+  product) has no slack for any delay.  So the copies of an unrolled loop add up their
+  products first, and only that to the sum (2026-12-28, see unroll.c), which takes as many
+  instructions.  Cycles a product for n = 256, before and after:
+
+  | | M4 | Zen 4 | Xeon |
+  |---|---|---|---|
+  | dot | 0.79 / 0.79 | 1.83 / 1.78 | 1.67 / 1.47 |
+  | nm_dot2 | 0.81 / 0.81 | 1.89 / 1.84 | 1.74 / 1.55 |
+  | nm_dot3 | 1.34 / 1.09 | 2.22 / 2.20 | 1.61 / 1.55 |
+
+  With it, an adc of a constant in a loop stays an adc on Zen 4 (submul_1 4% faster, but
+  poly1305 3% slower).  To be done: sums of two words that are known not to overflow by
+  adcx and adox in turns, for even and odd products, which keeps the additions off the
+  ports of the products.  By hand that was the fastest on Zen 4.
 - **the mark of independence proved**, instead of only trusted
   (slp_loop_independent; slp_run checks it when debugging), at least in
   simple cases.

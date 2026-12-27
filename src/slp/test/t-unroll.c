@@ -374,6 +374,54 @@ _ut_addmul_c(slp_t p, gr_ctx_t limb, int kind)
         slp_return(p, w);
 }
 
+/* A sum of m words in r, that the products a[i] b are added to for i < n, the words
+ * above them by the last zeros being 0 and the others a[i], each addition with its
+ * operands in either order (swap).  Kinds: 1, the first word is also read by an op on
+ * the products; 2, the last carry is added up; 3, a carry goes in; 4, there is a fact
+ * on the last carry; 5, the first word as added to is also read. */
+static void
+_ut_sum(slp_t p, gr_ctx_t limb, int m, int zeros, int kind, int swap)
+{
+    slp_val n, b, i0, zl, a, s[6], next[6], x[6], cy;
+    slp_arr rp, ap;
+    slp_loop l;
+    int k, nr = m + (kind == 2 || kind == 5);
+
+    slp_init(p, limb);
+    slp_fit_length(p, 48, 64, 24);
+    rp = slp_inplace(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    n = slp_scalar(p, SLP_Z64);
+    b = slp_scalar(p, SLP_MAIN);
+    slp_arr_len(p, rp, slp_const_z64(p, 6));
+    slp_arr_len(p, ap, n);
+    i0 = slp_const_z64(p, 0);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    cy = slp_const_carry(p, kind == 3);
+    for (k = 0; k < nr; k++)
+        s[k] = slp_load(p, rp, i0, k);
+    l = slp_loop_begin(p, n, 0, 1, nr, s);
+    for (k = 0; k < nr; k++)
+        s[k] = slp_loop_carried(l, k);
+    a = slp_load(p, ap, l.index, 0);
+    slp_mulfull(p, &x[0], &x[1], a, b);
+    for (k = 2; k < m; k++)
+        x[k] = (k >= m - zeros) ? zl : a;
+    if (kind == 1)
+        x[1] = slp_xor(p, x[1], s[0]);
+    for (k = 0; k < m; k++)
+        slp_adc(p, &next[k], &cy, ((swap >> k) & 1) ? x[k] : s[k], ((swap >> k) & 1) ? s[k] : x[k], cy);
+    if (kind == 2)
+        next[m] = slp_sel(p, cy, a, s[m]);
+    if (kind == 5)
+        next[m] = slp_xor(p, s[m], next[0]);
+    if (kind == 4)
+        slp_assume(p, slp_not(p, cy));
+    slp_loop_end(p, l, next, s);
+    for (k = 0; k < nr; k++)
+        slp_store(p, rp, i0, k, s[k]);
+}
+
 TEST_FUNCTION_START(slp_unroll, state)
 {
     slong iter, nr_unrolled = 0;
@@ -805,6 +853,101 @@ TEST_FUNCTION_START(slp_unroll, state)
         if (seamed == 0)
             TEST_FUNCTION_FAIL("addmul_1: no loop entered between its copies\n");
         _ut_seamed += seamed;
+        gr_ctx_clear(limb);
+    }
+
+    /* sums of 2 to 4 words that nothing else reads are added up apart in the copies
+       (see unroll.c): a loop entered between them then carries their words too, but
+       for those that only carries go into, and in the copies of others the sum is
+       only read after the last product; and they are as before for every n */
+    {
+        gr_ctx_t limb;
+        slong nr_seen[2][2] = { { 0, 0 }, { 0, 0 } };
+
+        gr_ctx_init_limb(limb);
+        for (iter = 0; iter < 400 * flint_test_multiplier(); iter++)
+        {
+            slp_t p, q;
+            slong nr, where, j, ix = -1, last = -1, first = -1;
+            int m = 2 + (int) n_randint(state, 4), zeros = (int) n_randint(state, m - 1);
+            int kind = (int) n_randint(state, 6), extra, seams, apart, carried, is;
+            int64_t n = (int64_t) n_randint(state, 21);
+            ulong r[2][6], x[20], b;
+            void * args[4];
+
+            /* (the fact holds if the last word stays small) */
+            if (kind == 4 && zeros == 0)
+                kind = 0;
+            if (kind != 0 && m > 4)
+                m = 4, zeros = FLINT_MIN(zeros, 2);
+            extra = (kind == 2 || kind == 5);
+            apart = (m <= 4 && (kind == 0 || kind == 4));
+
+            _ut_sum(p, limb, m, zeros, kind, (int) n_randint(state, 32));
+            slp_init(q, limb);
+            _slp_arena_reset(&a);
+            _ut_p = p;
+            _ut_q = q;
+            nr = _slp_unroll(q, p, 1, 4, n_randint(state, 2) ? 32 : 0, &a);
+            if (nr != 1 || slp_verify(&where, q) != SLP_SUCCESS)
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("sum of %d words (kind %d): %wd loops unrolled, or invalid\n", m, kind, nr);
+            }
+
+            seams = (_ut_count(q, SLP_OP_SEAM) != 0);
+            for (j = 0; j < q->nr_ins; j++)
+            {
+                if (q->ins[j].op == SLP_OP_LOOP_BEGIN)
+                    ix = j;
+                if (q->ins[j].op == SLP_OP_MULFULL)
+                    last = j;
+            }
+            carried = q->ins[ix].nr_in - 1;
+            if (seams)
+                is = (carried > m + extra);
+            else
+            {
+                /* (the first reader of the first word) */
+                const slp_val h = q->ins[ix].out0 + 1;
+
+                for (j = q->nr_ins - 1; j > ix; j--)
+                    if ((q->ins[j].op == SLP_OP_ADC || q->ins[j].op == SLP_OP_XOR)
+                            && (q->ins[j].in[0] == h || q->ins[j].in[1] == h))
+                        first = j;
+                is = (first > last);
+            }
+            nr_seen[seams][is]++;
+            if (is != apart || (seams && carried != m + extra + (apart ? m - zeros : 0)))
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("sum of %d words (%d of them 0, kind %d): %d carried, apart %d\n",
+                        m, zeros, kind, carried, is);
+            }
+
+            b = n_randtest(state);
+            for (j = 0; j < 20; j++)
+                x[j] = n_randtest(state);
+            for (j = 0; j < 6; j++)
+                r[0][j] = r[1][j] = (kind == 4 && j == m - 1) ? 0 : n_randtest(state);
+            for (j = 0; j < 2; j++)
+            {
+                args[0] = r[j]; args[1] = x; args[2] = &n; args[3] = &b;
+                if (slp_run(NULL, j ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                    TEST_FUNCTION_FAIL("sum of %d words (kind %d): run failed\n", m, kind);
+            }
+            if (memcmp(r[0], r[1], sizeof(r[0])) != 0)
+            {
+                _ut_print();
+                TEST_FUNCTION_FAIL("sum of %d words (kind %d): differs at n = %wd\n", m, kind, (slong) n);
+            }
+
+            _ut_p = _ut_q = NULL;
+            slp_clear(q);
+            slp_clear(p);
+        }
+        if (nr_seen[0][0] == 0 || nr_seen[0][1] == 0 || nr_seen[1][0] == 0 || nr_seen[1][1] == 0)
+            TEST_FUNCTION_FAIL("sums of words: not all kinds seen\n");
         gr_ctx_clear(limb);
     }
 

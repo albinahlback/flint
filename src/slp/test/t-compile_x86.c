@@ -385,6 +385,32 @@ _cx_accumulate3(slp_compiler_t c, gr_ctx_t ctx, int swap, flint_rand_t state)
         flint_printf("%wd copies in the loop\n", _cx_copies(c));
         ok = 0;
     }
+    /* (on Zen 4, whose adcs beside a mulx are adcx, those of the third word are adc r, 0
+       all the same: three in the copies, and one after) */
+    if (ok)
+    {
+        slp_target_struct t;
+        slp_opts_struct opts;
+        slp_code_t code;
+        slong x = 0, i = 0;
+
+        _cx_target(&t, &opts, SLP_X86_BMI2 | SLP_X86_ADX);
+        t.model = SLP_MODEL_ZEN4;
+        slp_code_init(code);
+        ok = (slp_compile(code, c, p, &opts) == SLP_SUCCESS);
+        for (k = 0; ok && k < c->mir.nr_ins; k++)
+        {
+            x += (c->mir.ins[k].op == X86M_ADCX);
+            i += (c->mir.ins[k].op == X86M_ADCI || c->mir.ins[k].op == X86M_ADCSI);
+        }
+        if (x != 4 || i != 4)
+        {
+            _slp_mir_print(&c->mir);
+            flint_printf("%wd adcx, %wd adc of a constant\n", x, i);
+            ok = 0;
+        }
+        slp_code_clear(code);
+    }
     slp_clear(p);
     return ok;
 }
