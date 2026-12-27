@@ -238,7 +238,7 @@ _batches(flint_rand_t state, slp_compiler_t c)
             TIME(texists, h += _slp_exists(_slp_arena_alloc(&a, p[k]->nr_ins + 1), p[k], &a));
             TIME(tguards, guard = _slp_arena_alloc(&a, b[k]->nr_ins + 1);
                     _slp_guards(guard, b[k], B->machine(&t), lanes, &a); h += guard[0]);
-            TIME(tcut, h += _slp_cut(q, m[k], 8, 4, 0, &a));
+            TIME(tcut, h += _slp_cut(q, m[k], 8, 4, 0, 0, &a));
             TIME(twiden, h += _slp_widen(q, b[k], NULL, 4, 0, &a));
             TIME(tsplit, h += _slp_split(q, w[k], lanes, &a));
             TIME(tcost, h += _slp_cost(v[k], B->machine(&t), &a));

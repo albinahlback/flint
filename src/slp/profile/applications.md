@@ -434,7 +434,8 @@ model above:
   | zdot50_v, 16 terms | 2.96 -> 3.54 | 2.5 -> 1.69 |
 
   (zdot50_v by term; _nmod_vec_dot takes 0.46 and 0.29, or 3.3 and 2.4.  On Zen 4 the 16
-  terms are 4 iterations, of a loop chosen for the 64 that are assumed.)
+  terms are 4 iterations, of a loop chosen for the 64 that were assumed;
+  see "Loops of unknown length" for the times since.)
 
   By doubles, for the same prime, before -> now, without AVX-512 (SLP_BENCH_AVX2) and on the
   M4; with AVX-512 IFMA the products of 52 bits are still taken:
@@ -459,10 +460,8 @@ model above:
   chosen by the sign of a - n (a blend), as a min takes six instructions.  On the M4
   estimates are nearly equal, and choose wrongly by up to 15 % (b_zdot63 7.0 by one
   lane, 8.1 as chosen).  Loops over one array (zmul62 and so on) are not marked
-  independent, and so are scalar, but for zdot50_v to zdot64_v.  Of 256 terms those take
-  1.5 cycles a term on Zen 4, for 2.3, but of 16 terms 4.9 to 5.3, for 3.1, as 64
-  are assumed if slp_loop_expect does not say; on Golden Cove they are left to scalars (1.58),
-  but for zdot50_v (without AVX-512 1.25).  There, without AVX-512, b_zdotn60 is too (79.5; 63.0 by 4
+  independent, and so are scalar, but for zdot50_v to zdot64_v (see "Loops of unknown
+  length"; without AVX-512 they are left to scalars on Golden Cove, but for zdot50_v).  There, without AVX-512, b_zdotn60 is too (79.5; 63.0 by 4
   lanes): its scalar loop takes 2.4 cycles a term, and is thought to take 1.5.
   Not measured at run time (slp_compiler_measure): compares, min and max are then taken
   to cost what they do on limbs of 32 bits.  Elements of less than 64 bits beside others
@@ -1506,6 +1505,27 @@ Slower are the max of doubles on the Xeon with 256 bits (n = 6 to 31, by 12 to 3
 axpy for n = 2 to 5 if each call updates the same array: what a masked store has written is
 then loaded by the next call before it is in the cache, which takes 24 to 37 cycles.  With
 an array for each call the vectors take 9 (doubles), as long as scalars or less.
+
+### Loops of unknown length
+
+If slp_loop_expect says nothing, 64 iterations were assumed, and a dot of 16 terms could
+take 1.6 times as long as by scalars.  Now such a loop gets code for every n (2026-12-27):
+as it was for n < T, for the T from which on vectors are estimated to gain (_least in
+compiler.c); pieces of one register from there on; and for sums, which add up lanes at the
+end, those of 2 or 4 registers only from n = 8 W on.  W is chosen for 512 iterations.
+Cycles a term by p-bench, before and after:
+
+| | n | Zen 4 | after | without AVX-512 | after | Xeon | after | without AVX-512 | after |
+|---|---|---|---|---|---|---|---|---|---|
+| zdot50_v | 16 | 3.45 | 1.48 | 3.38 | 2.52 | 1.69 | 2.00 | 3.89 | 1.94 |
+| | 256 | 0.59 | 0.62 | 1.10 | 1.08 | 0.46 | 0.48 | 1.25 | 1.28 |
+| zdot62_v | 16 | 4.90 | 2.74 | 3.10 | 3.28 | 2.50 | 2.60 | 2.50 | 2.50 |
+| | 256 | 1.42 | 1.37 | 2.28 | 1.59 | 1.58 | 1.45 | 1.58 | 1.59 |
+| zdot64_v | 16 | 5.12 | 3.04 | 2.89 | 3.27 | 2.41 | 2.56 | 2.40 | 2.44 |
+| | 256 | 1.46 | 1.45 | 2.20 | 1.59 | 1.57 | 1.49 | 1.57 | 1.57 |
+
+On the M4 these change by 4% at most.  Loops of which something is said, and batches, are
+as before.  To compile a loop of unknown length takes 1.1 to 2.1 times as long.
 
 ### Reading instructions, and which W for short loops
 

@@ -110,6 +110,7 @@ slp_compiler_init(slp_compiler_t c)
     slp_init(&c->low, NULL);
     slp_init(&c->base, NULL);
     slp_init(&c->best, NULL);
+    slp_init(&c->one, NULL);
     _slp_mir_init(&c->mir);
     c->code.data = NULL;
     c->code.len = 0;
@@ -133,6 +134,7 @@ slp_compiler_clear(slp_compiler_t c)
     slp_clear(&c->low);
     slp_clear(&c->base);
     slp_clear(&c->best);
+    slp_clear(&c->one);
     _slp_mir_clear(&c->mir);
     flint_free(c->code.data);
     flint_free(c->costs);
@@ -466,14 +468,70 @@ _runs(const slp_t p, int w)
  * are done by then, and so take the largest W.) */
 #define VECTORS 1.05
 
+/* Whether ins begins a loop that may be cut and of which it is not known how often
+ * it runs. */
+static int
+_unknown(const slp_t p, slp_ins_srcptr ins)
+{
+    return ins->op == SLP_OP_LOOP_BEGIN && ins->flags == SLP_INS_INDEPENDENT
+        && p->vals[((slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0])[0]].kind != SLP_VAL_CONST;
+}
+
+/* Says that the loops of p for which that is so are expected to run n times, and
+ * marks these in set, or, with n = 0, that it is not known for those marked. */
+static void
+_expect(slp_t p, uint8_t * set, double n)
+{
+    slong ix;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_ptr ins = p->ins + ix;
+
+        if (n != 0)
+            set[ix] = _unknown(p, ins);
+        if (set[ix])
+        {
+            slp_loop l = { ins->out0, ins->nr_in - 1 };
+
+            ins->flags = SLP_INS_INDEPENDENT;
+            if (n != 0)
+                slp_loop_expect(p, l, n);
+        }
+    }
+}
+
+/* The estimated time of p, of a call of it if call is set, with those loops run n
+ * times, or if n = 0 as often as is assumed. */
+static double
+_cost_at(slp_compiler_t c, slp_ptr p, const slp_machine_struct * mach, double n, int call)
+{
+    uint8_t * set = NULL;
+    double x;
+
+    if (n != 0)
+    {
+        set = flint_malloc(FLINT_MAX(p->nr_ins, 1));
+        _expect(p, set, n);
+    }
+    _slp_arena_reset(&c->arena);
+    x = call ? _slp_call_cost(p, mach, &c->arena) : _slp_cost(p, mach, &c->arena);
+    if (n != 0)
+    {
+        _expect(p, set, 0);
+        flint_free(set);
+    }
+    return x;
+}
+
 /* Sets c->work to c->base with its loops widened, after those of n iterations
  * are cut into pieces of w, then v, if w is not 0, on limbs of the ring limb if it is
  * over Z/nZ, and cost to its estimated time.  rest is how to do the rests, if there
- * are masks for that (SLP_REST_...).  Returns 0 if there is nothing to be widened, or
- * cut, or it can not be done. */
+ * are masks for that (SLP_REST_...), and few as _slp_cut has it.  Returns 0 if there
+ * is nothing to be widened, or cut, or it can not be done. */
 static int
 _widened(double * cost, slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t,
-        gr_ctx_struct * limb, int w, int v, int rest, uint32_t fp)
+        gr_ctx_struct * limb, int w, int v, int rest, int few, uint32_t fp)
 {
     gr_ctx_struct * ctx = c->base.ctx;
     const slp_machine_struct * mach = _slp_compiler_machine(c, t);
@@ -490,7 +548,7 @@ _widened(double * cost, slp_compiler_t c, const slp_backend_struct * B, const sl
         if (w != 0)
         {
             _slp_reset(&c->work, ctx);
-            if (_slp_cut(&c->work, &c->base, w, (w > v) ? v : 0, rest, &c->arena) == 0)
+            if (_slp_cut(&c->work, &c->base, w, (w > v) ? v : 0, rest, few, &c->arena) == 0)
                 return 0;
             _check(&c->work, "_slp_cut");
             p = &c->work;
@@ -511,68 +569,101 @@ _widened(double * cost, slp_compiler_t c, const slp_backend_struct * B, const sl
     _optimize_again(c, fp);
     if (_lower_split(c, B, t, limb) != SLP_SUCCESS)
         return 0;
-    _slp_arena_reset(&c->arena);
-    *cost = _slp_cost(&c->work, mach, &c->arena);
+    *cost = _cost_at(c, &c->work, mach, (few != 0) ? SLP_TRIPS_FAR : 0, 0);
     return 1;
+}
+
+/* From how many iterations on, less than SLP_TRIPS_FAR, vectors are estimated to be
+ * worth it for the loops of c->base of which it is not known how often they run, or
+ * that if they are not.  far is the estimated time of a call with these run
+ * SLP_TRIPS_FAR times, in pieces of the v lanes of a register.  The time is taken to be
+ * that of v iterations up to v, and to grow linearly from there on. */
+static int
+_least(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, gr_ctx_struct * limb,
+        int v, double far, uint32_t fp)
+{
+    const slp_machine_struct * mach = _slp_compiler_machine(c, t);
+    uint8_t * set = flint_malloc(c->base.nr_ins);
+    int ok, lo = 0, hi = SLP_TRIPS_FAR;
+    double x, near;
+
+    _expect(&c->base, set, v);
+    ok = _widened(&x, c, B, t, limb, v, v, SLP_REST_MASKED, 0, fp);
+    _expect(&c->base, set, 0);
+    flint_free(set);
+    if (!ok)
+        return 1;
+    near = _cost_at(c, &c->work, mach, 0, 1);
+
+    /* (vectors win for hi, or it is the most, and not for lo) */
+    while (hi - lo > 1)
+    {
+        int n = (lo + hi) / 2;
+
+        x = near + FLINT_MAX(n - v, 0) * (far - near) / (SLP_TRIPS_FAR - v);
+        if (VECTORS * x < _cost_at(c, &c->one, mach, n, 1))
+            hi = n;
+        else
+            lo = n;
+    }
+    return hi;
 }
 
 /* How to do the rests of the loops of c->base, by pieces of the v lanes of a
  * register: under masks, but only after whole pieces if v - 1 iterations in all are
- * estimated to take DEAR times that of scalars (of the ring scalar if over Z/nZ) or
- * more, as where the lanes of a sum are dear to add up.  (What loops of a few
- * iterations take is estimated at about half, as the misprediction of their ends is
- * not seen.) */
+ * estimated to take DEAR times that of scalars (c->one) or more, as where the lanes of
+ * a sum are dear to add up.  (What loops of a few iterations take is estimated at about half, as the misprediction of their ends is
+ * not seen.)  Where it is not known how often they run, _least says when. */
 #define DEAR 2.0
 
 static int
 _rests(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, gr_ctx_struct * limb,
-        gr_ctx_struct * scalar, int v, uint32_t fp)
+        int v, uint32_t fp)
 {
     slp_ptr p = &c->base;
     uint8_t lanes[SLP_OP_COUNT], * flags;
-    double x, y;
+    double x[2];
     slong ix;
-    int sums = 0, res = SLP_REST_MASKED;
+    int sums = 0, res = SLP_REST_MASKED, k, ok = 0;
 
     _lanes(lanes, B, t, limb);
     if (lanes[SLP_OP_LOAD_IF] <= 1)
         return SLP_REST_SINGLE;
     for (ix = 0; ix < p->nr_ins; ix++)
-        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN && (p->ins[ix].flags & SLP_INS_INDEPENDENT))
+        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN && (p->ins[ix].flags & SLP_INS_INDEPENDENT)
+                && !_unknown(p, p->ins + ix))
             sums |= (p->ins[ix].nr_in > 1);
     if (!sums)
         return res;
 
     /* (with what is expected of the loops set to that) */
     flags = flint_malloc(p->nr_ins);
-    for (ix = 0; ix < p->nr_ins; ix++)
+    for (k = 0; k < 2; k++)
     {
-        flags[ix] = p->ins[ix].flags;
-        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN && (p->ins[ix].flags & SLP_INS_INDEPENDENT))
-        {
-            slp_loop l;
+        slp_ptr q = (k == 0) ? p : &c->one;
 
-            l.index = p->ins[ix].out0;
-            l.nr_carried = p->ins[ix].nr_in - 1;
-            slp_loop_expect(p, l, v - 1);
-        }
-    }
-    if (_widened(&x, c, B, t, limb, v, v, SLP_REST_MASKED, fp))
-    {
-        _slp_arena_reset(&c->arena);
-        _slp_reset(&c->work, p->ctx);
-        _slp_dce(&c->work, p, &c->arena);
-        if (_lower_split(c, B, t, scalar) == SLP_SUCCESS)
+        if (k != 0)
+            flags = flint_realloc(flags, q->nr_ins);
+        for (ix = 0; ix < q->nr_ins; ix++)
         {
-            _slp_arena_reset(&c->arena);
-            y = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena);
-            if (x > DEAR * y)
-                res = SLP_REST_AFTER;
+            flags[ix] = q->ins[ix].flags;
+            if (q->ins[ix].op == SLP_OP_LOOP_BEGIN && (q->ins[ix].flags & SLP_INS_INDEPENDENT))
+            {
+                slp_loop l = { q->ins[ix].out0, q->ins[ix].nr_in - 1 };
+
+                slp_loop_expect(q, l, v - 1);
+            }
         }
+        if (k == 0)
+            ok = _widened(x, c, B, t, limb, v, v, SLP_REST_MASKED, 0, fp);
+        else
+            x[1] = _cost_at(c, q, _slp_compiler_machine(c, t), 0, 0);
+        for (ix = 0; ix < q->nr_ins; ix++)
+            q->ins[ix].flags = flags[ix];
     }
-    for (ix = 0; ix < p->nr_ins; ix++)
-        p->ins[ix].flags = flags[ix];
     flint_free(flags);
+    if (ok && x[0] > DEAR * x[1])
+        res = SLP_REST_AFTER;
     return res;
 }
 
@@ -581,8 +672,10 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
 {
     const slp_backend_struct * B = _slp_backend(t->arch);
     gr_ctx_struct * ctx = c->work.ctx, * wide = ctx, * scalar = ctx;
+    const slp_machine_struct * mach = _slp_compiler_machine(c, t);
     double cost = 0, x;
-    int status, any = 0, v, w, rest;
+    int status, any = 0, v, w, rest, few = 0, at_v = 0, far;
+    slong ix;
 
     /* Z/nZ is lowered after widening, as what it is lowered to for sums is no
        longer seen to be one.  Elements of 32 bits or fewer are computed with in
@@ -598,41 +691,55 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     if (v == 1 || !_has_independent(&c->work))
         return _lower_split(c, B, t, scalar);
 
-    /* the loops of a constant count that can be widened as they are, then those
-       of n iterations too, by one to four registers of lanes (eight were as
-       often worse than better, sums too) */
+    /* as it is, */
     FLINT_SWAP(slp_struct, c->base, c->work);
-    rest = _rests(c, B, t, wide, scalar, v, fp);
-    for (w = 0; w <= 4 * v; w = (w == 0) ? v : 2 * w)
-        if (_widened(&x, c, B, t, wide, w, v, rest, fp) && (!any || (_runs(&c->base, w) ? MORE : 1) * x < cost))
-        {
-            FLINT_SWAP(slp_struct, c->best, c->work);
-            cost = x;
-            any = 1;
-        }
-
-    /* and as it was */
-    FLINT_SWAP(slp_struct, c->work, c->base);
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->work, ctx);
+    _slp_dce(&c->work, &c->base, &c->arena);
     status = _lower_split(c, B, t, scalar);
-    if (any && status == SLP_SUCCESS)
+    if (status == SLP_SUCCESS)
     {
-        const slp_machine_struct * mach = _slp_compiler_machine(c, t);
+        FLINT_SWAP(slp_struct, c->one, c->work);
+        for (ix = 0; ix < c->base.nr_ins; ix++)
+            few |= _unknown(&c->base, c->base.ins + ix);
+        far = few ? SLP_TRIPS_FAR : 0;
 
-        _slp_arena_reset(&c->arena);
-        cost = _slp_call_cost(&c->best, mach, &c->arena);
-        _slp_arena_reset(&c->arena);
-        any = (VECTORS * cost < _slp_call_cost(&c->work, mach, &c->arena));
-    }
-    if (any)
-    {
-        FLINT_SWAP(slp_struct, c->best, c->work);
-        status = SLP_SUCCESS;
+        /* the loops of a constant count that can be widened as they are, then those
+           of n iterations too, by one to four registers of lanes (eight were as
+           often worse than better, sums too) */
+        rest = _rests(c, B, t, wide, v, fp);
+        for (w = 0; w <= 4 * v; w = (w == 0) ? v : 2 * w)
+        {
+            if (!_widened(&x, c, B, t, wide, w, v, rest, few, fp))
+                continue;
+            if (!any || (_runs(&c->base, w) ? MORE : 1) * x < cost)
+            {
+                FLINT_SWAP(slp_struct, c->best, c->work);
+                cost = x;
+                any = 1;
+                at_v = (w == v);
+            }
+            /* (now it is known what it takes to run often) */
+            if (w == v && few != 0)
+                few = _least(c, B, t, wide, v, _cost_at(c, at_v ? &c->best : &c->work, mach, far, 1), fp);
+        }
+        if (at_v && few > (rest == SLP_REST_SINGLE ? v : 1) && _widened(&x, c, B, t, wide, v, v, rest, few, fp))
+            FLINT_SWAP(slp_struct, c->best, c->work);
+
+        if (any)
+            any = (few < SLP_TRIPS_FAR && VECTORS * _cost_at(c, &c->best, mach, far, 1)
+                    < _cost_at(c, &c->one, mach, far, 1));
+        if (any)
+            FLINT_SWAP(slp_struct, c->work, c->best);
+        else
+            FLINT_SWAP(slp_struct, c->work, c->one);
     }
 
     /* (the ring may be gone when these are used next) */
     _slp_reset(&c->alt, c->limb);
     _slp_reset(&c->base, c->limb);
     _slp_reset(&c->best, c->limb);
+    _slp_reset(&c->one, c->limb);
     return status;
 }
 

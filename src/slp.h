@@ -1091,6 +1091,7 @@ typedef struct
     slp_struct low;             /* and after the best so far */
     slp_struct base;            /* work before its loops are widened, */
     slp_struct best;            /* and as widened in the best way so far */
+    slp_struct one;             /* and not widened, but lowered and split */
     slp_mir_struct mir;
     slp_buf_struct code;        /* the machine code of the last compilation */
     slp_target_struct host;     /* detected at init */
@@ -1247,12 +1248,15 @@ int _slp_sums(uint8_t * op, const slp_t p, slong begin, slong end, slp_arena_ptr
  * empty.  The last rest is a loop that runs as often as there are iterations left
  * (SLP_REST_SINGLE), or, where it can be, one of as many as before for _slp_widen, of
  * which only those do anything (SLP_REST_MASKED), or this but if there were fewer
- * from the start and there are sums (SLP_REST_AFTER).  Of nested loops only the
- * innermost that can be is, and only if it loads or stores consecutive elements.
- * Scratch memory comes from a.  q must be empty and not p. */
+ * from the start and there are sums (SLP_REST_AFTER).  A loop of which it is not
+ * known how often it runs (see slp_loop_expect) is taken to run SLP_TRIPS times if
+ * few = 0; else it is done as it was if it turns out to run fewer than few times,
+ * and sums in pieces of v < w, if not 0, unless it runs many times.  Of nested loops only the innermost that can be is, and only if it loads or
+ * stores consecutive elements.  Scratch memory comes from a.  q must be empty and
+ * not p. */
 enum { SLP_REST_SINGLE, SLP_REST_MASKED, SLP_REST_AFTER };
 
-slong _slp_cut(slp_t q, const slp_t p, int w, int v, int masks, slp_arena_ptr a);
+slong _slp_cut(slp_t q, const slp_t p, int w, int v, int masks, int few, slp_arena_ptr a);
 
 /* Sets q to p with its loops of a constant count from 2 to 64, whose
  * iterations are said to be independent and which carry nothing but sums, replaced
@@ -2158,7 +2162,8 @@ SLP_INLINE void slp_loop_independent(slp_t p, slp_loop l)
  * once), after slp_loop_begin.  It is only used to choose between ways of doing
  * the same, such as how many iterations to compute at once in vectors, so that
  * code is no less right if it is wrong.  If nothing is said, and the count is
- * no constant, 64 is assumed.
+ * no constant, vectors are used from as many iterations on as they are estimated to
+ * be worth it for, and more of them at once if there are many; else 64 is assumed.
  *
  * It is kept as a number k in the lower bits of the flags of the LOOP_BEGIN, 0
  * if nothing is known, that stands for _slp_expect_value(k): up to 64 with 8 steps
