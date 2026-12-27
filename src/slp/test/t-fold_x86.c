@@ -629,6 +629,9 @@ TEST_FUNCTION_START(slp_fold_x86, state)
             { X86M_VXORPD,   1, 0, 1 },
             { X86M_VFMADD,   1, 0, 1 },
             { X86M_VFNMSUB,  0, 0, 1 },
+            { X86M_VPMADD52LUQ, 0, 0, 1 },
+            { X86M_VPMADD52HUQ, 0, 9, 1 },
+            { X86M_VPMADD52HUQ, 0, 7, 0 },
             /* no such op, or its lanes are of 64 bits */
             { X86M_VMOVSHDUP, 1, 0, 0 },
             { X86M_VPMULUDQ, 1, 0, 0 },
@@ -658,7 +661,8 @@ TEST_FUNCTION_START(slp_fold_x86, state)
         {
             uint32_t v[4], q, t, e, d, b;
             slong nr_op = 0, nr_merge = 0, nr_mov = 0, k;
-            int fma = (s[i].op == X86M_VFMADD || s[i].op == X86M_VFNMSUB), one = (s[i].op == X86M_VMOVSHDUP), ok;
+            int fma = (s[i].op == X86M_VFMADD || s[i].op == X86M_VFNMSUB
+                    || s[i].op == X86M_VPMADD52LUQ || s[i].op == X86M_VPMADD52HUQ), one = (s[i].op == X86M_VMOVSHDUP), ok;
             slp_mins_ptr z;
 
             _slp_mir_reset(&m, SLP_ARCH_X86_64);

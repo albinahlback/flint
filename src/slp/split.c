@@ -37,8 +37,8 @@
  * lanes, as no target has that for vectors.
  *
  * A LOAD_IF or STORE_IF by lanes, or by one condition for all, is an if around
- * loads or stores, and a BITS by lanes shifts and masks: no target need have
- * them on scalars.
+ * loads or stores, a BITS by lanes shifts and masks, and a MADD52LO or MADD52HI
+ * a product, shifts and a sum: no target need have them on scalars.
  *
  * So every program is split into one that the target can do, if maybe
  * slowly. */
@@ -458,6 +458,26 @@ _bits(slp_split_struct * o, slong ix)
         _part_from_lanes(o, r, j);
 }
 
+/* The MADD52LO or MADD52HI op on scalars t of q. */
+static slp_val
+_madd52(slp_split_struct * o, slp_op_t op, const uint32_t * t)
+{
+    slp_ptr q = o->q;
+    slp_val k = slp_const_z64(q, 12), a;
+
+    slp_fit_length(q, 5, 5, 0);
+    if (op == SLP_OP_MADD52LO)
+        /* (the bits from 52 on of the product, and of its factors, go) */
+        a = slp_mul_2exp(q, slp_mullo(q, t[0], t[1]), k);
+    else
+    {
+        /* the bits from 40 on of the product, as it is taken times 2^24 */
+        a = slp_mul_2exp(q, t[0], k);
+        a = slp_mulhi(q, a, (t[0] == t[1]) ? a : slp_mul_2exp(q, t[1], k));
+    }
+    return slp_add(q, slp_div_2exp(q, a, k), t[2]);
+}
+
 static int
 _instruction(slp_split_struct * o, slong ix)
 {
@@ -469,7 +489,7 @@ _instruction(slp_split_struct * o, slong ix)
     slp_val r = ins->out0, a;
     uint32_t t[8];
     slong k;
-    int l, j, w, vec, lanes, count;
+    int l, j, w, vec, lanes, count, madd = (op == SLP_OP_MADD52LO || op == SLP_OP_MADD52HI);
 
     if (op == SLP_OP_LOAD_IF || op == SLP_OP_STORE_IF)
         return _conditional(o, ix);
@@ -482,7 +502,7 @@ _instruction(slp_split_struct * o, slong ix)
     /* (an EXTRACT, an ANY and a STORE have no result that is a vector) */
     lanes = (op == SLP_OP_EXTRACT || op == SLP_OP_ANY || op == SLP_OP_STORE) ? p->vals[s[0]].lanes
           : (r != SLP_NONE) ? p->vals[r].lanes : 1;
-    if (op <= SLP_OP_FI || lanes == 1)
+    if (op <= SLP_OP_FI || (lanes == 1 && !madd))
         return _parts(o, ix);
 
     switch (op)
@@ -617,6 +637,11 @@ _instruction(slp_split_struct * o, slong ix)
         {
             for (k = 0; k < ins->nr_in; k++)
                 t[k] = _part(o, s[k], (k == 1 && count) ? 0 : j);
+            if (madd && _part_lanes(o, r, j, &l) == 1)
+            {
+                o->part[o->at[r] + j] = _madd52(o, op, t);
+                continue;
+            }
             a = _append(o, ins, ins->nr_in, ins->nr_in, t, ins->nr_out)->out0;
             for (k = 0; k < ins->nr_out; k++)
             {
@@ -631,6 +656,11 @@ _instruction(slp_split_struct * o, slong ix)
     {
         for (k = 0; k < ins->nr_in; k++)
             t[k] = _lane(o, s[k], (k == 1 && count) ? 0 : l);
+        if (madd)
+        {
+            o->lane[o->at[r] + l] = _madd52(o, op, t);
+            continue;
+        }
         a = _append(o, ins, ins->nr_in, ins->nr_in, t, ins->nr_out)->out0;
         for (k = 0; k < ins->nr_out; k++)
         {

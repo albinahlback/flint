@@ -513,6 +513,28 @@ int _slp_top_tests(uint8_t * top, const slp_t p);
 int _slp_half_products(uint8_t * half, const slp_t p);
 slp_val _slp_half_of(const slp_t p, slp_val v);
 
+/* Append a MADD52LO or MADD52HI to p, over limbs of 64 bits, as slp_fma does an FMA:
+ * c plus the low, or high, 52 bits of the product of a mod 2^52 and b mod 2^52.  They are
+ * not for users: only with AVX-512 IFMA, and on vectors, are they one instruction (see
+ * the lanes of the target), and else a product, shifts and a sum. */
+FLINT_FORCE_INLINE slp_val
+_slp_madd52lo(slp_t p, slp_val a, slp_val b, slp_val c)
+{
+    slp_val r = slp_fma(p, a, b, c);
+
+    p->ins[p->nr_ins - 1].op = SLP_OP_MADD52LO;
+    return r;
+}
+
+FLINT_FORCE_INLINE slp_val
+_slp_madd52hi(slp_t p, slp_val a, slp_val b, slp_val c)
+{
+    slp_val r = slp_fma(p, a, b, c);
+
+    p->ins[p->nr_ins - 1].op = SLP_OP_MADD52HI;
+    return r;
+}
+
 /* A product of vectors of limbs of 32 bits is made on x86-64 as two vectors of
  * 64-bit products, and joining those into its high and low halves takes four
  * instructions.  These ops on a pair of halves can work on the numbers
@@ -1220,6 +1242,10 @@ typedef enum
                                                with AVX-512) */
     X86M_VPMULUDQ,                          /* fd; fa, fb: the products, of 64 bits,
                                                of the even lanes */
+    X86M_VPMADD52LUQ, X86M_VPMADD52HUQ,     /* fd; fd, fa, fb: fd plus the low 52 bits,
+                                               or the high ones, of the products of
+                                               the low 52 bits of lanes of 64 bits
+                                               (AVX-512 IFMA) */
     X86M_VPADDQ,                            /* fd; fa, fb: sums of 64 bits */
     X86M_VPSRLQ,                            /* fd; fa, imm: lanes of 64 bits by imm < 64 */
     X86M_VMOVSHDUP, X86M_VMOVSLDUP,         /* fd; fa: each odd lane also in the even

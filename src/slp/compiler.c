@@ -246,13 +246,19 @@ _has_rest(const slp_t p)
 
 /* Whether p has ops that _slp_split takes away on scalars too. */
 static int
-_has_conditional(const slp_t p)
+_has_split_ops(const slp_t p)
 {
     slong ix;
 
     for (ix = 0; ix < p->nr_ins; ix++)
-        if (p->ins[ix].op == SLP_OP_LOAD_IF || p->ins[ix].op == SLP_OP_STORE_IF || p->ins[ix].op == SLP_OP_BITS)
-            return 1;
+        switch (p->ins[ix].op)
+        {
+            case SLP_OP_LOAD_IF: case SLP_OP_STORE_IF: case SLP_OP_BITS:
+            case SLP_OP_MADD52LO: case SLP_OP_MADD52HI:
+                return 1;
+            default:
+                break;
+        }
     return 0;
 }
 
@@ -265,7 +271,7 @@ _split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
     uint8_t lanes[SLP_OP_COUNT];
     int status;
 
-    if (!_has_lanes(&c->work) && !_has_conditional(&c->work))
+    if (!_has_lanes(&c->work) && !_has_split_ops(&c->work))
         return SLP_SUCCESS;
 
     _lanes(lanes, B, t, ctx);

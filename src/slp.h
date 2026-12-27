@@ -86,6 +86,11 @@ slp_type_t;
  * UDIVREM_2BY1 divides the two-limb hi * 2^64 + lo by d, where d is
  * normalised (its top bit is set), hi < d and dinv = n_preinvert_limb(d).
  *
+ * MADD52LO and MADD52HI, over limbs of 64 bits, take the product of a mod 2^52
+ * and b mod 2^52, below 2^104, and add its low 52 bits, or its high 52 bits,
+ * to c (mod 2^64, as ADD).  The compiler makes them, for arithmetic modulo n,
+ * where the processor has them; there is no function here to append them.
+ *
  * INV over the limb ring is the inverse modulo 2^w of an odd limb.  slp_run
  * fails with GR_DOMAIN on an even one, for which compiled code, that has no
  * way to fail, gives an unspecified limb.
@@ -235,6 +240,9 @@ typedef enum
     SLP_OP_ROTR,            /* (a, k) -> a rotated right by k mod w */
     SLP_OP_CTZ,
     SLP_OP_POPCNT,
+    SLP_OP_MADD52LO,        /* (a, b, c) -> c + (a' b' mod 2^52), with a' =
+                             * a mod 2^52 and b' = b mod 2^52 */
+    SLP_OP_MADD52HI,        /* (a, b, c) -> c + floor(a' b' / 2^52) */
     SLP_OP_ROUND,           /* (a) -> a to the nearest integer, ties to even */
     SLP_OP_FLOOR,
     SLP_OP_CEIL,

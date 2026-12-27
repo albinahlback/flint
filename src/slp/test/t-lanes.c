@@ -793,7 +793,8 @@ _lanes_test_program(int w, ulong seed, slp_compiler_t c, flint_rand_t state, gr_
                 LANES_FAIL("split: %s on a vector\n", slp_op_info[ins->op].name);
             /* (never on scalars, which no target has) */
             if ((ins->op == SLP_OP_STORE_IF && p[3]->vals[p[3]->ext[ins->in[0]]].lanes != lanes[ins->op])
-                    || ((ins->op == SLP_OP_LOAD_IF || ins->op == SLP_OP_BITS) && p[3]->vals[ins->out0].lanes == 1))
+                    || ((ins->op == SLP_OP_LOAD_IF || ins->op == SLP_OP_BITS
+                            || ins->op == SLP_OP_MADD52LO || ins->op == SLP_OP_MADD52HI) && p[3]->vals[ins->out0].lanes == 1))
                 LANES_FAIL("split: %s left\n", slp_op_info[ins->op].name);
         }
     }

@@ -660,6 +660,60 @@ _cost_512(slp_compiler_t c)
     }
 }
 
+/* Loops of nr sums by MADD52LO and MADD52HI: an iteration takes the 4 cycles of one, or
+ * what the units take, two of which do them; on Zen 4, those of 512 bits at half the
+ * rate. */
+static void
+_cost_madds(slp_compiler_t c)
+{
+    slp_target_struct t;
+    int k, nr, j;
+
+    memset(&t, 0, sizeof(t));
+    t.arch = SLP_ARCH_X86_64;
+    t.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_EVEX | SLP_X86_AVX512IFMA;
+    for (k = 0; k < 4; k++)
+        for (nr = 2; nr <= 16; nr += 7)
+        {
+            int zmm = k % 2, w = zmm ? 8 : 4;
+            double x, want;
+            slp_val i, a, b, v[16];
+            slp_arr z;
+            slp_loop l;
+            slp_t p;
+
+            t.vector_bits = zmm ? 512 : 256;
+            t.model = (k / 2) ? SLP_MODEL_GOLDEN_COVE : SLP_MODEL_ZEN4;
+            if (_slp_backend(t.arch)->lanes(&t, 0, 64, SLP_OP_MADD52HI) != w)
+                flint_throw(FLINT_ERROR, "madd52: not on %d lanes\n", w);
+
+            slp_init(p, c->limb);
+            z = slp_inplace(p, SLP_MAIN);
+            slp_arr_len(p, z, slp_const_z64(p, 18 * w));
+            i = slp_const_z64(p, 0);
+            a = slp_const_z64(p, 1000);
+            slp_fit_length(p, 60, 80, 40);
+            for (j = 0; j < nr; j++)
+                v[j] = slp_load_lanes(p, z, i, j * w, w);
+            l = slp_loop_begin(p, a, 1000, 1, nr, v);
+            a = slp_load_lanes(p, z, i, 16 * w, w);
+            b = slp_load_lanes(p, z, i, 17 * w, w);
+            for (j = 0; j < nr; j++)
+                v[j] = (j % 2) ? _slp_madd52hi(p, a, b, slp_loop_carried(l, j)) : _slp_madd52lo(p, a, b, slp_loop_carried(l, j));
+            slp_loop_end(p, l, v, v);
+            for (j = 0; j < nr; j++)
+                slp_store(p, z, i, j * w, v[j]);
+
+            _slp_arena_reset(&c->arena);
+            x = _slp_cost(p, _slp_backend(t.arch)->machine(&t), &c->arena) / 1000;
+            want = FLINT_MAX(4, (k == 1) ? nr : nr / 2.0);
+            if (x < 0.9 * want || x > 1.1 * want)
+                flint_throw(FLINT_ERROR, "madd52: %d sums of %d lanes, model %d: %f cycles, not %f\n",
+                        nr, w, (int) t.model, x, want);
+            slp_clear(p);
+        }
+}
+
 /* A call takes as long as call jumps: on top of those of a loop, but not of what else
  * it does, if that is less, or if that is what takes the time. */
 static void
@@ -1373,6 +1427,7 @@ TEST_FUNCTION_START(slp_cost, state)
         _cost_pairs(c, SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_BMI2 | (kind ? SLP_X86_EVEX : 0),
                 (kind == 2) ? 512 : 256);
     _cost_512(c);
+    _cost_madds(c);
     _cost_narrow(c);
     _cost_halves(c);
     _cost_widths(c);

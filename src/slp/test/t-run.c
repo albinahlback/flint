@@ -22,6 +22,7 @@
 #include "gr.h"
 #include "dfloat.h"
 #include "slp.h"
+#include "../jit.h"
 
 /* Catching flint_throw: while _run_expect_throw is set, a throw jumps back
  * to _run_jmp instead of aborting. */
@@ -545,7 +546,8 @@ static const slp_op_t _limb_ops[] = {
     SLP_OP_ROTL, SLP_OP_ROTR, SLP_OP_NOT, SLP_OP_AND, SLP_OP_OR, SLP_OP_XOR,
     SLP_OP_MIN, SLP_OP_MAX, SLP_OP_CLZ, SLP_OP_EQ, SLP_OP_NE, SLP_OP_LT, SLP_OP_LE,
     SLP_OP_ADC, SLP_OP_SBB, SLP_OP_DIV, SLP_OP_REM, SLP_OP_DIVREM, SLP_OP_INV,
-    SLP_OP_SET_Z64, SLP_OP_GET_Z64, SLP_OP_CTZ, SLP_OP_POPCNT };
+    SLP_OP_SET_Z64, SLP_OP_GET_Z64, SLP_OP_CTZ, SLP_OP_POPCNT, SLP_OP_MADD52LO,
+    SLP_OP_MADD52HI };
 
 static int
 _is_count(slp_op_t op)
@@ -579,6 +581,8 @@ _run_limb_prog(slp_t p, slp_op_t op)
         case SLP_OP_MULLO:    r = slp_mullo(p, x, y); break;
         case SLP_OP_MULHI:    r = slp_mulhi(p, x, y); break;
         case SLP_OP_MULFULL:  slp_mulfull(p, &r, &r2, x, y); break;
+        case SLP_OP_MADD52LO: r = _slp_madd52lo(p, x, y, z); break;
+        case SLP_OP_MADD52HI: r = _slp_madd52hi(p, x, y, z); break;
         case SLP_OP_FMA:      r = slp_fma(p, x, y, z); break;
         case SLP_OP_SQR:      r = slp_sqr(p, x); break;
         case SLP_OP_MUL_2EXP: r = slp_mul_2exp(p, x, y); break;
@@ -639,6 +643,16 @@ _run_limb_ref(uint64_t * r, slp_op_t op, ulong x, ulong y, ulong z, int w)
         case SLP_OP_MULLO: fmpz_mul(t, a, b); r[0] = LOW(t); break;
         case SLP_OP_SQR: fmpz_mul(t, a, a); r[0] = LOW(t); break;
         case SLP_OP_FMA: fmpz_mul(t, a, b); fmpz_add(t, t, c); r[0] = LOW(t); break;
+        case SLP_OP_MADD52LO:
+        case SLP_OP_MADD52HI:
+            fmpz_fdiv_r_2exp(a, a, 52);
+            fmpz_fdiv_r_2exp(b, b, 52);
+            fmpz_mul(t, a, b);
+            if (op == SLP_OP_MADD52LO) fmpz_fdiv_r_2exp(t, t, 52);
+            else fmpz_fdiv_q_2exp(t, t, 52);
+            fmpz_add(t, t, c);
+            r[0] = LOW(t);
+            break;
         case SLP_OP_MULHI: fmpz_mul(t, a, b); fmpz_fdiv_q_2exp(t, t, w); r[0] = fmpz_get_ui(t); break;
         case SLP_OP_MULFULL:
             fmpz_mul(t, a, b);
@@ -1984,6 +1998,8 @@ TEST_FUNCTION_START(slp_run, state)
             {
                 slp_op_t op = _limb_ops[i];
 
+                if (w != 64 && (slp_op_info[op].flags & SLP_OP_LIMB64))
+                    continue;
                 slp_init(p, u);
                 _run_limb_prog(p, op);
                 for (n = 0; n < 200 * flint_test_multiplier(); n++)
@@ -2035,6 +2051,14 @@ TEST_FUNCTION_START(slp_run, state)
             if (slp_verify(NULL, p) != ((w == 64) ? SLP_SUCCESS : SLP_ERR_TYPE))
                 TEST_FUNCTION_FAIL("divrem_preinv at width %d\n", w);
             slp_clear(p);
+            for (n = 0; n < 2; n++)
+            {
+                slp_init(p, u);
+                _run_limb_prog(p, n ? SLP_OP_MADD52HI : SLP_OP_MADD52LO);
+                if (slp_verify(NULL, p) != ((w == 64) ? SLP_SUCCESS : SLP_ERR_TYPE))
+                    TEST_FUNCTION_FAIL("madd52 at width %d\n", w);
+                slp_clear(p);
+            }
             gr_ctx_clear(u);
         }
     }

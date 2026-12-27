@@ -3003,7 +3003,7 @@ static int
 _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
     slp_op_t op = (slp_op_t) ins->op;
-    uint32_t a, b, d;
+    uint32_t a, b, d, t;
     unsigned mop;
     int inv;
 
@@ -3080,6 +3080,15 @@ _limbs(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
         case SLP_OP_FMA:
             d = _mul_low(o, s[0], s[1]);
             d = _vop(o, X86M_VPADDD, d, _get(o, s[2]));
+            break;
+
+        case SLP_OP_MADD52LO:
+        case SLP_OP_MADD52HI:
+            b = _get(o, s[1]);
+            mop = (op == SLP_OP_MADD52LO) ? X86M_VPMADD52LUQ : X86M_VPMADD52HUQ;
+            t = _copy(o, _get(o, s[2]), SLP_NOREG);
+            d = _fpr(o);
+            _op(o, mop, 1, 3, OPS(d, t, a, b));
             break;
 
         default:

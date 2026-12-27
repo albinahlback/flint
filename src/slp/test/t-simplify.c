@@ -17,6 +17,7 @@
 #include "gr.h"
 #include "dfloat.h"
 #include "slp.h"
+#include "../jit.h"
 
 /* The programs being checked, printed on failure. */
 static const slp_struct * _simplify_p = NULL;
@@ -758,6 +759,53 @@ TEST_FUNCTION_START(slp_simplify, state)
                     || slp_run(rq, q, args, SLP_RUN_DEBUG) != GR_SUCCESS
                     || rp[0] != rq[0] || rp[1] != rq[1])
                 TEST_FUNCTION_FAIL("assume: x = %wu, y = %wu, k = %wd\n", xv, yv, (slong) kv);
+        }
+
+        _simplify_p = _simplify_q = NULL;
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(limb);
+    }
+
+    /* a MADD52LO and a MADD52HI, each made twice in a loop with the factors swapped:
+       one of each, before the loop */
+    {
+        gr_ctx_t limb;
+        slp_t p, q;
+        slp_val x, y, z, n, u, v;
+        slp_loop l;
+
+        gr_ctx_init_limb(limb);
+        slp_init(p, limb);
+        slp_init(q, limb);
+        slp_fit_length(p, 20, 30, 10);
+        x = slp_scalar(p, SLP_MAIN);
+        y = slp_scalar(p, SLP_MAIN);
+        z = slp_scalar(p, SLP_MAIN);
+        n = slp_scalar(p, SLP_Z64);
+        l = slp_loop_begin(p, n, 0, 1, 1, &z);
+        u = slp_xor(p, _slp_madd52lo(p, x, y, z), slp_rotl(p, slp_loop_carried(l, 0), slp_loop_index(l)));
+        u = slp_add(p, slp_mul(p, u, _slp_madd52hi(p, y, x, z)), _slp_madd52lo(p, y, x, z));
+        u = slp_sub(p, u, _slp_madd52hi(p, x, y, z));
+        slp_loop_end(p, l, &u, &v);
+        slp_return(p, v);
+
+        _simplify_p = p;
+        _simplify_q = q;
+        _simplify_dce(q, p);
+        if (_simplify_count(q, SLP_OP_MADD52LO) != 1 || _simplify_count(q, SLP_OP_MADD52HI) != 1
+                || _simplify_depth(q, SLP_OP_MADD52LO, 0) != 0 || _simplify_depth(q, SLP_OP_MADD52HI, 0) != 0)
+            TEST_FUNCTION_FAIL("madd52: factors swapped, in a loop\n");
+        for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
+        {
+            ulong w[3] = { n_randtest(state), n_randtest(state), n_randtest(state) };
+            int64_t k = n_randint(state, 4);
+            uint64_t rp[2], rq[2];
+            void * args[4] = { w, w + 1, w + 2, &k };
+
+            if (slp_run(rp, p, args, SLP_RUN_DEBUG) != GR_SUCCESS || slp_run(rq, q, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                    || rp[0] != rq[0])
+                TEST_FUNCTION_FAIL("madd52: not equivalent\n");
         }
 
         _simplify_p = _simplify_q = NULL;

@@ -285,6 +285,8 @@ const slp_mop_info_struct _slp_x86_mop_info[] = {
     { "vpcmpud", X86_VPCMPEQD_Y, F_VPCMP, 1, 2, 0 },
     { "vpcmpgtq", X86_VPCMPGTQ, F_VRRR, 1, 2, 0 },
     { "vpmuludq", X86_VPMULUDQ, F_VRRR, 1, 2, 0 },
+    { "vpmadd52luq", X86_VPMADD52LUQ, F_VFMA, 1, 3, TI },
+    { "vpmadd52huq", X86_VPMADD52HUQ, F_VFMA, 1, 3, TI },
     { "vpaddq", X86_VPADDQ, F_VRRR, 1, 2, 0 },
     { "vpsrlq", X86_VPSRLQ | X86_L256, F_VSHI, 1, 1, 0 },
     { "vmovshdup", X86_VMOVSHDUP, F_VRR, 1, 1, 0 },
@@ -513,6 +515,9 @@ _lanes(const slp_target_struct * t, int fl, int limb, slp_op_t op)
             case SLP_OP_NOT: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR: case SLP_OP_ANY:
             case SLP_OP_PERM:
                 return 8 * _slp_x86_vec(t) / limb;
+            case SLP_OP_MADD52LO: case SLP_OP_MADD52HI:
+                return (limb == 64 && (t->features & SLP_X86_EVEX) == SLP_X86_EVEX
+                            && (t->features & SLP_X86_AVX512IFMA)) ? _slp_x86_vec(t) / 8 : 1;
             /* (by mask registers) */
             case SLP_OP_BITS: case SLP_OP_LOAD_IF: case SLP_OP_STORE_IF:
                 return ((t->features & SLP_X86_EVEX) == SLP_X86_EVEX) ? 8 * _slp_x86_vec(t) / limb : 1;
@@ -970,6 +975,8 @@ static const slp_op_cost_struct _zen4_evex_cost64[SLP_OP_COUNT] = {
     [SLP_OP_MAX] = { 1, 1, 2, Z4_FADD },
     [SLP_OP_MULHI] = { 13, 13, 9, Z4_FP },
     [SLP_OP_MULFULL] = { 16, 15, 10, Z4_FP },
+    [SLP_OP_MADD52LO] = { 1, 1, 4, Z4_FMUL },
+    [SLP_OP_MADD52HI] = { 1, 1, 4, Z4_FMUL },
 };
 
 static const slp_op_cost_struct _zen4_zmm_cost64[SLP_OP_COUNT] = {
@@ -977,6 +984,8 @@ static const slp_op_cost_struct _zen4_zmm_cost64[SLP_OP_COUNT] = {
     [SLP_OP_MAX] = { 1, 2, 2, Z4_FADD },
     [SLP_OP_MULHI] = { 13, 26, 9, Z4_FP },
     [SLP_OP_MULFULL] = { 16, 30, 10, Z4_FP },
+    [SLP_OP_MADD52LO] = { 1, 2, 4, Z4_FMUL },
+    [SLP_OP_MADD52HI] = { 1, 2, 4, Z4_FMUL },
 };
 
 /* (vpminuq and vpmaxuq take three cycles, by one port, and vpmullq 15 and is three
@@ -992,6 +1001,8 @@ static const slp_op_cost_struct _gc_ymm_cost64[SLP_OP_COUNT] = {
     [SLP_OP_FMA] = { 4, 4, 16, GC_FP },
     [SLP_OP_MULHI] = { 13, 13, 11, GC_FP },
     [SLP_OP_MULFULL] = { 16, 15, 12, GC_FP },
+    [SLP_OP_MADD52LO] = { 1, 1, 4, GC_FMUL },
+    [SLP_OP_MADD52HI] = { 1, 1, 4, GC_FMUL },
 };
 
 static const slp_op_cost_struct _gc_avx2_cost64[SLP_OP_COUNT] = {
@@ -1018,6 +1029,8 @@ static const slp_op_cost_struct _gc_zmm_cost64[SLP_OP_COUNT] = {
     [SLP_OP_FMA] = { 4, 4, 16, GC_ZFP },
     [SLP_OP_MULHI] = { 13, 13, 11, GC_ZFP },
     [SLP_OP_MULFULL] = { 16, 15, 12, GC_ZFP },
+    [SLP_OP_MADD52LO] = { 1, 1, 4, GC_ZFP },
+    [SLP_OP_MADD52HI] = { 1, 1, 4, GC_ZFP },
 };
 
 /* Loads, stores, and these by a mask, of vectors of limbs from and to elements of

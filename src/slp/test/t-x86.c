@@ -573,6 +573,12 @@ static const struct { uint8_t len; uint8_t ref[15]; const char * as; } _x86_gold
     { 5, { 0xc4, 0x41, 0x1d, 0xf4, 0xcb }, "vpmuludq ymm9, ymm12, ymm11" },
     { 6, { 0x62, 0xe1, 0xed, 0x28, 0xf4, 0xcb }, "vpmuludq ymm17, ymm2, ymm3" },
     { 6, { 0x62, 0xf1, 0xcd, 0x40, 0xf4, 0xcb }, "vpmuludq zmm1, zmm22, zmm3" },
+    { 6, { 0x62, 0xf2, 0xed, 0x28, 0xb4, 0xcb }, "vpmadd52luq ymm1, ymm2, ymm3" },
+    { 6, { 0x62, 0x52, 0x9d, 0x28, 0xb5, 0xcb }, "vpmadd52huq ymm9, ymm12, ymm11" },
+    { 6, { 0x62, 0x12, 0xed, 0x40, 0xb4, 0xc6 }, "vpmadd52luq zmm8, zmm18, zmm30" },
+    { 6, { 0x62, 0xe2, 0xcd, 0x40, 0xb5, 0xcb }, "vpmadd52huq zmm17, zmm22, zmm3" },
+    { 6, { 0x62, 0xf2, 0xcd, 0x41, 0xb4, 0xcb }, "vpmadd52luq zmm1 {k1}, zmm22, zmm3" },
+    { 6, { 0x62, 0x52, 0xed, 0x29, 0xb5, 0xcd }, "vpmadd52huq ymm9 {k1}, ymm2, ymm13" },
     { 4, { 0xc5, 0xfe, 0x16, 0xca }, "vmovshdup ymm1, ymm2" },
     { 6, { 0x62, 0xb1, 0x7e, 0x28, 0x16, 0xca }, "vmovshdup ymm1, ymm18" },
     { 6, { 0x62, 0x61, 0x7e, 0x48, 0x16, 0xfa }, "vmovshdup zmm31, zmm2" },
@@ -1778,6 +1784,18 @@ _x86_encode(uint8_t * out, unsigned * len)
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx(s, x86_zmm(X86_VPMULUDQ), 1, 22, 3);
     s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VPMADD52LUQ, 1, 2, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, X86_VPMADD52HUQ, 9, 12, 11);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_zmm(X86_VPMADD52LUQ), 8, 18, 30);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_vx(s, x86_zmm(X86_VPMADD52HUQ), 17, 22, 3);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex(s, x86_zmm(X86_VPMADD52LUQ), 1, 22, 3, 1);
+    s = out + X86_MAX_LEN * n;
+    len[n++] = x86_evex(s, X86_VPMADD52HUQ, 9, 2, 13, 1);
+    s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx(s, X86_VMOVSHDUP, 1, 0, 2);
     s = out + X86_MAX_LEN * n;
     len[n++] = x86_vx(s, X86_VMOVSHDUP, 1, 0, 18);
@@ -2104,6 +2122,9 @@ static const struct { uint8_t len; uint8_t c[15]; } _x86_reject[] = {
     { 5, { 0xc4, 0xe1, 0xed, 0xfe, 0xcb } },    /* (W 1) */
     { 6, { 0x62, 0xf1, 0x6d, 0xa9, 0xfe, 0xcb } },    /* vpaddd under a mask, zeroing */
     { 6, { 0x62, 0xf1, 0xed, 0x29, 0xf4, 0xcb } },    /* vpmuludq under a mask */
+    { 6, { 0x62, 0xf2, 0xed, 0xc9, 0xb4, 0xcb } },    /* vpmadd52luq under a mask, zeroing */
+    { 6, { 0x62, 0xf2, 0xed, 0x28, 0xb4, 0x08 } },    /* vpmadd52luq from memory */
+    { 6, { 0x62, 0xf2, 0x6d, 0x28, 0xb4, 0xcb } },    /* (W 0) */
     { 6, { 0x62, 0xf2, 0x6d, 0x29, 0x15, 0xcb } },    /* vprolvd under a mask */
     { 6, { 0x62, 0xf2, 0x6d, 0xa9, 0xb8, 0xcb } },    /* vfmadd231ps under a mask, zeroing */
     { 7, { 0x62, 0xf3, 0x6d, 0x28, 0x1e, 0xcb, 0x05 } },    /* vpcmpnltud */

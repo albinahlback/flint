@@ -15,6 +15,7 @@
 #include "fmpz.h"
 #include "gr.h"
 #include "slp.h"
+#include "jit.h"
 
 /* The generator keeps, for every value, what it may be at run time, given
  * the spec: a range [lo, hi] for Z64, and (over Z) a bound hi on the bits
@@ -1251,6 +1252,14 @@ _gen_main(slp_gen * g, slp_op_t op)
                 _res(g, r, 0, ba + 1);
                 _res(g, r1, 0, bb);
             }
+            break;
+
+        case SLP_OP_MADD52LO:
+        case SLP_OP_MADD52HI:
+            c = _pick(g, SLP_MAIN);
+            _room(g);
+            r = (op == SLP_OP_MADD52LO) ? _slp_madd52lo(p, a, b, c) : _slp_madd52hi(p, a, b, c);
+            _res(g, r, 0, 0);
             break;
 
         case SLP_OP_DIVREM_PREINV:

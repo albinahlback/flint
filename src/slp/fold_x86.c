@@ -466,6 +466,7 @@ _by_lanes(unsigned op)
         case X86M_VPMINUD: case X86M_VPMAXUD:
             return 1;
         case X86M_VFMADD: case X86M_VFMSUB: case X86M_VFNMADD: case X86M_VFNMSUB:
+        case X86M_VPMADD52LUQ: case X86M_VPMADD52HUQ:
             return 2;
         default:
             return 0;

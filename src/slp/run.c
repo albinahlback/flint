@@ -616,7 +616,7 @@ _op_carry(slp_runner * R, slp_op_t op, const uint32_t * s, slp_val r)
     X(EQ) X(NE) X(LT) X(LE) X(ADC) X(SBB) X(DIV) X(REM) X(DIVREM) X(INV) \
     X(ROTL) X(ROTR) X(SET_Z64) X(GET_Z64) X(CTZ) X(POPCNT)
 
-#define LIMB_OPS(X) UINT_OPS(X) X(DIVREM_PREINV) X(UDIVREM_2BY1)
+#define LIMB_OPS(X) UINT_OPS(X) X(DIVREM_PREINV) X(UDIVREM_2BY1) X(MADD52LO) X(MADD52HI)
 
 /* a rotated left by k mod w, for a below 2^w */
 static ulong
@@ -741,6 +741,9 @@ _op_limb(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, i
         case SLP_OP_SQR:   W(r) = a * a; break;
         case SLP_OP_FMA:   W(r) = a * b + c; break;
         case SLP_OP_MULHI: umul_ppmm(hi, lo, a, b); W(r) = hi; break;
+        /* (a' b' 2^12, or with 2^24 its high limb, a' b' / 2^40) */
+        case SLP_OP_MADD52LO: W(r) = c + ((a * b) << 12 >> 12); break;
+        case SLP_OP_MADD52HI: umul_ppmm(hi, lo, a << 12, b << 12); W(r) = c + (hi >> 12); break;
         case SLP_OP_MULFULL:
             umul_ppmm(hi, lo, a, b);
             W(r) = lo;

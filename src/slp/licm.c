@@ -155,6 +155,8 @@ _slp_safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int fl
         case SLP_OP_MULLO:
         case SLP_OP_MULHI:
         case SLP_OP_MULFULL:
+        case SLP_OP_MADD52LO:
+        case SLP_OP_MADD52HI:
         case SLP_OP_ADC:
         case SLP_OP_SBB:
             return type == SLP_MAIN && limb;

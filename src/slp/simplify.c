@@ -576,7 +576,8 @@ STATIC_ASSERT(SLP_OP_BROADCAST <= 64);
 static const uint64_t _commutes = BIT(SLP_OP_ADD) | BIT(SLP_OP_MUL) | BIT(SLP_OP_MULLO)
     | BIT(SLP_OP_MULHI) | BIT(SLP_OP_MULFULL) | BIT(SLP_OP_FMA) | BIT(SLP_OP_AND)
     | BIT(SLP_OP_OR) | BIT(SLP_OP_XOR) | BIT(SLP_OP_MIN) | BIT(SLP_OP_MAX)
-    | BIT(SLP_OP_EQ) | BIT(SLP_OP_NE) | BIT(SLP_OP_ADC);
+    | BIT(SLP_OP_EQ) | BIT(SLP_OP_NE) | BIT(SLP_OP_ADC) | BIT(SLP_OP_MADD52LO)
+    | BIT(SLP_OP_MADD52HI);
 
 /* The ops of two or more operands that _identity may simplify, which it
  * does only if the second operand is a constant or equals the first. */

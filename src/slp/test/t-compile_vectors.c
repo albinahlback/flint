@@ -1526,6 +1526,105 @@ _vec_merged(slp_compiler_t c)
     return (slong) ((x[0] - x[1]) / 100 + 0.5);
 }
 
+/* MADD52LO and MADD52HI on vectors of w limbs of 64 bits, sums of them carried by a loop,
+ * some under a mask: each one instruction, if the target has it and w is the lanes
+ * of its registers, and otherwise by lanes; also on scalars alone (w = 1). */
+static void
+_vec_madds(slp_compiler_t c, int w, flint_rand_t state)
+{
+    int ifma = (_vec_target.arch == SLP_ARCH_X86_64 && (_vec_target.features & SLP_X86_EVEX) == SLP_X86_EVEX
+            && (_vec_target.features & SLP_X86_AVX512IFMA));
+    int whole = ifma && w == _vec_lanes(0), loop = n_randint(state, 2);
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a;
+    slp_val i, q, nt, v[4], u[4];
+    slp_loop l;
+    uint64_t xs[4 * 16];
+    int64_t m, qs = (int64_t) n_randlimb(state);
+    void * args[3] = { xs, &m, &qs };
+    size_t size[1] = { sizeof(xs) };
+    slong k, nr[2] = { 0, 0 }, nk[2] = { 0, 0 }, body = 1 + n_randint(state, 8);
+
+    /* (also bits from 52 on, and what carries into them) */
+    for (k = 0; k < 4 * 16; k++)
+        xs[k] = n_randint(state, 2) ? n_randtest(state) : (UWORD(1) << 52) - 2 + n_randint(state, 4);
+
+    gr_ctx_init_limb(ctx);
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    nt = slp_scalar(p, SLP_Z64);
+    q = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, a, slp_const_z64(p, 4 * 16));
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 100, 100, 100);
+    for (k = 0; k < 4; k++)
+        u[k] = v[k] = slp_load_lanes(p, a, i, (int32_t) (w * k), w);
+    if (loop)
+    {
+        l = slp_loop_begin(p, nt, 0, 1, 4, v);
+        for (k = 0; k < 4; k++)
+            u[k] = slp_loop_carried(l, k);
+    }
+    for (k = 0; k < body; k++)
+    {
+        int hi = n_randint(state, 2), at = n_randint(state, 4), mask = (n_randint(state, 3) == 0);
+        slp_val x = u[n_randint(state, 4)], y = u[n_randint(state, 4)], z = u[at];
+
+        x = hi ? _slp_madd52hi(p, x, y, z) : _slp_madd52lo(p, x, y, z);
+        /* (all used: a lane or more, as the bits are of q, which is not known) */
+        if (mask)
+        {
+            x = slp_sel(p, slp_bits(p, q, w), x, z);
+            nk[hi]++;
+        }
+        else
+            nr[hi]++;
+        /* (no two the same) */
+        y = slp_const_main(p, xs + k);
+        slp_fit_length(p, 100, 100, 100);
+        u[at] = slp_add(p, x, (w == 1) ? y : slp_broadcast(p, y, w));
+    }
+    if (loop)
+    {
+        for (k = 0; k < 4; k++)
+            v[k] = u[(k + 1) % 4];
+        slp_loop_end(p, l, v, u);
+    }
+    for (k = 0; k < 4; k++)
+        slp_store(p, a, i, (int32_t) (w * k), u[k]);
+
+    for (m = 0; m < 4; m++)
+    {
+        slong got[2], merged = 0;
+
+        _vec_check(c, p, args, size, 1, "madd52");
+        got[0] = _vec_count(c, X86M_VPMADD52LUQ);
+        got[1] = _vec_count(c, X86M_VPMADD52HUQ);
+        for (k = 0; k < c->mir.nr_ins && _vec_target.arch == SLP_ARCH_X86_64; k++)
+            if (c->mir.ins[k].op == X86M_VMERGE && c->mir.ins[k].aux != X86M_VPADDD)
+            {
+                got[c->mir.ins[k].aux == X86M_VPMADD52HUQ]++;
+                merged++;
+            }
+        /* (the loop may be unrolled) */
+        if (_vec_target.arch == SLP_ARCH_X86_64 && (whole
+                    ? got[0] < nr[0] + nk[0] || got[1] < nr[1] + nk[1] || merged < nk[0] + nk[1]
+                        || (!loop && (got[0] != nr[0] + nk[0] || got[1] != nr[1] + nk[1] || _vec_merged(c) != merged))
+                    : (!ifma || w == 1) && got[0] + got[1] != 0))
+        {
+            slp_print(p);
+            _slp_mir_print(&c->mir);
+            flint_throw(FLINT_ERROR, "vectors: madd52: %wd and %wd, want %wd and %wd, %wd of %wd under a mask\n",
+                    got[0], got[1], nr[0] + nk[0], nr[1] + nk[1], merged, nk[0] + nk[1]);
+        }
+    }
+
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
 /* The entries of the arrays of _vec_conds, and what is there after them, which
  * must stay as it is. */
 #define CONDS_LEN 200
@@ -2109,18 +2208,18 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
         else
         {
             _vec_target.arch = arm ? SLP_ARCH_ARM64 : SLP_ARCH_X86_64;
-            _vec_target.features = arm ? 0 : _COMPILE_X86_FP | SLP_X86_EVEX;
+            _vec_target.features = arm ? 0 : _COMPILE_X86_FP | SLP_X86_EVEX | SLP_X86_AVX512IFMA;
             _vec_target.model = SLP_MODEL_GENERIC;
             _vec_target.vector_bits = 0;
         }
         if (tgt == 1)
-            _vec_target.features &= ~SLP_X86_EVEX;
+            _vec_target.features &= ~(SLP_X86_EVEX | SLP_X86_AVX512IFMA);
         /* (only made, on x86-64 hosts without them) */
         _vec_runs = (host.arch == _vec_target.arch);
         if (!arm && ((_vec_target.features & _COMPILE_X86_FP) != _COMPILE_X86_FP
                     || (tgt >= 2 && (_vec_target.features & SLP_X86_EVEX) != SLP_X86_EVEX)))
         {
-            _vec_target.features = _COMPILE_X86_FP | ((tgt >= 2) ? SLP_X86_EVEX : 0);
+            _vec_target.features = _COMPILE_X86_FP | ((tgt >= 2) ? SLP_X86_EVEX | SLP_X86_AVX512IFMA : 0);
             _vec_runs = 0;
         }
 
@@ -2161,6 +2260,17 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
             TEST_FUNCTION_FAIL("conditions: _slp_cost saw no ops under a mask, target %d\n", tgt);
 
         _vec_perms(c, tgt >= 2);
+
+        /* (with IFMA, and with AVX-512 alone) */
+        for (iter = 0; iter < 600 * mult; iter++)
+        {
+            uint64_t had = _vec_target.features;
+
+            if (!arm && iter % 4 == 3)
+                _vec_target.features &= ~SLP_X86_AVX512IFMA;
+            _vec_madds(c, (iter % 3) ? _vec_lanes(0) : 1 + (int) n_randint(state, 15), state);
+            _vec_target.features = had;
+        }
         for (iter = 0; iter < 90; iter++)
             _vec_carry(c, (iter & 1) ? 64 : 32, iter / 2 % 4, iter / 8 % 10, state);
 

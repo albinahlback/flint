@@ -510,6 +510,8 @@ _maskable(const slp_cost_struct * o, slp_ins_srcptr ins, slp_val old)
         /* (of floats, it writes where its addend was) */
         case SLP_OP_FMA:
             return o->fl == 0 || _slots(o->p, ins)[2] == old;
+        case SLP_OP_MADD52LO: case SLP_OP_MADD52HI:
+            return _slots(o->p, ins)[2] == old;
         default:
             return 0;
     }
