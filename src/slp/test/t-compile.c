@@ -2218,19 +2218,18 @@ TEST_FUNCTION_START(slp_compile, state)
     }
 
     /* spilling: K values all live at once (made in order, used in reverse,
-       each changing the result), for frames past 4095 bytes; past the slots
-       there may be, unsupported */
+       each changing the result), for frames past 4095 bytes, and past what the
+       offset of a load reaches on arm64 */
     for (iter = 0; iter < 2 * flint_test_multiplier() + 5; iter++)
     {
-        /* first: over the slots, then frames of 1, 3, 5 and 6 segments
+        /* first: a frame of 18 segments, then of 1, 3, 5 and 6
            (and as many arguments as can be) */
-        static const slong sizes[] = { 4000, 700, 1600, 2600, 3300 };
+        static const slong sizes[] = { 9000, 700, 1600, 2600, 3300 };
         slp_t p;
         slp_val x[4], * v, t;
         ulong xv[4];
         void * args[4];
-        slong k, K = (iter < 5) ? sizes[iter] : 20 + n_randint(state, 3200);
-        int status;
+        slong k, K = (iter < 5) ? sizes[iter] : 20 + n_randint(state, 6000);
 
         slp_init(p, limb);
         slp_fit_length(p, 6 * K + 16, 6 * K + 16, 0);
@@ -2250,24 +2249,43 @@ TEST_FUNCTION_START(slp_compile, state)
             args[k] = xv + k;
         }
 
-        if (K > 3600)
-        {
-            slp_code_t f;
-
-            slp_code_init(f);
-            status = slp_compile(f, c, p, _compile_opts());
-            if (status != SLP_ERR_UNSUPPORTED)
-                TEST_FUNCTION_FAIL("%wd live values: status %d\n", K, status);
-            slp_code_clear(f);
-        }
-        else
-        {
-            _compile_check_args(c, p, args, "many live values");
-            if (8 * c->mir.nr_slot < 4096 * ((K - 30) / 512))
-                TEST_FUNCTION_FAIL("%wd live values: %wd slots\n", K, c->mir.nr_slot);
-        }
+        _compile_check_args(c, p, args, "many live values");
+        if (8 * c->mir.nr_slot < 4096 * ((K - 30) / 512))
+            TEST_FUNCTION_FAIL("%wd live values: %wd slots\n", K, c->mir.nr_slot);
 
         flint_free(v);
+        slp_clear(p);
+    }
+
+    /* slots are shared: 100 times K values live at once, those of one time
+       dead at the next, take the slots of one time */
+    {
+        slp_t p;
+        slp_val x[4], v[50], t;
+        ulong xv[4];
+        void * args[4];
+        slong i, k, K = 50;
+
+        slp_init(p, limb);
+        slp_fit_length(p, 600 * K + 16, 600 * K + 16, 0);
+        for (k = 0; k < 4; k++)
+        {
+            x[k] = slp_scalar(p, SLP_MAIN);
+            xv[k] = n_randtest(state);
+            args[k] = xv + k;
+        }
+        t = x[0];
+        for (i = 0; i < 100; i++)
+        {
+            for (k = 0; k < K; k++)
+                v[k] = slp_mul(p, slp_xor(p, t, x[k % 4]), slp_const_main(p, (ulong []) { 2 * k + 3 }));
+            for (k = K - 1; k >= 0; k--)
+                t = slp_xor(p, slp_mul(p, t, slp_const_main(p, (ulong []) { 3 })), v[k]);
+        }
+        slp_return(p, t);
+        _compile_check_args(c, p, args, "values live in turn");
+        if (c->mir.nr_slot == 0 || c->mir.nr_slot > 2 * K)
+            TEST_FUNCTION_FAIL("values live in turn: %wd slots\n", c->mir.nr_slot);
         slp_clear(p);
     }
 

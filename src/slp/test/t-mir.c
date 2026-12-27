@@ -563,7 +563,8 @@ TEST_FUNCTION_START(slp_mir, state)
         gr_ctx_clear(ctx);
     }
 
-    /* a frame of several 4096-byte segments: the most slots there may be,
+    /* a frame of several 4096-byte segments: 3500 slots, all in reach of an
+       offset, or 20000, most of them not,
        below one saved register (x19), so that the frame needs both
        immediates of its sp adjustments; values stored to slots on both
        sides of each segment boundary, rotated across segments by a copy
@@ -587,12 +588,12 @@ TEST_FUNCTION_START(slp_mir, state)
 
         for (iter = 0; iter < 100; iter++)
         {
-            uint32_t arg[8], loc[NR_FAR], opnd[2 * 3], s19, r;
+            uint32_t arg[8], loc[NR_FAR], opnd[2 * 3], s19, s16, s17, r;
             unsigned slot[NR_FAR], imm[NR_FAR], order[NR_FAR], cyc[3];
-            int64_t x[8], y[NR_FAR + 1], want[NR_FAR];
+            int64_t x[8], y[NR_FAR + 3], want[NR_FAR];
             void * args[9];
-            int64_t len = NR_FAR + 1;
-            slong j, nr = 0, seg;
+            int64_t len = NR_FAR + 3;
+            slong j, nr = 0, seg, far = iter % 2, nr_slot = far ? 20000 : 3500;
 
             /* the offset of slot s is 8 (s + 1), past x19 */
             slot[nr++] = 0;
@@ -604,9 +605,20 @@ TEST_FUNCTION_START(slp_mir, state)
             }
             slot[nr++] = 3499;
             FLINT_ASSERT(nr == NR_FAR);
+            /* (there about the ends of what is reached, and anywhere) */
+            for (k = 1; k < NR_FAR && far; k++)
+            {
+                slot[k] = (k < 9) ? 4096 - 6 + k : n_randint(state, nr_slot);
+                for (j = 0; j < k; j++)
+                    if (slot[j] == slot[k])
+                    {
+                        k--;
+                        break;
+                    }
+            }
 
             _slp_mir_reset(&m, SLP_ARCH_ARM64);
-            m.nr_slot = 3500;
+            m.nr_slot = nr_slot;
             for (k = 0; k < 8; k++)
             {
                 arg[k] = _mir_gpr(&m, k);
@@ -619,10 +631,10 @@ TEST_FUNCTION_START(slp_mir, state)
             s19 = _mir_gpr(&m, 19);
             _mir_op(&m, SLP_MIR_COPY, 1, 1, OPS(s19, arg[1]));
 
-            /* slot[k] = imm[k] + x(1 + k % 7) */
+            /* slot[k] = imm[k] + x(1 + k % 7), stored from x10, x16 or x17 */
             for (k = 0; k < NR_FAR; k++)
             {
-                uint32_t t = _mir_gpr(&m, 9), u = _mir_gpr(&m, 10);
+                uint32_t t = _mir_gpr(&m, 9), u = _mir_gpr(&m, (k % 3 == 0) ? 10 : 15 + k % 3);
 
                 imm[k] = n_randint(state, 65536);
                 _mir_op(&m, A64M_MOVZ, 1, 0, OPS(t))->imm = imm[k];
@@ -633,6 +645,11 @@ TEST_FUNCTION_START(slp_mir, state)
                 loc[k] = _slp_mir_vreg(&m, SLP_RC_GPR);
                 m.vreg[loc[k]].spill = slot[k];
             }
+
+            /* x16 and x17 hold x2 and x3 from here */
+            s16 = _mir_gpr(&m, 16);
+            s17 = _mir_gpr(&m, 17);
+            _mir_op(&m, SLP_MIR_COPY, 2, 2, OPS(s16, s17, arg[2], arg[3]));
 
             /* rotate three slots in different segments: a, b, c = b, c, a */
             cyc[0] = n_randint(state, 4);
@@ -669,6 +686,8 @@ TEST_FUNCTION_START(slp_mir, state)
                 _mir_op(&m, A64M_STR, 0, 2, OPS(r, arg[0]))->imm = 8 * k;
             }
             _mir_op(&m, A64M_STR, 0, 2, OPS(s19, arg[0]))->imm = 8 * NR_FAR;
+            _mir_op(&m, A64M_STR, 0, 2, OPS(s16, arg[0]))->imm = 8 * (NR_FAR + 1);
+            _mir_op(&m, A64M_STR, 0, 2, OPS(s17, arg[0]))->imm = 8 * (NR_FAR + 2);
             _mir_op(&m, SLP_MIR_RET, 0, 0, NULL);
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -688,8 +707,8 @@ TEST_FUNCTION_START(slp_mir, state)
                     TEST_FUNCTION_FAIL("far slot %u: %wd, expected %wd\n",
                             slot[order[k]], (slong) y[k], (slong) want[order[k]]);
                 }
-            if (y[NR_FAR] != x[1])
-                TEST_FUNCTION_FAIL("x19 not kept\n");
+            if (y[NR_FAR] != x[1] || y[NR_FAR + 1] != x[2] || y[NR_FAR + 2] != x[3])
+                TEST_FUNCTION_FAIL("x19, x16 or x17 not kept\n");
 #else
             {
                 slp_buf_struct b = { NULL, 0, 0 };

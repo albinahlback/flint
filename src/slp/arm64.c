@@ -556,6 +556,9 @@ typedef struct
     int nr_save;
     int slot0;                  /* the slots start at this word of the frame,
                                    an even one if some are of 16 bytes */
+    int far;                    /* the word of the frame that keeps x16 or x17
+                                   while it addresses a slot (see _slot_far),
+                                   or -1 if all are in reach */
     unsigned frame;             /* bytes below the incoming sp: the saved
                                    registers, then the slots */
 }
@@ -584,13 +587,24 @@ _ldr_sp(slp_buf_ptr b, unsigned rt, unsigned off)
     }
 }
 
-/* sp -= frame, or sp += frame */
+/* sp -= frame, or sp += frame.  Going down, one word in each 4096 bytes is
+ * stored to, in order, so that a stack that is too small ends in its guard
+ * page, not past it.  (No argument is in x16.) */
 static void
 _sp_adjust(slp_buf_ptr b, unsigned frame, int down)
 {
     uint32_t op = down ? A64_SUBI : A64_ADDI;
 
     FLINT_ASSERT(frame < (1u << 24));
+    if (down && frame >> 12)
+    {
+        _slp_put32(b, a64_mov_imm(A64_MOVZ, 16, frame >> 12, 0));
+        _slp_put32(b, a64_addsub_imm(A64_SUBI, A64_SP, A64_SP, 1, 1));
+        _slp_put32(b, a64_ldst(A64_STR, A64_ZR, A64_SP, 0));
+        _slp_put32(b, a64_addsub_imm(A64_SUBI, 16, 16, 1, 0));
+        _slp_put32(b, a64_cb(A64_CBNZ, 16, -12));
+        frame &= 0xfff;
+    }
     if (frame >> 12)
         _slp_put32(b, a64_addsub_imm(op, A64_SP, A64_SP, frame >> 12, 1));
     if (frame & 0xfff)
@@ -763,12 +777,34 @@ _loc(const a64_emit_struct * e, slp_mins_srcptr x, slong k)
     return _reg(e, x, k);
 }
 
-/* Loads (or stores) the FPR f, 16 bytes of it, from (to) slots k and
- * k + 1. */
-static uint32_t
-_slot_q(const a64_emit_struct * e, int load, unsigned f, slong k)
+/* Loads (or stores) register r, a GPR or an FPR, from (to) slot k, or if q
+ * 16 bytes of an FPR from (to) slots k and k + 1.  Past what an offset
+ * reaches, the slot is addressed by a register: that loaded, if it is a GPR,
+ * or x16 (or x17, to store x16), kept in the frame meanwhile, as all may hold
+ * values. */
+static void
+_slot_ldst(const a64_emit_struct * e, int load, unsigned r, slong k, int q)
 {
-    return a64_ldst_q(load ? A64_LDRQ : A64_STRQ, f & 31, A64_SP, _slot(e, k));
+    slp_buf_ptr b = e->b;
+    unsigned off = _slot(e, k), n = A64_SP, t = (load && !_IS_F(r)) ? r : (r == 16) ? 17 : 16;
+    int far = (off >= 4096 * (q ? 16 : 8));
+
+    _slp_buf_fit(b, 4 * 4);
+    if (far)
+    {
+        FLINT_ASSERT(e->far >= 0);
+        if (t != r)
+            _slp_put32(b, a64_ldst(A64_STR, t, A64_SP, 8 * e->far));
+        _slp_put32(b, a64_addsub_imm(A64_ADDI, t, A64_SP, off >> 12, 1));
+        n = t;
+        off &= 0xfff;
+    }
+    if (q)
+        _slp_put32(b, a64_ldst_q(load ? A64_LDRQ : A64_STRQ, r & 31, n, off));
+    else
+        _slp_put32(b, _ldst_d(a64_ldst(load ? A64_LDR : A64_STR, r & 31, n, off), r));
+    if (far && t != r)
+        _slp_put32(b, a64_ldst(A64_LDR, t, A64_SP, 8 * e->far));
 }
 
 /* d = s, for locations; from slot to slot through d31.  Between a slot and
@@ -787,19 +823,19 @@ _move(const a64_emit_struct * e, uint32_t d, uint32_t s, int wide)
         FLINT_ASSERT(_IS_F(f));
         FLINT_ASSERT(s < _LOC_S || d < _LOC_S || (d & s & _LOC_W));
         if (s >= _LOC_S)
-            _slp_put32(b, _slot_q(e, 1, f, (slong) (s & ~_LOC_W) - _LOC_S));
+            _slot_ldst(e, 1, f, (slong) (s & ~_LOC_W) - _LOC_S, 1);
         if (d >= _LOC_S)
-            _slp_put32(b, _slot_q(e, 0, f, (slong) (d & ~_LOC_W) - _LOC_S));
+            _slot_ldst(e, 0, f, (slong) (d & ~_LOC_W) - _LOC_S, 1);
     }
     else if (s >= _LOC_S && d >= _LOC_S)
     {
-        _slp_put32(b, a64_ldst(A64_LDRD, 31, A64_SP, _slot(e, s - _LOC_S)));
-        _slp_put32(b, a64_ldst(A64_STRD, 31, A64_SP, _slot(e, d - _LOC_S)));
+        _slot_ldst(e, 1, SLP_FPR0 + 31, s - _LOC_S, 0);
+        _slot_ldst(e, 0, SLP_FPR0 + 31, d - _LOC_S, 0);
     }
     else if (s >= _LOC_S)
-        _slp_put32(b, _ldst_d(a64_ldst(A64_LDR, d & 31, A64_SP, _slot(e, s - _LOC_S)), d));
+        _slot_ldst(e, 1, d, s - _LOC_S, 0);
     else if (d >= _LOC_S)
-        _slp_put32(b, _ldst_d(a64_ldst(A64_STR, s & 31, A64_SP, _slot(e, d - _LOC_S)), s));
+        _slot_ldst(e, 0, s, d - _LOC_S, 0);
     else if (_IS_F(d) == _IS_F(s))
         _slp_put32(b, _mov(d, s, wide));
     else if (_IS_F(d))
@@ -857,8 +893,6 @@ _copy_mem(const a64_emit_struct * e, slp_mins_srcptr x)
     int wide = 0;
 
     FLINT_ASSERT(x->nr_def == n);
-    _slp_buf_fit(e->b, 4 * (3 * (size_t) n + 12));
-
     for (i = k = 0; i < n; i++)
     {
         if (_is_flags(e, x, i))
@@ -873,7 +907,10 @@ _copy_mem(const a64_emit_struct * e, slp_mins_srcptr x)
 
     n = _slp_pcopy_order(mv, dst, src, k, _LOC_C);
     for (k = 0; k < n; k++)
+    {
+        _slp_buf_fit(e->b, 4);
         _move(e, mv[k].dst, mv[k].src, wide);
+    }
 }
 
 /* rd = rn +- imm, with imm below 2^24 as the op says */
@@ -978,7 +1015,10 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         if ((used >> _saved[k]) & 1)
             e.save[e.nr_save++] = _saved[k];
     e.slot0 = e.nr_save;
-    if (e.nr_save % 2 != 0)
+    e.far = -1;
+    if (8 * (e.nr_save + 2 + m->nr_slot) > 32768)
+        e.far = e.slot0++;
+    if (e.slot0 % 2 != 0)
         for (k = 0; k < m->nr_vreg; k++)
             if (m->vreg[k].spill != SLP_NONE && (m->vreg[k].flags & SLP_VREG_WIDE))
             {
@@ -994,7 +1034,7 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         label[k] = SIZE_MAX;
 
     /* the prologue */
-    _slp_buf_fit(b, 4 * 16);
+    _slp_buf_fit(b, 4 * 24);
 
     _sp_adjust(b, e.frame, 1);
     _save(&e, 0);
@@ -1030,13 +1070,11 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 continue;
             case SLP_MIR_SPILL:
                 k = _reg(&e, x, 0);
-                _slp_put32(b, _is_wide(&e, x, 0) ? _slot_q(&e, 0, k, x->imm)
-                           : _ldst_d(a64_ldst(A64_STR, k & 31, A64_SP, _slot(&e, x->imm)), k));
+                _slot_ldst(&e, 0, k, x->imm, _is_wide(&e, x, 0));
                 continue;
             case SLP_MIR_RELOAD:
                 k = _reg(&e, x, 0);
-                _slp_put32(b, _is_wide(&e, x, 0) ? _slot_q(&e, 1, k, x->imm)
-                           : _ldst_d(a64_ldst(A64_LDR, k & 31, A64_SP, _slot(&e, x->imm)), k));
+                _slot_ldst(&e, 1, k, x->imm, _is_wide(&e, x, 0));
                 continue;
             case SLP_MIR_COPY:
                 if (_has_slot(&e, x))

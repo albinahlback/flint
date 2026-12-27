@@ -239,6 +239,51 @@ _vec_pressure(slp_compiler_t c, int single, slong n, slong nr_word, flint_rand_t
     gr_ctx_clear(ctx);
 }
 
+/* n vectors of doubles live at once, among them words, for slots past what the offset
+ * of a load reaches on arm64 (65536 bytes for vectors). */
+static void
+_vec_far(slp_compiler_t c, slong n, flint_rand_t state)
+{
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr a;
+    slp_val i, x[8], * v, s;
+    double y[128];
+    void * args[1];
+    size_t size[1] = { sizeof(y) };
+    slong k, nr_wide = 0;
+    int l = _vec_lanes(0);
+
+    _vec_ring(ctx, 0);
+    _vec_rand(y, 128, 0, state);
+    args[0] = y;
+    slp_init(p, ctx);
+    a = slp_inplace(p, SLP_MAIN);
+    slp_arr_len(p, a, slp_const_z64(p, 128));
+    i = slp_const_z64(p, 0);
+    slp_fit_length(p, 4 * n + 32, 4 * n + 32, 0);
+    v = flint_malloc(n * sizeof(slp_val));
+    for (k = 0; k < 8; k++)
+        x[k] = slp_load_lanes(p, a, i, (int32_t) (l * k), l);
+    /* (all different, so that none is merged with another) */
+    for (k = 0; k < n; k++)
+        v[k] = slp_sub(p, (k < 8) ? x[k] : v[k - 8 + k % 3], x[(k * 5 + 1) % 8]);
+    s = x[0];
+    for (k = n - 1; k >= 0; k--)
+        s = slp_sub(p, slp_min(p, v[k], s), v[(k * 7 + 3) % n]);
+    slp_store(p, a, i, 0, s);
+    _vec_check(c, p, args, size, 1, "far slots");
+    for (k = 0; k < c->mir.nr_vreg; k++)
+        if (c->mir.vreg[k].spill != SLP_NONE && (c->mir.vreg[k].flags & SLP_VREG_WIDE))
+            nr_wide = FLINT_MAX(nr_wide, (slong) c->mir.vreg[k].spill);
+    if (n >= 5000 && nr_wide < 8192)
+        flint_throw(FLINT_ERROR, "vectors: far slots: up to %wd only\n", nr_wide);
+    flint_free(v);
+    slp_clear(p);
+    _compile_drop(c, ctx);
+    gr_ctx_clear(ctx);
+}
+
 /* n vectors live at once, and arguments passed on the stack: 12 MAIN values (of
  * which 8 are in registers) and nr_word words (3 at most in registers), in any
  * order. */
@@ -993,9 +1038,7 @@ _vec_columns_program(slp_t p, gr_ctx_t ctx, ulong n, int w, flint_rand_t state)
             slp_loop_end(p, l, &x, &y);
             x = y;
         }
-        /* (many products of few values, that are kept for the next sums, take more
-           than the most slots there may be if they are of many lanes) */
-        nr = 1 + n_randint(state, (w > 8 || n_randint(state, 4)) ? 8 : 60);
+        nr = 1 + n_randint(state, n_randint(state, 4) ? 8 : 60);
         slp_fit_length(p, 6 * nr + 8, 6 * nr + 8, 6 * nr + 8);
         for (t = 0; t < nr; t++)
         {
@@ -2086,6 +2129,7 @@ TEST_FUNCTION_START(slp_compile_vectors, state)
 
         /* (less where the code is only made) */
         mult = flint_test_multiplier() * (_vec_runs ? 1 : 0.2);
+        _vec_far(c, 5000 + n_randint(state, 1000), state);
         for (single = 0; single < 2; single++)
         {
             /* (words in callee-saved registers, or not, before the slots) */

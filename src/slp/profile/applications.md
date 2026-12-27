@@ -1003,8 +1003,9 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
   a reduction (see _slp_pairs), and are joined into limbs only where
   those are used.  cost.c counts this so (t-cost.c compares it with the code),
   which made b_zeval30 choose the best W, not one 1.22 times slower.
-- 64 lanes of b_fft and b_bschol are refused, for the slots of the spiller
-  (SLP_MAX_SLOTS).
+- Spilled values whose ranges do not meet share a slot, and a frame may be of up to
+  8 MiB (SLP_MAX_SLOTS), so that many lanes of a large program are slow, not refused:
+  64 lanes of b_bschol take 65.8 cycles an instance on the Xeon, against 31.2 for 16.
 
 ### The width of elements in memory
 

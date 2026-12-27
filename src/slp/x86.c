@@ -1252,6 +1252,29 @@ _is_x(const x86_emit_struct * e, slp_mins_srcptr x, slong k)
     return e->m->vreg[e->m->opnd[x->opnd + k]].cls == SLP_RC_FPR;
 }
 
+/* rsp -= n.  One word in each _STEP bytes is stored to, in order, so that a
+ * stack that is too small ends in its guard page, not past it: _STEP is a page
+ * less what rsp may be aligned down by, and more.  (No argument is in r11.) */
+#define _STEP 3968
+static void
+_rsp_down(slp_buf_ptr b, unsigned n)
+{
+    if (n >= _STEP)
+    {
+        size_t at;
+
+        b->len += x86_mov_ri(AT(b), X86_R11, n / _STEP);
+        at = b->len;
+        b->len += x86_ri(AT(b), X86_SUBI, X86_RSP, _STEP);
+        b->len += x86_rm(AT(b), X86_MOV, X86_R11, x86_addr(X86_RSP, X86_NOREG, 0, 0));
+        b->len += x86_ri(AT(b), X86_SUBI, X86_R11, 1);
+        b->len += x86_jcc8(AT(b), X86_NE, (int32_t) at - (int32_t) (b->len + 2));
+        n %= _STEP;
+    }
+    if (n != 0)
+        b->len += x86_ri(AT(b), X86_SUBI, X86_RSP, (int32_t) n);
+}
+
 static void
 _epilogue(x86_emit_struct * e)
 {
@@ -1729,19 +1752,19 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         label[k] = SIZE_MAX;
 
     /* the prologue */
-    _slp_buf_fit(b, 64);
+    _slp_buf_fit(b, 128);
     for (k = 0; k < e.nr_save; k++)
         b->len += x86_push(AT(b), e.save[k]);
     if (e.align != 0)
     {
         /* (rax holds no argument) */
         _mov(b, X86_RAX, X86_RSP);
-        b->len += x86_ri(AT(b), X86_SUBI, X86_RSP, (int32_t) e.frame + 16);
+        _rsp_down(b, e.frame + 16);
         b->len += x86_ri(AT(b), X86_ANDI, X86_RSP, -(int32_t) e.align);
         b->len += x86_rm(AT(b), X86_MOV, X86_RAX, x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) e.frame));
     }
-    else if (e.frame != 0)
-        b->len += x86_ri(AT(b), X86_SUBI, X86_RSP, (int32_t) e.frame);
+    else
+        _rsp_down(b, e.frame);
 
     for (ix = 0; ix < m->nr_ins; ix++)
     {

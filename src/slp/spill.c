@@ -65,12 +65,15 @@
  * Its uses are not kept from being spilled, as a base is: if one of them is
  * spilled, after all, the value gets a slot.
  *
+ * Values whose ranges do not meet share a slot (see _give_slots), so that
+ * the frame is as large as what is spilled at once, not in all.
+ *
  * The classes of registers (general and floating-point) are spilled one
  * after the other, each by its own count; the code is rewritten once. */
 
-/* At most this many slots (so that their offsets from sp stay in what
-   loads and stores reach). */
-#define SLP_MAX_SLOTS 3500
+/* At most this many slots, 8 MiB of them: more than the stack of a thread
+   has room for, as a rule, and what the backends can address. */
+#define SLP_MAX_SLOTS (1 << 20)
 
 /* Weights at loop depth 0, 1, ... */
 static const double _weight[] = { 1, 8, 64, 512, 4096, 32768, 262144 };
@@ -221,22 +224,83 @@ _victim(const _spill_struct * S, slong ix, const double * cost)
     return best;
 }
 
-/* The number of slots of m once v is given the next after the first n, or
- * the next m->wide, from a multiple of that on, if it is wide. */
-static slong
-_with_slot(const slp_mir_struct * m, slong n, slong v)
+/* Whether instruction ix of m defines v. */
+static int
+_defines(const slp_mir_struct * m, slong ix, slong v)
 {
-    if (!(m->vreg[v].flags & SLP_VREG_WIDE))
-        return n + 1;
-    return n + (-n & (m->wide - 1)) + m->wide;
+    slp_mins_srcptr x = m->ins + ix;
+    slong k;
+
+    for (k = 0; k < x->nr_def; k++)
+        if (m->opnd[x->opnd + k] == (uint32_t) v)
+            return 1;
+    return 0;
 }
 
-/* Gives v that slot, or those. */
-static void
-_give_slot(slp_mir_ptr m, slong v)
+/* Gives each v with which[v] a slot, or m->wide of them, aligned, if it is
+ * wide, past those m has.  By their ranges in L they share them as
+ * _slp_assign has registers shared: a slot is free for the values that an
+ * instruction defines if the range of the last value in it ends there,
+ * unless that is defined there too.  (What is used is loaded before what is
+ * defined is stored, and a copy does all at once.)  Wide values share with
+ * wide ones only, so that two slots of a copy are the same or disjoint. */
+static int
+_give_slots(slp_mir_ptr m, const slp_live_struct * L, const uint8_t * which, slp_arena_ptr a)
 {
-    m->nr_slot = _with_slot(m, m->nr_slot, v);
-    m->vreg[v].spill = (uint32_t) (m->nr_slot - ((m->vreg[v].flags & SLP_VREG_WIDE) ? m->wide : 1));
+    slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, nr = m->nr_slot, ix, v, w, nr_free;
+    slong * born = _slp_arena_alloc(a, FLINT_MAX(nr_ins, 1) * sizeof(slong));
+    slong * dies = _slp_arena_alloc(a, FLINT_MAX(nr_ins, 1) * sizeof(slong));
+    slong * next_born = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
+    slong * next_dies = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
+    uint32_t * unused = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(uint32_t));
+    int wide;
+
+    for (wide = 1; wide >= 0; wide--)
+    {
+        slong size = wide ? m->wide : 1;
+
+        for (ix = 0; ix < nr_ins; ix++)
+            born[ix] = dies[ix] = -1;
+        for (v = w = 0; v < nr_vreg; v++)
+            if (which[v] && ((m->vreg[v].flags & SLP_VREG_WIDE) != 0) == wide)
+            {
+                FLINT_ASSERT(L->start[v] >= 0);
+                next_born[v] = born[L->start[v]];
+                born[L->start[v]] = v;
+                next_dies[v] = dies[L->end[v]];
+                dies[L->end[v]] = v;
+                w++;
+            }
+        if (w == 0)
+            continue;
+
+        nr += -nr & (size - 1);
+        nr_free = 0;
+        for (ix = 0; ix < nr_ins; ix++)
+        {
+            for (v = dies[ix]; v >= 0; v = next_dies[v])
+                if (L->start[v] < ix && !_defines(m, ix, v))
+                    unused[nr_free++] = m->vreg[v].spill;
+            for (v = born[ix]; v >= 0; v = next_born[v])
+            {
+                if (nr_free > 0)
+                    m->vreg[v].spill = unused[--nr_free];
+                else
+                {
+                    if (nr + size > SLP_MAX_SLOTS)
+                        return SLP_ERR_UNSUPPORTED;
+                    m->vreg[v].spill = (uint32_t) nr;
+                    nr += size;
+                }
+            }
+            for (v = dies[ix]; v >= 0; v = next_dies[v])
+                if (L->start[v] == ix || _defines(m, ix, v))
+                    unused[nr_free++] = m->vreg[v].spill;
+        }
+    }
+
+    m->nr_slot = nr;
+    return SLP_SUCCESS;
 }
 
 /* A new temporary, for v, from instruction s to e. */
@@ -734,7 +798,7 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     static const int cls[2] = { SLP_RC_GPR, SLP_RC_FPR };
     const uint8_t * order;
     slong nr_reg[2], need[2];
-    slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, nr_spill = 0, nr_slot = m->nr_slot, ix, k, v, c;
+    slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, nr_spill = 0, ix, k, v, c;
     _spill_struct S;
     slong * head, * next, * label, * depth, * dying, * remat;
     double * cost, * w;
@@ -849,14 +913,10 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
     {
         if (!S.spill[v])
             remat[v] = -1;
-        if (S.spill[v] && remat[v] < 0)
-            nr_slot = _with_slot(m, nr_slot, v);
+        S.spill[v] = (S.spill[v] && remat[v] < 0);
     }
-    if (nr_slot > SLP_MAX_SLOTS)
+    if (_give_slots(m, L, S.spill, a) != SLP_SUCCESS)
         return SLP_ERR_UNSUPPORTED;
-    for (v = 0; v < nr_vreg; v++)
-        if (S.spill[v] && remat[v] < 0)
-            _give_slot(m, v);
 
     _rewrite(m, L, remat, a);
 
@@ -869,21 +929,16 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
 int
 _slp_spill_evicted(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
 {
-    slong v, nr = m->nr_slot;
+    uint8_t * which = _slp_arena_alloc(a, FLINT_MAX(m->nr_vreg, 1));
+    slong v;
 
     for (v = 0; v < m->nr_vreg; v++)
-        if (m->vreg[v].flags & SLP_VREG_EVICT)
-            nr = _with_slot(m, nr, v);
-
-    if (nr > SLP_MAX_SLOTS)
+    {
+        which[v] = (m->vreg[v].flags & SLP_VREG_EVICT) != 0;
+        m->vreg[v].flags &= ~SLP_VREG_EVICT;
+    }
+    if (_give_slots(m, L, which, a) != SLP_SUCCESS)
         return SLP_ERR_UNSUPPORTED;
-
-    for (v = 0; v < m->nr_vreg; v++)
-        if (m->vreg[v].flags & SLP_VREG_EVICT)
-        {
-            m->vreg[v].flags &= ~SLP_VREG_EVICT;
-            _give_slot(m, v);
-        }
 
     _rewrite(m, L, NULL, a);
     return SLP_SUCCESS;
