@@ -180,6 +180,8 @@ _cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, uint32_
     if (trips != 0)
     {
         l = slp_loop_begin(p, slp_const_z64(p, trips), trips, trips, 0, NULL);
+        /* (so that it is not unrolled, and has an end for each iteration) */
+        slp_loop_expect(p, l, 1);
         total[0] += use[0];
     }
     for (k = 0; k < 4; k++)
@@ -405,23 +407,25 @@ _cost_missed(slp_compiler_t c, const slp_machine_struct * mach)
 }
 
 /* 64 times a sum of n elements, on a machine that could do any number of
- * instructions at once: it goes back to the beginning of a loop once a cycle,
+ * instructions at once: it goes back to the beginning of a loop once a cycle, for all
+ * copies of a loop that is unrolled, loses some cycles for each loop in a loop,
  * and does not foresee the end of a loop of more than mach->exits iterations. */
 static void
 _cost_inner_loops(slp_compiler_t c, const slp_machine_struct * mach)
 {
     slp_machine_struct m = *mach;
     ulong zero = 0;
-    double x[3];
+    double x[4];
     gr_ctx_t ctx;
-    int k;
+    int k, u = 0;
 
     gr_ctx_init_limb(ctx);
     m.issue = 255;
     m.window = 1000000;
     m.words = 0;
     m.exits = 40;
-    for (k = 0; k < 3; k++)
+    m.enter = 0;
+    for (k = 0; k < 4; k++)
     {
         slp_t p;
         slp_arr a, r;
@@ -444,22 +448,27 @@ _cost_inner_loops(slp_compiler_t c, const slp_machine_struct * mach)
         slp_store(p, r, h.index, 0, s);
         slp_loop_end(p, h, NULL, NULL);
 
-        /* (the same again, but foreseen) */
+        u = _slp_unroll_copies(p, p->vals[l.index].aux);
+        /* (the same again, but foreseen, and then with those cycles lost) */
         if (k == 2)
             m.exits = 41;
+        if (k == 3)
+            m.enter = 25;
         _slp_arena_reset(&c->arena);
         x[k] = _slp_cost(p, &m, &c->arena);
         slp_clear(p);
     }
 
-    if (!(x[0] >= 64 * 41) || !(x[2] >= 64 * 42) || !(x[1] - x[2] > 63 * 0.9 * m.miss[0])
-            || !(x[2] - x[0] < 64 * 2))
-        flint_throw(FLINT_TEST_FAIL, "inner loops: %f, %f, foreseen %f\n", x[0], x[1], x[2]);
+    if (u < 2 || !(x[0] >= 64 * (40.0 / u + 1)) || !(x[0] < 64 * 40) || !(x[2] >= 64 * (41.0 / u + 1))
+            || !(x[1] >= 64 * (41.0 / u + 1 + m.miss[0]) - 1) || !(x[1] > x[2])
+            || !(x[2] - x[0] < 64 * 2) || !(x[3] >= 64 * (41.0 / u + 1 + 25) - 1) || !(x[3] > x[2]))
+        flint_throw(FLINT_TEST_FAIL, "inner loops: %f, %f, foreseen %f, entered %f\n", x[0], x[1], x[2], x[3]);
     gr_ctx_clear(ctx);
 }
 
-/* A loop that runs as often as said costs what one of that constant count does,
- * and one of which nothing is said as if of 64. */
+/* A loop that runs as often as said costs what one of that constant count does, but for one
+ * said to run a few times, which is not unrolled, and one of which nothing is said as if
+ * of 64. */
 static void
 _cost_expect(slp_compiler_t c, const slp_machine_struct * mach)
 {
@@ -495,7 +504,7 @@ _cost_expect(slp_compiler_t c, const slp_machine_struct * mach)
             x[k] = _slp_cost(p, mach, &c->arena);
             slp_clear(p);
         }
-        if (x[0] != x[1] || (x[2] == x[0]) != (count[i] == 64))
+        if ((count[i] == 7 ? x[0] > x[1] : x[0] != x[1]) || (x[2] == x[0]) != (count[i] == 64))
             flint_throw(FLINT_TEST_FAIL, "%d iterations: %f, said %f, not said %f\n", count[i], x[0], x[1], x[2]);
     }
     gr_ctx_clear(ctx);
@@ -969,6 +978,45 @@ _cost_steps(slp_compiler_t c)
                     x[2][1] - x[2][0], x[3][1] - x[3][0]);
     }
 
+    /* x - y where x is still needed after it takes a copy of x, and so does 5 - y; and a
+       fact takes nothing (on a machine of an instruction a cycle) */
+    memset(&t, 0, sizeof(t));
+    t.arch = SLP_ARCH_X86_64;
+    t.model = SLP_MODEL_GOLDEN_COVE;
+    t.features = SLP_X86_AVX | SLP_X86_AVX2 | SLP_X86_FMA | SLP_X86_BMI2;
+    for (k = 0; k < 4; k++)
+    {
+        slp_arr a;
+        slp_val i, u, v, z, cy;
+        slp_loop l;
+        slp_t p;
+
+        mach = *_slp_backend(t.arch)->machine(&t);
+        mach.issue = 1;
+        mach.pointers = 0;
+        slp_init(p, c->limb);
+        slp_fit_length(p, 30, 30, 10);
+        a = slp_inplace(p, SLP_MAIN);
+        slp_arr_len(p, a, slp_const_z64(p, 4000));
+        l = slp_loop_begin(p, slp_const_z64(p, 1000), 1000, 1, 0, NULL);
+        i = slp_mul_2exp(p, l.index, slp_const_z64(p, 1));
+        u = (k == 2) ? slp_const_main(p, (ulong []) { 5 }) : slp_load(p, a, i, 0);
+        v = slp_load(p, a, i, 1);
+        slp_sbb(p, &z, &cy, u, v, slp_const_carry(p, 0));
+        if (k == 3)
+            slp_assume(p, slp_not(p, cy));
+        slp_store(p, a, i, 0, z);
+        slp_store(p, a, i, 1, (k == 1) ? u : z);
+        slp_loop_end(p, l, NULL, NULL);
+        _slp_arena_reset(&c->arena);
+        x[k][0] = _slp_cost(p, &mach, &c->arena) / 1000;
+        slp_clear(p);
+    }
+    /* (5 - y has a load less) */
+    if (!(fabs(x[1][0] - x[0][0] - 1) < 0.1 && fabs(x[2][0] - x[0][0]) < 0.1 && x[3][0] == x[0][0]))
+        flint_throw(FLINT_ERROR, "copies and facts: %f, copied %f, of a constant %f, with a fact %f\n",
+                x[0][0], x[1][0], x[2][0], x[3][0]);
+
     /* two conditions of doubles at once, which are masks: nothing is kept */
     for (j = 0; j < 2; j++)
     {
@@ -1065,7 +1113,8 @@ _cost_steps(slp_compiler_t c)
 }
 
 /* A call takes as long as call jumps: on top of those of a loop, but not of what else
- * it does, if that is less, or if that is what takes the time. */
+ * it does, if that is less, or if that is what takes the time.  What goes before a loop
+ * counts in a call, if it is unrolled. */
 static void
 _cost_call(slp_compiler_t c, int trips, int call, int mul, int issue)
 {
@@ -1076,7 +1125,7 @@ _cost_call(slp_compiler_t c, int trips, int call, int mul, int issue)
     slp_arr a;
     slp_loop l;
     slp_val x;
-    double y[2];
+    double y[2], z[2][2];
     slong k;
     /* (a load, a mul, a store and the end of the loop) */
     int body = FLINT_MAX(mul, (issue == 1) ? 4 : 1);
@@ -1106,6 +1155,23 @@ _cost_call(slp_compiler_t c, int trips, int call, int mul, int issue)
     x = slp_load(p, a, l.index, 0);
     slp_store(p, a, l.index, 0, slp_mul(p, x, x));
     slp_loop_end(p, l, NULL, NULL);
+
+    /* unrolled, and not */
+    for (k = 0; k < 2; k++)
+    {
+        if (k == 1)
+            slp_loop_expect(p, l, 1);
+        m.enter = 0;
+        _slp_arena_reset(&c->arena);
+        z[k][0] = _slp_call_cost(p, &m, &c->arena);
+        /* (more than all else takes) */
+        m.enter = 1000;
+        _slp_arena_reset(&c->arena);
+        z[k][1] = _slp_call_cost(p, &m, &c->arena);
+    }
+    if (z[1][1] != z[1][0] || (trips >= 8 && !(z[0][1] > z[0][0])))
+        flint_throw(FLINT_TEST_FAIL, "%d iterations: a call of %f, %f with what goes before, not unrolled %f, %f\n",
+                trips, z[0][0], z[0][1], z[1][0], z[1][1]);
 
     _slp_arena_reset(&c->arena);
     y[0] = _slp_cost(p, &m, &c->arena);

@@ -886,12 +886,18 @@ unrolled for that, which cost.c did not see: b_zdist50 by one lane took 73 cycle
 was chosen before two lanes, of 58.  They are unrolled now (in the table for the M4): b_zdist50
 and b_zdist60 take 55 there, b_zdotn60 46 and not 56, and b_zdotn50 is by 16 lanes, 38 and not 42.
 On x86-64 this gains from some 64 iterations on, and is about even at 32: b_zdotn60 by one lane
-takes 264 -> 230 for n = 128 on the Xeon, and is no faster on Zen 4.  Batches are by 8 lanes or
-more there, as before.  Estimates are for loops that run 64 times: compare them with times for
-such n, not with those of p-bench for n = 32.  And where one lane was cut into vectors, its
-estimate was up to 8 times too high, for loops of 512.  Still too low, by about a fifth, are those
-for scalars on x86-64.  b_zstr30 on the M4 is by one lane and not 4, as these are estimated to be
-near each other (59 and 56).
+takes 264 -> 230 for n = 128 on the Xeon, and is no faster on Zen 4. Batches are by 8 lanes or
+more there, as before. Estimates are for loops that run 64 times: compare them with times for such
+n, not with those of p-bench for n = 32. And where one lane was cut into vectors, its estimate was
+up to 8 times too high, for loops of 512. Those for scalars on x86-64 were too low, by up to a
+third for n = 32 and a fifth for 64, as what each run of an inner loop takes to set up, enter and
+leave was not seen, nor copies of registers before ops that write over an operand; now they are
+mostly within a sixth, on Zen 4 up to a quarter too low still. A single loop has the same set-up,
+if it is unrolled, so that vectors are taken from fewer iterations on: from 14 and not 19 for sums
+of products modulo 50 bits on the Xeon, and from 9 and not 16 on Zen 4, where they are faster from
+about 8 to 10 on. For primes of 30 bits such sums still go to vectors too late on Zen 4 (31, but
+faster from about 12 on). b_zstr30 on the M4 is by one lane and not 4, as these are estimated to
+be near each other (59 and 56).
 
 Left: values that pass through ifs and SELs are reduced first; so are terms of sums over doubles
 and by products of 52 bits; and sums in columns are reduced to less than n.

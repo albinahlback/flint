@@ -58,6 +58,12 @@
  * words keep other ops from their units for longer than they take these: see crowd in
  * slp_machine_struct.)
  *
+ * A loop in a loop also loses some cycles for each time it is entered, as does one in a call
+ * that is unrolled later, and what the end of a loop takes is shared by the copies of its
+ * body then.  Facts, that is
+ * ASSUMEs and NOTs that only these use, take nothing.  On x86-64 ops on words write over an
+ * operand, and a copy of that is counted where it is still needed (see _copies).
+ *
  * Not seen are dependencies through memory, caches (but see _slp_memory_cost), how well a branch is
  * predicted, and what instruction selection makes of several ops together, but for
  * products of pairs, ops under a mask, vectors put together from scalars, and conditions
@@ -117,8 +123,11 @@ typedef struct
                                there, before the carry out; others -> 0; or NULL */
     slp_val * pair_lo;      /* instruction that makes a sum of pairs -> its low
                                half, others -> SLP_NONE; or NULL */
+    uint8_t * copy;         /* instruction -> whether a register is copied for it, or
+                               NULL if none are (see _copies) */
     char * fold;            /* value -> whether it is a NEG that is only made
                                as a part of FMAs, or NULL */
+    int call;               /* whether it is a whole call that is estimated */
     slong loop;             /* the beginning of the innermost loop around what
                                is looked at, or -1 */
     /* a Z64 add, which the control of loops and ifs is made of, and the load
@@ -1375,7 +1384,7 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     slong nr = top->nr_in - !is_do, k;
     slp_val c = top->out0 + !is_do;
     slp_cost_sum_struct x[2];
-    double trips = SLP_TRIPS, start = s->front, step = 1, body, prev, end, miss = 0;
+    double trips = SLP_TRIPS, start = s->front, step = 1, body, prev, end, miss = 0, share;
     int pass, nr_pass = (depth < MAX_TWICE && nr != 0) ? 2 : 1;
     slong around = o->loop;
 
@@ -1425,11 +1434,18 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
         s->lost += miss;
     }
 
-    /* (the end of the loop is one instruction, a branch) */
-    x[0].nr += 1;
-    x[0].words += 1;
-    x[0].jumps += 1;
-    _use(o, x, o->step, 1);
+    /* (the end of the loop is one instruction, a branch, for all copies of the body if it
+       is unrolled later, but fewer iterations than copies are run one by one) */
+    share = is_do ? 1 : _slp_unroll_copies(p, ix);
+    share = (trips < share) ? 1 : 1 / share;
+    /* (what goes before each run of a loop in a loop, and in a call before one that is
+       unrolled) */
+    if (!is_do && (around >= 0 || (o->call && share < 1)))
+        s->lost += o->mach->enter;
+    x[0].nr += share;
+    x[0].words += share;
+    x[0].jumps += share;
+    _use(o, x, o->step, share);
     if (o->mach->pointers == 1)
     {
         int nr_ptr = _pointers(o, ix);
@@ -1440,8 +1456,7 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     }
     if (o->mach->pointers == 2)
     {
-        /* (once for all copies of the body, if it is unrolled later) */
-        double nr_ptr = is_do ? 0 : _pointers_at(o, ix) / (double) _slp_unroll_copies(p, ix);
+        double nr_ptr = is_do ? 0 : _pointers_at(o, ix) * share;
 
         x[0].nr += nr_ptr;
         x[0].words += nr_ptr;
@@ -1590,7 +1605,7 @@ _range(slp_cost_struct * o, slong lo, slong hi, int depth, slp_cost_sum_struct *
         }
 
         c = _ins_cost(o, ins);
-        s->nr += c->nr;
+        s->nr += c->nr + (o->copy != NULL && o->copy[ix]);
         s->words += _on_words(o, ins) * c->nr;
         s->front += c->nr / (double) o->mach->issue;
         _use(o, s, c, 1);
@@ -1669,6 +1684,106 @@ _saved(slp_cost_struct * o, slp_arena_ptr a)
     }
 }
 
+/* Sets o->own for NOTs that only ASSUMEs use, which take nothing. */
+static void
+_facts(slp_cost_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    uint8_t * used = NULL;
+    slong ix, k;
+
+    for (ix = p->nr_ins - 1; ix >= 0; ix--)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+
+        if (ins->op == SLP_OP_ASSUME && used == NULL)
+        {
+            /* (what comes after the last ASSUME is no use of such) */
+            used = _slp_arena_alloc(a, p->nr_vals);
+            memset(used, 0, p->nr_vals);
+            for (k = 0; k < p->nr_ins; k++)
+            {
+                slp_ins_srcptr x = p->ins + k;
+                const uint32_t * t = _slots(p, x);
+                slong j;
+
+                for (j = 0; j < x->nr_in; j++)
+                    if (t[j] != SLP_NONE)
+                        used[t[j]] |= (x->op == SLP_OP_ASSUME) ? 1 : 2;
+            }
+        }
+        if (ins->op == SLP_OP_NOT && used != NULL && used[ins->out0] == 1)
+            _set_own(o, ix, _ins_cost(o, ins), 0, 0, a);
+    }
+}
+
+/* Sets o->copy: the copies of registers that ops on words need where these write over an
+ * operand that is still to be read, or is a constant (sums are by lea, and products of two
+ * words want one of them in rdx, where a load may put it). */
+static void
+_copies(slp_cost_struct * o, slp_arena_ptr a)
+{
+    slp_srcptr p = o->p;
+    uint32_t * last;
+    slong * loop, ix, k, in = -1;
+
+    o->copy = NULL;
+    if (!o->mach->copies || p->nr_ins == 0 || p->nr_vals == 0)
+        return;
+    o->copy = _slp_arena_alloc(a, p->nr_ins);
+    memset(o->copy, 0, p->nr_ins);
+    last = _slp_arena_alloc(a, p->nr_vals * sizeof(uint32_t));
+    loop = _slp_arena_alloc(a, p->nr_ins * sizeof(slong));
+    memset(last, 0, p->nr_vals * sizeof(uint32_t));
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        const uint32_t * s = _slots(p, p->ins + ix);
+
+        for (k = 0; k < p->ins[ix].nr_in; k++)
+            if (s[k] != SLP_NONE)
+                last[s[k]] = (uint32_t) ix;
+        /* (the innermost loop around ix begins at loop[ix]) */
+        if (p->ins[ix].op == SLP_OP_LOOP_END || p->ins[ix].op == SLP_OP_DO_END)
+            in = (in >= 0) ? loop[in] : -1;
+        loop[ix] = in;
+        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN || p->ins[ix].op == SLP_OP_DO_BEGIN)
+            in = ix;
+    }
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = _slots(p, ins);
+        int nr, any = 0, wide = 0;
+
+        switch (ins->op)
+        {
+            case SLP_OP_SUB: case SLP_OP_SBB: case SLP_OP_MUL_2EXP: case SLP_OP_DIV_2EXP:
+                nr = 1;
+                break;
+            case SLP_OP_ADC: case SLP_OP_MUL: case SLP_OP_MULLO: case SLP_OP_AND: case SLP_OP_OR: case SLP_OP_XOR:
+                nr = 2;
+                break;
+            case SLP_OP_MULFULL: case SLP_OP_MULHI:
+                nr = 2;
+                wide = 1;
+                break;
+            default:
+                continue;
+        }
+        if (p->vals[ins->out0].type != SLP_MAIN || _in_freg(p, ins->out0))
+            continue;
+        for (k = 0; k < nr; k++)
+        {
+            slp_val_info_srcptr v = p->vals + s[k];
+
+            any |= (v->kind == SLP_VAL_INS && (slong) v->aux > loop[ix] && last[s[k]] == (uint32_t) ix
+                    && (!wide || p->ins[v->aux].op == SLP_OP_LOAD));
+        }
+        o->copy[ix] = !any;
+    }
+}
+
 static double
 _cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
 {
@@ -1695,6 +1810,9 @@ _cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
     _halves(&o, a);
     _gathers(&o, a);
     _saved(&o, a);
+    _facts(&o, a);
+    _copies(&o, a);
+    o.call = call;
     _units(&o, 0);
     _match(&o, a);
     _folded(&o, a);
@@ -1704,7 +1822,7 @@ _cost(const slp_t p, const slp_machine_struct * mach, int call, slp_arena_ptr a)
     memset(&s, 0, sizeof(s));
     _range(&o, 0, p->nr_ins, 0, &s);
     /* (the units go on with what calls before have left meanwhile) */
-    s.jumps += call;
+    s.jumps += call ? mach->call : 0;
     return FLINT_MAX(_cycles(&o, &s), s.end * _share(mach, &s));
 }
 
@@ -1731,7 +1849,7 @@ _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
 double
 _slp_call_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a)
 {
-    return _cost(p, mach, mach->call, a);
+    return _cost(p, mach, 1, a);
 }
 
 /* Adds to s what ins of the body of a loop, begun by instruction begin, takes

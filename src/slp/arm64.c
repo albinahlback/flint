@@ -512,7 +512,10 @@ _machine(const slp_target_struct * t)
         { { 1, 1, 1, M4_INT }, { 1, 1, 2, M4_FP }, { 1, 1, 2, M4_FP } },
         _m4_cost, _m4_vcost, 0, 0, { { 0 }, { 0 } }, _m4_narrow, 1,
         /* (hardly slower than the caches) */
-        { { 16 * MIB, 28, 28 } }, _m4_vcost64, 0, { 0 }, 0.55
+        { { 16 * MIB, 28, 28 } }, _m4_vcost64, 0, { 0 }, 0.55,
+        /* (sums as those for x86-64, see there, which were estimated well for n = 64
+           without this only as long as each copy of a loop had an end of its own) */
+        .enter = 4
     };
 
     (void) t;

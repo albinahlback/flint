@@ -1124,27 +1124,33 @@ static const slp_op_cost_struct _gc_zmm_narrow[4][2] = {
  * and more at 2.4, of 6.6 bytes each; _slp_cost counts six of seven of these.) */
 #define ZEN4_BODY 4300, 0.48
 
+/* (Sums of n products, squares of differences or elements of Z/nZ, one after the other, n
+ * from 8 to 128, 2026-12-28: these fit best.  Without them, and the copies of registers,
+ * such took up to a third longer than estimated for n = 32, and a fifth for 64.) */
+#define ZEN4_ENTER 10
+#define GC_ENTER 6
+
 static const slp_machine_struct *
 _machine(const slp_target_struct * t)
 {
     static const slp_machine_struct zen4 = { 6, 14, 14, 2, { 33, 40 }, 8, 320, 200, 0, 2,
         ZEN4_REST, _zen4_cost, _zen4_ymm_cost, 1, 0, { ZEN4_MIN, ZEN4_MIN }, _zen4_narrow, 0, ZEN4_MEMORY,
-        _zen4_ymm_cost64, 1, ZEN4_HALF, 0, 1, 3, ZEN4_BODY };
+        _zen4_ymm_cost64, 1, ZEN4_HALF, 0, 1, 3, ZEN4_BODY, 1, ZEN4_ENTER };
     static const slp_machine_struct zen4_evex = { 6, 30, 14, 2, { 33, 40 }, 8, 320, 200, 0, 2,
         ZEN4_REST, _zen4_cost, _zen4_evex_cost, 1, 1, { ZEN4_MIN, ZEN4_MIN }, _zen4_evex_narrow, 0, ZEN4_MEMORY,
-        _zen4_evex_cost64, 0, ZEN4_HALF, 0, 1, 3, ZEN4_BODY };
+        _zen4_evex_cost64, 0, ZEN4_HALF, 0, 1, 3, ZEN4_BODY, 1, ZEN4_ENTER };
     static const slp_machine_struct zen4_zmm = { 6, 30, 14, 2, { 33, 40 }, 8, 320, 200, 0, 2,
         ZEN4_REST, _zen4_cost, _zen4_zmm_cost, 1, 1, { ZEN4_MIN, { 1, 2, 2, Z4_FADD } },
-        _zen4_zmm_narrow, 0, ZEN4_MEMORY, _zen4_zmm_cost64, 0, { 1, 2, 3, Z4_FMUL }, 0, 1, 3, ZEN4_BODY };
+        _zen4_zmm_narrow, 0, ZEN4_MEMORY, _zen4_zmm_cost64, 0, { 1, 2, 3, Z4_FMUL }, 0, 1, 3, ZEN4_BODY, 1, ZEN4_ENTER };
     static const slp_machine_struct gc = { 6, 30, 14, 2, { 27, 40 }, 7, 128, 300, 0, 2,
         GC_REST, _gc_cost, _gc_ymm_cost, 1, 1, { GC_MIN, GC_MIN }, _gc_narrow, 0, GC_MEMORY,
-        _gc_ymm_cost64, 0, GC_HALF, 0, 1, 3 };
+        _gc_ymm_cost64, 0, GC_HALF, 0, 1, 3, 0, 0, 1, GC_ENTER };
     static const slp_machine_struct gc_avx2 = { 6, 14, 14, 2, { 27, 40 }, 7, 128, 300, 0, 2,
         GC_REST, _gc_cost, _gc_avx2_cost, 1, 0, { GC_MIN, GC_MIN }, _gc_avx2_narrow, 0, GC_MEMORY,
-        _gc_avx2_cost64, 1, GC_HALF, 0, 1, 3 };
+        _gc_avx2_cost64, 1, GC_HALF, 0, 1, 3, 0, 0, 1, GC_ENTER };
     static const slp_machine_struct gc_zmm = { 6, 30, 14, 2, { 27, 40 }, 7, 128, 300, 0, 2,
         GC_REST, _gc_cost, _gc_zmm_cost, 1, 1, { GC_MIN, { 1, 1, 4, GC_ZFP } }, _gc_zmm_narrow, 0, GC_MEMORY,
-        _gc_zmm_cost64, 0, { 1, 1, 5, GC_ZFP }, 0, 1, 3 };
+        _gc_zmm_cost64, 0, { 1, 1, 5, GC_ZFP }, 0, 1, 3, 0, 0, 1, GC_ENTER };
     int zmm = (_slp_x86_vec(t) == 64);
 
     if (t != NULL && (t->features & SLP_X86_EVEX) != SLP_X86_EVEX
