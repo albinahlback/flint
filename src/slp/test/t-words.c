@@ -59,7 +59,7 @@ _words_range(fmpz_t neg, fmpz_t pos, const slp_words_struct * x)
         fmpz_set_ui_array(pos, x->pos, x->pos_nr);
 }
 
-enum { ADD, SUB, NEG, MUL, SQR, SHL, SHR, MULHI, CORRECT, NR_KINDS };
+enum { ADD, SUB, NEG, MUL, SQR, SHL, SHR, MULHI, REDC, CORRECT, NR_KINDS };
 
 /* An op: of values s[0] and s[1], or of s[0] and a count k or a constant y;
  * and of a MULHI the guard limb, and the most that is missing in it. */
@@ -88,6 +88,7 @@ _words_do(slp_words_struct * r, slp_words_ctx_struct * o, _words_op_struct * f, 
         case SHL: _slp_words_shl(r, o, u, f->k, m); break;
         case SHR: _slp_words_shr(r, o, u, f->k, m); break;
         case MULHI: f->err = _slp_words_mulhi(r, &f->guard, o, u, w, f->k / 64, m); break;
+        case REDC: _slp_words_redc(r, o, u, f->y, f->yn, m); break;
         default: _slp_words_correct(r, o, u, f->y, f->yn, m);
     }
 }
@@ -122,6 +123,28 @@ _words_value(fmpz * v, slong k, const _words_op_struct * f, const fmpz_t got, ul
             else
                 fmpz_set_si(v + k, -1);
             break;
+        case REDC:
+        {
+            /* (x + (-x / n mod R) n) / R */
+            fmpz_t n, R;
+
+            fmpz_init(n);
+            fmpz_init(R);
+            fmpz_set_ui_array(n, f->y, f->yn);
+            fmpz_one(R);
+            fmpz_mul_2exp(R, R, 64 * f->yn);
+            if (!fmpz_invmod(t, n, R))
+                flint_abort();
+            fmpz_mul(t, t, u);
+            fmpz_neg(t, t);
+            fmpz_mod(t, t, R);
+            fmpz_mul(t, t, n);
+            fmpz_add(t, t, u);
+            fmpz_divexact(v + k, t, R);
+            fmpz_clear(n);
+            fmpz_clear(R);
+            break;
+        }
         default:
             fmpz_set_ui_array(t, f->y, f->yn);
             if (fmpz_cmp(u, t) >= 0)
@@ -241,6 +264,20 @@ TEST_FUNCTION_START(slp_words, state)
             /* and those that need all of their operands, or none below 0, if so */
             if (f->op == MULHI && (u->neg_nr != 0 || w->neg_nr != 0 || !_words_fits(u) || !_words_fits(w)))
                 f->op = MUL;
+            if (f->op == REDC && !_words_fits(u))
+                f->op = NEG;
+            if (f->op == REDC)
+            {
+                /* n odd, of any size in its limbs, or near the greatest */
+                f->yn = 1 + n_randint(state, 4);
+                _words_rand(t, state, f->yn);
+                _words_get(f->y, t, f->yn);
+                f->y[0] |= 1;
+                if (n_randint(state, 3) == 0)
+                    f->y[f->yn - 1] = UWORD_MAX;
+                if (f->yn == 1)
+                    f->y[0] |= 2;
+            }
             if (f->op == CORRECT && (u->neg_nr != 0 || !_words_fits(u) || u->pos_nr == 0 || u->pos_nr > WORDS_MOST))
                 f->op = NEG;
             if (f->op == CORRECT)

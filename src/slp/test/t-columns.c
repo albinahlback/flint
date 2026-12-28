@@ -1283,6 +1283,88 @@ TEST_FUNCTION_START(slp_columns, state)
         }
     }
 
+    /* a product of n limbs and Montgomery's reduction of it: the product and each row are
+       networks of their own, though each row is made from the sum of those before */
+    for (iter = 0; iter < 60 * flint_test_multiplier(); iter++)
+    {
+        slp_t p, q;
+        slp_arr rp, ap, bp;
+        slp_val i0, l[2][8];
+        slp_words_ctx_struct o;
+        slp_words_struct x, y;
+        ulong m[8], top[8], u[8], v[8], r[2][8];
+        slong n = 2 + n_randint(state, 5), i, j, nr;
+        int carries = 1 + iter % 2;
+
+        for (i = 0; i < n; i++)
+        {
+            /* (no limb with which products are simple) */
+            m[i] = n_randlimb(state) | 5;
+            top[i] = UWORD_MAX;
+        }
+        if (iter % 4 < 2)
+            m[n - 1] = UWORD_MAX;
+
+        _slp_arena_reset(&a);
+        slp_init(p, limb);
+        ap = slp_input(p, SLP_MAIN);
+        bp = slp_input(p, SLP_MAIN);
+        rp = slp_output(p, SLP_MAIN);
+        slp_fit_length(p, 40, 40, 0);
+        slp_arr_len(p, ap, slp_const_z64(p, n));
+        slp_arr_len(p, bp, slp_const_z64(p, n));
+        slp_arr_len(p, rp, slp_const_z64(p, n));
+        i0 = slp_const_z64(p, 0);
+        _slp_words_init(&o, p, &a);
+        slp_fit_length(p, 2 * n, 2 * n, 0);
+        for (i = 0; i < n; i++)
+        {
+            l[0][i] = slp_load(p, ap, i0, (int32_t) i);
+            l[1][i] = slp_load(p, bp, i0, (int32_t) i);
+        }
+        _slp_words_set(&x, &o, l[0], n, NULL, 0, top, n);
+        _slp_words_set(&y, &o, l[1], n, NULL, 0, top, n);
+        _slp_words_mul(&x, &o, &x, &y, 0);
+        _slp_words_redc(&x, &o, &x, m, n, n);
+        slp_fit_length(p, n, 0, 0);
+        for (i = 0; i < n; i++)
+            slp_store(p, rp, i0, (int32_t) i, x.limb[i]);
+
+        slp_init(q, limb);
+        slp_compiler_optimize(c, p);
+        _slp_arena_reset(&a);
+        nr = _slp_columns(q, &c->work, carries, &a);
+        if (nr < n + 1 || slp_verify(NULL, q) != SLP_SUCCESS)
+        {
+            slp_print(p);
+            TEST_FUNCTION_FAIL("Montgomery's reduction of %wd limbs: %wd networks\n", n, nr);
+        }
+        for (j = 0; j < 20; j++)
+        {
+            void * args[3] = { u, v, NULL };
+            int z;
+
+            for (i = 0; i < n; i++)
+            {
+                u[i] = (j == 0) ? UWORD_MAX : n_randtest(state);
+                v[i] = (j == 0) ? UWORD_MAX : n_randtest(state);
+            }
+            for (z = 0; z < 2; z++)
+            {
+                args[2] = r[z];
+                if (slp_run(NULL, z ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                    TEST_FUNCTION_FAIL("Montgomery's reduction: slp_run\n");
+            }
+            if (memcmp(r[0], r[1], n * sizeof(ulong)) != 0)
+            {
+                slp_print(q);
+                TEST_FUNCTION_FAIL("Montgomery's reduction of %wd limbs: wrong\n", n);
+            }
+        }
+        slp_clear(q);
+        slp_clear(p);
+    }
+
     /* (enough of them rewritten) */
     if (nr_rewritten < 30 * flint_test_multiplier())
         TEST_FUNCTION_FAIL("only %wd of the random sums rewritten\n", nr_rewritten);

@@ -34,6 +34,9 @@
  * sum to less than B^(its column) at most (a full product is at most
  * (B - 1)^2).
  *
+ * A network of which an atom is made from what it computes itself is cut where that comes
+ * back to it (see _levels), as no one sum gives both.
+ *
  * The new network adds in rounds of carry chains: a chain starts at the
  * lowest column with two terms, and in each column adds the two of its
  * words that are ready first (the carry into it, or a carry term, coming
@@ -279,28 +282,18 @@ _find(uint32_t * up, uint32_t x)
     return x;
 }
 
-/* The networks: the ADCs linked by values, in straight runs. */
+/* Links the ADCs of the same straight run, and of the same level, by values. */
 static void
-_networks(slp_col_struct * o)
+_link(slp_col_struct * o, uint32_t * up, uint32_t * size, const uint32_t * run, const uint32_t * level)
 {
     slp_srcptr p = o->p;
-    slong ni = FLINT_MAX(p->nr_ins, 1), ix, k, nr = 0;
-    uint32_t * up = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
-    uint32_t * size = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
-    slong * count;
+    slong ix, k;
 
-    uint32_t * run = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
-
-    o->net = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
     for (ix = 0; ix < p->nr_ins; ix++)
     {
         up[ix] = (uint32_t) ix;
         size[ix] = 1;
-        o->net[ix] = SLP_NONE;
-        /* (the straight run it is in: control ops end them) */
-        run[ix] = (ix == 0) ? 0 : run[ix - 1] + (p->ins[ix].op <= SLP_OP_FI || p->ins[ix - 1].op <= SLP_OP_FI);
     }
-
     for (ix = 0; ix < p->nr_ins; ix++)
         if (_adc(p, ix))
             for (k = 0; k < 3; k++)
@@ -310,7 +303,7 @@ _networks(slp_col_struct * o)
 
                 /* (a value used more than once, as x in x + x, ends one
                    network and is an atom of the next) */
-                if (d != SLP_NONE && _adc(p, d) && run[d] == run[ix]
+                if (d != SLP_NONE && _adc(p, d) && run[d] == run[ix] && level[d] == level[ix]
                         && o->ustart[v + 1] - o->ustart[v] == 1)
                 {
                     /* (the smaller set under the larger) */
@@ -325,6 +318,105 @@ _networks(slp_col_struct * o)
                     }
                 }
             }
+}
+
+/* The most instructions looked at for levels, by those of the program. */
+#define LEVEL_WORK 32
+
+/* Whether v is a word of a product that the network of root r adds. */
+static int
+_adds(const slp_col_struct * o, uint32_t * up, uint32_t r, slp_val v)
+{
+    unsigned op = o->p->ins[o->def[v]].op;
+    slong u;
+
+    if (op != SLP_OP_MULFULL && op != SLP_OP_MUL && op != SLP_OP_MULHI)
+        return 0;
+    for (u = o->ustart[v]; u < o->ustart[v + 1]; u++)
+        if (_adc(o->p, o->ulist[u]) && _find(up, o->ulist[u]) == r)
+            return 1;
+    return 0;
+}
+
+/* Where what a network makes, or a product that it adds, is used for an atom of itself (as
+ * in Montgomery's reduction, whose rows are multiples u n with u made from the sum of those
+ * before, or from the lowest word of the product reduced), the level of each of its ADCs: how
+ * often a path to it leaves the network and comes back.  Others are 0. */
+static int
+_levels(uint32_t * level, slp_col_struct * o, uint32_t * up, const uint32_t * size)
+{
+    slp_srcptr p = o->p;
+    slong ni = FLINT_MAX(p->nr_ins, 1), ix, k, y, first, work = 0;
+    slong * last = _slp_arena_alloc(o->a, ni * sizeof(slong));
+    uint32_t * lev = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
+    char * seen = _slp_arena_alloc(o->a, ni);
+    int any = 0;
+
+    memset(seen, 0, ni);
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (_adc(p, ix))
+            last[_find(up, (uint32_t) ix)] = ix;
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        uint32_t r, most = 0;
+
+        if (!_adc(p, ix) || size[r = _find(up, (uint32_t) ix)] < 2 || seen[r])
+            continue;
+        seen[r] = 1;
+        work += last[r] - ix + 1;
+        if (work > LEVEL_WORK * ni)
+            break;
+        /* (from the products just before it on) */
+        for (first = ix; first > 0 && p->ins[first - 1].op > SLP_OP_FI && !_adc(p, first - 1); first--)
+            ;
+        work += ix - first;
+        for (y = first; y <= last[r]; y++)
+        {
+            int in = _adc(p, y) && _find(up, (uint32_t) y) == r;
+
+            lev[y] = 0;
+            for (k = 0; k < p->ins[y].nr_in; k++)
+            {
+                uint32_t v = o->sl[y][k], d = (v == SLP_NONE) ? SLP_NONE : o->def[v];
+
+                if (d != SLP_NONE && (slong) d >= first && (slong) d < y)
+                    lev[y] = FLINT_MAX(lev[y], lev[d] + (!in && (_adc(p, d) ? _find(up, d) == r : _adds(o, up, r, v))));
+            }
+            if (in)
+                most = FLINT_MAX(most, lev[y]);
+        }
+        for (y = ix; y <= last[r] && most != 0; y++)
+            if (_adc(p, y) && _find(up, (uint32_t) y) == r)
+                level[y] = lev[y];
+        any |= (most != 0);
+    }
+    return any;
+}
+
+/* The networks: the ADCs linked by values, in straight runs, and of one level. */
+static void
+_networks(slp_col_struct * o)
+{
+    slp_srcptr p = o->p;
+    slong ni = FLINT_MAX(p->nr_ins, 1), ix, k, nr = 0;
+    uint32_t * up = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
+    uint32_t * size = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
+    uint32_t * run = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
+    uint32_t * level = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
+    slong * count;
+
+    o->net = _slp_arena_alloc(o->a, ni * sizeof(uint32_t));
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        o->net[ix] = SLP_NONE;
+        level[ix] = 0;
+        /* (the straight run it is in: control ops end them) */
+        run[ix] = (ix == 0) ? 0 : run[ix - 1] + (p->ins[ix].op <= SLP_OP_FI || p->ins[ix - 1].op <= SLP_OP_FI);
+    }
+
+    _link(o, up, size, run, level);
+    if (_levels(level, o, up, size))
+        _link(o, up, size, run, level);
 
     /* numbered by their first ADC */
     for (ix = 0; ix < p->nr_ins; ix++)
@@ -781,10 +873,10 @@ _check(slp_col_struct * o, slp_col_net * N, uint32_t nt)
                 return 0;
             if (n == 1)
                 continue;
-            if (k == 0 && other > 0)
+            /* (a sum not used is a digit too, as the lowest of a row of Montgomery's reduction,
+               which is 0) */
+            if (k == 0)
                 m = FLINT_MAX(m, o->col[x]);
-            else if (k == 0)
-                return 0;               /* a sum dropped */
             else if (other > 0 && !_assumed_zero(o, v))
                 return 0;               /* a carry used outside */
         }

@@ -1497,6 +1497,10 @@ void _slp_words_shr(slp_words_struct * r, slp_words_ctx_struct * o, const slp_wo
 slong _slp_words_mulhi(slp_words_struct * r, slp_val * guard, slp_words_ctx_struct * o, const slp_words_struct * x,
         const slp_words_struct * y, slong k, slong m);
 
+/* The same for (x + u n) / 2^(64 k), Montgomery's reduction, for odd n > 1 of at most k limbs, with
+ * u in [0, 2^(64 k)) for which that is an integer.  x must fit its limbs, and may be negative. */
+void _slp_words_redc(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, nn_srcptr n, slong k, slong m);
+
 /* The same for x - y if x >= y, else x, for x >= 0 that fits its limbs, and the constant
  * y > 0. */
 void _slp_words_correct(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, nn_srcptr y, slong yn, slong m);

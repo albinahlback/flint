@@ -511,6 +511,55 @@ _slp_words_shr(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_s
     *r = t;
 }
 
+/* x = x_1 2^(64 k) + x_0, 0 <= x_0 < 2^(64 k): x_0 is reduced limb by limb, each time by the
+ * multiple of n that makes the lowest one 0, which leaves at most n; then x_1 is added, in
+ * one chain of carries. */
+void
+_slp_words_redc(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, nn_srcptr n, slong k, slong m)
+{
+    slp_ptr q = o->q;
+    slp_words_struct t, h, c;
+    slp_val ninv, xt = _extension(o, x, k);
+    slp_val * l = _slp_arena_alloc(o->a, (k + 1) * sizeof(slp_val));
+    ulong inv = n[0];
+    slong i, j;
+
+    FLINT_ASSERT((n[0] & 1) && x->nr >= _slp_words_size(x));
+
+    /* -1 / n modulo 2^64: n itself is 1 / n modulo 8, and each step doubles the bits */
+    for (i = 0; i < 5; i++)
+        inv *= 2 - n[0] * inv;
+    inv = -inv;
+
+    for (i = 0; i < k; i++)
+        l[i] = (i < x->nr) ? x->limb[i] : xt;
+    _slp_words_const(&c, o, n, k);
+    slp_fit_length(q, 0, 1, 0);
+    ninv = slp_const_main(q, &inv);
+    for (i = 0; i < k; i++)
+    {
+        slp_val u, lo, no, b = o->none, d = o->none, * hi = _slp_arena_alloc(o->a, k * sizeof(slp_val));
+
+        /* l = (l + u c) / 2^64, by a chain of the low words and one of the high ones, which
+           leaves k limbs: less than (2^(64 k) + (2^64 - 1) 2^(64 k)) / 2^64 */
+        slp_fit_length(q, 3 * k + 2, 6 * k + 3, 0);
+        u = slp_mul(q, l[0], ninv);
+        for (j = 0; j < k; j++)
+        {
+            slp_mulfull(q, &lo, hi + j, u, (j < c.nr) ? c.limb[j] : o->zero);
+            slp_adc(q, &l[j], &b, l[j], lo, b);
+        }
+        slp_adc(q, &l[k], &no, o->zero, o->zero, b);
+        for (j = 0; j < k; j++)
+            slp_adc(q, &l[j], &d, l[j + 1], hi[j], d);
+    }
+    /* (at most (2^(64 k) - 1) (n + 1) / 2^(64 k) < n + 1) */
+    _slp_words_set(&t, o, l, k, NULL, 0, n, k);
+
+    _slp_words_shr(&h, o, x, 64 * k, FLINT_MAX(x->nr - k, 1));
+    _slp_words_add(r, o, &h, &t, m);
+}
+
 void
 _slp_words_correct(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, nn_srcptr y, slong yn, slong m)
 {

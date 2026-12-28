@@ -274,7 +274,8 @@ Found by the kernels in p-bench, in code the compiler can already make
 - **constants of straight-line code made once**: a constant used several
   times outside loops is still made at each use (the twiddles of the
   FFT codelets; the inverses and moduli of mat_nmod and fq_mul, 176 movk
-  in a 4 x 4 product).
+  in a 4 x 4 product; and n's limbs in reductions of several limbs, 240 of 451 instructions
+  in Montgomery's of 6 limbs).
 - **andn and bic from not and and**, and **fewer spills of many live
   values on x86**, the pointers to arrays among them (keccak, see
   "Integer kernels in p-bench").
@@ -584,7 +585,8 @@ others are to do.
 - **reduction**, by the kind of n:
   - any n: Barrett's, *now*;
   - n = 2^b: the low bits, *now*;
-  - odd n: Montgomery's, interleaved with a single product, or after a sum of them;
+  - odd n: Montgomery's, after a product or a sum of them: _slp_words_redc, not yet used
+    by the pass (see below); interleaved with a single product, to do;
   - n = 2^b - c, c small (2^255 - 19, 2^130 - 5): the high part times c is added to the
     low one, twice; b need not be a multiple of 64;
   - sparse n (the primes of NIST, secp256k1, Goldilocks' likes 2^448 - 2^224 - 1): the
@@ -607,6 +609,14 @@ longer if need be.  Left:
   the 12 reductions: 107 cycles each by Barrett (the product modulo n less the product),
   68 for blst's by Montgomery.  Loads and stores of arrays can meet in the same way,
   which nothing looks for.
+
+Montgomery's (2026-12-29), all residues taken to be in that form, against Barrett's, for
+BLS12-381's p, cycles on M4 and Zen 4: product 82, 142
+against 86, 153; F_p^2 235, 425 against 236, 404; F_p^12 3915, 8140 against 4020, 8560.  Rows of it took 3 additions a product until they
+were summed as networks of their own (_levels in columns.c).  What holds both back is that
+constants are made again at each use: 240 of 451 instructions of a reduction of 6 limbs on
+M4.  By hand on Zen 4, with n read from memory and the two chains of a row in turns, it takes
+about 3/4 of the time.
 
 A way to reduce says what range it takes, what range it leaves, and what it is
 estimated to cost; the pass picks among those that n allows.  Measured before starting
