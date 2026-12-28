@@ -491,7 +491,8 @@ void _slp_isel_scan_init(slp_ptr_scan_struct * S, const slp_t p, slp_arena_ptr a
 /* Whether the loop at LOOP_BEGIN ix of p reaches its arrays through
  * pointers.  It does if its body is straight (no loop or if, but maybe
  * SEAMs) and its index k is only used in addresses: as the index of a
- * load or store, or in k << s (0 <= s < 8) or x + k or x + (k << s) with
+ * load or store, or in k << s (0 <= s < 8) or k c (a constant c, 1 <= c <= 128),
+ * which is c for 2^s below, or x + k or x + (k << s) with
  * x from before the loop, which are only used as such indices, at offsets
  * of lo to hi elements.  Then *pt is set to the *nr_pt pointers, one for
  * each array and address, starting at the element x of the array (or 0),

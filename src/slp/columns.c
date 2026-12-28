@@ -44,7 +44,8 @@
  * does not wait for, and one adding h of u + 1 steps.
  *
  * That is for networks with a value carried around a loop among their
- * atoms, as it is the path of that value that the chains shorten.  A
+ * atoms, as it is the path of that value that the chains shorten, and with few
+ * products to each column.  A
  * straight network with products (as a product of fixed size written out)
  * is summed by rows instead: the products, each a low word at a column
  * and its high word at the next (or one of them alone, as in a low or a
@@ -72,7 +73,9 @@
  * carries apart, the two chains of a row of products are made at once,
  * the high word of each product after the low word of the next.  Networks whose outputs include
  * a carry (as an add of words carrying its carry around a loop) are left
- * as they are. */
+ * as they are.  With values carried around a loop and many rows of products
+ * (as in a sum of products of numbers of several words), the rows
+ * are summed so too, and the values carried added in a chain after them. */
 
 /* What a term of the new network is: a value of p, an output of a new ADC
  * (2 k for the sum of ADC k, 2 k + 1 for its carry, plus REF_NEW), or zero */
@@ -83,6 +86,10 @@
 /* The latency of a value carried around a loop, for ordering terms. */
 #define LATE        1000
 #define LATE_STEP   (-2)
+
+/* A network with values carried around a loop is summed by rows too if it has so
+ * many rows of products: by columns, it would have too many carries at once. */
+#define LATE_ROWS   3
 
 typedef struct
 {
@@ -718,6 +725,17 @@ _columns(slp_col_struct * o, const slp_col_net * N)
     return 1;
 }
 
+/* Whether v is carried by a loop (not its index). */
+static int
+_is_late(const slp_col_struct * o, slp_val v)
+{
+    slp_srcptr p = o->p;
+    uint32_t d = o->def[v];
+
+    return d != SLP_NONE && ((p->ins[d].op == SLP_OP_LOOP_BEGIN && v != p->ins[d].out0)
+                              || p->ins[d].op == SLP_OP_DO_BEGIN);
+}
+
 /* Whether a value carried around a loop is an atom of N. */
 static int
 _carries_late(const slp_col_struct * o, const slp_col_net * N)
@@ -730,15 +748,8 @@ _carries_late(const slp_col_struct * o, const slp_col_net * N)
         slong x = o->adcs[N->first + i];
 
         for (k = 0; k < 3; k++)
-        {
-            slp_val v = p->ins[x].in[k];
-            uint32_t d = o->def[v];
-
-            /* (a carried value of a loop: not its index) */
-            if (d != SLP_NONE && ((p->ins[d].op == SLP_OP_LOOP_BEGIN && v != p->ins[d].out0)
-                                  || p->ins[d].op == SLP_OP_DO_BEGIN))
+            if (_is_late(o, p->ins[x].in[k]))
                 return 1;
-        }
     }
     return 0;
 }
@@ -1588,9 +1599,12 @@ _moved(int64_t r, slong n1, slong sh)
  * other: that of the first product left (in the order of the program)
  * which the next shares, at its longest run of columns.  A row of one
  * product, and the words, are summed in rows of words, a word of each
- * column one after the other. */
+ * column one after the other.
+ *
+ * If late, N has values carried by a loop, and rows with them come last; and
+ * it returns 0 if there are fewer than LATE_ROWS rows of products. */
 static int
-_plan_rows(slp_col_struct * o, slp_col_net * N, uint32_t nt)
+_plan_rows(slp_col_struct * o, slp_col_net * N, uint32_t nt, int late)
 {
     slp_srcptr p = o->p;
     slong m = N->m, cap = 3 * N->nr, na = 0, np = 0, nrow = 0, i, j, k, other;
@@ -1777,6 +1791,13 @@ _plan_rows(slp_col_struct * o, slp_col_net * N, uint32_t nt)
             x->split = 0;
             rkind[j] = 2;           /* (none) */
         }
+    if (late)
+    {
+        for (j = 0, k = 0; j < nrow; j++)
+            k += (rkind[j] == 1);
+        if (k < LATE_ROWS)
+            return 0;
+    }
     A.row = row;
     A.rstart = rstart;
     A.rkind = rkind;
@@ -1795,6 +1816,25 @@ _plan_rows(slp_col_struct * o, slp_col_net * N, uint32_t nt)
             FLINT_SWAP(slong, ord[j], ord[j - 1]);
 #undef FIRST
 #undef LAST
+    if (late)
+    {
+        /* those with a value carried last, in the same order */
+        slong * last = _slp_arena_alloc(o->a, FLINT_MAX(A.nrow, 1) * sizeof(slong)), nl = 0;
+
+        for (i = 0, k = 0; i < A.nrow; i++)
+        {
+            slong r = ord[i];
+            int any = 0;
+
+            for (j = rstart[r]; j < rstart[r + 1] && rkind[r] == 0; j++)
+                any |= _is_late(o, av[row[j]]);
+            if (any)
+                last[nl++] = r;
+            else
+                ord[k++] = r;
+        }
+        memcpy(ord + k, last, nl * sizeof(slong));
+    }
 
 
     /* the sum: carries first, then the rows, or the same words in chains
@@ -1811,7 +1851,7 @@ _plan_rows(slp_col_struct * o, slp_col_net * N, uint32_t nt)
         int64_t * acc = _slp_arena_alloc(o->a, (m + 1) * sizeof(int64_t));
 
         memcpy(acc, R.acc, (m + 1) * sizeof(int64_t));
-        if (_plan_chains(o, &R, &A, P, np, av, ac, ab, carry, na) < na_rows)
+        if (!late && _plan_chains(o, &R, &A, P, np, av, ac, ab, carry, na) < na_rows)
         {
             for (i = n1; i < o->nr_nw; i++)
             {
@@ -2453,7 +2493,7 @@ _slp_columns(slp_t q, const slp_t p, int carries, slp_arena_ptr a)
             N = o.nets + nt;
             if (!_check(&o, N, nt))
                 continue;
-            if (_carries_late(&o, N) ? !_plan(&o, N, nt) : !_plan_rows(&o, N, nt))
+            if (_carries_late(&o, N) ? (!_plan_rows(&o, N, nt, 1) && !_plan(&o, N, nt)) : !_plan_rows(&o, N, nt, 0))
                 continue;
 
             nets[nr] = nt;

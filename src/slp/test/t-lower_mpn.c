@@ -221,6 +221,103 @@ _mpn_sums(slp_t p, gr_ctx_t ctx, flint_rand_t state)
     return nr;
 }
 
+#define MPN_LOOPS 12
+
+/* Sums carried by a loop over n, an argument or (if len >= 0) that constant, of a kind:
+ * returns whether nothing should be reduced in the loop.
+ *
+ *   0: a dot product, 1: that taken from an input, 2: a sum of elements, 3: that of their
+ *   negatives and of products by a constant, 4: a complex dot product, two sums, 5: a sum from an
+ *   input, that is also a factor after the loop, 6: a loop in a loop, with one sum through
+ *   both, 7: the sum of dot products each from 0, 8: a sum that is stored in each iteration,
+ *   9: x -> a - x, 10: Horner's rule, 11: two sums that change places */
+static int
+_mpn_loop(slp_t p, gr_ctx_t ctx, int kind, slong len)
+{
+    static const int late[MPN_LOOPS] = { 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0 };
+    slp_arr rp, ap, bp;
+    slp_val n, z, x, y, i, s[2], t[2], c0;
+    slp_loop l, l2;
+    ulong w[MPN_MOD_MAX_LIMBS];
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 100, 100, 40);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    n = (len >= 0) ? slp_const_z64(p, len) : slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, rp, slp_const_z64(p, 2));
+    slp_arr_len(p, ap, slp_const_z64(p, 16));
+    slp_arr_len(p, bp, slp_const_z64(p, 16));
+    z = slp_const_z64(p, 0);
+    GR_MUST_SUCCEED(gr_zero(w, ctx));
+    c0 = slp_const_main(p, w);
+    GR_MUST_SUCCEED(gr_set_si(w, -3, ctx));
+
+    s[0] = (kind == 1 || kind == 5 || kind >= 9) ? slp_load(p, ap, z, 15) : c0;
+    s[1] = (kind == 11) ? slp_load(p, bp, z, 15) : c0;
+    l = slp_loop_begin(p, n, 0, 1, (kind == 4 || kind == 11) ? 2 : 1, s);
+    i = slp_loop_index(l);
+    s[0] = slp_loop_carried(l, 0);
+    x = slp_load(p, ap, i, 0);
+    y = slp_load(p, bp, i, 0);
+    switch (kind)
+    {
+        case 0: case 5: t[0] = slp_fma(p, x, y, s[0]); break;
+        case 1: t[0] = slp_sub(p, s[0], slp_mul(p, x, y)); break;
+        case 2: t[0] = slp_add(p, x, s[0]); break;
+        case 3: t[0] = slp_add(p, slp_sub(p, slp_neg(p, x), y), slp_fma(p, y, slp_const_main(p, w), s[0])); break;
+        case 4:
+        {
+            slp_val u = slp_load(p, ap, i, 8), v = slp_load(p, bp, i, 8);
+
+            s[1] = slp_loop_carried(l, 1);
+            t[0] = slp_add(p, s[0], slp_sub(p, slp_mul(p, x, y), slp_mul(p, u, v)));
+            t[1] = slp_fma(p, x, v, slp_fma(p, u, y, s[1]));
+            break;
+        }
+        case 6: case 7:
+            t[0] = (kind == 6) ? s[0] : c0;
+            l2 = slp_loop_begin(p, slp_const_z64(p, 5), 5, 5, 1, t);
+            t[0] = slp_fma(p, x, slp_load(p, bp, slp_loop_index(l2), 3), slp_loop_carried(l2, 0));
+            slp_loop_end(p, l2, t, t);
+            if (kind == 7)
+                t[0] = slp_add(p, t[0], s[0]);
+            break;
+        case 8:
+            t[0] = slp_fma(p, x, y, s[0]);
+            slp_store(p, rp, z, 1, t[0]);
+            break;
+        case 9: t[0] = slp_sub(p, slp_mul(p, x, y), s[0]); break;
+        case 10: t[0] = slp_fma(p, s[0], y, x); break;
+        default:
+            t[0] = slp_fma(p, x, y, slp_loop_carried(l, 1));
+            t[1] = slp_sub(p, s[0], x);
+    }
+    slp_loop_end(p, l, t, s);
+    slp_store(p, rp, z, 0, (kind == 5) ? slp_mul(p, s[0], slp_load(p, bp, z, 1)) : s[0]);
+    if (kind == 4 || kind == 11)
+        slp_store(p, rp, z, 1, s[1]);
+    else if (kind != 8)
+        slp_store(p, rp, z, 1, slp_neg(p, s[0]));
+    return late[kind];
+}
+
+/* The high products in the loops of q, which reductions have, and products there have not. */
+static slong
+_mpn_high_in_loops(const slp_t q)
+{
+    slong ix, nr = 0;
+    int depth = 0;
+
+    for (ix = 0; ix < q->nr_ins; ix++)
+    {
+        depth += (q->ins[ix].op == SLP_OP_LOOP_BEGIN) - (q->ins[ix].op == SLP_OP_LOOP_END);
+        nr += (depth > 0 && q->ins[ix].op == SLP_OP_MULHI);
+    }
+    return nr;
+}
+
 /* The products of limbs in this lowered: if uses is 0, the product of two elements of F_p^2, by
  * four products, which should be reduced as two sums; else a product that is a term of so many
  * sums, which should be reduced itself, once. */
@@ -394,6 +491,69 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
                     ((_mpn_boxed_fn) f->boxed)(NULL, args);
                 if (z > 0 && mpn_cmp(r[0], r[z], nr * k) != 0)
                     _mpn_fail(p, q, ctx, (z == 1) ? "sums, run" : "sums, compiled");
+            }
+        }
+
+        slp_code_clear(f);
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(ctx);
+        fmpz_clear(n);
+    }
+
+    /* sums carried by loops */
+    for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
+    {
+        gr_ctx_t ctx;
+        fmpz_t n;
+        slp_t p, q;
+        slp_code_t f;
+        ulong x[2 * 16 * MPN_MOD_MAX_LIMBS], r[3][2 * MPN_MOD_MAX_LIMBS];
+        slong k = 2 + n_randint(state, 5), len = n_randint(state, 2) ? (slong) n_randint(state, 9) : -1, i, run;
+        int kind = iter % MPN_LOOPS, jit, late, z;
+
+        fmpz_init(n);
+        _mpn_modulus(n, state, k);
+        GR_MUST_SUCCEED(gr_ctx_init_mpn_mod(ctx, n));
+        late = _mpn_loop(p, ctx, kind, len);
+        slp_init(q, limb);
+        slp_code_init(f);
+        jit = _mpn_lower(q, f, comp, p, &arena);
+        /* (of 2^b, there is nothing to it; and a loop of one iteration may as well) */
+        fmpz_sub_ui(n, n, 1);
+        if (late && fmpz_bits(n) == fmpz_popcnt(n))
+            late = 0;
+        if (late && (len == -1 || len > 1) && _mpn_high_in_loops(q) != 0)
+            _mpn_fail(p, q, ctx, "a loop that reduces");
+
+        for (run = 0; run < 30; run++)
+        {
+            int64_t m = (len >= 0) ? len : (int64_t) n_randint(state, 9);
+
+            for (i = 0; i < 32; i++)
+                if (run < 6)
+                {
+                    /* all n - 1, or 0 or that */
+                    flint_mpn_zero(x + i * k, k);
+                    if (run < 2 || n_randint(state, 2))
+                        mpn_sub_1(x + i * k, MPN_MOD_CTX_MODULUS(ctx), k, 1);
+                }
+                else
+                    _mpn_elem(x + i * k, state, ctx);
+            for (z = 0; z < 2 + jit; z++)
+            {
+                void * args[4] = { r[z], x, x + 16 * k, &m };
+
+                flint_mpn_zero(r[z], 2 * k);
+                if (z < 2 && slp_run(NULL, (z == 0) ? p : q, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                    _mpn_fail(p, q, ctx, "slp_run of a loop");
+                if (z == 2)
+                    ((_mpn_boxed_fn) f->boxed)(NULL, args);
+                if (z > 0 && mpn_cmp(r[0], r[z], 2 * k) != 0)
+                {
+                    flint_printf("kind %d, n = %wd\n", kind, (slong) m);
+                    _mpn_fail(p, q, ctx, (z == 1) ? "a loop, run" : "a loop, compiled");
+                }
             }
         }
 

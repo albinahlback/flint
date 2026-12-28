@@ -254,13 +254,9 @@ Found by the kernels in p-bench, in code the compiler can already make
   loops marked independent (see "Sums across lanes" below), which ddot_r is
   not: it takes 1.7 cycles an element on M4 against 0.37 for clang.
 - **delayed reduction recognised**: done for programs over Z/nZ, for n < 2^(W - 2) on
-  limbs of W bits (2026-12-28, see "Values below multiples of n" below).  Left: the same
-  for a field of several limbs, which needs it as MAIN (a program over limbs does not
-  say that x and x - p are the same): sums of products in F_p^2 and F_p^12 kept below
-  2p or 4p, or summed unreduced in more limbs and reduced once (blst's F_p^12 is
-  1.5 to 2.3 times as fast so), and the final subtraction of a Montgomery product
-  skipped when its result feeds another.
-  This is being made (2026-12-28), for the ring mpn_mod; see "Residues of several limbs".
+  limbs of W bits (2026-12-28, see "Values below multiples of n" below).  For n of
+  several limbs (mpn_mod): done for sums in one block and those carried by loops
+  (see "Residues of several limbs" below).
 - **reassociation that weighs throughput** (dmat_r, see "Extension
   kernels in p-bench").
 - **variable shift counts tested once**, **subtractions in product carry
@@ -596,6 +592,15 @@ others are to do.
   - n whose top or bottom limb is 2^64 - 1 or 1 (P-256, BLS12-381's r): products of the
     general ways that become shifts or nothing;
   - n = n1 n2, or n of many small factors: by residues.
+
+Done (2026-12-28, lower_mpn.c): products and sums stay unreduced while all that uses them
+are sums; which do is a minimum cut.  So do sums carried by loops of any length, a limb
+longer if need be.  Left:
+
+- sums as factors, (a + b)(c + d), not corrected where n has spare bits;
+- wide values through ifs (a sum under a condition), and through SEL;
+- products by a small constant or 2^k as terms, by shifts;
+- F_p^12 on Zen 4 takes 1.6 times as long as blst's: why is not known (spills?).
 
 A way to reduce says what range it takes, what range it leaves, and what it is
 estimated to cost; the pass picks among those that n allows.  Measured before starting

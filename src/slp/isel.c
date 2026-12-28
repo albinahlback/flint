@@ -636,13 +636,16 @@ _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
         slp_ins_srcptr ins = p->ins + j;
         const uint32_t * s = _slots(p, ins);
         unsigned op = ins->op;
-        int i = _slp_op_index(op);
+        int i = _slp_op_index(op), i2;
 
-        if (op == SLP_OP_MUL_2EXP && S->role[s[0]] == 1 && _const(p, s[1], &w) && w < 8)
+        /* (a multiple, as of elements of several words) */
+        i2 = (op == SLP_OP_MUL && S->role[s[0]] != 1 && S->role[s[1]] == 1);
+        if ((op == SLP_OP_MUL_2EXP && S->role[s[0]] == 1 && _const(p, s[1], &w) && w < 8)
+                || (op == SLP_OP_MUL && S->role[s[i2]] == 1 && _const(p, s[1 - i2], &w) && w >= 1 && w <= 128))
         {
             S->role[ins->out0] = 2;
             S->ax[ins->out0] = SLP_NONE;
-            S->astep[ins->out0] = INT64_C(1) << w;
+            S->astep[ins->out0] = (op == SLP_OP_MUL) ? (int64_t) w : INT64_C(1) << w;
             touched[nr_t++] = ins->out0;
             continue;
         }
@@ -679,7 +682,7 @@ _slp_isel_pointers(slp_ptr_struct ** pt, slong * nr_pt, slp_ptr_scan_struct * S,
             int i = _slp_op_index(op);
             slp_ptr_struct * e;
 
-            if ((op == SLP_OP_MUL_2EXP || op == SLP_OP_ADD) && S->role[ins->out0] != 0)
+            if ((op == SLP_OP_MUL_2EXP || op == SLP_OP_MUL || op == SLP_OP_ADD) && S->role[ins->out0] != 0)
             {
                 S->skip[j] = 1;
                 continue;
