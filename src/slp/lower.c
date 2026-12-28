@@ -1130,7 +1130,7 @@ _copy(slp_lower_struct * o, slong ix, uint32_t * t)
 
     /* the immediate of what goes on with a block or ends it is the index of
        the loop, or the instruction that began it */
-    if (ins->op == SLP_OP_LOOP_END)
+    if (ins->op == SLP_OP_LOOP_END || ins->op == SLP_OP_SEAM)
         t[ins->nr_in] = o->map[s[ins->nr_in]];
     else if (ins->op == SLP_OP_DO_END || ins->op == SLP_OP_ELSE || ins->op == SLP_OP_FI)
         t[ins->nr_in] = o->ins[s[ins->nr_in]];
@@ -1321,13 +1321,18 @@ _chain_next(const slp_lower_struct * o, slp_val v, slong ix)
     return use->out0;
 }
 
-/* Marks the chains of the loop that ix begins. */
+/* Marks the chains of the loop that ix begins: none if it has SEAMs, as its count is then
+ * that of its copies, and a SEAM is of as many values as p carries. */
 static void
 _find_chains(slp_lower_struct * o, slong ix)
 {
     slp_srcptr p = o->p;
     slp_ins_srcptr ins = p->ins + ix;
     slong k;
+
+    for (k = ix + 1; p->ins[k].op != SLP_OP_LOOP_END || _begin(p, p->ins + k) != (uint32_t) ix; k++)
+        if (p->ins[k].op == SLP_OP_SEAM && o->block[k] == (uint32_t) ix)
+            return;
 
     for (k = 0; k + 1 < ins->nr_out; k++)
     {
@@ -1768,11 +1773,6 @@ _halved_chains(slp_lower_struct * o, slong b, slong ix, ulong trip)
     slp_ins_srcptr begin = p->ins + b;
     slong nr = begin->nr_out - 1, k;
     int piece = 0, any = 0, j;
-
-    /* (a loop with SEAMs has other counts) */
-    for (k = b; k < ix; k++)
-        if (p->ins[k].op == SLP_OP_SEAM)
-            return;
 
     for (k = 0; k < nr; k++)
     {
@@ -2811,12 +2811,6 @@ _dbl_analyse(slp_lower_struct * o)
         _facts(o, ix);
         if (ins->op == SLP_OP_LOOP_BEGIN)
         {
-            /* (a loop with SEAMs has other counts) */
-            for (k = ix + 1; p->ins[k].op != SLP_OP_LOOP_END || _begin(p, p->ins + k) != (uint32_t) ix; k++)
-                if (p->ins[k].op == SLP_OP_SEAM)
-                    break;
-            if (p->ins[k].op == SLP_OP_SEAM)
-                continue;
             _find_chains(o, ix);
             for (k = 0; k + 1 < ins->nr_out; k++)
             {

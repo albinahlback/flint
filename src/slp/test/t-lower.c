@@ -1314,6 +1314,88 @@ _lower_doubles_late(void)
     }
 }
 
+/* Loops of u copies split by SEAMs (see t-seam.c), whose count is that of the copies: one sum of
+ * products goes through all copies, and one is added to by the last copy alone, from what
+ * the loop carries, which is seen there too.  Nothing says then what the loop runs at most, and
+ * it is not cut into blocks, over doubles or in limbs (how), where such a sum of a
+ * loop without SEAMs is (u = 1). */
+static void
+_lower_seams(flint_rand_t state, ulong n, int dbl, int how, slong u, int lanes)
+{
+    ulong x[128];
+    gr_ctx_t ctx, ring;
+    slp_t p, q;
+    slp_arr ap;
+    slp_val m, uc, e, i, z, y, s[2], next[2];
+    slp_loop l;
+    slong j, k;
+    int64_t len;
+
+    gr_ctx_init_nmod(ctx, n);
+    if (dbl)
+        GR_MUST_SUCCEED(gr_ctx_init_dfloat(ring, 1, 0));
+    else
+        gr_ctx_init_limb(ring);
+    slp_init(p, ctx);
+    slp_init(q, ring);
+    slp_fit_length(p, 24 + 10 * u, 40 + 20 * u, 40 + 20 * u);
+    ap = slp_input(p, SLP_MAIN);
+    m = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, ap, slp_const_z64(p, 128));
+    uc = slp_const_z64(p, u);
+    e = slp_rem(p, slp_sub(p, uc, slp_rem(p, m, uc)), uc);
+    s[0] = slp_load_lanes(p, ap, slp_const_z64(p, 0), 0, lanes);
+    s[1] = slp_load_lanes(p, ap, slp_const_z64(p, 0), 2, lanes);
+    l = slp_loop_begin(p, m, 0, 1, 2, s);
+    s[1] = slp_loop_carried(l, 1);
+    for (j = 0; j < u; j++)
+    {
+        if (j > 0)
+        {
+            next[0] = next[1] = s[1];
+            slp_seam(p, l, next, s);
+        }
+        i = slp_add(p, slp_sub(p, slp_mul(p, slp_loop_index(l), uc), e), slp_const_z64(p, j));
+        z = slp_load_lanes(p, ap, i, 0, lanes);
+        y = slp_load_lanes(p, ap, i, 64, lanes);
+        s[1] = slp_fma(p, z, y, s[1]);
+    }
+    next[0] = slp_fma(p, z, y, slp_loop_carried(l, 0));
+    next[1] = s[1];
+    slp_loop_end(p, l, next, s);
+    for (j = 0; j < 2 && lanes > 1; j++)
+        s[j] = slp_sub(p, slp_extract(p, s[j], 0), slp_extract(p, s[j], 1));
+    slp_return2(p, s[0], s[1]);
+
+    if (slp_verify(NULL, p) != SLP_SUCCESS || _lower(q, p, how) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+        _lower_fail(p, q, n, "a loop with seams not lowered");
+    if (_lower_count(q, SLP_OP_SEAM) != u - 1)
+        _lower_fail(p, q, n, "seams lost");
+    /* (without them it is cut where sums are kept over doubles, or in halves) */
+    if (n == (UWORD(1) << 50) - 27
+            && _lower_count(q, SLP_OP_LOOP_END) != 1 + (u == 1 && (dbl || (how != 0 && lanes > 1))))
+        _lower_fail(p, q, n, "a loop with seams cut, or one without not");
+
+    for (len = 0; len <= 60; len++)
+        for (k = 0; k < 2; k++)
+        {
+            uint64_t r[2][2] = { { 0, 0 }, { 0, 0 } };
+            void * args[2] = { x, &len };
+
+            for (j = 0; j < 128; j++)
+                x[j] = (k == 0 && j % 2 == 0) ? n - 1 : n_randint(state, n);
+            if (slp_run(r[0], p, args, SLP_RUN_DEBUG) != GR_SUCCESS || slp_run(r[1], q, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                _lower_fail(p, q, n, "a loop with seams: slp_run failed");
+            if (r[0][0] != r[1][0] || r[0][1] != r[1][1])
+                _lower_fail(p, q, n, "a loop with seams: a wrong sum");
+        }
+
+    slp_clear(p);
+    slp_clear(q);
+    gr_ctx_clear(ctx);
+    gr_ctx_clear(ring);
+}
+
 /* What a loop carries in two limbs is said to carry nothing out of them, also where it
  * nearly does: with 16 products a[i]^2, 1 or 2 an iteration, and a[0], for n just below 2^62 and
  * a[i] = n - 1.  Not for a greater n, where it takes three limbs. */
@@ -1651,6 +1733,23 @@ TEST_FUNCTION_START(slp_lower, state)
             _lower_doubles_copy();
             _lower_doubles_late();
             _lower_tight(state);
+            for (iter = 0; iter < 24; iter++)
+            {
+                static const int hows[3] = { 0, SLP_LOWER_HALVES | SLP_LOWER_PIECE(2), SLP_LOWER_HALVES | SLP_LOWER_IFMA | SLP_LOWER_PIECE(2) };
+
+                slong u = 1 + iter % 4;
+                int lanes = 1 + (iter / 4) % 2, k;
+
+                _lower_seams(state, (UWORD(1) << 50) - 27, 1, 0, u, lanes);
+                _lower_seams(state, (UWORD(1) << 50) - 27, 0, hows[iter / 8], u, lanes);
+                /* (each reduction, that of 2^k too) */
+                for (k = 0; k < 4; k++)
+                {
+                    static const ulong ns[4] = { 998244353, UWORD(1) << 50, (UWORD(1) << 62) - 57, UWORD_MAX - 58 };
+
+                    _lower_seams(state, ns[k], 0, hows[iter / 8], u, lanes);
+                }
+            }
         }
         if (k0 == 1 && (_slp_lower_has_doubles(UINT32_MAX) || !_slp_lower_has_doubles((UWORD(1) << 32) + 1)
                     || !_slp_lower_has_doubles((UWORD(1) << 50) - 1) || _slp_lower_has_doubles((UWORD(1) << 50) + 1)
