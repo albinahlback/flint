@@ -1094,6 +1094,22 @@ _lower_long_sums(int folds, int how)
                         && q->vals[q->ins[k].out0].lanes > 2 && (kind == 0 || kind == 3) && bits < 64 && known[at].k == 0)
                     _lower_fail(p, q, n, "a long sum reduced before its lanes are added up");
 
+        /* (blocks leave room for terms x + y as they are; those of 2^12 iterations have none
+           for n of 51 bits) */
+        if (how == SLP_LOWER_HALVES && kind == 1 && bits <= 50)
+        {
+            int in = 0;
+
+            for (k = 0; k < q->nr_ins && q->ins[k].op != SLP_OP_LOOP_END; k++)
+            {
+                in += (q->ins[k].op == SLP_OP_LOOP_BEGIN);
+                if (in == 2 && q->ins[k].op == SLP_OP_MIN && q->vals[q->ins[k].out0].type == SLP_MAIN)
+                    _lower_fail(p, q, n, "a term of a long sum reduced");
+            }
+            if (in != 2)
+                _lower_fail(p, q, n, "a long sum not in blocks");
+        }
+
         for (k = 0; k < 18; k++)
             a[k] = (kind == 2 && k >= 2 + lanes) ? 0 : n - 1;
         t = (kind == 0 || kind == 2) ? n - 1 : (kind == 1) ? nmod_add(n - 1, n - 1, mod) : 1;

@@ -923,9 +923,16 @@ register is, and not each of the two or four of a piece. For sums of x + y of 12
 is, ns: 30 bits on Zen 4 16.0 to 12.1, on the Xeon 21.5 to 11.9; 50 bits on Zen 4 20.6 to 18.0;
 and of products of 50 bits, on Zen 4 19.3 to 16.3, on the Xeon for 256 elements 30.2 to 24.5.
 
-Left: at 128 elements sums still take 1.5 to 2.2 times what 96 do on Zen 4, where pieces of one
-register, that are taken up to there, would do as well: loads are what limits these loops, which
-four registers do not change. The estimates have them a fourth faster, though.
+Blocks are of a fourth of the iterations that would fit, if that is still 2^12 or more (counting
+the lanes added up), so that a term x + y needs no correction in them (2026-12-28). For sums of
+x + y modulo 50 bits, ns, with four registers on Zen 4: 128 elements 18.6 to 12.7, 512 41 to 33,
+2048 137 to 106; on the Xeon 17.0 to 12.4, 46.7 to 42.6 and 143 to 93. (It was thought that on
+Zen 4 four registers are no faster than one, and the estimates wrong. They are faster, by what is
+estimated.)
+
+Left: from 128 elements on, the sum by four registers is reduced before the pieces of one
+register add to it, and what these leave is again, one after the other: some 2 ns on Zen 4 at
+128 to 200 elements. It would have to be left as it is through the if around that loop.
 
 Left: values that pass through ifs and SELs are reduced first; so are terms of sums over doubles
 and by products of 52 bits; and sums in columns are reduced to less than n.

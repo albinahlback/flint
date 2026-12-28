@@ -2007,6 +2007,10 @@ _halved_chains(slp_lower_struct * o, slong b, slong ix, ulong trip)
             int m = FLINT_BIT_COUNT(most) - 1;
 
             m = _halved_piece(o, h, m);
+            /* (room for terms of up to 4 n, or products of up to 2 n by 2 n, see _limit_halved;
+               those of 52 bits take none) */
+            if (!o->ifma)
+                m = FLINT_MAX(m - 2, FLINT_MIN(m, MIN_PIECE - (int) FLINT_CLOG2((ulong) h->folds)));
             if (o->piece != 0)
                 m = FLINT_MIN(m, o->piece);
             piece = (piece == 0) ? m : FLINT_MIN(piece, m);
