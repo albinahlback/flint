@@ -863,9 +863,30 @@ are the faster.  What is not seen there is how evenly the M4 gives instructions 
 reduction of UDIVREM_2BY1 by itself took 1.7 to 2.6 cycles, by its registers
 and what was around it.
 
-Left: factors of products in sums that are kept in several limbs, in columns or in halves are still
-reduced first, and so are values that pass through ifs and SELs; and none of
-this is done for products of 52 bits.
+Sums of several limbs, in columns or in halves take terms below multiples of n too (also
+2026-12-28), where that needs no more limbs or carries, and no dearer reduction.  Kernels for it:
+zdist, the sum of (a[i] - b[i])^2, and zstr, a product of 4 x 4 matrices by one step of
+Strassen's algorithm, whose factors are sums; cycles before -> now, the second three for a
+batch as slp_plan chooses:
+
+| | M4 | Zen 4 | Xeon |
+|---|---|---|---|
+| zdist50, zdist60 (n = 256) | 1.65 -> 1.30, 1.73 -> 1.36 | 3.21 -> 2.93, 3.27 -> 3.03 | 2.35 -> 2.13, 2.35 -> 2.13 |
+| zstr50 | 137 -> 106 | 266 -> 237 | 225 -> 180 |
+| zstr60 | 137 -> 134 | 278 -> 285 | 226 -> 225 |
+| b_zdist50 | 58 -> 73 | 17.2 -> 16.9 | 13.4 -> 13.6 |
+| b_zdist60 | 80 -> 74 | 51.4 -> 42.9 | 47.4 -> 43.5 |
+| b_zstr50 | 116 -> 89 | 44.5 -> 45.2 | 37 -> 37 |
+
+For n of 60 bits a sum of two products has no room.  By zstr50 a Strassen step costs more than it
+saves still (zmat50 takes 70, on the M4).  Worse: b_zdist50 on the M4, where one lane is now estimated
+to take 108, and two, over doubles, 105, which is too little for these to be chosen; they take 73
+and 58.  b_zstr30 there is also by one lane now, not 4 (56 -> 59).  And b_zdist30 by one lane on
+the Xeon (97 -> 158), which is not chosen for batches: its loop takes to vectors only from 144 elements
+on, not 42 as before, as the scalar one is estimated to be faster than it was (not looked into further).
+
+Left: values that pass through ifs and SELs are reduced first; so are terms of sums over doubles
+and by products of 52 bits; and sums in columns are reduced to less than n.
 
 ## Limb loops of step 4 in p-bench
 

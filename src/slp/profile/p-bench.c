@@ -2089,6 +2089,30 @@ _build_zn_one(slp_t p, gr_ctx_t ctx, int axpy)
 static void _build_zn_one_mul(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_one(p, ctx, 0); }
 static void _build_zn_one_axpy(slp_t p, gr_ctx_t ctx, slong n) { (void) n; _build_zn_one(p, ctx, 1); }
 
+/* ap, bp, n -> the sum of (ap[i] - bp[i])^2 */
+static void
+_build_zn_dist(slp_t p, gr_ctx_t ctx, slong n)
+{
+    slp_arr ap, bp;
+    slp_val nv, s;
+    slp_loop l;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 8);
+    ap = slp_input(p, SLP_MAIN);
+    bp = slp_input(p, SLP_MAIN);
+    nv = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, ap, nv);
+    slp_arr_len(p, bp, nv);
+    s = slp_const_main(p, (ulong []) { 0 });
+    l = slp_loop_begin(p, nv, 1, 1, 1, &s);
+    s = slp_sub(p, slp_load(p, ap, l.index, 0), slp_load(p, bp, l.index, 0));
+    s = slp_add(p, slp_loop_carried(l, 0), slp_sqr(p, s));
+    slp_loop_end(p, l, &s, &s);
+    slp_return(p, s);
+}
+
 /* A few operations written out, for batches: of ap and bp of n elements, and rp,
  * rp = ap + bp, ap bp or rp + ap bp by elements; or returned, the sum of the products,
  * the value at bp[0] of the polynomial of coefficients ap, or ap[0] times the sum of
@@ -2228,6 +2252,76 @@ _build_zn_mat(slp_t p, gr_ctx_t ctx, slong n)
                 s = _zn_acc(p, s, a[n * i + k], b[n * k + j]);
             slp_store(p, rp, i0, (int32_t) (n * i + j), s);
         }
+}
+
+/* The same for n = 2 m, by one step of Strassen's algorithm: seven products of matrices of
+ * m x m, of sums of blocks. */
+static void
+_build_zn_strassen(slp_t p, gr_ctx_t ctx, slong n)
+{
+    /* of the products: the blocks (11, 12, 21, 22) of a and b in each, and it in those of r */
+    static const signed char in[7][2][4] = {
+        { { 1, 0, 0, 1 }, { 1, 0, 0, 1 } }, { { 0, 0, 1, 1 }, { 1, 0, 0, 0 } },
+        { { 1, 0, 0, 0 }, { 0, 1, 0, -1 } }, { { 0, 0, 0, 1 }, { -1, 0, 1, 0 } },
+        { { 1, 1, 0, 0 }, { 0, 0, 0, 1 } }, { { -1, 0, 1, 0 }, { 1, 1, 0, 0 } },
+        { { 0, 1, 0, -1 }, { 0, 0, 1, 1 } }
+    };
+    static const signed char out[7][4] = {
+        { 1, 0, 0, 1 }, { 0, 0, 1, -1 }, { 0, 1, 0, 1 }, { 1, 0, 1, 0 }, { -1, 1, 0, 0 }, { 0, 0, 0, 1 }, { 1, 0, 0, 0 }
+    };
+    slong m = n / 2, i, j, k, t, h;
+    slp_arr arr[3];
+    slp_val i0, len, x[2][16], y[4][4], s;
+
+    FLINT_ASSERT(n <= 4 && n % 2 == 0);
+    slp_init(p, ctx);
+    slp_fit_length(p, 400, 420, 8);
+    arr[2] = slp_output(p, SLP_MAIN);
+    arr[0] = slp_input(p, SLP_MAIN);
+    arr[1] = slp_input(p, SLP_MAIN);
+    len = slp_const_z64(p, n * n);
+    for (k = 0; k < 3; k++)
+        slp_arr_len(p, arr[k], len);
+    i0 = slp_const_z64(p, 0);
+    for (i = 0; i < 4; i++)
+        for (j = 0; j < 4; j++)
+            y[i][j] = SLP_NONE;
+
+    for (t = 0; t < 7; t++)
+    {
+        for (k = 0; k < 2; k++)
+            for (i = 0; i < m * m; i++)
+            {
+                s = SLP_NONE;
+                for (h = 3; h >= 0; h--)
+                {
+                    slp_val v;
+
+                    if (in[t][k][h] == 0)
+                        continue;
+                    v = slp_load(p, arr[k], i0, (int32_t) (n * (h / 2 * m + i / m) + h % 2 * m + i % m));
+                    /* (what is subtracted is not alone, nor two) */
+                    s = (s == SLP_NONE) ? v : (in[t][k][h] == 1) ? slp_add(p, v, s) : slp_sub(p, s, v);
+                    if (h == 3 && in[t][k][3] == -1)
+                        s = slp_neg(p, s);
+                }
+                x[k][i] = s;
+            }
+        for (i = 0; i < m; i++)
+            for (j = 0; j < m; j++)
+            {
+                s = SLP_NONE;
+                for (k = 0; k < m; k++)
+                    s = _zn_acc(p, s, x[0][m * i + k], x[1][m * k + j]);
+                for (h = 0; h < 4; h++)
+                    if (out[t][h] != 0)
+                        y[h][m * i + j] = (y[h][m * i + j] == SLP_NONE) ? ((out[t][h] == 1) ? s : slp_neg(p, s))
+                            : (out[t][h] == 1) ? slp_add(p, y[h][m * i + j], s) : slp_sub(p, y[h][m * i + j], s);
+            }
+    }
+    for (h = 0; h < 4; h++)
+        for (i = 0; i < m * m; i++)
+            slp_store(p, arr[2], i0, (int32_t) (n * (h / 2 * m + i / m) + h % 2 * m + i % m), y[h][i]);
 }
 
 /* rp, ap, bp -> rp = a b in F_p^d, d = n, as _build_fq_mul */
@@ -3695,6 +3789,7 @@ ZN_REF(eval, 62, _zn_eval)
 ZN_REF(eval, 63, _zn_eval)
 ZN_REF(eval, 64, _zn_eval)
 ZN_REF(mat, 50, _zn_mat)
+ZN_REF(mat, 60, _zn_mat)
 #undef ZN_REF
 
 /* mpn_addmul_2, which GMP does not export, as two mpn_addmul_1 */
@@ -4110,6 +4205,11 @@ static const kernel kernels[] = {
     ZN_EVAL(32), ZN_EVAL(50), ZN_EVAL(60), ZN_EVAL(62), ZN_EVAL(63), ZN_EVAL(64),
     { "zmat50", _build_zn_mat, 1, 3, { { ARG_OUT, 4 }, { ARG_RED, 4 }, { ARG_RED, 4 } },
         0, "nmod_mat_mul", _ref_zn_mat_50, 0, four, 0, 0, _nm50, 0, 1 },
+#define ZN_DIST(b) { "zdist" #b, _build_zn_dist, 0, 3, { { ARG_RED, 1 }, { ARG_RED, 1 }, { ARG_N, 0 } }, \
+        1, NULL, NULL, 0, NULL, 0, 0, _nm##b, 0, 1 }
+#define ZN_STRASSEN(b) { "zstr" #b, _build_zn_strassen, 1, 3, { { ARG_OUT, 4 }, { ARG_RED, 4 }, { ARG_RED, 4 } }, \
+        0, "nmod_mat_mul", _ref_zn_mat_##b, 0, four, 0, 0, _nm##b, 0, 1 }
+    ZN_DIST(32), ZN_DIST(50), ZN_DIST(60), ZN_STRASSEN(50), ZN_STRASSEN(60),
     { "zfq50", _build_zn_fq_mul, 1, 3, { { ARG_OUT, 1 }, { ARG_RED, 1 }, { ARG_RED, 1 } },
         0, "fq_nmod_mul", _ref_fq_mul, 0, fq_sizes, 0, 0, _nm50, 0, 1 },
 #undef ZN_VEC3
@@ -4117,6 +4217,8 @@ static const kernel kernels[] = {
 #undef ZN_AXPY
 #undef ZN_DOT
 #undef ZN_EVAL
+#undef ZN_DIST
+#undef ZN_STRASSEN
 
     /* integers and bits */
     { "chacha", _build_chacha, 1, 2, { { ARG_OUT, -16 }, { ARG_IN, -16 } },
@@ -5247,6 +5349,13 @@ static const batch_kernel batch_kernels[] = {
         1, 0, 0, 0, _nm##b, 0, NULL, NULL, 0 }
     ZN_FEW(50), ZN_FEW(60), ZN_FEW(63), ZN_FEW(64),
 #undef ZN_FEW
+#define ZN_SUMMED(b, limb) \
+    { "b_zdist" #b, _build_zn_dist, 32, 128, 3, { { BATCH_IN, 1 }, { BATCH_IN, 1 }, { BATCH_N, 0 } }, \
+        1, 0, 0, limb, _nm##b, 0, NULL, NULL, 0 }, \
+    { "b_zstr" #b, _build_zn_strassen, 4, 64, 3, { { BATCH_OUT, -16 }, { BATCH_IN, -16 }, { BATCH_IN, -16 } }, \
+        0, 0, 0, limb, _nm##b, 0, NULL, NULL, 0 }
+    ZN_SUMMED(30, 32), ZN_SUMMED(50, 0), ZN_SUMMED(60, 0)
+#undef ZN_SUMMED
 };
 
 #define NR_BATCH_KERNELS ((slong) (sizeof(batch_kernels) / sizeof(batch_kernels[0])))

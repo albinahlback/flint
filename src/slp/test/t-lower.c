@@ -1396,11 +1396,48 @@ _lower_seams(flint_rand_t state, ulong n, int dbl, int how, slong u, int lanes)
     gr_ctx_clear(ring);
 }
 
+/* s and a few products and terms of v[lo] to v[7], added or subtracted; s may be SLP_NONE. */
+static slp_val
+_lower_loose_sum(slp_t p, slp_val s, const slp_val * v, slong lo, ulong n, int lanes, flint_rand_t state)
+{
+    slong nr = 1 + n_randint(state, n_randint(state, 4) ? 3 : 12);
+
+    slp_fit_length(p, 60, 60, 20);
+    for ( ; nr > 0; nr--)
+    {
+        slp_val x = v[lo + n_randint(state, 8 - lo)], z = v[lo + n_randint(state, 8 - lo)], t;
+        int kind = n_randint(state, 8);
+
+        if (kind == 0 && s != SLP_NONE)
+            t = x;
+        else if (kind == 1)
+        {
+            t = _lower_const(p, n_randint(state, 2) ? n_randlimb(state) % n : n - 1);
+            t = slp_mul(p, x, (lanes > 1) ? slp_broadcast(p, t, lanes) : t);
+        }
+        else if (kind == 2)
+            t = slp_mul(p, x, x);
+        else if (kind == 3 && s != SLP_NONE)
+        {
+            s = slp_fma(p, x, z, s);
+            continue;
+        }
+        else if (kind == 4)
+            /* (a sum of its own) */
+            t = slp_fma(p, x, z, slp_mul(p, z, v[lo + n_randint(state, 8 - lo)]));
+        else
+            t = slp_mul(p, x, z);
+        s = (s == SLP_NONE) ? t : n_randint(state, 3) ? slp_add(p, s, t) : slp_sub(p, s, t);
+    }
+    return s;
+}
+
 /* Values left below multiples of n, on limbs of w bits: programs that use each value several
  * times, in sums, products, by a loop at times that carries some, swapped, and to store;
- * on elements that are mostly 0 or n - 1. */
+ * on elements that are mostly 0 or n - 1.  If sums, some of them are of products, and
+ * two values carried are such sums. */
 static void
-_lower_loose(slp_compiler_t c, flint_rand_t state, int w)
+_lower_loose(slp_compiler_t c, flint_rand_t state, int w, int sums)
 {
     /* of so many bits is n for there to be a k n above it that fits, and more */
     int e = (w == 32) ? 32 : 64, lanes = 1 << n_randint(state, 3), bits = 3 + n_randint(state, w - 4), loop, t;
@@ -1410,7 +1447,7 @@ _lower_loose(slp_compiler_t c, flint_rand_t state, int w)
     slp_arr rp, ap;
     slp_val v[8], i0, len, init[4];
     slp_loop l;
-    slong i, j, k, nr;
+    slong i, j, k, nr, lo;
 
     if (n_randint(state, 3) == 0)
         n = (UWORD(1) << bits) - 1 - n_randint(state, FLINT_MIN(100, UWORD(1) << (bits - 2)));
@@ -1421,6 +1458,8 @@ _lower_loose(slp_compiler_t c, flint_rand_t state, int w)
     rp = slp_output(p, SLP_MAIN);
     ap = slp_input(p, SLP_MAIN);
     len = slp_scalar(p, SLP_Z64);
+    if (sums && n_randint(state, 4))
+        _lower_assume(p, len, (INT64_C(8) << n_randint(state, 30)) - 1, n_randint(state, 4));
     slp_arr_len(p, rp, slp_const_z64(p, 16));
     slp_arr_len(p, ap, slp_const_z64(p, 32));
     i0 = slp_const_z64(p, 0);
@@ -1439,30 +1478,37 @@ _lower_loose(slp_compiler_t c, flint_rand_t state, int w)
             for (i = 0; i < 4; i++)
                 v[i] = slp_loop_carried(l, i);
         }
-        nr = 1 + n_randint(state, loop ? 20 : 40);
+        /* (v[0] and v[1] are the sums carried) */
+        lo = (sums && t == 1) ? 2 : 0;
+        nr = 1 + n_randint(state, sums ? 10 : loop ? 20 : 40);
         for (k = 0; k < nr; k++)
         {
-            slp_val x = v[n_randint(state, 8)], z = v[n_randint(state, 8)], r;
+            slp_val x = v[lo + n_randint(state, 8 - lo)], z = v[lo + n_randint(state, 8 - lo)], r;
 
+            if (sums && n_randint(state, 3) == 0)
+            {
+                v[lo + n_randint(state, 8 - lo)] = _lower_loose_sum(p, SLP_NONE, v, lo, n, lanes, state);
+                continue;
+            }
             switch (n_randint(state, 12))
             {
                 case 0: case 1: case 2: r = slp_add(p, x, z); break;
                 case 3: case 4: case 5: r = slp_sub(p, x, z); break;
                 case 6: r = slp_neg(p, x); break;
                 case 7: r = slp_mul(p, x, z); break;
-                case 8: r = slp_fma(p, x, z, v[n_randint(state, 8)]); break;
+                case 8: r = slp_fma(p, x, z, v[lo + n_randint(state, 8 - lo)]); break;
                 case 9: r = slp_mul(p, x, x); break;
                 case 10: r = slp_mul_2exp(p, x, slp_const_z64(p, n_randint(state, 9))); break;
                 default:
                     r = _lower_const(p, n_randint(state, 3) ? n_randlimb(state) % n : n - 1);
                     r = slp_mul(p, x, (lanes > 1) ? slp_broadcast(p, r, lanes) : r);
             }
-            v[n_randint(state, 8)] = r;
+            v[lo + n_randint(state, 8 - lo)] = r;
         }
         if (t == 1)
         {
             for (i = 0; i < 4; i++)
-                init[i] = v[n_randint(state, 4)];
+                init[i] = (i < lo) ? _lower_loose_sum(p, v[i], v, lo, n, lanes, state) : v[lo + n_randint(state, 4 - lo)];
             slp_loop_end(p, l, init, v);
             /* (the others are of the loop) */
             for (i = 4; i < 8; i++)
@@ -1472,7 +1518,8 @@ _lower_loose(slp_compiler_t c, flint_rand_t state, int w)
     for (i = 0; i < 4; i++)
         slp_store(p, rp, i0, (int32_t) (4 * i), v[i]);
 
-    if (slp_verify(NULL, p) != SLP_SUCCESS || _lower(q, p, n_randint(state, 4)) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+    if (slp_verify(NULL, p) != SLP_SUCCESS || _lower(q, p, n_randint(state, 4) | (sums ? SLP_LOWER_PIECE(n_randint(state, 4)) : 0)) != SLP_SUCCESS
+            || slp_verify(NULL, q) != SLP_SUCCESS)
         _lower_fail(p, q, n, "values below multiples of n: not lowered");
     for (i = 0; i < 20; i++)
     {
@@ -1541,17 +1588,18 @@ _lower_loose(slp_compiler_t c, flint_rand_t state, int w)
 }
 
 /* How many corrections (SELs, on scalars) a program takes: Horner's rule by a loop, none in it
- * but one after it, if n leaves room for 2 n (n - 1) + n; and a butterfly of three layers. */
+ * but one after it, if n leaves room for 2 n (n - 1) + n; a butterfly of three layers; and a
+ * sum of squares of differences by a loop, none in it. */
 static void
 _lower_loose_count(void)
 {
     int kind;
 
-    for (kind = 0; kind < 4; kind++)
+    for (kind = 0; kind < 5; kind++)
     {
         /* (62 bits leave none, and a power of 2 needs none) */
         ulong n = (kind == 1) ? (UWORD(1) << 62) - 57 : (kind == 3) ? UWORD(1) << 50 : (UWORD(1) << 60) - 93;
-        static const slong most[4] = { 1, 100, 16, 0 };
+        static const slong most[5] = { 1, 100, 16, 0, 1 };
         gr_ctx_t ctx, limb;
         slp_t p, q;
         slp_arr ap;
@@ -1575,6 +1623,15 @@ _lower_loose_count(void)
             slp_loop_end(p, l, &s, &s);
             slp_store(p, ap, i0, 0, s);
         }
+        else if (kind == 4)
+        {
+            s = _lower_const(p, 0);
+            l = slp_loop_begin(p, slp_const_z64(p, 8), 1, 1, 1, &s);
+            x = slp_sub(p, slp_load(p, ap, l.index, 0), slp_load(p, ap, i0, 1));
+            s = slp_add(p, slp_loop_carried(l, 0), slp_sqr(p, x));
+            slp_loop_end(p, l, &s, &s);
+            slp_store(p, ap, i0, 0, s);
+        }
         else
         {
             for (i = 0; i < 8; i++)
@@ -1595,11 +1652,11 @@ _lower_loose_count(void)
         slp_simplify(q, q);
         slp_dce(q, q);
         nr = _lower_count(q, SLP_OP_SEL);
-        for (i = 0, j = 0; i < q->nr_ins && kind == 0; i++)
+        for (i = 0, j = 0; i < q->nr_ins && (kind == 0 || kind == 4); i++)
         {
             j += (q->ins[i].op == SLP_OP_LOOP_BEGIN) - (q->ins[i].op == SLP_OP_LOOP_END);
             if (j != 0 && q->ins[i].op == SLP_OP_SEL)
-                _lower_fail(p, q, n, "a correction in Horner's rule");
+                _lower_fail(p, q, n, "a correction in a loop that needs none");
         }
         if (nr > most[kind] || (kind == 1 && nr < 1))
         {
@@ -1990,8 +2047,8 @@ TEST_FUNCTION_START(slp_lower, state)
             _lower_ifma_sum(state, 20 + n_randint(state, 60), 1 + n_randint(state, 400), 1, 0);
 
         /* one limb, below multiples of n */
-        for (iter = 0; iter < 4000 * flint_test_multiplier(); iter++)
-            _lower_loose(c, state, w);
+        for (iter = 0; iter < 8000 * flint_test_multiplier(); iter++)
+            _lower_loose(c, state, w, iter % 2);
 
         /* over doubles */
         for (iter = 0; iter < 5000 * flint_test_multiplier() && k0 == 1; iter++)
