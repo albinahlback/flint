@@ -143,6 +143,9 @@
  *         loop min(len - b, 2^k): with j = b + l, body at j
  *
  * with the sums reduced after each; k is at least MIN_PIECE where that leaves out an H.
+ * Chains without products are such too, of one column, and those with products for n <
+ * 2^32, whose p1 and p2 are 0: where what they add up may not fit a limb, L for blocks of
+ * 2^12 iterations or more, or else L and H, take less than two limbs with a carry.
  *
  * For 2^32 < n < 2^50, not a power of 2, a program can be one over doubles instead
  * (_lower_doubles), for vectors: values are integers in [0, n) all the same, but
@@ -1631,9 +1634,11 @@ _halved_operand(slp_lower_struct * o, slp_val * x, ulong * b, slp_val v, ulong k
         return most;
     }
 
-    b[0] = UINT32_MAX;
+    b[0] = FLINT_MIN(most, UINT32_MAX);
     b[1] = most >> 32;
-    if (make)
+    if (make && b[1] == 0)
+        x[0] = _halved_map(o, v, k, neg);
+    else if (make)
     {
         v = _halved_map(o, v, k, neg);
         x[0] = slp_and(o->q, v, _limb(o, UINT32_MAX));
@@ -1838,6 +1843,32 @@ _halved_low(const slp_lower_struct * o, const _halved_struct * h, int k, ulong t
     return hi == 0 && x <= UWORD_MAX - UINT32_MAX && lo <= UWORD_MAX - UINT32_MAX - x;
 }
 
+/* Whether what the chain h adds up in trip iterations, and starts with, fits a limb. */
+static int
+_halved_fits(const slp_lower_struct * o, const _halved_struct * h, ulong trip)
+{
+    ulong b[NR_BOUND];
+
+    return mpn_mul_1(b, h->inc, NR_BOUND, trip) == 0 && mpn_add_1(b, b, NR_BOUND, o->n - 1) == 0
+        && _bound_size(o, b) == 1;
+}
+
+/* The most k from MIN_PIECE to m for L of all columns to do for 2^k iterations, or for as
+ * many of them as it can, the first ones first; m if for none. */
+static int
+_halved_piece(const slp_lower_struct * o, const _halved_struct * h, int m)
+{
+    int j, i;
+
+    for (j = 0; j < 3 && !o->ifma; j++)
+    {
+        for (i = m; i >= MIN_PIECE && !_halved_low(o, h, j, UWORD(1) << i); i--) ;
+        if (i >= MIN_PIECE)
+            m = i;
+    }
+    return m;
+}
+
 /* Decides which chains of the loop from b to ix, that runs trip times at most, are in
  * halves, and whether it is cut for them. */
 static void
@@ -1867,22 +1898,27 @@ _halved_chains(slp_lower_struct * o, slong b, slong ix, ulong trip)
             _halved_flush(o, h, j, 0);
 
         most = _halved_trip(o, h);
-        if (!h->fits || h->products == 0 || most < (UWORD(1) << MIN_PIECE_ANY))
+        if (!h->fits || most < (UWORD(1) << MIN_PIECE_ANY))
             continue;
+        if (o->n <= UINT32_MAX || h->products == 0)
+        {
+            /* (a sum of limbs, which needs nothing else if it fits one.  If not, it is cut
+               for that alone too, as an H takes more than all there is) */
+            if (_halved_fits(o, h, trip))
+                continue;
+            j = _halved_piece(o, h, FLINT_BIT_COUNT(most) - 1);
+            if (_halved_low(o, h, 0, UWORD(1) << j))
+                most = UWORD(1) << j;
+            else if (h->nr[0] > 1 || o->red == RED_FULL)
+                /* (these gain from some 500 iterations on only, and lose a fourth at 128) */
+                continue;
+        }
 
         if (trip > most || (o->piece != 0 && trip >> o->piece != 0))
         {
             int m = FLINT_BIT_COUNT(most) - 1;
 
-            for (j = 0; j < 3 && !o->ifma; j++)
-            {
-                int i = m;
-
-                while (i >= MIN_PIECE && !_halved_low(o, h, j, UWORD(1) << i))
-                    i--;
-                if (i >= MIN_PIECE)
-                    m = i;
-            }
+            m = _halved_piece(o, h, m);
             if (o->piece != 0)
                 m = FLINT_MIN(m, o->piece);
             piece = (piece == 0) ? m : FLINT_MIN(piece, m);
@@ -3918,6 +3954,8 @@ _halved_reduce(slp_lower_struct * o, _halved_struct * h)
     mpn_mul_1(w.bound, h->inc, NR_BOUND, h->trip);
     mpn_add_1(w.bound, w.bound, NR_BOUND, o->n - 1);
 
+    if (h->products == 0 && !h->has_hi[0])
+        return _reduce(o, h->lo, 1, w.bound);
     if (o->ifma)
         return _ifma_reduce(o, h->lo[0], h->most[0][0] * h->trip + o->n - 1, h->lo[1],
             h->most[1][0] * h->trip, w.bound);
@@ -4486,8 +4524,8 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
     o.nv = SLP_NONE;
     o.signs = ((how & SLP_LOWER_SIGNS) && o.w == 64 && o.norm != 0);
     o.ifma = ((how & SLP_LOWER_IFMA) && o.w == 64 && _slp_lower_has_ifma(o.n));
-    o.halves = ((how & SLP_LOWER_HALVES) && o.w == 64 && o.n > UINT32_MAX && (o.n & (o.n - 1)) != 0) || o.ifma;
-    o.radix = o.ifma ? 52 : (o.halves && o.norm >= 2) ? FLINT_MAX((65 - o.norm) / 2, 24) : 0;
+    o.halves = ((how & SLP_LOWER_HALVES) && o.w == 64 && (o.n & (o.n - 1)) != 0) || o.ifma;
+    o.radix = o.ifma ? 52 : (o.halves && o.n > UINT32_MAX && o.norm >= 2) ? FLINT_MAX((65 - o.norm) / 2, 24) : 0;
     o.piece = (how >> 8) & 31;
     o.halved = NULL;
     o.pieces = NULL;

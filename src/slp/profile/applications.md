@@ -901,18 +901,27 @@ A single loop has the same set-up, twice, with the call, if it is unrolled. Vect
 there from as many iterations on as is estimated to be worth it, where n is not known (_least):
 for sums, sums of products and of squares of differences modulo 30, 50, 60 and 64 bits, of 4 to
 256 elements, taking the slower of the two loses 1.3% on average on Zen 4 and 0.5% on the Xeon (it
-was 3.2% and 1.1%). Sums of products modulo 30 bits go to vectors from 19 on on Zen 4 (it was 31),
-where they are faster from about 7 to 14 on. Fewer iterations than a register has lanes are by
-scalars for all sums over Z/nZ. On the cores with V-cache of a Ryzen 9 7950X3D (0 to 7 and 16 to
-23), loops of vectors take up to twice the cycles after integer code, until some 30 to 300 ms of
-vectors have lowered the clock from 5.2 to 4.9 GHz; on its other cores they always take what
-llvm-mca says, within a tenth. Time vectors on the latter. (To compare, take the least of many
-runs over a minute, and calibrate the clock only after the core has been busy for some time.)
+was 3.2% and 1.1%). (With sums in blocks, below, those modulo 30 bits go to vectors from 4 on on
+Zen 4, near where they are faster; on the Xeon short sums may go to them too early, as those of
+one array of 50 bits, at 16 elements 25 cycles and not 16.) Fewer iterations than a register has
+lanes are by scalars for all sums over Z/nZ. On the cores with V-cache of a Ryzen 9 7950X3D (0 to
+7 and 16 to 23), loops of vectors take up to twice the cycles after integer code, until some 30 to
+300 ms of vectors have lowered the clock from 5.2 to 4.9 GHz; on its other cores they always take
+what llvm-mca says, within a tenth. Time vectors on the latter. (To compare, take the least of
+many runs over a minute, and calibrate the clock only after the core has been busy for some time.)
 
-Sums over Z/nZ of elements of 30 to 64 bits take much longer from 128 elements on, where n is not
-known: up to there they are added up in one word, and from there on in two limbs with carries (50
-bits on Zen 4: 9.9 ns for 96 elements, 28.5 for 128), though a word has room for 2^13 sums of two
-elements of 50 bits. Blocks of these, as sums of products have, are not made yet.
+Sums over Z/nZ of more elements than are known to fit a word (from 128 on, where n is not known)
+are by vectors in blocks of 2^12 iterations or more, for which one word does, or else as L and H
+(see "Sums in halves" in lower.c), and not in two limbs with carries. So are sums of products for
+n < 2^32. For sums of x + y of 2048 elements on Zen 4, ns: 50 bits 217 to 140, 30 bits 201 to 110,
+60 bits 220 to 145; of products of 30 bits 204 to 145; on the Xeon 202 to 145, 202 to 93, 202 to
+146 and 272 to 217. Sums of 64 bits stay in two limbs, as L and H gain there from some 500
+elements on only.
+
+Left: at 128 elements such sums still take 1.9 to 2.6 times what 96 do on Zen 4, as each of the
+four registers of a piece of 16 lanes is reduced by itself, and only then added up; the lanes
+could be added up first. And pieces of 16 lanes gain little over those of 4 where loads are what
+limits a loop, as here.
 
 Left: values that pass through ifs and SELs are reduced first; so are terms of sums over doubles
 and by products of 52 bits; and sums in columns are reduced to less than n.
