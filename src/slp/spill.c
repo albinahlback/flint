@@ -240,6 +240,84 @@ _defines(const slp_mir_struct * m, slong ix, slong v)
     return 0;
 }
 
+/* Slots of the same class have offsets equal modulo 1024.  On some processors
+ * (SLP_TUNE_SLOTS_1K), a load from a slot soon after a store to another of its class costs
+ * some 30 cycles.  So a value is stored to a slot in whose class no other value is
+ * loaded in the next SLOT_WINDOW instructions, if there is one among the last SLOT_TRIES
+ * unused ones or, if there are fewer than SLOT_CLASSES of those, the next new ones, and else to that where the first such load is last.
+ * With more than SLOT_MANY slots, all of them are taken as they come, for the time that takes. */
+#define SLOT_CLASSES 128
+#define SLOT_WINDOW 600
+#define SLOT_TRIES 128
+#define SLOT_MANY 4096
+
+typedef struct
+{
+    slong * holder;             /* the value in each slot, or -1 */
+    slong * use;                /* the instructions that use each value, in order: */
+    slong * first;              /* those of v from first[v] to first[v + 1] */
+}
+slot_classes_struct;
+
+static void
+_slot_classes_init(slot_classes_struct * s, slp_mir_srcptr m, const uint8_t * which, slong nr_slot, slp_arena_ptr a)
+{
+    slong ix, k, v, nr = 0;
+
+    s->holder = _slp_arena_alloc(a, FLINT_MAX(nr_slot, 1) * sizeof(slong));
+    s->use = _slp_arena_alloc(a, FLINT_MAX(m->nr_opnd, 1) * sizeof(slong));
+    s->first = _slp_arena_alloc(a, (m->nr_vreg + 2) * sizeof(slong));
+    for (k = 0; k < nr_slot; k++)
+        s->holder[k] = -1;
+    for (v = 0; v < m->nr_vreg + 2; v++)
+        s->first[v] = 0;
+
+    /* (first[v + 2] counts, then first[v + 1] is where the next of v goes) */
+    for (ix = 0; ix < m->nr_ins; ix++)
+        for (k = 0; k < m->ins[ix].nr_use; k++)
+        {
+            v = m->opnd[m->ins[ix].opnd + m->ins[ix].nr_def + k];
+            if (which[v])
+                s->first[v + 2]++;
+        }
+    for (v = 0; v < m->nr_vreg + 2; v++)
+        s->first[v] = (nr += s->first[v]);
+    for (ix = 0; ix < m->nr_ins; ix++)
+        for (k = 0; k < m->ins[ix].nr_use; k++)
+        {
+            v = m->opnd[m->ins[ix].opnd + m->ins[ix].nr_def + k];
+            if (which[v])
+                s->use[s->first[v + 1]++] = ix;
+        }
+}
+
+/* The first load after instruction ix from a slot of the class of k, of nr slots, or
+ * WORD_MAX. */
+static slong
+_slot_class_load(const slot_classes_struct * s, slong k, slong nr, slong ix)
+{
+    slong first = WORD_MAX, j;
+
+    for (j = k % SLOT_CLASSES; j < nr; j += SLOT_CLASSES)
+        if (s->holder[j] >= 0)
+        {
+            slong lo = s->first[s->holder[j]], hi = s->first[s->holder[j] + 1], end = hi;
+
+            while (lo < hi)
+            {
+                slong mid = lo + (hi - lo) / 2;
+
+                if (s->use[mid] <= ix)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            if (lo < end)
+                first = FLINT_MIN(first, s->use[lo]);
+        }
+    return first;
+}
+
 /* Gives each v with which[v] a slot, or m->wide of them, aligned, if it is
  * wide, past those m has.  By their ranges in L they share them as
  * _slp_assign has registers shared: a slot is free for the values that an
@@ -250,13 +328,14 @@ _defines(const slp_mir_struct * m, slong ix, slong v)
 static int
 _give_slots(slp_mir_ptr m, const slp_live_struct * L, const uint8_t * which, slp_arena_ptr a)
 {
-    slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, nr = m->nr_slot, ix, v, w, nr_free;
+    slong nr_ins = m->nr_ins, nr_vreg = m->nr_vreg, nr = m->nr_slot, ix, v, w, nr_free, max;
     slong * born = _slp_arena_alloc(a, FLINT_MAX(nr_ins, 1) * sizeof(slong));
     slong * dies = _slp_arena_alloc(a, FLINT_MAX(nr_ins, 1) * sizeof(slong));
     slong * next_born = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
     slong * next_dies = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
-    uint32_t * unused = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(uint32_t));
-    int wide;
+    uint32_t * unused = _slp_arena_alloc(a, (nr_vreg + SLOT_CLASSES) * sizeof(uint32_t));
+    int wide, classes = (_slp_tune(m->model) & SLP_TUNE_SLOTS_1K) != 0;
+    slot_classes_struct s;
 
     for (wide = 1; wide >= 0; wide--)
     {
@@ -279,14 +358,46 @@ _give_slots(slp_mir_ptr m, const slp_live_struct * L, const uint8_t * which, slp
 
         nr += -nr & (size - 1);
         nr_free = 0;
+        max = nr + w + SLOT_CLASSES;
+        if (!wide && classes)
+            _slot_classes_init(&s, m, which, max, a);
         for (ix = 0; ix < nr_ins; ix++)
         {
             for (v = dies[ix]; v >= 0; v = next_dies[v])
                 if (L->start[v] < ix && !_defines(m, ix, v))
+                {
                     unused[nr_free++] = m->vreg[v].spill;
+                    if (!wide && classes)
+                        s.holder[m->vreg[v].spill] = -1;
+                }
             for (v = born[ix]; v >= 0; v = next_born[v])
             {
-                if (nr_free > 0)
+                if (!wide && classes && nr <= SLOT_MANY)
+                {
+                    slong best = -1, load = -1, j, t;
+
+                    for (j = nr_free - 1; j >= 0 && j >= nr_free - SLOT_TRIES && load <= ix + SLOT_WINDOW; j--)
+                        if ((t = _slot_class_load(&s, unused[j], nr, ix)) > load)
+                        {
+                            load = t;
+                            best = j;
+                        }
+                    /* (new ones passed over are left unused) */
+                    for (j = nr; nr_free < SLOT_CLASSES && j < max && j < nr + SLOT_CLASSES && load <= ix + SLOT_WINDOW; j++)
+                        if ((t = _slot_class_load(&s, j, nr, ix)) > load)
+                        {
+                            load = t;
+                            best = nr_free + j - nr;
+                        }
+                    for (; best >= nr_free; nr_free++)
+                        unused[nr_free] = (uint32_t) nr++;
+                    if (nr > SLP_MAX_SLOTS)
+                        return SLP_ERR_UNSUPPORTED;
+                    m->vreg[v].spill = unused[best];
+                    unused[best] = unused[--nr_free];
+                    s.holder[m->vreg[v].spill] = v;
+                }
+                else if (nr_free > 0)
                     m->vreg[v].spill = unused[--nr_free];
                 else
                 {
@@ -298,7 +409,11 @@ _give_slots(slp_mir_ptr m, const slp_live_struct * L, const uint8_t * which, slp
             }
             for (v = dies[ix]; v >= 0; v = next_dies[v])
                 if (L->start[v] == ix || _defines(m, ix, v))
+                {
                     unused[nr_free++] = m->vreg[v].spill;
+                    if (!wide && classes)
+                        s.holder[m->vreg[v].spill] = -1;
+                }
         }
     }
 

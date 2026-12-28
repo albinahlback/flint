@@ -600,7 +600,13 @@ longer if need be.  Left:
 - sums as factors, (a + b)(c + d), not corrected where n has spare bits;
 - wide values through ifs (a sum under a condition), and through SEL;
 - products by a small constant or 2^k as terms, by shifts;
-- F_p^12 on Zen 4 takes 1.6 times as long as blst's: why is not known (spills?).
+- F_p^12 on Zen 4 takes 8570 cycles, blst's 7040 (as many instructions).  It took 10600: a
+  load by the same base register as a store before it, at an offset that differs by a multiple of
+  1024, starts over, some 24 to 40 cycles, up to 600 instructions later at least.  Slots are now
+  chosen for that (SLP_TUNE_SLOTS_1K, _give_slots in spill.c).  Of what is left, some 470 are
+  the 12 reductions: 107 cycles each by Barrett (the product modulo n less the product),
+  68 for blst's by Montgomery.  Loads and stores of arrays can meet in the same way,
+  which nothing looks for.
 
 A way to reduce says what range it takes, what range it leaves, and what it is
 estimated to cost; the pass picks among those that n allows.  Measured before starting

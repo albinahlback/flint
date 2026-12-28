@@ -340,6 +340,113 @@ _assign_valid(const slp_mir_struct * m, const uint8_t * pin, slong nr_old, slp_a
     return 1;
 }
 
+/* The loads of m from a slot k, those by copies too, such that the last store to a slot
+ * k mod 128, among the 500 instructions before, was to another one. */
+static slong
+_assign_wrong_class(const slp_mir_struct * m)
+{
+    slong last[128], at[128], ix, j, nr = 0;
+
+    for (ix = 0; ix < 128; ix++)
+        last[ix] = at[ix] = -1;
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        slp_mins_srcptr x = m->ins + ix;
+        int copy = (x->op == SLP_MIR_COPY);
+
+        /* what is used, then what is defined */
+        for (j = copy ? x->nr_def + x->nr_use - 1 : 0; j >= 0; j--)
+        {
+            slong k = x->imm;
+            int store = (x->op == SLP_MIR_SPILL);
+
+            if (copy)
+            {
+                const slp_vreg_struct * v = m->vreg + m->opnd[x->opnd + j];
+
+                if (v->reg != SLP_NOREG)
+                    continue;
+                k = v->spill;
+                store = (j < x->nr_def);
+            }
+            else if (!store && x->op != SLP_MIR_RELOAD)
+                continue;
+
+            if (store)
+            {
+                last[k & 127] = k;
+                at[k & 127] = ix;
+            }
+            else
+                nr += (at[k & 127] >= 0 && last[k & 127] != k && ix - at[k & 127] <= 500);
+        }
+    }
+    return nr;
+}
+
+/* What m returns, of movi, copies, products, sums, and stores and loads of slots, all in
+ * registers and slots. */
+static uint64_t
+_assign_run(const slp_mir_struct * m)
+{
+    uint64_t reg[256], buf[2 * 256];
+    uint64_t * slot = flint_calloc(FLINT_MAX(m->nr_slot, 1), sizeof(uint64_t));
+    slong ix, j;
+
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        slp_mins_srcptr x = m->ins + ix;
+        slong nr = x->nr_def + x->nr_use;
+
+        for (j = 0; j < nr; j++)
+        {
+            const slp_vreg_struct * v = m->vreg + m->opnd[x->opnd + j];
+
+            if (v->reg == SLP_NOREG && x->op != SLP_MIR_COPY)
+            {
+                flint_printf("ins %wd: an operand in a slot\n", ix);
+                flint_abort();
+            }
+            if (j >= x->nr_def)
+                buf[j] = (v->reg == SLP_NOREG) ? slot[v->spill] : reg[v->reg];
+        }
+        if (x->op == X86M_MOVI)
+            buf[0] = x->imm;
+        else if (x->op == X86M_IMUL)
+            buf[0] = buf[1] * buf[2];
+        else if (x->op == X86M_ADD)
+            buf[0] = buf[1] + buf[2];
+        else if (x->op == SLP_MIR_RELOAD)
+            buf[0] = slot[x->imm];
+        else if (x->op == SLP_MIR_SPILL)
+            slot[x->imm] = buf[0];
+        else if (x->op == SLP_MIR_RET)
+        {
+            flint_free(slot);
+            return buf[0];
+        }
+        else if (x->op == SLP_MIR_COPY)
+            memmove(buf, buf + x->nr_def, x->nr_def * sizeof(uint64_t));
+        else
+        {
+            flint_printf("ins %wd: op %d\n", ix, (int) x->op);
+            flint_abort();
+        }
+        for (j = 0; j < x->nr_def; j++)
+        {
+            const slp_vreg_struct * v = m->vreg + m->opnd[x->opnd + j];
+
+            if (v->reg == SLP_NOREG)
+                slot[v->spill] = buf[j];
+            else
+                reg[v->reg] = buf[j];
+        }
+    }
+    flint_printf("no ret\n");
+    flint_abort();
+    return 0;
+}
+
 TEST_FUNCTION_START(slp_assign, state)
 {
     slong iter, nr_evicting = 0;
@@ -355,6 +462,8 @@ TEST_FUNCTION_START(slp_assign, state)
         _slp_mir_init(&m);
         _slp_arena_init(&a);
         _slp_mir_reset(&m, x86 ? SLP_ARCH_X86_64 : SLP_ARCH_ARM64);
+        if (x86 && n_randint(state, 2))
+            m.model = SLP_MODEL_ZEN4;
 
         for (k = 0; k < 4096; k++)
             pin[k] = SLP_NOREG;
@@ -407,6 +516,79 @@ TEST_FUNCTION_START(slp_assign, state)
     /* (that the second round is tried at all) */
     if (nr_evicting < 10 * flint_test_multiplier())
         TEST_FUNCTION_FAIL("only %wd evicting\n", nr_evicting);
+
+    /* slots by class (SLP_TUNE_SLOTS_1K): 160 values live at once, replaced one after the
+       other, in some order, by the product with one of the last 16 made, with 8 other
+       instructions between, so that few are read soon; or with none
+       (pad = 0), where no slots will do, which should not take ever more of them */
+    for (iter = 0; iter < 10 * flint_test_multiplier(); iter++)
+    {
+        slong wrong[2], pad = (iter % 2) ? 0 : 8, k;
+        uint64_t res[2];
+        ulong seed = n_randlimb(state);
+        int z;
+
+        for (z = 0; z < 2; z++)
+        {
+            slp_mir_struct m;
+            slp_arena_struct a;
+            uint32_t y[160], last[16], t, c;
+            slong order[160], j;
+            ulong r = seed;
+
+            _slp_mir_init(&m);
+            _slp_arena_init(&a);
+            _slp_mir_reset(&m, SLP_ARCH_X86_64);
+            m.model = z ? SLP_MODEL_ZEN4 : SLP_MODEL_GENERIC;
+            for (k = 0; k < 160; k++)
+            {
+                y[k] = _slp_mir_vreg(&m, SLP_RC_GPR);
+                _slp_mir_add(&m, X86M_MOVI, 1, 0, y + k)->imm = 2 * k + 3;
+            }
+            for (k = 0; k < 160; k++)
+            {
+                r = r * UWORD(6364136223846793005) + 1442695040888963407;
+                j = (r >> 33) % (k + 1);
+                order[k] = order[j];
+                order[j] = k;
+            }
+            for (k = 0; k < 16; k++)
+                last[k] = y[order[159 - k]];
+            c = _slp_mir_vreg(&m, SLP_RC_GPR);
+            _slp_mir_add(&m, X86M_MOVI, 1, 0, &c)->imm = 1;
+            for (k = 0; k < 1600; k++)
+            {
+                uint32_t * u = y + order[k % 160];
+
+                r = r * UWORD(6364136223846793005) + 1442695040888963407;
+                t = _slp_mir_vreg(&m, SLP_RC_GPR);
+                _slp_mir_add(&m, SLP_MIR_COPY, 1, 1, (const uint32_t []) { t, *u });
+                _slp_mir_add(&m, X86M_IMUL, 1, 2, (const uint32_t []) { t, t, last[(r >> 33) % 16] });
+                for (j = 0; j < pad; j++)
+                    _slp_mir_add(&m, X86M_ADD, 1, 2, (const uint32_t []) { c, c, c });
+                *u = last[k % 16] = t;
+            }
+            /* (the sum of all, long after the last of them is stored) */
+            for (k = 0; k < 700; k++)
+                _slp_mir_add(&m, X86M_ADD, 1, 2, (const uint32_t []) { c, c, c });
+            _slp_mir_add(&m, X86M_ADD, 1, 2, (const uint32_t []) { y[0], y[0], c });
+            for (k = 1; k < 160; k++)
+                _slp_mir_add(&m, X86M_ADD, 1, 2, (const uint32_t []) { y[0], y[0], y[k] });
+            _slp_mir_add(&m, SLP_MIR_RET, 0, 1, y);
+            if (_slp_regalloc(&m, &a) != SLP_SUCCESS)
+                TEST_FUNCTION_FAIL("slots by class: not allocated\n");
+            wrong[z] = _assign_wrong_class(&m);
+            res[z] = _assign_run(&m);
+            if (m.nr_slot > 160 + 2 * 128)
+                TEST_FUNCTION_FAIL("slots by class: %wd slots\n", m.nr_slot);
+            _slp_arena_clear(&a);
+            _slp_mir_clear(&m);
+        }
+        if (res[0] != res[1])
+            TEST_FUNCTION_FAIL("slots by class: another result\n");
+        if (pad != 0 && (wrong[0] < 50 || wrong[1] > wrong[0] / 5))
+            TEST_FUNCTION_FAIL("slots by class: %wd loads after a store of their class, %wd without\n", wrong[1], wrong[0]);
+    }
 
     /* constants made again, not spilled: on x86-64, c[i] = movi i + 1 for
        20 of them, all live at once, then s = c[0] + ... + c[19], ret s:
