@@ -26,6 +26,7 @@
 #include "t-exists.c"
 #include "t-declare.c"
 #include "t-fit_length.c"
+#include "t-flow.c"
 #include "t-fold_x86.c"
 #include "t-if.c"
 #include "t-lanes.c"
@@ -71,6 +72,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_exists),
     TEST_FUNCTION(slp_declare),
     TEST_FUNCTION(slp_fit_length),
+    TEST_FUNCTION(slp_flow),
     TEST_FUNCTION(slp_fold_x86),
     TEST_FUNCTION(slp_if),
     TEST_FUNCTION(slp_lanes),

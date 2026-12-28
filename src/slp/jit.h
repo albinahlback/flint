@@ -1470,7 +1470,8 @@ void _slp_words_set(slp_words_struct * r, slp_words_ctx_struct * o, const slp_va
         nn_srcptr neg, slong neg_nr, nn_srcptr pos, slong pos_nr);
 void _slp_words_const(slp_words_struct * r, slp_words_ctx_struct * o, nn_srcptr x, slong nr);
 
-/* Appends instructions to q for m >= 1 limbs of x + y, x - y, -x and x y.  An operand of
+/* Appends instructions to q for m >= 1 limbs of x + y, x - y, -x, x y and x^2, or for as
+ * many as the range of the result needs, if m = 0.  An operand of
  * less than m limbs must fit in those it has.  r may be an operand. */
 void _slp_words_add(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, const slp_words_struct * y, slong m);
 void _slp_words_sub(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, const slp_words_struct * y, slong m);
@@ -1500,6 +1501,25 @@ void _slp_words_correct(slp_words_struct * r, slp_words_ctx_struct * o, const sl
  * constant n > 0 of at most m limbs, with y <= n. */
 void _slp_words_submod(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, const slp_words_struct * y,
         nn_srcptr n, slong nn, slong m);
+
+/* Minimum cuts (see flow.c), with memory from a, for at most max_edges edges, from u to v of
+ * capacity cap >= 0.  The sum of the capacities cut must be less than WORD_MAX. */
+typedef struct
+{
+    slong nr_nodes, nr_edges, max_edges;
+    slong * head;               /* by node: an edge from it, or -1 */
+    slong * to, * next, * cap;  /* by edge */
+    slp_arena_ptr a;
+}
+slp_flow_struct;
+
+void _slp_flow_init(slp_flow_struct * f, slong nr_nodes, slong max_edges, slp_arena_ptr a);
+void _slp_flow_edge(slp_flow_struct * f, slong u, slong v, slong cap);
+
+/* The least sum of the capacities of edges from the side of s to the other, that of t, and
+ * that side for each node (1 if with s): of all that are least, the smallest with s.  Uses up the
+ * capacities. */
+slong _slp_flow_cut(uint8_t * side, slp_flow_struct * f, slong s, slong t);
 
 /* Sets q, which must be empty and over the ring of limbs of 64 bits, to p, over
  * Z/nZ with n of k > 1 limbs (see _slp_ctx_mpn_mod), with scratch memory from a (see
