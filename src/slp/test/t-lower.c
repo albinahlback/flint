@@ -1396,6 +1396,53 @@ _lower_seams(flint_rand_t state, ulong n, int dbl, int how, slong u, int lanes)
     gr_ctx_clear(ring);
 }
 
+/* Over doubles, a product added to a sum of as many elements as there is room for: with
+ * what the product was rounded by it would be too much. */
+static void
+_lower_doubles_full(void)
+{
+    int nr, sub;
+
+    for (nr = 1; nr <= 14; nr++)
+        for (sub = 0; sub < 3; sub++)
+        {
+            ulong n = (UWORD(1) << 50) - 27, x[16];
+            uint64_t ret[2][2];
+            void * args[1] = { x };
+            gr_ctx_t ctx, dbl;
+            slp_t p, q;
+            slp_arr a;
+            slp_val i0, s, t;
+            int k;
+
+            gr_ctx_init_nmod(ctx, n);
+            GR_MUST_SUCCEED(gr_ctx_init_dfloat(dbl, 1, 0));
+            slp_init(p, ctx);
+            slp_init(q, dbl);
+            slp_fit_length(p, 40, 40, 0);
+            a = slp_input(p, SLP_MAIN);
+            slp_arr_len(p, a, slp_const_z64(p, 16));
+            i0 = slp_const_z64(p, 0);
+            s = slp_load(p, a, i0, 0);
+            for (k = 1; k < nr; k++)
+                s = slp_add(p, s, slp_load(p, a, i0, k));
+            t = slp_mul(p, slp_load(p, a, i0, 14), slp_load(p, a, i0, 15));
+            s = (sub == 0) ? slp_add(p, s, t) : (sub == 1) ? slp_sub(p, s, t) : slp_sub(p, t, s);
+            slp_return(p, s);
+            if (_lower(q, p, 0) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+                _lower_fail(p, q, n, "doubles: a full sum not lowered");
+            for (k = 0; k < 16; k++)
+                x[k] = n - 1 - (k == 15);
+            if (slp_run(ret[0], p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                    || slp_run(ret[1], q, args, SLP_RUN_DEBUG) != GR_SUCCESS || ret[0][0] != ret[1][0])
+                _lower_fail(p, q, n, "doubles: a full sum and a product");
+            slp_clear(p);
+            slp_clear(q);
+            gr_ctx_clear(ctx);
+            gr_ctx_clear(dbl);
+        }
+}
+
 /* What a loop carries in two limbs is said to carry nothing out of them, also where it
  * nearly does: with 16 products a[i]^2, 1 or 2 an iteration, and a[0], for n just below 2^62 and
  * a[i] = n - 1.  Not for a greater n, where it takes three limbs. */
@@ -1732,6 +1779,7 @@ TEST_FUNCTION_START(slp_lower, state)
         {
             _lower_doubles_copy();
             _lower_doubles_late();
+            _lower_doubles_full();
             _lower_tight(state);
             for (iter = 0; iter < 24; iter++)
             {

@@ -2561,6 +2561,9 @@ _dbl_add(slp_lower_struct * o, _dbl_struct * x, _dbl_struct * y, int sub, int ma
         _dbl_low(o, y, make);
     if (y->has_h)
     {
+        /* (with what y was rounded by l may be too much, though not without) */
+        if (_dbl_most(o, x) + (y->has_e ? _dbl_error(o) : 0) > _dbl_limit(o))
+            _dbl_small(o, x, make);
         x->has_h = 1;
         x->h = y->h;
         x->f = y->f;
