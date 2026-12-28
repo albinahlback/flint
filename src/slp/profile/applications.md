@@ -892,12 +892,20 @@ n, not with those of p-bench for n = 32. And where one lane was cut into vectors
 up to 8 times too high, for loops of 512. Those for scalars on x86-64 were too low, by up to a
 third for n = 32 and a fifth for 64, as what each run of an inner loop takes to set up, enter and
 leave was not seen, nor copies of registers before ops that write over an operand; now they are
-mostly within a sixth, on Zen 4 up to a quarter too low still. A single loop has the same set-up,
-if it is unrolled, so that vectors are taken from fewer iterations on: from 14 and not 19 for sums
-of products modulo 50 bits on the Xeon, and from 9 and not 16 on Zen 4, where they are faster from
-about 8 to 10 on. For primes of 30 bits such sums still go to vectors too late on Zen 4 (31, but
-faster from about 12 on). b_zstr30 on the M4 is by one lane and not 4, as these are estimated to
-be near each other (59 and 56).
+mostly within a tenth. On Zen 4 a product of words also keeps the other units for words busy, for
+two to four cycles (ZEN4_CROWD): loops with only products, or only carries, take 1.0 cycles per
+element, with both 1.5. b_zstr30 on the M4 is by one lane and not 4, as these are estimated to be
+near each other (59 and 56).
+
+A single loop has the same set-up, twice, with the call, if it is unrolled. Vectors are taken
+there from as many iterations on as is estimated to be worth it, where n is not known (_least):
+for sums, sums of products and of squares of differences modulo 30, 50, 60 and 64 bits, of 4 to
+256 elements, taking the slower of the two loses 1.3% on average on Zen 4 and 0.5% on the Xeon (it
+was 3.2% and 1.1%). Sums of products modulo 30 bits go to vectors from 19 on on Zen 4 (it was 31),
+where they are faster from about 7 to 14 on. Fewer iterations than a register has lanes are by
+scalars for all sums over Z/nZ. (Vectors on Zen 4 take 1.2 to 1.35 times as long as llvm-mca has
+them; that is not explained. To compare, take the least of many runs over a minute, and calibrate
+the clock only after the core has been busy for some time.)
 
 Left: values that pass through ifs and SELs are reduced first; so are terms of sums over doubles
 and by products of 52 bits; and sums in columns are reduced to less than n.

@@ -58,8 +58,9 @@
  * words keep other ops from their units for longer than they take these: see crowd in
  * slp_machine_struct.)
  *
- * A loop in a loop also loses some cycles for each time it is entered, as does one in a call
- * that is unrolled later, and what the end of a loop takes is shared by the copies of its
+ * A loop in a loop also takes some cycles for each time it is entered, and twice that one in
+ * a call that is unrolled later, in which neither instructions are issued nor units for words
+ * free, and what the end of a loop takes is shared by the copies of its
  * body then.  Facts, that is
  * ASSUMEs and NOTs that only these use, take nothing.  On x86-64 ops on words write over an
  * operand, and a copy of that is counted where it is still needed (see _copies).
@@ -92,6 +93,8 @@ typedef struct
     double nr;                      /* instructions */
     double words;                   /* of them on words, but loads and stores */
     double lost;                    /* cycles in which none are issued */
+    double enter;                   /* cycles to enter loops (see slp_machine_struct), in
+                                       which the units for words are busy too */
     double jumps;                   /* branches back to the beginning of a loop */
     double use[MAX_SETS + 1];       /* cycles of each set of units (of those
                                        not seen, the last) */
@@ -1199,7 +1202,7 @@ _pressure(slp_cost_struct * o, slp_arena_ptr a)
 static double
 _cycles(const slp_cost_struct * o, const slp_cost_sum_struct * s)
 {
-    double t = FLINT_MAX(s->nr / o->mach->issue, s->jumps) + s->lost;
+    double t = FLINT_MAX(s->nr / o->mach->issue, s->jumps) + s->lost + s->enter;
     uint32_t mul = o->mach->cost[SLP_OP_MUL][0].units;
     int i, k;
 
@@ -1210,7 +1213,10 @@ _cycles(const slp_cost_struct * o, const slp_cost_sum_struct * s)
         for (k = 0; k < o->nr_set; k++)
             if (o->group[i].sets >> k & 1)
                 u += s->use[k] * ((o->set[k] == mul && o->group[i].units != mul) ? 1 + o->mach->crowd : 1);
-        t = FLINT_MAX(t, u / o->group[i].nr);
+        u /= o->group[i].nr;
+        if (!(o->step->units & ~o->group[i].units))
+            u += s->enter;
+        t = FLINT_MAX(t, u);
     }
     return t;
 }
@@ -1224,6 +1230,7 @@ _add(slp_cost_sum_struct * s, const slp_cost_sum_struct * x, double c)
     s->nr += c * x->nr;
     s->words += c * x->words;
     s->lost += c * x->lost;
+    s->enter += c * x->enter;
     s->jumps += c * x->jumps;
     for (k = 0; k < MAX_SETS; k++)
         s->use[k] += c * x->use[k];
@@ -1439,9 +1446,11 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     share = is_do ? 1 : _slp_unroll_copies(p, ix);
     share = (trips < share) ? 1 : 1 / share;
     /* (what goes before each run of a loop in a loop, and in a call before one that is
-       unrolled) */
-    if (!is_do && (around >= 0 || (o->call && share < 1)))
-        s->lost += o->mach->enter;
+       unrolled, where it takes twice that, with the call) */
+    if (!is_do && around >= 0)
+        s->enter += o->mach->enter;
+    else if (o->call && share < 1)
+        s->enter += 2 * o->mach->enter;
     x[0].nr += share;
     x[0].words += share;
     x[0].jumps += share;

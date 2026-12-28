@@ -626,7 +626,16 @@ _widened(double * cost, slp_compiler_t c, const slp_backend_struct * B, const sl
  * worth it for the loops of c->base of which it is not known how often they run, or
  * that if they are not.  far is the estimated time of a call with these run
  * SLP_TRIPS_FAR times, in pieces of the v lanes of a register.  The time is taken to be
- * that of v iterations up to v, and to grow linearly from there on. */
+ * that of v iterations up to v, and to grow linearly from there on.  That of scalars is
+ * estimated for FEWEST iterations or more, and grows linearly up to there: a loop said to
+ * run a few times is not unrolled, but this one is, as that is not known. */
+#define FEWEST 9
+
+/* This times the time of vectors must be less than that of scalars there.  (Of 1.05 to
+ * 1.25, it lost least where the wrong of the two was taken, for sums over Z/nZ of 4 to 256
+ * iterations on Zen 4 and the Xeon.) */
+#define VECTORS_LEAST 1.15
+
 static int
 _least(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, gr_ctx_struct * limb,
         int v, double far, uint32_t fp)
@@ -634,7 +643,7 @@ _least(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
     const slp_machine_struct * mach = _slp_compiler_machine(c, t);
     uint8_t * set = flint_malloc(c->base.nr_ins);
     int ok, lo = 0, hi = SLP_TRIPS_FAR;
-    double x, near;
+    double x, near, one[2];
 
     _expect(&c->base, set, v);
     ok = _widened(&x, c, B, t, limb, v, v, SLP_REST_MASKED, 0, fp);
@@ -643,6 +652,8 @@ _least(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
     if (!ok)
         return 1;
     near = _cost_at(c, &c->work, mach, 0, 1);
+    one[0] = _cost_at(c, &c->one, mach, FEWEST, 1);
+    one[1] = _cost_at(c, &c->one, mach, 2 * FEWEST, 1);
 
     /* (vectors win for hi, or it is the most, and not for lo) */
     while (hi - lo > 1)
@@ -650,7 +661,8 @@ _least(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
         int n = (lo + hi) / 2;
 
         x = near + FLINT_MAX(n - v, 0) * (far - near) / (SLP_TRIPS_FAR - v);
-        if (VECTORS * x < _cost_at(c, &c->one, mach, n, 1))
+        if (VECTORS_LEAST * x < (n >= FEWEST ? _cost_at(c, &c->one, mach, n, 1)
+                    : one[0] - (FEWEST - n) * (one[1] - one[0]) / FEWEST))
             hi = n;
         else
             lo = n;
@@ -663,9 +675,10 @@ _least(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
  * estimated to take DEAR times that of scalars (c->one) or more, as where the lanes of
  * a sum are dear to add up.  (What loops of a few iterations take is estimated too low,
  * as the misprediction of their ends is not seen.  Sums of floats are estimated at up to
- * 1.1 times that of scalars, and those over Z/nZ from 1.8 times on.)  Where it is not
- * known how often they run, _least says when. */
-#define DEAR 1.5
+ * 1.1 times that of scalars, and those over Z/nZ from 1.07 times on, where scalars took a
+ * tenth to four fifths of the time less on Zen 4 and the Xeon.)  Where it is not known how
+ * often they run, _least says when. */
+#define DEAR 1.15
 
 static int
 _rests(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, gr_ctx_struct * limb,

@@ -300,8 +300,9 @@ typedef struct
     int copies;                         /* whether an op on words writes over an operand, which
                                            is copied before that if it is still needed */
     double enter;                       /* cycles lost by each run of a loop in a loop, and
-                                           of one that is unrolled in a call: to set up
-                                           its pointers, enter it, and leave it */
+                                           twice of one that is unrolled in a call: to set
+                                           up its pointers, enter it, and leave it, in
+                                           which units for words are busy */
 }
 slp_machine_struct;
 
