@@ -903,9 +903,16 @@ for sums, sums of products and of squares of differences modulo 30, 50, 60 and 6
 256 elements, taking the slower of the two loses 1.3% on average on Zen 4 and 0.5% on the Xeon (it
 was 3.2% and 1.1%). Sums of products modulo 30 bits go to vectors from 19 on on Zen 4 (it was 31),
 where they are faster from about 7 to 14 on. Fewer iterations than a register has lanes are by
-scalars for all sums over Z/nZ. (Vectors on Zen 4 take 1.2 to 1.35 times as long as llvm-mca has
-them; that is not explained. To compare, take the least of many runs over a minute, and calibrate
-the clock only after the core has been busy for some time.)
+scalars for all sums over Z/nZ. On the cores with V-cache of a Ryzen 9 7950X3D (0 to 7 and 16 to
+23), loops of vectors take up to twice the cycles after integer code, until some 30 to 300 ms of
+vectors have lowered the clock from 5.2 to 4.9 GHz; on its other cores they always take what
+llvm-mca says, within a tenth. Time vectors on the latter. (To compare, take the least of many
+runs over a minute, and calibrate the clock only after the core has been busy for some time.)
+
+Sums over Z/nZ of elements of 30 to 64 bits take much longer from 128 elements on, where n is not
+known: up to there they are added up in one word, and from there on in two limbs with carries (50
+bits on Zen 4: 9.9 ns for 96 elements, 28.5 for 128), though a word has room for 2^13 sums of two
+elements of 50 bits. Blocks of these, as sums of products have, are not made yet.
 
 Left: values that pass through ifs and SELs are reduced first; so are terms of sums over doubles
 and by products of 52 bits; and sums in columns are reduced to less than n.
