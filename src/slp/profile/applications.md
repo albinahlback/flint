@@ -918,10 +918,14 @@ n < 2^32. For sums of x + y of 2048 elements on Zen 4, ns: 50 bits 217 to 140, 3
 146 and 272 to 217. Sums of 64 bits stay in two limbs, as L and H gain there from some 500
 elements on only.
 
-Left: at 128 elements such sums still take 1.9 to 2.6 times what 96 do on Zen 4, as each of the
-four registers of a piece of 16 lanes is reduced by itself, and only then added up; the lanes
-could be added up first. And pieces of 16 lanes gain little over those of 4 where loads are what
-limits a loop, as here.
+The lanes of a sum of one word, or of L and H, are added up before they are reduced, so that one
+register is, and not each of the two or four of a piece. For sums of x + y of 128 elements that
+is, ns: 30 bits on Zen 4 16.0 to 12.1, on the Xeon 21.5 to 11.9; 50 bits on Zen 4 20.6 to 18.0;
+and of products of 50 bits, on Zen 4 19.3 to 16.3, on the Xeon for 256 elements 30.2 to 24.5.
+
+Left: at 128 elements sums still take 1.5 to 2.2 times what 96 do on Zen 4, where pieces of one
+register, that are taken up to there, would do as well: loads are what limits these loops, which
+four registers do not change. The estimates have them a fourth faster, though.
 
 Left: values that pass through ifs and SELs are reduced first; so are terms of sums over doubles
 and by products of 52 bits; and sums in columns are reduced to less than n.

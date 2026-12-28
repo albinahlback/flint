@@ -170,6 +170,10 @@
  * For n = 2^k, the ring ops need nothing reduced: values are any limbs that
  * are right mod n, masked only where they are used otherwise.
  *
+ * Where the lanes of a sum of one limb, or of a chain in halves, are added up after the loop
+ * (see _sum_end of widen.c), they are so before it is reduced, if that fits: then one register
+ * is, and not one for each of the loop.  A loop of blocks carries only that register.
+ *
  * Values of several lanes are lowered as scalars are, with the constants
  * broadcast.  (A loop over instances is widened before it is lowered.) */
 
@@ -259,6 +263,8 @@ typedef struct
                                    are first added up by themselves, in t52, as
                                    the sums then wait for an addition alone) */
     int fits;                   /* whether that is all right */
+    int folds;                  /* how many lanes are added up before it is reduced */
+    slp_val base;               /* of blocks: what is reduced of those before, or SLP_NONE */
     /* while being made: t, and the most it may be (none if 0) */
     slp_val t[3];
     ulong b[3];
@@ -266,7 +272,7 @@ typedef struct
     /* the sums, SLP_NONE if left out */
     slp_val lo[3], hi[3];
     int has_lo[3], has_hi[3];
-    ulong trip;                 /* the most iterations until it is reduced */
+    ulong trip;                 /* the most iterations until it is reduced, times folds */
     ulong k;                    /* what it is made of is less than k n */
     /* over doubles: the terms of an iteration, the most they are, and what the loop leaves */
     _dbl_struct sum, left;
@@ -324,10 +330,12 @@ typedef struct
     int again;              /* whether o->loose has changed while counting */
     uint32_t * use;         /* the instruction of its last use */
     uint8_t * slot;         /* the operand it is there */
-    uint8_t * nr_use;       /* its uses, 2 if more */
+    uint8_t * nr_use;       /* its uses, 3 if more */
     uint8_t * other;        /* whether a use is not by a ring op */
     uint8_t * cols;         /* whether what it is wide in, or summed in to be
                                reduced, is columns, if radix is not 0 */
+    uint8_t * gone;         /* by instruction of p: whether it is not to be made, as it adds
+                               up lanes that already are; NULL over doubles */
     int64_t * most;         /* of a Z64: the most it is known to be here */
 
     /* by instruction of p: the one that began the block it is in */
@@ -1335,7 +1343,7 @@ _uses(slp_lower_struct * o)
         {
             if (s[k] == SLP_NONE)
                 continue;
-            o->nr_use[s[k]] = FLINT_MIN(o->nr_use[s[k]] + 1, 2);
+            o->nr_use[s[k]] = FLINT_MIN(o->nr_use[s[k]] + 1, 3);
             o->use[s[k]] = ix;
             o->slot[s[k]] = k;
             o->other[s[k]] |= !ring;
@@ -1363,6 +1371,81 @@ _uses(slp_lower_struct * o)
                 o->block[ix] = block;
         }
     }
+}
+
+/* Whether v of p is one value in all lanes, 0. */
+static int
+_is_zeros(const slp_lower_struct * o, slp_val v)
+{
+    slp_srcptr p = o->p;
+
+    if (p->vals[v].kind != SLP_VAL_INS || p->ins[p->vals[v].aux].op != SLP_OP_BROADCAST)
+        return 0;
+    v = p->ins[p->vals[v].aux].in[0];
+    return p->vals[v].type == SLP_MAIN && _is_const(p, v) && _const(o, v) == 0;
+}
+
+/* The value that is the sum of all of the lanes of v, or the last of these: where the only
+ * uses of v are its two halves, by PERMs, that are only added to each other, and so on for
+ * their sum, all in the block that v is made in, by instruction ix; or v.  If gone, these
+ * instructions are marked, as not to be made. */
+static slp_val
+_folded(slp_lower_struct * o, slp_val v, slong ix, int gone)
+{
+    slp_srcptr p = o->p;
+    uint32_t block = o->block[ix];
+    slong k, j, at[2];
+
+    for ( ; ; )
+    {
+        int w = p->vals[v].lanes / 2, nr = 0, seen = 0;
+        slp_ins_srcptr add;
+
+        if (w == 0 || 2 * w != p->vals[v].lanes || o->nr_use[v] != 2 || o->block[o->use[v]] != block)
+            return v;
+        for (k = ix + 1; k <= (slong) o->use[v]; k++)
+        {
+            slp_ins_srcptr ins = p->ins + k;
+            const uint8_t * lane;
+
+            if (ins->op != SLP_OP_PERM || ins->in[0] != v)
+                continue;
+            if (p->vals[ins->out0].lanes != w || o->nr_use[ins->out0] != 1)
+                return v;
+            lane = p->perm + ins->in[1];
+            for (j = 1; j < w; j++)
+                if (lane[j] != lane[0] + j)
+                    return v;
+            if (lane[0] % w != 0)
+                return v;
+            seen |= 1 << (lane[0] / w);
+            at[nr++] = k;
+        }
+        if (nr != 2 || seen != 3)
+            return v;
+        k = o->use[p->ins[at[0]].out0];
+        add = p->ins + k;
+        if (add->op != SLP_OP_ADD || k != (slong) o->use[p->ins[at[1]].out0] || o->block[k] != block)
+            return v;
+        if (gone)
+            o->gone[at[0]] = o->gone[at[1]] = o->gone[k] = 1;
+        v = add->out0;
+        ix = k;
+    }
+}
+
+/* How many lanes of what the loop that instruction ix ends leaves as result k are added
+ * up right after it, for each that is left, if it is 0 before it. */
+static int
+_folds(slp_lower_struct * o, slong ix, slong k)
+{
+    slp_srcptr p = o->p;
+    slp_ins_srcptr ins = p->ins + ix;
+    slp_val r = ins->out0 + k;
+
+    if (o->gone == NULL || p->vals[r].type != SLP_MAIN || !_is_zeros(o, _slots(p, p->ins + _begin(p, ins))[1 + k]))
+        return 1;
+    return p->vals[r].lanes / p->vals[_folded(o, r, ix, 0)].lanes;
 }
 
 /* The next value of a chain after v, in the loop that ix begins, or
@@ -1853,17 +1936,18 @@ _halved_fits(const slp_lower_struct * o, const _halved_struct * h, ulong trip)
         && _bound_size(o, b) == 1;
 }
 
-/* The most k from MIN_PIECE to m for L of all columns to do for 2^k iterations, or for as
- * many of them as it can, the first ones first; m if for none. */
+/* The most k from MIN_PIECE to m (or less, if there is less to reduce, as lanes are added up)
+ * for L of all columns to do for 2^k iterations, or for as many of them as it can, the first
+ * ones first; m if for none. */
 static int
 _halved_piece(const slp_lower_struct * o, const _halved_struct * h, int m)
 {
-    int j, i;
+    int j, i, least = MIN_PIECE - FLINT_CLOG2((ulong) h->folds);
 
     for (j = 0; j < 3 && !o->ifma; j++)
     {
-        for (i = m; i >= MIN_PIECE && !_halved_low(o, h, j, UWORD(1) << i); i--) ;
-        if (i >= MIN_PIECE)
+        for (i = m; i >= least && !_halved_low(o, h, j, (ulong) h->folds << i); i--) ;
+        if (i >= least)
             m = i;
     }
     return m;
@@ -1898,6 +1982,10 @@ _halved_chains(slp_lower_struct * o, slong b, slong ix, ulong trip)
             _halved_flush(o, h, j, 0);
 
         most = _halved_trip(o, h);
+        h->folds = _folds(o, ix, k);
+        if (trip <= most && trip > most / (ulong) h->folds)
+            h->folds = 1;
+        most /= (ulong) h->folds;
         if (!h->fits || most < (UWORD(1) << MIN_PIECE_ANY))
             continue;
         if (o->n <= UINT32_MAX || h->products == 0)
@@ -1907,7 +1995,7 @@ _halved_chains(slp_lower_struct * o, slong b, slong ix, ulong trip)
             if (_halved_fits(o, h, trip))
                 continue;
             j = _halved_piece(o, h, FLINT_BIT_COUNT(most) - 1);
-            if (_halved_low(o, h, 0, UWORD(1) << j))
+            if (_halved_low(o, h, 0, (ulong) h->folds << j))
                 most = UWORD(1) << j;
             else if (h->nr[0] > 1 || o->red == RED_FULL)
                 /* (these gain from some 500 iterations on only, and lose a fourth at 128) */
@@ -1943,11 +2031,11 @@ _halved_chains(slp_lower_struct * o, slong b, slong ix, ulong trip)
 
         if (h == NULL)
             continue;
-        h->trip = trip;
+        h->trip = trip * (ulong) h->folds;
         for (j = 0; j < 3; j++)
         {
             h->has_lo[j] = (j == 0 || h->nr[j] != 0);
-            h->has_hi[j] = !o->ifma && h->has_lo[j] && !_halved_low(o, h, j, trip);
+            h->has_hi[j] = !o->ifma && h->has_lo[j] && !_halved_low(o, h, j, h->trip);
         }
         for (v = c; (v = _chain_next(o, v, b)) != SLP_NONE; )
             o->halved[v] = h;
@@ -3941,13 +4029,57 @@ _halved_start(slp_lower_struct * o, _halved_struct * h, slp_val v)
         h->hi[0] = _shr(o, v, 32);
 }
 
-/* h mod n, where the loop ends. */
+/* The sums of folds lanes of x each. */
+static slp_val
+_fold(slp_lower_struct * o, slp_val x, int folds)
+{
+    int w = o->q->vals[x].lanes, j;
+    uint8_t lane[2][256];
+
+    for ( ; folds > 1; folds /= 2)
+    {
+        slp_val y;
+
+        w /= 2;
+        for (j = 0; j < w; j++)
+        {
+            lane[0][j] = (uint8_t) j;
+            lane[1][j] = (uint8_t) (w + j);
+        }
+        slp_fit_length(o->q, 3, 3, 0);
+        y = slp_perm(o->q, x, lane[0], w);
+        x = slp_add(o->q, y, slp_perm(o->q, x, lane[1], w));
+    }
+    return x;
+}
+
+/* h mod n, where the loop ends, and of blocks with what it was before; the lanes that are
+ * added up after the loop already are. */
 static slp_val
 _halved_reduce(slp_lower_struct * o, _halved_struct * h)
 {
     _wide_struct w;
     int radix = o->radix, k;
     slp_val r;
+
+    for (k = 0; k < 3 && h->folds > 1; k++)
+    {
+        if (h->has_lo[k])
+            h->lo[k] = _fold(o, h->lo[k], h->folds);
+        if (h->has_hi[k])
+            h->hi[k] = _fold(o, h->hi[k], h->folds);
+    }
+    o->lanes /= h->folds;
+    slp_fit_length(o->q, NR_ROOM_INS, NR_ROOM_VALS, 0);
+    if (h->base != SLP_NONE)
+    {
+        h->lo[0] = slp_add(o->q, h->lo[0], h->base);
+        if (h->has_hi[0])
+            h->hi[0] = slp_add(o->q, h->hi[0], _shr(o, h->base, 32));
+    }
+    /* (what was not made: it is 0 in as many lanes) */
+    if (o->ifma && h->folds > 1 && !h->has_lo[1])
+        h->lo[1] = _limb(o, 0);
 
     w.nr = 0;
     w.fold = 0;
@@ -4182,6 +4314,13 @@ _lower_loop_begin(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
 
         slp_fit_length(q, NR_ROOM_INS, NR_ROOM_VALS, 0);
         o->lanes = p->vals[ins->out0 + 1 + k].lanes;
+        if (c != NULL && o->halved[ins->out0 + 1 + k] != NULL && o->halved[ins->out0 + 1 + k]->folds > 1)
+        {
+            /* (it is 0) */
+            o->lanes /= o->halved[ins->out0 + 1 + k]->folds;
+            t[n++] = _limb(o, 0);
+            continue;
+        }
         t[n] = _map(o, s[1 + k]);
         if (o->kmax != 0 && p->vals[s[1 + k]].type == SLP_MAIN)
         {
@@ -4224,7 +4363,10 @@ _lower_loop_begin(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
         {
             slp_fit_length(q, NR_ROOM_INS, NR_ROOM_VALS, 0);
             o->lanes = p->vals[ins->out0 + 1 + k].lanes;
-            _halved_start(o, h, t[m++]);
+            /* (of blocks, what is reduced is of fewer lanes, and added after each) */
+            h->base = (c != NULL && h->folds > 1) ? t[m] : SLP_NONE;
+            _halved_start(o, h, (h->base == SLP_NONE) ? t[m] : _limb(o, 0));
+            m++;
             n += _halved_get(u + n, h);
         }
         else
@@ -4343,7 +4485,31 @@ _lower_loop_end(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
     o->ins[ix] = q->nr_ins - 1;
 
     for (k = 0, n = 0; k < nr; k++)
-        n += _carried(o, begin, k, ins->out0 + k, t + n);
+    {
+        slp_val c0 = begin->out0 + 1 + k, r = ins->out0 + k;
+        const _wide_struct * w = o->wide[c0];
+        ulong b[NR_BOUND];
+        int folds;
+
+        if (o->halves && o->halved[c0] != NULL && o->halved[c0]->folds > 1)
+            r = _folded(o, r, ix, 1);
+        else if (w != NULL && w->nr == 1 && o->wide[r] == NULL && (folds = _folds(o, ix, k)) > 1
+                && (o->red == RED_MASK || (mpn_mul_1(b, w->bound, NR_BOUND, folds) == 0 && _bound_size(o, b) == 1)))
+        {
+            /* (one limb is added up as it is too) */
+            slp_val x = _fold(o, t[n++], folds);
+
+            r = _folded(o, r, ix, 1);
+            slp_fit_length(q, NR_ROOM_INS, NR_ROOM_VALS, 0);
+            o->lanes = p->vals[r].lanes;
+            if (o->kmax != 0)
+                o->map[r] = _loose_reduce(o, &x, 1, b, o->loose[r], o->mult + r, 1);
+            else
+                o->map[r] = (o->red == RED_MASK) ? _mask(o, x) : _reduce(o, &x, 1, b);
+            continue;
+        }
+        n += _carried(o, begin, k, r, t + n);
+    }
 }
 
 /* Programs over doubles ******************************************************/
@@ -4409,6 +4575,7 @@ _lower_doubles(slp_t q, const slp_t p, slp_arena_ptr ar)
     o.norm = flint_clz(o.n);
     o.nv = SLP_NONE;
     o.dbl = o.halves = 1;
+    o.gone = NULL;
     o.ar = ar;
     for (ix = 0; ix < p->nr_ins; ix++)
         nr_slots = FLINT_MAX(nr_slots, slp_ins_nr_slots(p->ins + ix));
@@ -4552,6 +4719,8 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
     o.fact = _slp_arena_alloc(ar, p->nr_ins * sizeof(_fact_struct));
     o.mark = _slp_arena_alloc(ar, p->nr_ins * sizeof(slong));
     o.nr_facts = 0;
+    o.gone = _slp_arena_alloc(ar, FLINT_MAX(p->nr_ins, 1));
+    memset(o.gone, 0, p->nr_ins);
     if (o.halves)
     {
         o.halved = _slp_arena_alloc(ar, FLINT_MAX(nr_vals, 1) * sizeof(_halved_struct *));
@@ -4586,6 +4755,8 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
         const uint32_t * s = ins->in;
         slp_val a, b;
 
+        if (o.gone[ix])
+            continue;
         if (ins->op == SLP_OP_LOOP_BEGIN)
         {
             _lower_loop_begin(&o, ix, t, u);

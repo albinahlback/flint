@@ -1019,9 +1019,10 @@ _lower_ifma(flint_rand_t state)
  * of products (3), modulo n = 2^bits - 59, at most 2^k
  * iterations if k is not 0: how many values are carried and loops made, and that they
  * are right for as many iterations as blocks have, and one more or less, where all terms
- * are as great as they may be. */
+ * are as great as they may be.  If folds, of 8 lanes, that are added up to 2 after it: then
+ * only these are reduced.  how: as for _slp_lower_nmod. */
 static void
-_lower_long_sums(void)
+_lower_long_sums(int folds, int how)
 {
     static const struct { int bits, kind, k, carried, loops; } known[] = {
         { 20, 0, 0, 1, 2 }, { 30, 0, 0, 1, 2 }, { 30, 1, 0, 1, 2 }, { 33, 0, 0, 1, 2 }, { 50, 0, 0, 1, 2 },
@@ -1034,7 +1035,7 @@ _lower_long_sums(void)
     for (at = 0; at < (slong) (sizeof(known) / sizeof(*known)); at++)
     {
         int bits = known[at].bits, kind = known[at].kind;
-        ulong n = (UWORD_MAX >> (64 - bits)) - 58, a[6], t;
+        ulong n = (UWORD_MAX >> (64 - bits)) - 58, a[18], t;
         uint64_t res[2];
         gr_ctx_t ctx, limb;
         nmod_t mod;
@@ -1042,46 +1043,69 @@ _lower_long_sums(void)
         slp_arr ap;
         slp_val len, s, x, y;
         slp_loop l;
+        ulong zero = 0;
+        int lanes = folds ? 8 : 2, w;
 
         gr_ctx_init_nmod(ctx, n);
         gr_ctx_init_limb(limb);
         nmod_init(&mod, n);
         slp_init(p, ctx);
-        slp_fit_length(p, 20, 20, 20);
+        slp_fit_length(p, 40, 40, 20);
         ap = slp_input(p, SLP_MAIN);
         len = slp_scalar(p, SLP_Z64);
-        slp_arr_len(p, ap, slp_const_z64(p, 6));
+        slp_arr_len(p, ap, slp_const_z64(p, 18));
         if (known[at].k != 0)
             slp_assume(p, slp_le(p, len, slp_const_z64(p, INT64_C(1) << known[at].k)));
-        s = slp_load_lanes(p, ap, slp_const_z64(p, 0), 0, 2);
+        s = folds ? slp_broadcast(p, slp_const_main(p, &zero), lanes) : slp_load_lanes(p, ap, slp_const_z64(p, 0), 0, 2);
         l = slp_loop_begin(p, len, 0, 1, 1, &s);
-        x = slp_load_lanes(p, ap, slp_const_z64(p, 0), 2, 2);
-        y = slp_load_lanes(p, ap, slp_const_z64(p, 0), 4, 2);
+        x = slp_load_lanes(p, ap, slp_const_z64(p, 0), 2, lanes);
+        y = slp_load_lanes(p, ap, slp_const_z64(p, 0), 10, lanes);
         x = (kind == 0) ? x : (kind == 1) ? slp_add(p, x, y) : (kind == 2) ? slp_sub(p, x, y) : slp_mul(p, x, y);
         s = slp_add(p, slp_loop_carried(l, 0), x);
         slp_loop_end(p, l, &s, &s);
+        for (w = lanes / 2; w >= 2; w /= 2)
+        {
+            uint8_t lane[2][4];
+
+            for (k = 0; k < w; k++)
+            {
+                lane[0][k] = (uint8_t) k;
+                lane[1][k] = (uint8_t) (w + k);
+            }
+            x = slp_perm(p, s, lane[1], w);
+            s = slp_add(p, slp_perm(p, s, lane[0], w), x);
+        }
         slp_return2(p, slp_extract(p, s, 0), slp_extract(p, s, 1));
 
         slp_init(q, limb);
-        if (_lower(q, p, SLP_LOWER_HALVES) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+        if (_lower(q, p, how) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
             _lower_fail(p, q, n, "a long sum not lowered");
-        if (_lower_carried(q) != known[at].carried || _lower_count(q, SLP_OP_LOOP_END) != known[at].loops)
+        if (how == SLP_LOWER_HALVES && !folds && (_lower_carried(q) != known[at].carried || _lower_count(q, SLP_OP_LOOP_END) != known[at].loops))
         {
             flint_printf("%d bits, kind %d, 2^%d: %wd carried, %wd loops\n", bits, kind, known[at].k,
                 _lower_carried(q), (slong) _lower_count(q, SLP_OP_LOOP_END));
             _lower_fail(p, q, n, "a long sum carried otherwise than expected");
         }
 
-        a[0] = a[1] = a[2] = a[3] = n - 1;
-        a[4] = a[5] = (kind == 2) ? 0 : n - 1;
+        /* (all lanes added up before one reduction,) */
+        if (how == SLP_LOWER_HALVES && folds)
+            for (k = 0; k < q->nr_ins; k++)
+                if ((q->ins[k].op == SLP_OP_MULHI || q->ins[k].op == SLP_OP_MULFULL || q->ins[k].op == SLP_OP_MIN)
+                        && q->vals[q->ins[k].out0].lanes > 2 && (kind == 0 || kind == 3) && bits < 64 && known[at].k == 0)
+                    _lower_fail(p, q, n, "a long sum reduced before its lanes are added up");
+
+        for (k = 0; k < 18; k++)
+            a[k] = (kind == 2 && k >= 2 + lanes) ? 0 : n - 1;
         t = (kind == 0 || kind == 2) ? n - 1 : (kind == 1) ? nmod_add(n - 1, n - 1, mod) : 1;
         for (k = 0; k <= 15; k++)
             for (j = -1; j <= 1; j++)
             {
                 int64_t m = (INT64_C(1) << k) + j;
                 void * args[2] = { a, &m };
-                ulong z = nmod_add(n - 1, nmod_mul(m % n, t, mod), mod);
+                ulong z = nmod_mul((folds ? 4 : 1) * m % n, t, mod);
 
+                if (!folds)
+                    z = nmod_add(z, n - 1, mod);
                 if (known[at].k != 0 && m > (INT64_C(1) << known[at].k))
                     continue;
                 if (slp_run(res, q, args, SLP_RUN_DEBUG) != GR_SUCCESS || res[0] != z || res[1] != z)
@@ -2148,7 +2172,8 @@ TEST_FUNCTION_START(slp_lower, state)
             _lower_doubles_full();
             _lower_tight(state);
             _lower_loose_count();
-            _lower_long_sums();
+            for (iter = 0; iter < 8; iter++)
+                _lower_long_sums(iter % 2, ((iter & 2) ? SLP_LOWER_HALVES : 0) | ((iter & 4) ? SLP_LOWER_IFMA : 0));
             for (iter = 0; iter < 24; iter++)
             {
                 static const int hows[3] = { 0, SLP_LOWER_HALVES | SLP_LOWER_PIECE(2), SLP_LOWER_HALVES | SLP_LOWER_IFMA | SLP_LOWER_PIECE(2) };

@@ -485,7 +485,9 @@ _guards(slp_compiler_t c, slp_srcptr p, const slp_machine_struct * mach, const u
  * seems a little slower: it is faster if there are more iterations than thought,
  * and hardly slower if there are fewer, as the rest is in vectors too.  But where no
  * loop is expected to run W times it must be estimated to be faster: all W are then
- * estimated to take the same, and the smallest is fastest. */
+ * estimated to take the same, and the smallest is fastest.  And so must it to be taken in
+ * place of one register where it is not known how often the loop runs: what it takes to
+ * enter another loop is lost up to some thousand iterations if it is not. */
 #define MORE 0.95
 
 /* Whether an independent loop of p may well run w times. */
@@ -776,7 +778,8 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
         {
             if (!_widened(&x, c, B, t, wide, w, v, rest, few, fp))
                 continue;
-            if (!any || (_runs(&c->base, w) ? MORE : 1) * x < cost)
+            /* (at_v: the best so far is of one register) */
+            if (!any || ((_runs(&c->base, w) && !(few != 0 && at_v)) ? MORE : 1) * x < cost)
             {
                 FLINT_SWAP(slp_struct, c->best, c->work);
                 cost = x;
