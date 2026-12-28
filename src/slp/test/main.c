@@ -32,6 +32,7 @@
 #include "t-layout.c"
 #include "t-loop.c"
 #include "t-lower.c"
+#include "t-lower_mpn.c"
 #include "t-measure.c"
 #include "t-mir.c"
 #include "t-mir_x86.c"
@@ -76,6 +77,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_layout),
     TEST_FUNCTION(slp_loop),
     TEST_FUNCTION(slp_lower),
+    TEST_FUNCTION(slp_lower_mpn),
     TEST_FUNCTION(slp_measure),
     TEST_FUNCTION(slp_mir),
     TEST_FUNCTION(slp_mir_x86),

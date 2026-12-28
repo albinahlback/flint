@@ -1,0 +1,337 @@
+/*
+    Copyright (C) 2026 Albin Ahlbäck
+
+    This file is part of FLINT.
+
+    FLINT is free software: you can redistribute it and/or modify it under
+    the terms of the GNU Lesser General Public License (LGPL) as published
+    by the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.  See <https://www.gnu.org/licenses/>.
+*/
+
+#include <string.h>
+#include "test_helpers.h"
+#include "mpn_extras.h"
+#include "fmpz.h"
+#include "gr.h"
+#include "mpn_mod.h"
+#include "slp.h"
+#include "../jit.h"
+
+typedef void (* _mpn_boxed_fn)(uint64_t *, void * const *);
+
+/* n of k limbs, often where a reduction is most easily wrong */
+static void
+_mpn_modulus(fmpz_t n, flint_rand_t state, slong k)
+{
+    slong lo = 64 * (k - 1), b = lo + 1 + n_randint(state, 64);
+
+    do
+    {
+        if (n_randint(state, 4) == 0)
+            b = n_randint(state, 2) ? 64 * k : lo + 1;
+        fmpz_one(n);
+        fmpz_mul_2exp(n, n, b);
+        switch (n_randint(state, 5))
+        {
+            /* a power of 2, or close to one on either side */
+            case 0: fmpz_fdiv_q_2exp(n, n, 1); break;
+            case 1: fmpz_sub_ui(n, n, n_randtest_not_zero(state)); break;
+            case 2:
+                fmpz_fdiv_q_2exp(n, n, 1);
+                fmpz_add_ui(n, n, n_randtest(state));
+                break;
+            case 3: fmpz_randtest_unsigned(n, state, b); break;
+            default: fmpz_randbits_unsigned(n, state, b);
+        }
+    }
+    while ((slong) fmpz_size(n) != k);
+}
+
+/* An element, often one of the least, the greatest, or those about n / 2. */
+static void
+_mpn_elem(ulong * x, flint_rand_t state, gr_ctx_t ctx)
+{
+    slong k = MPN_MOD_CTX_NLIMBS(ctx);
+    fmpz_t t, n;
+
+    fmpz_init(t);
+    fmpz_init(n);
+    fmpz_set_ui_array(n, MPN_MOD_CTX_MODULUS(ctx), k);
+    switch (n_randint(state, 5))
+    {
+        case 0: fmpz_set_ui(t, n_randint(state, 3)); break;
+        case 1: fmpz_sub_ui(t, n, 1 + n_randint(state, 3)); break;
+        case 2:
+            fmpz_fdiv_q_2exp(t, n, 1);
+            fmpz_add_ui(t, t, n_randint(state, 2));
+            break;
+        case 3: fmpz_randtest_mod(t, state, n); break;
+        default: fmpz_randm(t, state, n);
+    }
+    fmpz_get_ui_array(x, k, t);
+    fmpz_clear(t);
+    fmpz_clear(n);
+}
+
+/* The arguments of p, for p lowered: a pointer to each limb of a scalar. */
+static void
+_mpn_args(void ** r, const slp_t p, void * const * args, slong k)
+{
+    slong i, j;
+
+    for (i = 0; i < p->nr_args; i++)
+        if (p->args[i].is_array || p->vals[p->args[i].idx].type != SLP_MAIN)
+            *r++ = args[i];
+        else
+            for (j = 0; j < k; j++)
+                *r++ = (ulong *) args[i] + j;
+}
+
+static void
+_mpn_fail(const slp_t p, const slp_t q, gr_ctx_t ctx, const char * what)
+{
+    slong k;
+
+    flint_printf("n =");
+    for (k = 0; k < MPN_MOD_CTX_NLIMBS(ctx); k++)
+        flint_printf(" %016wx", MPN_MOD_CTX_MODULUS(ctx)[k]);
+    flint_printf("\np:\n");
+    slp_print(p);
+    if (q != NULL)
+    {
+        flint_printf("q:\n");
+        slp_print(q);
+    }
+    flint_throw(FLINT_ERROR, "slp_lower_mpn: %s\n", what);
+}
+
+/* q and, where there is a JIT, f set to p lowered and compiled; whether there is a f */
+static int
+_mpn_lower(slp_t q, slp_code_t f, slp_compiler_t c, const slp_t p, slp_arena_ptr a)
+{
+    slong where;
+    int status;
+
+    _slp_arena_reset(a);
+    if (_slp_lower_mpn_mod(q, p, a) != SLP_SUCCESS)
+        _mpn_fail(p, NULL, p->ctx, "not lowered");
+    status = slp_verify(&where, q);
+    if (status != SLP_SUCCESS)
+    {
+        flint_printf("error %d at %wd\n", status, where);
+        _mpn_fail(p, q, p->ctx, "not valid");
+    }
+    status = slp_compile(f, c, p, NULL);
+    if (status != SLP_SUCCESS && c->host.arch != SLP_ARCH_UNKNOWN)
+        _mpn_fail(p, q, p->ctx, "not compiled");
+    return status == SLP_SUCCESS;
+}
+
+#define MPN_OPS 19
+
+/* Every op, on operands a, b, c, scalars or loaded, and with the constant w. */
+static void
+_mpn_every_op(slp_t p, gr_ctx_t ctx, const ulong * w, slong e, int scalars)
+{
+    slp_arr rp, ap = 0;
+    slp_val a, b, c, v, z, r[MPN_OPS];
+    slong i;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 80, 80, 0);
+    rp = slp_output(p, SLP_MAIN);
+    slp_arr_len(p, rp, slp_const_z64(p, MPN_OPS));
+    z = slp_const_z64(p, 0);
+    if (scalars)
+    {
+        a = slp_scalar(p, SLP_MAIN);
+        b = slp_scalar(p, SLP_MAIN);
+        c = slp_scalar(p, SLP_MAIN);
+    }
+    else
+    {
+        ap = slp_input(p, SLP_MAIN);
+        slp_arr_len(p, ap, slp_const_z64(p, 3));
+        a = slp_load(p, ap, z, 0);
+        b = slp_load(p, ap, z, 1);
+        c = slp_load(p, ap, z, 2);
+    }
+    v = slp_const_main(p, w);
+
+    r[0] = slp_add(p, a, b);
+    r[1] = slp_sub(p, a, b);
+    r[2] = slp_neg(p, a);
+    r[3] = slp_mul(p, a, b);
+    r[4] = slp_sqr(p, a);
+    r[5] = slp_fma(p, a, b, c);
+    r[6] = slp_mul(p, a, v);
+    r[7] = slp_mul(p, v, b);
+    r[8] = slp_fma(p, a, v, c);
+    r[9] = slp_add(p, a, v);
+    r[10] = slp_sub(p, v, b);
+    r[11] = slp_mul_2exp(p, a, slp_const_z64(p, e));
+    r[12] = (MPN_MOD_CTX_MODULUS(ctx)[0] & 1) ? slp_div_2exp(p, a, slp_const_z64(p, e)) : slp_sqr(p, c);
+    r[13] = slp_sel(p, slp_eq(p, a, b), c, a);
+    r[14] = slp_sel(p, slp_ne(p, b, c), c, b);
+    r[15] = slp_fma(p, r[3], r[1], r[2]);
+    r[16] = slp_fma(p, a, a, a);
+    r[17] = slp_sub(p, b, a);
+    r[18] = slp_add(p, a, a);
+    for (i = 0; i < MPN_OPS; i++)
+        slp_store(p, rp, z, (int32_t) i, r[i]);
+}
+
+/* _slp_lower_mpn_mod, and slp_compile over this ring. */
+TEST_FUNCTION_START(slp_lower_mpn, state)
+{
+    slong iter;
+    gr_ctx_t limb;
+    slp_arena_struct arena;
+    slp_compiler_t comp;
+
+    gr_ctx_init_limb(limb);
+    _slp_arena_init(&arena);
+    slp_compiler_init(comp);
+
+    /* each op, against gr, by slp_run */
+    for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
+    {
+        gr_ctx_t ctx;
+        fmpz_t n;
+        slp_t p, q;
+        slp_code_t f;
+        ulong w[MPN_MOD_MAX_LIMBS], x[3 * MPN_MOD_MAX_LIMBS], r[3][MPN_OPS * MPN_MOD_MAX_LIMBS];
+        slong k = (n_randint(state, 10) == 0) ? 2 + n_randint(state, MPN_MOD_MAX_LIMBS - 1) : 2 + n_randint(state, 4);
+        slong i, j, run;
+        int scalars = n_randint(state, 2), jit, z;
+
+        fmpz_init(n);
+        _mpn_modulus(n, state, k);
+        GR_MUST_SUCCEED(gr_ctx_init_mpn_mod(ctx, n));
+        _mpn_elem(w, state, ctx);
+        if (n_randint(state, 3) == 0)
+        {
+            /* (small, or 2^j) */
+            GR_MUST_SUCCEED(gr_set_ui(w, n_randint(state, 20), ctx));
+            if (n_randint(state, 2))
+                GR_MUST_SUCCEED(gr_mul_2exp_si(w, w, n_randint(state, 64 * k), ctx));
+        }
+
+        _mpn_every_op(p, ctx, w, n_randint(state, n_randint(state, 2) ? 5 : 1000), scalars);
+        slp_init(q, limb);
+        slp_code_init(f);
+        jit = _mpn_lower(q, f, comp, p, &arena);
+
+        for (run = 0; run < 40; run++)
+        {
+            void * args[4] = { NULL, x, x + k, x + 2 * k }, * args2[1 + 3 * MPN_MOD_MAX_LIMBS];
+
+            for (i = 0; i < 3; i++)
+                _mpn_elem(x + i * k, state, ctx);
+            if (n_randint(state, 4) == 0)
+            {
+                /* a b close to 0 mod n, from either side, if a has an inverse */
+                ulong t[MPN_MOD_MAX_LIMBS];
+
+                if (gr_inv(t, x, ctx) == GR_SUCCESS)
+                {
+                    GR_MUST_SUCCEED(gr_mul_si(x + k, t, (slong) n_randint(state, 7) - 3, ctx));
+                    if (n_randint(state, 2))
+                        GR_MUST_SUCCEED(gr_set_si(x + 2 * k, (slong) n_randint(state, 7) - 3, ctx));
+                }
+            }
+
+            for (z = 0; z < 2 + jit; z++)
+            {
+                memset(r[z], 0xff, sizeof(r[z]));
+                args[0] = r[z];
+                _mpn_args(args2, p, args, k);
+                if (z < 2 && slp_run(NULL, (z == 0) ? p : q, (z == 0) ? args : args2, SLP_RUN_DEBUG) != GR_SUCCESS)
+                    _mpn_fail(p, q, ctx, "slp_run");
+                if (z == 2)
+                    ((_mpn_boxed_fn) f->boxed)(NULL, args2);
+                for (i = 0; z > 0 && i < MPN_OPS; i++)
+                    if (mpn_cmp(r[0] + i * k, r[z] + i * k, k) != 0)
+                    {
+                        flint_printf("op %wd, %s, scalars %d\n", i, (z == 1) ? "run" : "compiled", scalars);
+                        for (j = 0; j < 3 * k; j++)
+                            flint_printf("%016wx%s", x[j], (j % k == k - 1) ? "\n" : " ");
+                        _mpn_fail(p, q, ctx, "wrong");
+                    }
+            }
+        }
+
+        slp_code_clear(f);
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(ctx);
+        fmpz_clear(n);
+    }
+
+    /* random programs, with loops and ifs */
+    for (iter = 0; iter < 400 * flint_test_multiplier(); iter++)
+    {
+        gr_ctx_t ctx;
+        fmpz_t n;
+        slp_t p, q;
+        slp_code_t f;
+        slp_randtest_opts_struct o;
+        slp_randtest_spec_t spec;
+        slp_randtest_args_t a[3];
+        void ** args;
+        slong k = 2 + n_randint(state, 3), run;
+        int jit, z;
+
+        fmpz_init(n);
+        _mpn_modulus(n, state, k);
+        GR_MUST_SUCCEED(gr_ctx_init_mpn_mod(ctx, n));
+        slp_randtest_opts_init(&o, ctx, (int) n_randint(state, 5));
+        o.nr_ins = 5 + n_randint(state, 40);
+        o.w_op[SLP_OP_INV] = 0;
+        slp_init(p, ctx);
+        slp_init(q, limb);
+        slp_code_init(f);
+        slp_randtest_spec_init(spec);
+        slp_randtest(p, spec, state, &o);
+        jit = _mpn_lower(q, f, comp, p, &arena);
+
+        for (z = 0; z < 3; z++)
+            slp_randtest_args_init(a[z], p);
+        args = flint_malloc((p->nr_args * k + 1) * sizeof(void *));
+
+        for (run = 0; run < 5; run++)
+        {
+            uint64_t ret[3][2] = { { 0, 0 }, { 0, 0 }, { 0, 0 } };
+
+            slp_randtest_args_rand(a[0], p, spec, state);
+            slp_randtest_args_set(a[1], a[0]);
+            slp_randtest_args_set(a[2], a[0]);
+            for (z = 0; z < 2 + jit; z++)
+            {
+                _mpn_args(args, p, a[z]->ptr, k);
+                if (z < 2 && slp_run(ret[z], (z == 0) ? p : q, (z == 0) ? a[z]->ptr : args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                    _mpn_fail(p, q, ctx, "slp_run of a random program");
+                if (z == 2)
+                    ((_mpn_boxed_fn) f->boxed)(ret[z], args);
+                if (!slp_randtest_args_equal(a[0], a[z]) || ret[0][0] != ret[z][0] || ret[0][1] != ret[z][1])
+                    _mpn_fail(p, q, ctx, (z == 1) ? "a random program, run" : "a random program, compiled");
+            }
+        }
+
+        flint_free(args);
+        for (z = 0; z < 3; z++)
+            slp_randtest_args_clear(a[z]);
+        slp_randtest_spec_clear(spec);
+        slp_code_clear(f);
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(ctx);
+        fmpz_clear(n);
+    }
+
+    slp_compiler_clear(comp);
+    _slp_arena_clear(&arena);
+    gr_ctx_clear(limb);
+    TEST_FUNCTION_END(state);
+}

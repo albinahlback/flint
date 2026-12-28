@@ -11,6 +11,7 @@
 
 #include "gr.h"
 #include "dfloat.h"
+#include "mpn_mod.h"
 #include "slp.h"
 
 #define Z SLP_TYPE_MASK(SLP_Z64)
@@ -117,6 +118,14 @@ _slp_ctx_nmod(const gr_ctx_t ctx)
     if (FLINT_BITS != 64 || (ctx->which_ring != GR_CTX_NMOD && ctx->which_ring != GR_CTX_NMOD32))
         return 0;
     return 8 * (int) ctx->sizeof_elem;
+}
+
+int
+_slp_ctx_mpn_mod(const gr_ctx_t ctx)
+{
+    if (FLINT_BITS != 64 || ctx->which_ring != GR_CTX_MPN_MOD)
+        return 0;
+    return (int) MPN_MOD_CTX_NLIMBS(ctx);
 }
 
 int

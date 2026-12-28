@@ -444,6 +444,27 @@ _lower_split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_st
     return status;
 }
 
+/* c->work, over Z/nZ with n of several limbs, on limbs and optimised, and then split. */
+static int
+_lower_words(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t)
+{
+    int status;
+
+    FLINT_SWAP(slp_struct, c->zn, c->work);
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->work, c->limb);
+    status = _slp_lower_mpn_mod(&c->work, &c->zn, &c->arena);
+    if (status == SLP_SUCCESS)
+    {
+        _check(&c->work, "_slp_lower_mpn_mod");
+        _optimize_again(c, 0);
+        status = _split(c, B, t);
+    }
+    /* (the ring may be gone when this is used next) */
+    _slp_reset(&c->zn, c->limb);
+    return status;
+}
+
 /* The guards of p (see _slp_guards), in scratch memory, or NULL if p can not
  * be lowered.  Over Z/nZ they are those of p on limbs, in c->alt, which has the
  * same ifs in the same order. */
@@ -742,6 +763,9 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     double cost = 0, x;
     int status, any = 0, v, w, rest, few = 0, at_v = 0, far;
     slong ix;
+
+    if (_slp_ctx_mpn_mod(ctx))
+        return _lower_words(c, B, t);
 
     /* Z/nZ is lowered after widening, as what it is lowered to for sums is no
        longer seen to be one.  Elements of 32 bits or fewer are computed with in

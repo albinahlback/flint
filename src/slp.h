@@ -121,6 +121,12 @@ slp_type_t;
  * counts that are not constant (SLP_ERR_UNSUPPORTED), unless they are
  * folded.
  *
+ * Over Z/nZ with n of k > 1 limbs (gr_ctx_init_mpn_mod), slp_compile makes
+ * code for this n too, that takes a scalar MAIN argument as k limbs, each an
+ * argument, the lowest first.  (So does the boxed entry, whose args[] then has
+ * a pointer to each of them.)  Values can not be returned, only stored, and
+ * there is no code for what has none over other Z/nZ.
+ *
  * A value has one lane (a scalar) or more, each holding an element of its
  * type.  Arguments and constants are scalars, and so are the conditions of
  * IF, DO_END and ASSUME, trip counts, the indices of loops, of loads and of
@@ -699,6 +705,10 @@ int _slp_ctx_limb(const gr_ctx_t ctx);
  * word, in [0, n): 64 (gr_ctx_init_nmod) or 32 (gr_ctx_init_nmod32); else 0.
  * (The programs are the same: only n and the arrays in memory matter.) */
 int _slp_ctx_nmod(const gr_ctx_t ctx);
+
+/* The limbs of the elements of ctx if it is Z/nZ with n of several limbs
+ * (gr_ctx_init_mpn_mod), in [0, n); else 0. */
+int _slp_ctx_mpn_mod(const gr_ctx_t ctx);
 
 /* Gives the arguments of q, declared as those of p are, their words. */
 void _slp_copy_words(slp_t q, const slp_t p);

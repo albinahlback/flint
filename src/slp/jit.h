@@ -1496,4 +1496,16 @@ slong _slp_words_mulhi(slp_words_struct * r, slp_val * guard, slp_words_ctx_stru
  * y > 0. */
 void _slp_words_correct(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, nn_srcptr y, slong yn, slong m);
 
+/* The same for x - y if x >= y, else x - y + n, for x, y >= 0 that fit their limbs, and the
+ * constant n > 0 of at most m limbs, with y <= n. */
+void _slp_words_submod(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, const slp_words_struct * y,
+        nn_srcptr n, slong nn, slong m);
+
+/* Sets q, which must be empty and over the ring of limbs of 64 bits, to p, over
+ * Z/nZ with n of k > 1 limbs (see _slp_ctx_mpn_mod), with scratch memory from a (see
+ * lower_mpn.c).  An array of len elements is one of k len limbs, and a scalar
+ * argument is k of them, the lowest first.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED for
+ * what has no such form, with q then only good for being cleared or reset. */
+int _slp_lower_mpn_mod(slp_t q, const slp_t p, slp_arena_ptr a);
+
 #endif
