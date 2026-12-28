@@ -52,7 +52,9 @@
  * shared evenly; the least time in which all can be done (if they may be
  * split at will) is the most that this is, over all groups.  Only the unions
  * of sets need be looked at, and only of sets that overlap: that of two that do
- * not takes no longer than the one of them that takes longer.  (On the M4 products of
+ * not takes no longer than the one of them that takes longer.  An op may need units
+ * of two sets, as a move from a general register into a vector does on the M4, or an op
+ * that is made of products and additions: it is then counted in both.  (On the M4 products of
  * words keep other ops from their units for longer than they take these: see crowd in
  * slp_machine_struct.)
  *
@@ -202,6 +204,8 @@ static void
 _use(const slp_cost_struct * o, slp_cost_sum_struct * s, const slp_op_cost_struct * c, double n)
 {
     s->use[_set_of(o, c->units)] += n * c->use;
+    if (c->also != 0)
+        s->use[_set_of(o, c->also)] += n * c->more;
 }
 
 /* The value that says of what ins is: an operand of a compare, an EXTRACT or
@@ -254,6 +258,8 @@ _set_own(slp_cost_struct * o, slong ix, const slp_op_cost_struct * c, int nr, in
     r->use = (uint8_t) ((c->use * nr + c->nr - 1) / c->nr);
     r->latency = (uint8_t) latency;
     r->units = c->units;
+    r->also = c->also;
+    r->more = (uint8_t) ((c->more * nr + c->nr - 1) / c->nr);
     o->own[ix] = r;
 }
 
@@ -702,11 +708,14 @@ _halves(slp_cost_struct * o, slp_arena_ptr a)
         }
 }
 
+/* Adds the sets of units of an op of cost c to those of o. */
 static void
-_add_set(slp_cost_struct * o, uint32_t units)
+_add_sets(slp_cost_struct * o, const slp_op_cost_struct * c)
 {
-    if (o->nr_set < MAX_SETS && _set_of(o, units) == MAX_SETS)
-        o->set[o->nr_set++] = units;
+    if (o->nr_set < MAX_SETS && _set_of(o, c->units) == MAX_SETS)
+        o->set[o->nr_set++] = c->units;
+    if (c->also != 0 && o->nr_set < MAX_SETS && _set_of(o, c->also) == MAX_SETS)
+        o->set[o->nr_set++] = c->also;
 }
 
 /* Sets the sets of units that the program needs, also if on vectors where vec
@@ -724,26 +733,26 @@ _units(slp_cost_struct * o, int vec)
         o->store[k] = _op_cost(o, SLP_OP_STORE, (k == KIND_WORD) ? 0 : o->fl, k == KIND_VEC);
     }
     o->nr_set = 0;
-    _add_set(o, o->step->units);
+    _add_sets(o, o->step);
     for (k = 0; k < NR_KINDS; k++)
     {
-        _add_set(o, o->load[k]->units);
-        _add_set(o, o->store[k]->units);
+        _add_sets(o, o->load[k]);
+        _add_sets(o, o->store[k]);
     }
     for (ix = 0; ix < o->p->nr_ins; ix++)
         if (o->p->ins[ix].op > SLP_OP_FI && o->p->ins[ix].op != SLP_OP_ASSUME)
         {
-            _add_set(o, _ins_cost(o, o->p->ins + ix)->units);
+            _add_sets(o, _ins_cost(o, o->p->ins + ix));
             if (vec)
-                _add_set(o, _cost_as(o, (slp_op_t) o->p->ins[ix].op, o->p->ins + ix, o->fl, 1)->units);
+                _add_sets(o, _cost_as(o, (slp_op_t) o->p->ins[ix].op, o->p->ins + ix, o->fl, 1));
             if (vec && o->p->ins[ix].op == SLP_OP_STORE)
-                _add_set(o, _cost_as(o, SLP_OP_STORE_IF, o->p->ins + ix, o->fl, 1)->units);
+                _add_sets(o, _cost_as(o, SLP_OP_STORE_IF, o->p->ins + ix, o->fl, 1));
             /* (and what was there) */
             if (vec && o->p->ins[ix].op == SLP_OP_STORE)
-                _add_set(o, _cost_as(o, SLP_OP_LOAD, o->p->ins + ix, o->fl, 1)->units);
+                _add_sets(o, _cost_as(o, SLP_OP_LOAD, o->p->ins + ix, o->fl, 1));
         }
     if (vec)
-        _add_set(o, _op_cost(o, SLP_OP_SEL, o->fl, 1)->units);
+        _add_sets(o, _op_cost(o, SLP_OP_SEL, o->fl, 1));
 
     for (i = 0; i < o->nr_set; i++)
         o->group[i].units = o->set[i];

@@ -193,13 +193,16 @@ slp_mop_info_struct;
 
 /* What an instruction of the IR takes: nr machine instructions, for use
  * cycles in all of the execution units in the set units (a bit each), any of
- * which will do, their result being there after latency cycles. */
+ * which will do, their result being there after latency cycles; and besides,
+ * more cycles in those of the set also, if that is not 0. */
 typedef struct
 {
     uint8_t nr;
     uint8_t use;
     uint8_t latency;
     uint32_t units;
+    uint32_t also;
+    uint8_t more;
 }
 slp_op_cost_struct;
 

@@ -127,12 +127,13 @@ _cost_units(const uint32_t * units, const slong * use, slong nr, int n)
 
 /* A straight run of nr[0] adds, nr[1] ands, nr[2] xors and nr[3]
  * products of words, none waiting for another, on a machine where units[k] do
- * those of kind k in use[k] cycles; or if trips is not 0, a loop of so many
+ * those of kind k in use[k] cycles, and xors need more cycles of the units also besides,
+ * if that is not 0; or if trips is not 0, a loop of so many
  * iterations with this in it, each of which takes an add more.  Products take
  * crowd times their cycles more of the units that they share, if there are
  * only adds beside them and these have more units. */
 static void
-_cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const int * use, int n, slong trips, int crowd)
+_cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, uint32_t also, int more, const int * use, int n, slong trips, int crowd)
 {
     static const slp_op_t ops[4] = { SLP_OP_ADD, SLP_OP_AND, SLP_OP_XOR, SLP_OP_MUL };
     slp_op_cost_struct cost[SLP_OP_COUNT][3];
@@ -141,7 +142,8 @@ _cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const i
     slp_t p;
     slp_val x, y;
     slp_loop l = { 0 };
-    slong k, j, total[4];
+    slong k, j, total[5];
+    uint32_t sets[5];
     double t, expect;
 
     memset(cost, 0, sizeof(cost));
@@ -163,7 +165,11 @@ _cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const i
         cost[ops[k]][0].latency = 1;
         cost[ops[k]][0].units = units[k];
         total[k] = nr[k] * use[k];
+        sets[k] = units[k];
     }
+    cost[SLP_OP_XOR][0].also = sets[4] = also;
+    cost[SLP_OP_XOR][0].more = (uint8_t) more;
+    total[4] = (also != 0) ? nr[2] * more : 0;
     m.cost = (const slp_op_cost_struct (*)[3]) cost;
 
     gr_ctx_init_limb(ctx);
@@ -187,7 +193,7 @@ _cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const i
     if (trips != 0)
         slp_loop_end(p, l, NULL, NULL);
 
-    expect = _cost_units(units, total, 4, n);
+    expect = _cost_units(sets, total, 4 + (also != 0), n);
     if (crowd != 0 && (units[3] & ~units[0]) == 0 && units[3] != units[0])
     {
         FLINT_ASSERT(nr[1] == 0 && nr[2] == 0);
@@ -206,7 +212,7 @@ _cost_shared(slp_compiler_t c, const slong * nr, const uint32_t * units, const i
     {
         for (k = 0; k < 4; k++)
             flint_printf("%wd ops of %d cycles by units %wx\n", nr[k], use[k], (ulong) units[k]);
-        flint_throw(FLINT_ERROR, "shared units: %f, expected %f\n", t, expect);
+        flint_throw(FLINT_ERROR, "shared units, xors also %wx: %f, expected %f\n", (ulong) also, t, expect);
     }
     slp_clear(p);
     gr_ctx_clear(ctx);
@@ -1972,7 +1978,17 @@ TEST_FUNCTION_START(slp_cost, state)
             { 12, 12, 0, 12 }, { 30, 12, 0, 12 } };
 
         for (iter = 0; iter < 5; iter++)
-            _cost_shared(c, nr[iter], units, use, 6, 0, 0);
+            _cost_shared(c, nr[iter], units, 0, 0, use, 6, 0, 0);
+    }
+    /* as the M4: four units for vectors (which the adds are here) and three to load;
+       12 moves into vectors take 4 cycles alone, and 15 beside 48 additions */
+    {
+        static const uint32_t units[4] = { 0x0f, 0x70, 0x70, 0x0f };
+        static const int use[4] = { 1, 1, 1, 1 };
+        static const slong nr[3][4] = { { 0, 0, 12, 0 }, { 48, 0, 12, 0 }, { 0, 12, 12, 0 } };
+
+        for (iter = 0; iter < 3; iter++)
+            _cost_shared(c, nr[iter], units, 0x0f, 1, use, 7, 0, 0);
     }
     for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
     {
@@ -1993,7 +2009,9 @@ TEST_FUNCTION_START(slp_cost, state)
             if (units[3] == 0)
                 units[3] = units[0];
         }
-        _cost_shared(c, nr, units, use, n, n_randint(state, 2) ? 0 : 1 + n_randint(state, 100), crowd);
+        _cost_shared(c, nr, units, n_randint(state, 2) ? 0 : 1 + n_randint(state, (UWORD(1) << n) - 1),
+                1 + n_randint(state, 4), use, n,
+                n_randint(state, 2) ? 0 : 1 + n_randint(state, 100), crowd);
     }
 
     if (FLINT_BITS == 64)

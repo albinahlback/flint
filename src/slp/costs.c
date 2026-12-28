@@ -30,6 +30,7 @@ static void
 _set_machine(slp_costs_struct * s, int k, const slp_target_struct * t)
 {
     slp_machine_struct * m = s->mach + k;
+    slp_op_cost_struct * e = &s->cost[k][SLP_OP_UDIVREM_2BY1][0];
     int i;
 
     *m = *_slp_backend(t->arch)->machine(t);
@@ -41,12 +42,12 @@ _set_machine(slp_costs_struct * s, int k, const slp_target_struct * t)
     m->half = s->half[k];
     /* (seen in the sets of units, which are of pairs of ops timed together) */
     m->crowd = 0;
-    /* (nor is this, of many instructions on words, most as additions are) */
-    if (s->cost[k][SLP_OP_UDIVREM_2BY1][0].nr == 0)
-    {
-        s->cost[k][SLP_OP_UDIVREM_2BY1][0] = _slp_backend(t->arch)->machine(t)->cost[SLP_OP_UDIVREM_2BY1][0];
-        s->cost[k][SLP_OP_UDIVREM_2BY1][0].units = s->cost[k][SLP_OP_ADD][0].units;
-    }
+    /* (nor is this, of many instructions on words, most as additions are, and some
+       products; it is not in files either) */
+    *e = _slp_backend(t->arch)->machine(t)->cost[SLP_OP_UDIVREM_2BY1][0];
+    e->units = s->cost[k][SLP_OP_ADD][0].units;
+    if (e->also != 0)
+        e->also = s->cost[k][SLP_OP_MUL][0].units;
     /* (of an op that is not there: as an addition) */
     for (i = 0; i < 3; i++)
         m->rest[i] = s->cost[k][SLP_OP_ADD][i];
@@ -266,7 +267,7 @@ slp_compiler_fprint_costs(FILE * fp, const slp_compiler_t c)
                 {
                     const slp_op_cost_struct * e = _entry(s, k, op, v, i);
 
-                    if (e != NULL && e->nr != 0)
+                    if (e != NULL && e->nr != 0 && op != SLP_OP_UDIVREM_2BY1)
                         flint_fprintf(fp, "%s %d %d %d %d %d %wx\n", slp_op_info[op].name, v, i,
                                 e->nr, e->use, e->latency, (ulong) e->units);
                 }

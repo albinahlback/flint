@@ -434,15 +434,15 @@ static const slp_op_cost_struct _m4_cost[SLP_OP_COUNT][3] = {
     [SLP_OP_INV] = { { 1, 2, 7, M4_DIV }, { 1, 1, 8, M4_FDIV }, { 1, 1, 10, M4_FDIV } },
     [SLP_OP_REM] = { { 2, 2, 10, M4_DIV }, { 0 }, { 0 } },
     [SLP_OP_DIVREM] = { { 2, 2, 10, M4_DIV }, { 0 }, { 0 } },
-    /* (without those for the quotient, which the arithmetic of Z/nZ does not use) */
-    [SLP_OP_UDIVREM_2BY1] = { { 11, 11, 13, M4_INT }, { 0 }, { 0 } },
+    /* (three products among them; without those for the quotient, which the arithmetic of
+       Z/nZ does not use) */
+    [SLP_OP_UDIVREM_2BY1] = { { 11, 8, 13, M4_INT, M4_MUL, 3 }, { 0 }, { 0 } },
     [SLP_OP_SQRT] = { { 0 }, { 1, 2, 10, M4_FDIV }, { 1, 2, 13, M4_FDIV } },
     /* by several instructions, on both sides */
     [SLP_OP_MUL_2EXP] = { { 0 }, { 8, 4, 10, M4_FP }, { 8, 4, 10, M4_FP } },
     [SLP_OP_DIV_2EXP] = { { 0 }, { 8, 4, 10, M4_FP }, { 8, 4, 10, M4_FP } },
-    /* to or from the general registers (scvtf takes a unit of M4_LOAD too,
-       fcvtzs two of M4_FP) */
-    [SLP_OP_SET_Z64] = { { 0 }, { 1, 1, 8, M4_FP }, { 1, 1, 8, M4_FP } },
+    /* to or from the general registers (fcvtzs takes two of M4_FP) */
+    [SLP_OP_SET_Z64] = { { 0 }, { 1, 1, 8, M4_FP, M4_LOAD, 1 }, { 1, 1, 8, M4_FP, M4_LOAD, 1 } },
     [SLP_OP_SET_BITS] = { { 0 }, { 1, 1, 5, M4_LOAD }, { 1, 1, 5, M4_LOAD } },
     [SLP_OP_GET_Z64] = { { 1, 2, 8, M4_FP }, { 0 }, { 0 } },
     [SLP_OP_GET_BITS] = { { 1, 1, 5, M4_FMOV }, { 0 }, { 0 } },
@@ -481,9 +481,10 @@ static const slp_op_cost_struct _m4_vcost[SLP_OP_COUNT][3] = {
     [SLP_OP_OR] = { { 1, 1, 2, M4_FP } },
     [SLP_OP_XOR] = { { 1, 1, 2, M4_FP } },
     [SLP_OP_PERM] = { { 1, 1, 2, M4_FP } },
-    /* to and from the general registers */
-    [SLP_OP_BROADCAST] = { { 1, 1, 6, M4_LOAD } },
-    [SLP_OP_INSERT] = { { 1, 1, 6, M4_LOAD } },
+    /* to and from the general registers (n of dup or ins and m additions of vectors
+       take (n + m) / 4 cycles, and n of them alone n / 3; fmov takes no unit of M4_FP) */
+    [SLP_OP_BROADCAST] = { { 1, 1, 6, M4_LOAD, M4_FP, 1 } },
+    [SLP_OP_INSERT] = { { 1, 1, 6, M4_LOAD, M4_FP, 1 } },
     [SLP_OP_EXTRACT] = { { 1, 1, 6, M4_FMOV } },
     [SLP_OP_ANY] = { { 4, 2, 8, M4_FMOV } },
 };

@@ -849,10 +849,19 @@ an element (n = 256; the bits are those of n):
 | b_zntt30, chosen | 20.9 -> 19.4 | 13.1 -> 12.6 | 13.9 -> 12.1 |
 | b_zsum60, chosen | 8.0 -> 4.6 | 5.9 -> 4.1 | 5.3 -> 3.8 |
 
-Worse: b_zsum50 on the M4 (4.8 -> 5.4), as 16 lanes in limbs are estimated to take 3.4, and
-the doubles that were chosen before 4.0, but take 5.4 and 4.2; and, where
-one lane is not chosen, b_zntt30 by that on Zen 4, and b_zeval on the Xeon without AVX-512
-(69 -> 100) (not looked into).
+Worse, where one lane is not chosen: b_zntt30 by that on Zen 4, and b_zeval on the Xeon
+without AVX-512 (69 -> 100) (not looked into).
+
+b_zsum50 on the M4 was at first worse too (4.8 -> 5.3), 16 lanes in limbs being estimated
+to take 3.4.  Moves from general registers into vectors (ins, dup) take a unit for
+loads and one for vectors there, and only the first was counted; the cost of an op now has a
+second set of units (2026-12-28), also for scvtf, and for the products in
+UDIVREM_2BY1.  One lane is chosen now (5.0; the best, 2 lanes of doubles, takes 4.8).
+Lost by it on the M4: b_zmul63 (11.1 -> 11.4) and b_zaxpy63 (12.5 -> 13.8), where one lane and
+vectors with their products by lanes are now estimated to take the same (9.5 and 11.0), and vectors
+are the faster.  What is not seen there is how evenly the M4 gives instructions to its units: the
+reduction of UDIVREM_2BY1 by itself took 1.7 to 2.6 cycles, by its registers
+and what was around it.
 
 Left: factors of products in sums that are kept in several limbs, in columns or in halves are still
 reduced first, and so are values that pass through ifs and SELs; and none of
