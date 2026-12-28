@@ -5747,6 +5747,7 @@ _batch_estimate(slp_compiler_t c, const slp_t p, const slp_plan_t plan)
     if (slp_batch(q, p, plan) == SLP_SUCCESS)
     {
         _slp_compiler_optimize(c, q, plan->fp);
+        _slp_say_trips(&c->work);
         if (_slp_compiler_widen(c, &plan->target, plan->fp) == SLP_SUCCESS)
         {
             _slp_arena_reset(&c->arena);

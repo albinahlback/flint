@@ -218,6 +218,20 @@ _vector_lanes(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
     return _slp_backend(t->arch)->lanes(t, _slp_ctx_float(ctx), _slp_ctx_limb(ctx), SLP_OP_BROADCAST);
 }
 
+void
+_slp_say_trips(slp_t p)
+{
+    slong ix;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN && _slp_loop_expected(p->ins + ix) == 0)
+        {
+            slp_loop l = { p->ins[ix].out0, p->ins[ix].nr_in - 1 };
+
+            slp_loop_expect(p, l, SLP_TRIPS);
+        }
+}
+
 /* The time estimated for an instance by the plan, whose lanes and layouts are set, or -1
  * if it is not compiled so: that of a block, of many, by its lanes, or if
  * plan->expect is said, that of the blocks these instances take, by how many
@@ -236,6 +250,7 @@ _estimate(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
 
         _slp_plan_words(&r, p, plan);
         _slp_compiler_optimize(c, &r, plan->fp);
+        _slp_say_trips(&c->work);
         if (_slp_compiler_widen(c, t, plan->fp) == SLP_SUCCESS)
         {
             _slp_arena_reset(&c->arena);
@@ -251,6 +266,7 @@ _estimate(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
     if (slp_batch(q, p, plan) == SLP_SUCCESS)
     {
         _slp_compiler_optimize(c, q, plan->fp);
+        _slp_say_trips(&c->work);
         if (_slp_compiler_widen(c, t, plan->fp) == SLP_SUCCESS)
         {
             _slp_arena_reset(&c->arena);

@@ -874,16 +874,24 @@ batch as slp_plan chooses:
 | zdist50, zdist60 (n = 256) | 1.65 -> 1.30, 1.73 -> 1.36 | 3.21 -> 2.93, 3.27 -> 3.03 | 2.35 -> 2.13, 2.35 -> 2.13 |
 | zstr50 | 137 -> 106 | 266 -> 237 | 225 -> 180 |
 | zstr60 | 137 -> 134 | 278 -> 285 | 226 -> 225 |
-| b_zdist50 | 58 -> 73 | 17.2 -> 16.9 | 13.4 -> 13.6 |
-| b_zdist60 | 80 -> 74 | 51.4 -> 42.9 | 47.4 -> 43.5 |
+| b_zdist50 | 58 -> 55 | 17.2 -> 16.9 | 13.4 -> 13.6 |
+| b_zdist60 | 80 -> 55 | 51.4 -> 42.9 | 47.4 -> 43.5 |
 | b_zstr50 | 116 -> 89 | 44.5 -> 45.2 | 37 -> 37 |
 
 For n of 60 bits a sum of two products has no room.  By zstr50 a Strassen step costs more than it
-saves still (zmat50 takes 70, on the M4).  Worse: b_zdist50 on the M4, where one lane is now estimated
-to take 108, and two, over doubles, 105, which is too little for these to be chosen; they take 73
-and 58.  b_zstr30 there is also by one lane now, not 4 (56 -> 59).  And b_zdist30 by one lane on
-the Xeon (97 -> 158), which is not chosen for batches: its loop takes to vectors only from 144 elements
-on, not 42 as before, as the scalar one is estimated to be faster than it was (not looked into further).
+saves still (zmat50 takes 70, on the M4).
+
+The loops of a batch by one lane read their arrays at b + i, for instance b / n, and were not
+unrolled for that, which cost.c did not see: b_zdist50 by one lane took 73 cycles on the M4, and
+was chosen before two lanes, of 58.  They are unrolled now (in the table for the M4): b_zdist50
+and b_zdist60 take 55 there, b_zdotn60 46 and not 56, and b_zdotn50 is by 16 lanes, 38 and not 42.
+On x86-64 this gains from some 64 iterations on, and is about even at 32: b_zdotn60 by one lane
+takes 264 -> 230 for n = 128 on the Xeon, and is no faster on Zen 4.  Batches are by 8 lanes or
+more there, as before.  Estimates are for loops that run 64 times: compare them with times for
+such n, not with those of p-bench for n = 32.  And where one lane was cut into vectors, its
+estimate was up to 8 times too high, for loops of 512.  Still too low, by about a fifth, are those
+for scalars on x86-64.  b_zstr30 on the M4 is by one lane and not 4, as these are estimated to be
+near each other (59 and 56).
 
 Left: values that pass through ifs and SELs are reduced first; so are terms of sums over doubles
 and by products of 52 bits; and sums in columns are reduced to less than n.

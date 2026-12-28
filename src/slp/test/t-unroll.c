@@ -422,6 +422,57 @@ _ut_sum(slp_t p, gr_ctx_t limb, int m, int zeros, int kind, int swap)
         slp_store(p, rp, i0, k, s[k]);
 }
 
+/* The sum of the ap[o1 + i] ap[o2 + i + 1], in three words, for i < n, or the
+ * constant cn if that is at least 0, these sums of the index either way around (swap), with
+ * the low products stored to rp[o1 + i].  Kinds: 1, ap[i] is added too; 2, o1 + i is also
+ * multiplied, so that it is no mere index; 3, o1 is a constant. */
+static void
+_ut_based(slp_t p, gr_ctx_t limb, int kind, int swap, int64_t cn)
+{
+    slp_val n, len, o1, o2, i1, i2, i0, x, y, lo, hi, zl, cy, s[3], next[3];
+    slp_arr rp, ap, sp;
+    slp_loop l;
+    int k;
+
+    slp_init(p, limb);
+    slp_fit_length(p, 48, 64, 24);
+    rp = slp_inplace(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    sp = slp_output(p, SLP_MAIN);
+    n = slp_scalar(p, SLP_Z64);
+    o1 = slp_scalar(p, SLP_Z64);
+    o2 = slp_scalar(p, SLP_Z64);
+    len = slp_const_z64(p, 80);
+    slp_arr_len(p, rp, len);
+    slp_arr_len(p, ap, len);
+    slp_arr_len(p, sp, slp_const_z64(p, 3));
+    if (cn >= 0)
+        n = slp_const_z64(p, cn);
+    if (kind == 3)
+        o1 = slp_const_z64(p, 7);
+    i0 = slp_const_z64(p, 0);
+    zl = slp_const_main(p, (ulong []) { 0 });
+    s[0] = s[1] = s[2] = zl;
+    l = slp_loop_begin(p, n, 0, 1, 3, s);
+    i1 = (swap & 1) ? slp_add(p, l.index, o1) : slp_add(p, o1, l.index);
+    i2 = (swap & 2) ? slp_add(p, l.index, o2) : slp_add(p, o2, l.index);
+    x = slp_load(p, ap, i1, 0);
+    y = slp_load(p, ap, i2, 1);
+    if (kind == 1)
+        y = slp_xor(p, y, slp_load(p, ap, l.index, 0));
+    if (kind == 2)
+        y = slp_xor(p, y, slp_load(p, ap, slp_and(p, slp_mul(p, i1, i1), slp_const_z64(p, 63)), 0));
+    slp_mulfull(p, &lo, &hi, x, y);
+    slp_store(p, rp, i1, 0, lo);
+    cy = slp_const_carry(p, 0);
+    slp_adc(p, &next[0], &cy, slp_loop_carried(l, 0), lo, cy);
+    slp_adc(p, &next[1], &cy, slp_loop_carried(l, 1), hi, cy);
+    slp_adc(p, &next[2], &cy, slp_loop_carried(l, 2), zl, cy);
+    slp_loop_end(p, l, next, s);
+    for (k = 0; k < 3; k++)
+        slp_store(p, sp, i0, k, s[k]);
+}
+
 TEST_FUNCTION_START(slp_unroll, state)
 {
     slong iter, nr_unrolled = 0;
@@ -972,6 +1023,68 @@ TEST_FUNCTION_START(slp_unroll, state)
     }
 
     /* (some loop must have been entered between its copies) */
+    /* a loop at sums of its index is unrolled too, if these are only indices, the sums
+       being made once for each copy that sees none before it, and is as before */
+    {
+        gr_ctx_t limb;
+        slong seen[2] = { 0, 0 };
+
+        gr_ctx_init_limb(limb);
+        for (iter = 0; iter < 400 * flint_test_multiplier(); iter++)
+        {
+            int kind = iter % 4, budget = n_randint(state, 2) ? 32 : _ut_budget(state), seamed, j;
+            int64_t cn = n_randint(state, 2) ? -1 : (int64_t) n_randint(state, 30), n, o1, o2;
+            slp_t p, q;
+            slong nr, where, k;
+
+            _ut_based(p, limb, kind, n_randint(state, 4), cn);
+            slp_init(q, limb);
+            _slp_arena_reset(&a);
+            _ut_p = p;
+            _ut_q = q;
+            if (slp_verify(&where, p) != SLP_SUCCESS)
+                TEST_FUNCTION_FAIL("sums of the index (kind %d): invalid\n", kind);
+            nr = _slp_unroll(q, p, 1, 4, budget, 0, &a);
+            if (nr != (kind != 2) || (nr != 0 && slp_verify(&where, q) != SLP_SUCCESS))
+                TEST_FUNCTION_FAIL("sums of the index (kind %d): %wd loops unrolled, or invalid\n", kind, nr);
+            seamed = (_ut_count(q, SLP_OP_SEAM) != 0);
+            _ut_seamed += seamed;
+            seen[seamed] += (nr != 0);
+
+            for (n = 0; n < 30 && nr != 0; n++)
+            {
+                ulong r[2][80], x[80], t[2][3];
+                uint64_t ret[2][2];
+
+                if (cn >= 0 && n != cn)
+                    continue;
+                o1 = n_randint(state, 50);
+                o2 = n_randint(state, 50);
+                for (k = 0; k < 80; k++)
+                {
+                    x[k] = n_randtest(state);
+                    r[0][k] = r[1][k] = n_randtest(state);
+                }
+                for (j = 0; j < 2; j++)
+                {
+                    void * args[6] = { r[j], x, t[j], &n, &o1, &o2 };
+
+                    if (slp_run(ret[j], j ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                        TEST_FUNCTION_FAIL("sums of the index (kind %d): run failed\n", kind);
+                }
+                if (memcmp(r[0], r[1], sizeof(r[0])) != 0 || memcmp(t[0], t[1], sizeof(t[0])) != 0)
+                    TEST_FUNCTION_FAIL("sums of the index (kind %d): differs at n = %wd\n", kind, (slong) n);
+            }
+
+            _ut_p = _ut_q = NULL;
+            slp_clear(q);
+            slp_clear(p);
+        }
+        if (seen[0] == 0 || seen[1] == 0)
+            TEST_FUNCTION_FAIL("sums of the index: %wd loops with a rest, %wd entered between copies\n", seen[0], seen[1]);
+        gr_ctx_clear(limb);
+    }
+
     if (_ut_seamed == 0)
         TEST_FUNCTION_FAIL("no loop entered between its copies\n");
 

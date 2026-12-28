@@ -902,8 +902,8 @@ _cost_steps(slp_compiler_t c)
         if (_slp_backend(t.arch)->machine(&t)->cost[SLP_OP_MULFULL][0].nr != 2)
             flint_throw(FLINT_ERROR, "full products: model %d\n", (int) t.model);
 
-        /* a load from each of 6 arrays, at the index of the loop, or at another (which is
-           not unrolled); and two conditions apart, or at once */
+        /* a load from each of 6 arrays, at the index of the loop, or at twice that (which
+           is not unrolled); and two conditions apart, or at once */
         for (k = 0; k < 4; k++)
             for (j = 0; j < 2; j++)
             {
@@ -931,7 +931,7 @@ _cost_steps(slp_compiler_t c)
                 if (k < 2)
                 {
                     if (k == 1)
-                        i = slp_add(p, i, slp_const_z64(p, 100));
+                        i = slp_mul_2exp(p, i, slp_const_z64(p, 1));
                     s = slp_load(p, a[0], i, 0);
                     for (n = 1; n < 6; n++)
                         s = slp_load(p, a[n], i, 0);

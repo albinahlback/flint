@@ -843,6 +843,11 @@ int _slp_unroll_copies(const slp_t p, slong ix);
 /* How often a loop is taken to run if nothing is known of it. */
 #define SLP_TRIPS 64
 
+/* Says of the loops of p of which it is not known how often they run that this is
+ * SLP_TRIPS times, as is assumed, for comparing what programs made of p take: a loop
+ * that is cut into vectors is else taken to run SLP_TRIPS_FAR times. */
+void _slp_say_trips(slp_t p);
+
 /* The same for a loop that is cut (see _slp_cut) with code for few iterations and for
  * many, of which the latter is then chosen. */
 #define SLP_TRIPS_FAR 512
