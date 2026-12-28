@@ -102,6 +102,18 @@
  * two limbs of 64 bits is said to carry nothing out of them by an ASSUME, which lets
  * the target add to it by two chains (see unroll.c).
  *
+ * Values of one limb may be left a few times n too: such a value is less than k n, for a
+ * k known here (o->mult), and what it is mod n is as it should be.  This is where every use
+ * takes such: a term of a sum of one limb, a factor of a product alone, or a value carried
+ * by a loop that again is only used so (then less than 2 n, which its next value is
+ * made).  x + y is less than (j + k) n, x - y is x + (k n - y), and what a quotient that may
+ * be one too small leaves is less than 2 n, with no correction.  Where a sum may not
+ * fit a limb, or a product not be reduced as those of [0, n) are, its operands are
+ * first brought below 2 n or n, by subtracting multiples of n where these fit, or a
+ * quotient.  So the butterflies of a transform get one correction each, not three (as
+ * Harvey's), and Horner's rule none in its loop.  It takes n < 2^(W - 2), and is not done
+ * where it does not leave fewer corrections in all, counted before anything is made.
+ *
  * On vectors of limbs of 64 bits that have only products of halves of them, a sum of
  * two products or more, for n < 2^62 and outside such chains, is kept in columns
  * instead: as c0 + c1 2^r + c2 2^(2 r) + ..., where r is half the bits of n, or 24 if
@@ -275,6 +287,9 @@ typedef struct
     int halves;             /* whether to have chains in halves, */
     int piece;              /* and of at most 2^piece iterations if not 0 (to test) */
     int max_wide;           /* the most limbs of a wide value */
+    ulong kmax;             /* the most k for values below k n to fit, or 0 if all
+                               values of one limb are to be reduced; */
+    double corr, weight;    /* and the corrections counted, each as so many */
     slp_val nv;             /* n, or SLP_NONE before its first use */
     slp_arena_ptr ar;
 
@@ -284,6 +299,8 @@ typedef struct
     _halved_struct ** halved;   /* of the values of a chain in halves, and those that
                                are only terms of it, else NULL; if halves */
     _dbl_struct ** late;    /* over doubles: if it is not reduced, else NULL */
+    ulong * mult;           /* it is less than mult n, if kmax is not 0, */
+    uint8_t * loose;        /* and whether that may be more than n */
     uint32_t * use;         /* the instruction of its last use */
     uint8_t * slot;         /* the operand it is there */
     uint8_t * nr_use;       /* its uses, 2 if more */
@@ -379,23 +396,30 @@ _sel_top(slp_lower_struct * o, slp_val d, slp_val a, slp_val b)
     return slp_sel(o->q, slp_lt(o->q, d, _limb(o, UWORD(1) << 63)), b, a);
 }
 
-/* a mod n for a < 2n */
+/* a - m if a >= m, or else a (with signs, for m and a - m at most 2^63) */
 static slp_val
-_correct(slp_lower_struct * o, slp_val a)
+_correct_by(slp_lower_struct * o, slp_val a, slp_val m)
 {
     slp_val d, borrow;
 
     if (o->signs && o->lanes > 1)
     {
-        d = slp_sub(o->q, a, _n(o));
+        d = slp_sub(o->q, a, m);
         return _sel_top(o, d, a, d);
     }
 
     if (o->w < 64 || o->lanes > 1)
-        return slp_min(o->q, a, slp_sub(o->q, a, _n(o)));
+        return slp_min(o->q, a, slp_sub(o->q, a, m));
 
-    slp_sbb(o->q, &d, &borrow, a, _n(o), _zero(o));
+    slp_sbb(o->q, &d, &borrow, a, m, _zero(o));
     return slp_sel(o->q, borrow, a, d);
+}
+
+/* a mod n for a < 2n */
+static slp_val
+_correct(slp_lower_struct * o, slp_val a)
+{
+    return _correct_by(o, a, _n(o));
 }
 
 static slp_val
@@ -458,12 +482,18 @@ _lemire(slp_lower_struct * o, slp_val x)
 }
 
 static slp_val
-_barrett1(slp_lower_struct * o, slp_val x)
+_barrett1_rest(slp_lower_struct * o, slp_val x)
 {
     slp_ptr q = o->q;
     slp_val t = _shr(o, slp_mulhi(q, x, _limb(o, _barrett(o))), o->w - 1 - o->norm);
 
-    return _correct(o, slp_sub(q, x, slp_mul(q, t, _n(o))));
+    return slp_sub(q, x, slp_mul(q, t, _n(o)));
+}
+
+static slp_val
+_barrett1(slp_lower_struct * o, slp_val x)
+{
+    return _correct(o, _barrett1_rest(o, x));
 }
 
 /* n^2 - n, the most a b + c may be */
@@ -523,9 +553,9 @@ _barrett2_ok(int * s, const slp_lower_struct * o, const ulong * b)
     return (e <= -(o->n << 32)) ? 2 : 0;
 }
 
-/* of two limbs, with s and the corrections nr of _barrett2_ok; */
+/* of two limbs, with s and the corrections nr of _barrett2_ok, first without these; */
 static slp_val
-_barrett2(slp_lower_struct * o, slp_val hi, slp_val lo, int s, int nr)
+_barrett2_rest(slp_lower_struct * o, slp_val hi, slp_val lo, int s)
 {
     slp_ptr q = o->q;
     slp_val x, t;
@@ -533,7 +563,15 @@ _barrett2(slp_lower_struct * o, slp_val hi, slp_val lo, int s, int nr)
     /* the bits from s on, less than 2^W */
     x = slp_or(q, _shl(o, hi, o->w - s), _shr(o, lo, s));
     t = _shr(o, slp_mulhi(q, x, _limb(o, _barrett(o))), o->w - 1 - o->norm - s);
-    x = slp_sub(q, lo, slp_mul(q, t, _n(o)));
+    return slp_sub(q, lo, slp_mul(q, t, _n(o)));
+}
+
+static slp_val
+_barrett2(slp_lower_struct * o, slp_val hi, slp_val lo, int s, int nr)
+{
+    slp_ptr q = o->q;
+    slp_val x = _barrett2_rest(o, hi, lo, s);
+
     /* (x may be n + 2^63 or more, so that the top bit does not say) */
     if (nr == 2)
         x = (o->w == 64) ? slp_min(q, x, slp_sub(q, x, _n(o))) : _correct(o, x);
@@ -2092,6 +2130,422 @@ _analyse(slp_lower_struct * o)
     }
 }
 
+/* Values below a multiple of n ************************************************/
+
+/* Whether ins makes a value of one limb out of such, by _loose_op if o->kmax is not 0. */
+static int
+_is_plain(const slp_lower_struct * o, slp_ins_srcptr ins)
+{
+    const uint32_t * s = ins->in;
+
+    if (!_is_ring(o->p, ins) && !(ins->op == SLP_OP_DIV_2EXP && o->p->vals[s[0]].type == SLP_MAIN))
+        return 0;
+    if (o->wide[ins->out0] != NULL || (o->halves && o->halved[ins->out0] != NULL))
+        return 0;
+    return (ins->op != SLP_OP_ADD && ins->op != SLP_OP_SUB && ins->op != SLP_OP_FMA)
+        || (o->wide[s[ins->nr_in - 1]] == NULL && o->wide[s[0]] == NULL);
+}
+
+/* In what follows q is only added to if make: else the corrections are counted, and k set as it
+ * is then.  Values a are less than k n. */
+
+/* a, brought below t n; t is 1 or more */
+static slp_val
+_below(slp_lower_struct * o, slp_val a, ulong * k, ulong t, int make)
+{
+    ulong j;
+    int nr = 0;
+
+    if (*k <= t)
+        return a;
+
+    /* the subtractions of multiples of n this takes, or a quotient, which is as much
+       work as two or three, but as 5 or more where products are of vectors of 64 bits */
+    for (j = *k; j > t; j = j - j / 2)
+        nr++;
+    if (nr > ((o->w == 64 && o->lanes > 1) ? 5 : 2))
+    {
+        int exact = _lemire_ok(o, *k * o->n - 1);
+
+        if (make)
+            a = exact ? _lemire(o, a) : _barrett1_rest(o, a);
+        o->corr += 2 * o->weight;
+        *k = exact ? 1 : 2;
+        return _below(o, a, k, t, make);
+    }
+
+    for ( ; *k > t; *k -= j)
+    {
+        j = *k / 2;
+        if (make)
+            a = _correct_by(o, a, _limb(o, j * o->n));
+        o->corr += o->weight;
+    }
+    return a;
+}
+
+/* a and b brought below as many times n as it takes for these to be kmax at most in all */
+static void
+_below_sum(slp_lower_struct * o, slp_val * a, ulong * ka, slp_val * b, ulong * kb, int make)
+{
+    if (*ka + *kb <= o->kmax)
+        return;
+    /* (to 2 n, or the greater one alone to what the other leaves, if that is no less) */
+    if (*ka >= *kb)
+        *a = _below(o, *a, ka, (*kb + 2 <= o->kmax) ? o->kmax - *kb : 2, make);
+    else
+        *b = _below(o, *b, kb, (*ka + 2 <= o->kmax) ? o->kmax - *ka : 2, make);
+    if (*ka + *kb > o->kmax)
+    {
+        *a = _below(o, *a, ka, 2, make);
+        *b = _below(o, *b, kb, 2, make);
+    }
+}
+
+/* a b, or a b + c if kc is not 0, for a and b of which no one is constant */
+static slp_val
+_loose_muladd(slp_lower_struct * o, slp_val a, ulong ka, slp_val b, ulong kb, slp_val c, ulong kc, ulong * k, int make)
+{
+    slp_ptr q = o->q;
+    int square = (a == b), s, nr;
+    ulong most[NR_BOUND], t[NR_BOUND];
+    slp_val x = SLP_NONE, hi, lo;
+
+    /* as they are, if what reduces the product can do that, or else less */
+    for ( ; ; )
+    {
+        ulong * m;
+
+        _bound_set_ui(t, 0);
+        umul_ppmm(t[1], t[0], ka * o->n - 1, kb * o->n - 1);
+        _bound_set_ui(most, (kc == 0) ? 0 : kc * o->n - 1);
+        mpn_add_n(most, most, t, NR_BOUND);
+
+        if (o->red == RED_BOUNDED)
+            nr = _barrett2_ok(&s, o, most);
+        else
+            nr = (most[1] == 0 && most[0] <= o->top && (o->red == RED_WORD || _lemire_ok(o, most[0])));
+        if (nr != 0)
+            break;
+        if (ka == 1 && kb == 1)
+        {
+            FLINT_ASSERT(kc > 1);
+            c = _below(o, c, &kc, 1, make);
+            continue;
+        }
+
+        m = (ka >= kb) ? &ka : &kb;
+        if (m == &ka)
+            a = _below(o, a, &ka, (ka > 2) ? 2 : 1, make);
+        else
+            b = _below(o, b, &kb, (kb > 2) ? 2 : 1, make);
+        if (square)
+        {
+            b = a;
+            kb = ka;
+        }
+    }
+
+    *k = (o->red == RED_LEMIRE) ? 1 : 1 + nr;
+    if (!make)
+        return SLP_NONE;
+    if (o->red != RED_BOUNDED)
+    {
+        x = (kc == 0) ? slp_mul(q, a, b) : slp_fma(q, a, b, c);
+        return (o->red == RED_LEMIRE) ? _lemire(o, x) : _barrett1_rest(o, x);
+    }
+    slp_mulfull(q, &lo, &hi, a, b);
+    if (kc != 0)
+    {
+        slp_val carry;
+
+        slp_adc(q, &lo, &carry, lo, c, _zero(o));
+        slp_adc(q, &hi, &carry, hi, _limb(o, 0), carry);
+    }
+    return _barrett2_rest(o, hi, lo, s);
+}
+
+/* a w, for w < n */
+static slp_val
+_loose_mul_const(slp_lower_struct * o, slp_val a, ulong ka, ulong w, ulong * k, int make)
+{
+    slp_ptr q = o->q;
+    ulong n = o->n, c, e;
+
+    /* (see _mul_const; e is less than n) */
+    c = (o->w == 64) ? n_mulmod_precomp_shoup(w, n) : (w << 32) / n;
+    e = -(c * n) & o->top;
+    e = (e == 0) ? 0 : n - e;
+
+    if (_mulhi(o, e, ka * n - 1) == 0)
+    {
+        *k = 1;
+        return make ? slp_mulhi(q, slp_mul(q, a, _limb(o, c + (e != 0))), _n(o)) : SLP_NONE;
+    }
+
+    /* (for any limb a) */
+    *k = 2;
+    return make ? slp_sub(q, slp_mul(q, a, _limb(o, w)), slp_mul(q, slp_mulhi(q, a, _limb(o, c)), _n(o))) : SLP_NONE;
+}
+
+/* The value that ins, for which _is_plain, makes; or SLP_NONE, with nothing made, if it is
+ * a division by a power of 2 that there is none for. */
+static slp_val
+_loose_op(slp_lower_struct * o, slp_ins_srcptr ins, int make)
+{
+    slp_srcptr p = o->p;
+    slp_ptr q = o->q;
+    const uint32_t * s = ins->in;
+    slp_val r = ins->out0, a = SLP_NONE, b = SLP_NONE, x = SLP_NONE;
+    ulong k = 1, ka = o->mult[s[0]], kb = 0, w;
+
+    o->lanes = p->vals[r].lanes;
+    if (make)
+        a = _map(o, s[0]);
+    if (ins->op == SLP_OP_ADD || ins->op == SLP_OP_SUB || ins->op == SLP_OP_MUL || ins->op == SLP_OP_FMA)
+    {
+        kb = o->mult[s[1]];
+        if (make)
+            b = _map(o, s[1]);
+    }
+
+    switch (ins->op)
+    {
+        case SLP_OP_ADD:
+        case SLP_OP_SUB:
+            /* (fewer instructions) */
+            if (ins->op == SLP_OP_SUB && !o->loose[r] && ka == 1 && kb == 1)
+            {
+                o->corr += o->weight;
+                x = make ? _sub(o, a, b) : SLP_NONE;
+                break;
+            }
+            if (s[0] == s[1])
+            {
+                a = _below(o, a, &ka, o->kmax / 2, make);
+                b = a;
+                kb = ka;
+            }
+            else
+                _below_sum(o, &a, &ka, &b, &kb, make);
+            k = ka + kb;
+            if (make)
+                x = slp_add(q, a, (ins->op == SLP_OP_ADD) ? b : slp_sub(q, _limb(o, kb * o->n), b));
+            break;
+
+        case SLP_OP_NEG:
+            if (!o->loose[r] || ka == o->kmax)
+            {
+                a = _below(o, a, &ka, 1, make);
+                o->corr += o->weight;
+                x = make ? _neg(o, a) : SLP_NONE;
+                break;
+            }
+            /* (it may be k n) */
+            k = ka + 1;
+            x = make ? slp_sub(q, _limb(o, ka * o->n), a) : SLP_NONE;
+            break;
+
+        case SLP_OP_MUL:
+        case SLP_OP_SQR:
+        case SLP_OP_FMA:
+            if (ins->op == SLP_OP_MUL && (_is_const(p, s[0]) || _is_const(p, s[1])))
+            {
+                int j = _is_const(p, s[1]);
+
+                x = _loose_mul_const(o, j ? a : b, j ? ka : kb, _const(o, s[j]), &k, make);
+                break;
+            }
+            if (ins->op == SLP_OP_SQR || s[0] == s[1])
+            {
+                b = a;
+                kb = ka;
+            }
+            else if (!make)
+                b = SLP_NONE - 1;   /* (not a) */
+            x = _loose_muladd(o, a, ka, b, kb, (ins->op == SLP_OP_FMA && make) ? _map(o, s[2]) : SLP_NONE,
+                (ins->op == SLP_OP_FMA) ? o->mult[s[2]] : 0, &k, make);
+            break;
+
+        default:
+            if (!_power_of_2(&w, o, s[1], ins->op == SLP_OP_DIV_2EXP))
+                return SLP_NONE;
+            x = _loose_mul_const(o, a, ka, w, &k, make);
+    }
+
+    if (!o->loose[r])
+        x = _below(o, x, &k, 1, make);
+    FLINT_ASSERT(k <= o->kmax);
+    o->mult[r] = k;
+    return x;
+}
+
+/* The k of the values that instruction ix of p makes, and the corrections that takes, those
+ * of a loop as 16 times as many as if after it; nothing is made. */
+static void
+_loose_count(slp_lower_struct * o, slong ix)
+{
+    slp_srcptr p = o->p;
+    slp_ins_srcptr ins = p->ins + ix;
+    const uint32_t * s = _slots(p, ins);
+    slong nr, k;
+    ulong m;
+
+    if (_is_plain(o, ins))
+        _loose_op(o, ins, 0);
+    else if (ins->op == SLP_OP_LOOP_BEGIN)
+        for (k = 0; k + 1 < ins->nr_out; k++)
+        {
+            slp_val c = ins->out0 + 1 + k;
+
+            if (p->vals[c].type != SLP_MAIN)
+                continue;
+            m = o->mult[s[1 + k]];
+            o->lanes = p->vals[c].lanes;
+            _below(o, SLP_NONE, &m, 1 + o->loose[c], 0);
+            o->mult[c] = 1 + o->loose[c];
+        }
+    else if (ins->op == SLP_OP_LOOP_END)
+        for (k = 0, nr = ins->nr_in; k < nr; k++)
+        {
+            slp_val c = p->ins[_begin(p, ins)].out0 + 1 + k, v = ins->out0 + k;
+
+            if (p->vals[c].type != SLP_MAIN)
+                continue;
+            m = o->mult[s[k]];
+            o->lanes = p->vals[c].lanes;
+            _below(o, SLP_NONE, &m, o->mult[c], 0);
+            m = o->mult[c];
+            o->weight /= 16;
+            _below(o, SLP_NONE, &m, 1 + o->loose[v], 0);
+            o->weight *= 16;
+            o->mult[v] = m;
+        }
+
+    if (ins->op == SLP_OP_LOOP_BEGIN || ins->op == SLP_OP_DO_BEGIN)
+        o->weight *= 16;
+    else if (ins->op == SLP_OP_LOOP_END || ins->op == SLP_OP_DO_END)
+        o->weight /= 16;
+}
+
+/* The corrections that p takes for o->loose, counted so. */
+static double
+_loose_total(slp_lower_struct * o)
+{
+    slong ix, k;
+
+    for (k = 0; k < o->p->nr_vals; k++)
+        o->mult[k] = 1;
+    o->corr = 0;
+    o->weight = 1;
+    for (ix = 0; ix < o->p->nr_ins; ix++)
+        _loose_count(o, ix);
+    return o->corr;
+}
+
+/* Sets o->loose, and o->kmax to 0 if that has no use. */
+static void
+_loose_analyse(slp_lower_struct * o)
+{
+    slp_srcptr p = o->p;
+    slong ix, k;
+    int change, any, round, vec = 0;
+    double x;
+
+    for (k = 0; k < p->nr_vals && o->signs; k++)
+        vec |= (p->vals[k].lanes > 1);
+    /* (less than 2^63 where the top bit is to say what is less) */
+    o->kmax = (vec ? o->top / 2 : o->top) / o->n;
+    if (o->red == RED_MASK || o->red == RED_FULL || o->ifma || o->kmax < 4)
+    {
+        o->kmax = 0;
+        return;
+    }
+    /* (no sums of so many terms are of use, and k n + n fits) */
+    o->kmax = FLINT_MIN(o->kmax - 1, UWORD(1) << 20);
+    o->kmax = FLINT_MAX(o->kmax, 4);
+
+    for (k = 0; k < p->nr_vals; k++)
+        o->loose[k] = 0;
+    any = 0;
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+
+        if (_is_plain(o, ins))
+            o->loose[ins->out0] = any = 1;
+        else if (ins->op == SLP_OP_LOOP_BEGIN || ins->op == SLP_OP_LOOP_END)
+            for (k = (ins->op == SLP_OP_LOOP_BEGIN); k < ins->nr_out; k++)
+            {
+                slp_val v = ins->out0 + k;
+
+                o->loose[v] = (p->vals[v].type == SLP_MAIN && o->wide[v] == NULL
+                        && !(o->halves && o->halved[v] != NULL));
+            }
+    }
+    if (!any)
+    {
+        o->kmax = 0;
+        return;
+    }
+
+    /* (what a loop carries may only be so if all its uses take that, its next values
+       among them, that of another one at times; after some rounds nothing carried is) */
+    round = 0;
+    do
+    {
+        change = 0;
+        for (ix = p->nr_ins - 1; ix >= 0; ix--)
+        {
+            slp_ins_srcptr ins = p->ins + ix;
+            const uint32_t * s = _slots(p, ins);
+            slp_val c = SLP_NONE;
+
+            if (_is_plain(o, ins))
+                continue;
+            if (ins->op == SLP_OP_LOOP_BEGIN)
+                c = ins->out0;      /* (of the operand before the first) */
+            else if (ins->op == SLP_OP_LOOP_END || ins->op == SLP_OP_SEAM)
+                c = p->ins[p->vals[s[ins->nr_in]].aux].out0 + 1;
+
+            for (k = 0; k < ins->nr_in; k++)
+            {
+                if (ins->op == SLP_OP_SEAM || (round == 4 && ins->op == SLP_OP_LOOP_BEGIN))
+                {
+                    change |= o->loose[c + k];
+                    o->loose[c + k] = 0;
+                }
+                if (s[k] != SLP_NONE && o->loose[s[k]] && (c == SLP_NONE || !o->loose[c + k]))
+                {
+                    o->loose[s[k]] = 0;
+                    change = 1;
+                }
+            }
+        }
+        round = FLINT_MIN(round + 1, 4);
+    }
+    while (change);
+
+    x = _loose_total(o);
+    for (k = 0, any = 0; k < p->nr_vals; k++)
+        any |= o->loose[k];
+    if (any)
+    {
+        double y;
+        uint8_t * loose = o->loose;
+
+        o->loose = _slp_arena_alloc(o->ar, p->nr_vals);
+        memset(o->loose, 0, p->nr_vals);
+        y = _loose_total(o);
+        o->loose = loose;
+        any = (x < y);
+    }
+    for (k = 0; k < p->nr_vals; k++)
+        o->mult[k] = 1;
+    if (!any)
+        o->kmax = 0;
+}
+
 /* Lowering *******************************************************************/
 
 /* v as a wide value: its own, or w set to it. */
@@ -3068,6 +3522,16 @@ _carried(slp_lower_struct * o, slp_ins_srcptr begin, slong k, slp_val where, con
     if (w == NULL)
     {
         o->map[where] = s[0];
+        if (o->kmax != 0 && o->p->vals[where].type == SLP_MAIN)
+        {
+            /* (what it is below as it is carried) */
+            ulong m = 1 + o->loose[c];
+
+            slp_fit_length(o->q, NR_ROOM_INS, NR_ROOM_VALS, 0);
+            o->lanes = o->p->vals[where].lanes;
+            o->map[where] = _below(o, s[0], &m, 1 + o->loose[where], 1);
+            o->mult[where] = m;
+        }
         return 1;
     }
 
@@ -3117,7 +3581,14 @@ _lower_loop_begin(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
 
         slp_fit_length(q, NR_ROOM_INS, NR_ROOM_VALS, 0);
         o->lanes = p->vals[ins->out0 + 1 + k].lanes;
-        t[n++] = _map(o, s[1 + k]);
+        t[n] = _map(o, s[1 + k]);
+        if (o->kmax != 0 && p->vals[s[1 + k]].type == SLP_MAIN)
+        {
+            ulong m = o->mult[s[1 + k]];
+
+            t[n] = _below(o, t[n], &m, 1 + o->loose[ins->out0 + 1 + k], 1);
+        }
+        n++;
         for (i = 1; w != NULL && i < w->nr; i++)
             t[n++] = _limb(o, 0);
     }
@@ -3211,7 +3682,17 @@ _lower_loop_end(slp_lower_struct * o, slong ix, slp_val * t, slp_val * u)
             n += _halved_get(t + n, h);
         }
         else if (w == NULL)
-            t[n++] = _map(o, s[k]);
+        {
+            t[n] = _map(o, s[k]);
+            if (o->kmax != 0 && p->vals[s[k]].type == SLP_MAIN)
+            {
+                ulong m = o->mult[s[k]];
+
+                slp_fit_length(q, NR_ROOM_INS, NR_ROOM_VALS, 0);
+                t[n] = _below(o, t[n], &m, 1 + o->loose[begin->out0 + 1 + k], 1);
+            }
+            n++;
+        }
         else
             for (i = 0; i < w->nr; i++)
                 t[n++] = o->wide[s[k]]->limb[i];
@@ -3433,6 +3914,7 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
     o.w = _slp_ctx_limb(q->ctx);
     o.lanes = 1;
     o.dbl = 0;
+    o.kmax = 0;
     o.top = UWORD_MAX >> (64 - o.w);
     o.n = NMOD_CTX(p->ctx).n;
     o.norm = o.w - FLINT_BIT_COUNT(o.n);
@@ -3485,6 +3967,9 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
         o.cols = _slp_arena_alloc(ar, FLINT_MAX(nr_vals, 1));
         _columns(&o);
     }
+    o.mult = _slp_arena_alloc(ar, FLINT_MAX(nr_vals, 1) * sizeof(ulong));
+    o.loose = _slp_arena_alloc(ar, FLINT_MAX(nr_vals, 1));
+    _loose_analyse(&o);
 
     for (k = 0; k < p->nr_vals; k++)
         o.map[k] = SLP_NONE;
@@ -3522,6 +4007,15 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
         /* (constants take of the same room) */
         slp_fit_length(q, NR_ROOM_INS, NR_ROOM_VALS, 0);
         o.lanes = p->vals[s[0]].lanes;
+
+        if (o.kmax != 0 && _is_plain(&o, ins))
+        {
+            a = _loose_op(&o, ins, 1);
+            if (a == SLP_NONE)
+                return SLP_ERR_UNSUPPORTED;
+            o.map[ins->out0] = a;
+            continue;
+        }
 
         if (_is_ring(p, ins))
         {

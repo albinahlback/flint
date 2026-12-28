@@ -253,15 +253,13 @@ Found by the kernels in p-bench, in code the compiler can already make
 - **several accumulators for a relaxed reduction**: done, by vectors, for
   loops marked independent (see "Sums across lanes" below), which ddot_r is
   not: it takes 1.7 cycles an element on M4 against 0.37 for clang.
-- **delayed reduction recognised**: knowing the ranges of values (how far
-  above p a sum or a Montgomery product may be), reductions that the
-  next ops tolerate can be left out: sums of products in F_p^2 and F_p^12
-  kept below 2p or 4p, or summed unreduced in more limbs and reduced once
-  (blst's F_p^12 is 1.5 to 2.3 times as fast so), the final subtraction of
-  a Montgomery product skipped when its result feeds another, Harvey's
-  lazy butterflies and the dots' accumulators derived rather than
-  written by hand.  Needs range analysis of limb values (with layout
-  switching, below).
+- **delayed reduction recognised**: done for programs over Z/nZ, for n < 2^(W - 2) on
+  limbs of W bits (2026-12-28, see "Values below multiples of n" below).  Left: the same
+  for a field of several limbs, which needs it as MAIN (a program over limbs does not
+  say that x and x - p are the same): sums of products in F_p^2 and F_p^12 kept below
+  2p or 4p, or summed unreduced in more limbs and reduced once (blst's F_p^12 is
+  1.5 to 2.3 times as fast so), and the final subtraction of a Montgomery product
+  skipped when its result feeds another.
 - **reassociation that weighs throughput** (dmat_r, see "Extension
   kernels in p-bench").
 - **variable shift counts tested once**, **subtractions in product carry
@@ -828,6 +826,37 @@ of the C compilers.)  Found:
 - **scalar loops on Zen 4**: clang's zmul32, zscal32, zscal62 and zaxpy
   take 0.65 to 0.85 of the JIT's time, as nm_shoup above.
 - gcc's zaxpy takes 14 to 19 cycles on both machines; not looked into.
+
+### Values below multiples of n
+
+Since 2026-12-28 values of one limb may be left below k n, for a k known when compiling
+(_loose_analyse in lower.c), where all that uses them takes that: sums, products, and
+what loops carry.  A correction is made only where a sum may not fit, or a product not be reduced as it
+is, or in the end.  It is for n < 2^(W - 2) (2^61 or so for vectors that select by the top bit),
+and only where it leaves fewer corrections, so that other programs are as before.
+Harvey's lazy butterfly comes out of the plain one, and Horner's rule has no
+correction in its loop.  Cycles before -> now, for one lane and as slp_plan chooses, and for zeval of
+an element (n = 256; the bits are those of n):
+
+| | M4 | Zen 4 | Xeon |
+|---|---|---|---|
+| zeval32 | 13.3 -> 11.2 | 14.9 -> 12.9 | 14.5 -> 12.4 |
+| zeval50, 60, 62 | 16.5 -> 14.5 | 18.5 -> 16.3 | 17.8 -> 15.7 |
+| b_zeval (32), one lane | 93 -> 70 | 32.6 -> 27.9 | 35.4 -> 33.0 |
+| b_zeval, chosen | 48.9 -> 39.3 | 23.8 -> 21.2 | 26.5 -> 24.8 |
+| b_zeval30, chosen | 22.8 -> 19.6 | 12.4 -> 10.5 | 12.5 -> 11.1 |
+| b_zntt30, one lane | 35.8 -> 28.8 | 93 -> 99 | 66 -> 66 |
+| b_zntt30, chosen | 20.9 -> 19.4 | 13.1 -> 12.6 | 13.9 -> 12.1 |
+| b_zsum60, chosen | 8.0 -> 4.6 | 5.9 -> 4.1 | 5.3 -> 3.8 |
+
+Worse: b_zsum50 on the M4 (4.8 -> 5.4), as 16 lanes in limbs are estimated to take 3.4, and
+the doubles that were chosen before 4.0, but take 5.4 and 4.2; and, where
+one lane is not chosen, b_zntt30 by that on Zen 4, and b_zeval on the Xeon without AVX-512
+(69 -> 100) (not looked into).
+
+Left: factors of products in sums that are kept in several limbs, in columns or in halves are still
+reduced first, and so are values that pass through ifs and SELs; and none of
+this is done for products of 52 bits.
 
 ## Limb loops of step 4 in p-bench
 

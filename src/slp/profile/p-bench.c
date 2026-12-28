@@ -3689,6 +3689,8 @@ ZN_REF(dot, 62, _zn_dot)
 ZN_REF(dot, 63, _zn_dot)
 ZN_REF(dot, 64, _zn_dot)
 ZN_REF(eval, 32, _zn_eval)
+ZN_REF(eval, 50, _zn_eval)
+ZN_REF(eval, 60, _zn_eval)
 ZN_REF(eval, 62, _zn_eval)
 ZN_REF(eval, 63, _zn_eval)
 ZN_REF(eval, 64, _zn_eval)
@@ -4105,7 +4107,7 @@ static const kernel kernels[] = {
     ZN_DOT(21, ), ZN_DOT(21, _m), ZN_DOT(32, ), ZN_DOT(50, ), ZN_DOT(50, _m), ZN_DOT(62, ), ZN_DOT(63, ), ZN_DOT(64, ),
     ZN_DOT(50, _v), ZN_DOT(62, _v), ZN_DOT(63, _v), ZN_DOT(64, _v),
     ZN_SUM(50), ZN_SUM(62), ZN_SUM(64),
-    ZN_EVAL(32), ZN_EVAL(62), ZN_EVAL(63), ZN_EVAL(64),
+    ZN_EVAL(32), ZN_EVAL(50), ZN_EVAL(60), ZN_EVAL(62), ZN_EVAL(63), ZN_EVAL(64),
     { "zmat50", _build_zn_mat, 1, 3, { { ARG_OUT, 4 }, { ARG_RED, 4 }, { ARG_RED, 4 } },
         0, "nmod_mat_mul", _ref_zn_mat_50, 0, four, 0, 0, _nm50, 0, 1 },
     { "zfq50", _build_zn_fq_mul, 1, 3, { { ARG_OUT, 1 }, { ARG_RED, 1 }, { ARG_RED, 1 } },

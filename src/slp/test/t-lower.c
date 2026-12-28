@@ -1396,6 +1396,223 @@ _lower_seams(flint_rand_t state, ulong n, int dbl, int how, slong u, int lanes)
     gr_ctx_clear(ring);
 }
 
+/* Values left below multiples of n, on limbs of w bits: programs that use each value several
+ * times, in sums, products, by a loop at times that carries some, swapped, and to store;
+ * on elements that are mostly 0 or n - 1. */
+static void
+_lower_loose(slp_compiler_t c, flint_rand_t state, int w)
+{
+    /* of so many bits is n for there to be a k n above it that fits, and more */
+    int e = (w == 32) ? 32 : 64, lanes = 1 << n_randint(state, 3), bits = 3 + n_randint(state, w - 4), loop, t;
+    ulong n = (UWORD(1) << (bits - 1)) + n_randtest_bits(state, bits - 1) / 2, y[2][16];
+    gr_ctx_t ctx, limb;
+    slp_t p, q;
+    slp_arr rp, ap;
+    slp_val v[8], i0, len, init[4];
+    slp_loop l;
+    slong i, j, k, nr;
+
+    if (n_randint(state, 3) == 0)
+        n = (UWORD(1) << bits) - 1 - n_randint(state, FLINT_MIN(100, UWORD(1) << (bits - 2)));
+    _lower_ctx(ctx, limb, n, e, w);
+    slp_init(p, ctx);
+    slp_init(q, limb);
+    slp_fit_length(p, 200, 300, 60);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    len = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, rp, slp_const_z64(p, 16));
+    slp_arr_len(p, ap, slp_const_z64(p, 32));
+    i0 = slp_const_z64(p, 0);
+    for (i = 0; i < 8; i++)
+        v[i] = slp_load_lanes(p, ap, i0, (int32_t) (4 * i), lanes);
+
+    /* before the loop, in it, and after it */
+    loop = n_randint(state, 2);
+    for (t = 0; t <= 2 * loop; t++)
+    {
+        if (t == 1)
+        {
+            for (i = 0; i < 4; i++)
+                init[i] = v[i];
+            l = slp_loop_begin(p, len, 0, 1, 4, init);
+            for (i = 0; i < 4; i++)
+                v[i] = slp_loop_carried(l, i);
+        }
+        nr = 1 + n_randint(state, loop ? 20 : 40);
+        for (k = 0; k < nr; k++)
+        {
+            slp_val x = v[n_randint(state, 8)], z = v[n_randint(state, 8)], r;
+
+            switch (n_randint(state, 12))
+            {
+                case 0: case 1: case 2: r = slp_add(p, x, z); break;
+                case 3: case 4: case 5: r = slp_sub(p, x, z); break;
+                case 6: r = slp_neg(p, x); break;
+                case 7: r = slp_mul(p, x, z); break;
+                case 8: r = slp_fma(p, x, z, v[n_randint(state, 8)]); break;
+                case 9: r = slp_mul(p, x, x); break;
+                case 10: r = slp_mul_2exp(p, x, slp_const_z64(p, n_randint(state, 9))); break;
+                default:
+                    r = _lower_const(p, n_randint(state, 3) ? n_randlimb(state) % n : n - 1);
+                    r = slp_mul(p, x, (lanes > 1) ? slp_broadcast(p, r, lanes) : r);
+            }
+            v[n_randint(state, 8)] = r;
+        }
+        if (t == 1)
+        {
+            for (i = 0; i < 4; i++)
+                init[i] = v[n_randint(state, 4)];
+            slp_loop_end(p, l, init, v);
+            /* (the others are of the loop) */
+            for (i = 4; i < 8; i++)
+                v[i] = v[i - 4];
+        }
+    }
+    for (i = 0; i < 4; i++)
+        slp_store(p, rp, i0, (int32_t) (4 * i), v[i]);
+
+    if (slp_verify(NULL, p) != SLP_SUCCESS || _lower(q, p, n_randint(state, 4)) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+        _lower_fail(p, q, n, "values below multiples of n: not lowered");
+    for (i = 0; i < 20; i++)
+    {
+        _lower_elems a, z;
+        uint64_t ret[2];
+        int64_t m = n_randint(state, 7);
+        void * args[3] = { &z, &a, &m };
+
+        for (j = 0; j < 32; j++)
+        {
+            int kind = (i < 4) ? (int) (i + j * (i / 2)) % 2 : (int) n_randint(state, 4);
+
+            _lower_set(&a, j, (kind == 0) ? n - 1 : (kind == 1) ? 0 : (kind == 2) ? n_randint(state, n) : n / 2, ctx);
+        }
+        for (k = 0; k < 2; k++)
+        {
+            for (j = 0; j < 16; j++)
+                _lower_set(&z, j, 0, ctx);
+            if (slp_run(ret, k ? q : p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                _lower_fail(p, q, n, "values below multiples of n: slp_run failed");
+            for (j = 0; j < 16; j++)
+                y[k][j] = _lower_get(&z, j, ctx);
+        }
+        for (j = 0; j < 16; j++)
+            if (y[0][j] != y[1][j])
+            {
+                flint_printf("element %wd: %wu, expected %wu\n", j, y[1][j], y[0][j]);
+                _lower_fail(p, q, n, "values below multiples of n: a wrong result");
+            }
+    }
+
+    /* and as code */
+    if (n_randint(state, 20) == 0)
+    {
+        slp_code_t f;
+        _lower_elems a, z[2];
+        uint64_t ret[2];
+        int64_t m = n_randint(state, 7);
+        void * args[3] = { NULL, &a, &m };
+        int status;
+
+        memset(z, 0, sizeof(z));
+        for (j = 0; j < 32; j++)
+            _lower_set(&a, j, n_randint(state, 2) ? n - 1 : n_randint(state, n), ctx);
+        slp_code_init(f);
+        status = slp_compile(f, c, p, NULL);
+        if (status == SLP_SUCCESS)
+        {
+            args[0] = z;
+            GR_MUST_SUCCEED(slp_run(ret, p, args, SLP_RUN_DEBUG));
+            args[0] = z + 1;
+            ((_lower_boxed_fn) f->boxed)(ret, args);
+            for (j = 0; j < 16; j++)
+                if (_lower_get(z, j, ctx) != _lower_get(z + 1, j, ctx))
+                    _lower_fail(p, q, n, "values below multiples of n: wrong code");
+        }
+        else if (status != SLP_ERR_UNSUPPORTED)
+            _lower_fail(p, q, n, "values below multiples of n: not compiled");
+        slp_code_clear(f);
+    }
+
+    slp_clear(p);
+    slp_clear(q);
+    gr_ctx_clear(ctx);
+    gr_ctx_clear(limb);
+}
+
+/* How many corrections (SELs, on scalars) a program takes: Horner's rule by a loop, none in it
+ * but one after it, if n leaves room for 2 n (n - 1) + n; and a butterfly of three layers. */
+static void
+_lower_loose_count(void)
+{
+    int kind;
+
+    for (kind = 0; kind < 4; kind++)
+    {
+        /* (62 bits leave none, and a power of 2 needs none) */
+        ulong n = (kind == 1) ? (UWORD(1) << 62) - 57 : (kind == 3) ? UWORD(1) << 50 : (UWORD(1) << 60) - 93;
+        static const slong most[4] = { 1, 100, 16, 0 };
+        gr_ctx_t ctx, limb;
+        slp_t p, q;
+        slp_arr ap;
+        slp_val a[8], i0, x, s;
+        slp_loop l;
+        slong i, j, h, nr;
+
+        _lower_ctx(ctx, limb, n, 64, 64);
+        slp_init(p, ctx);
+        slp_init(q, limb);
+        slp_fit_length(p, 80, 100, 20);
+        ap = slp_inplace(p, SLP_MAIN);
+        slp_arr_len(p, ap, slp_const_z64(p, 8));
+        i0 = slp_const_z64(p, 0);
+        if (kind < 2)
+        {
+            x = slp_load(p, ap, i0, 0);
+            s = slp_load(p, ap, i0, 1);
+            l = slp_loop_begin(p, slp_const_z64(p, 8), 1, 1, 1, &s);
+            s = slp_fma(p, slp_loop_carried(l, 0), x, slp_load(p, ap, l.index, 0));
+            slp_loop_end(p, l, &s, &s);
+            slp_store(p, ap, i0, 0, s);
+        }
+        else
+        {
+            for (i = 0; i < 8; i++)
+                a[i] = slp_load(p, ap, i0, (int32_t) i);
+            for (h = 4; h != 0; h /= 2)
+                for (i = 0; i < 8; i += 2 * h)
+                    for (j = i; j < i + h; j++)
+                    {
+                        x = slp_sub(p, a[j], a[j + h]);
+                        a[j] = slp_add(p, a[j], a[j + h]);
+                        a[j + h] = slp_mul(p, x, _lower_const(p, n / 3 + j));
+                    }
+            for (i = 0; i < 8; i++)
+                slp_store(p, ap, i0, (int32_t) i, a[i]);
+        }
+        if (_lower(q, p, 0) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+            _lower_fail(p, q, n, "corrections: not lowered");
+        slp_simplify(q, q);
+        slp_dce(q, q);
+        nr = _lower_count(q, SLP_OP_SEL);
+        for (i = 0, j = 0; i < q->nr_ins && kind == 0; i++)
+        {
+            j += (q->ins[i].op == SLP_OP_LOOP_BEGIN) - (q->ins[i].op == SLP_OP_LOOP_END);
+            if (j != 0 && q->ins[i].op == SLP_OP_SEL)
+                _lower_fail(p, q, n, "a correction in Horner's rule");
+        }
+        if (nr > most[kind] || (kind == 1 && nr < 1))
+        {
+            flint_printf("kind %d: %wd corrections\n", kind, nr);
+            _lower_fail(p, q, n, "more corrections than it takes");
+        }
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(ctx);
+        gr_ctx_clear(limb);
+    }
+}
+
 /* Over doubles, a product added to a sum of as many elements as there is room for: with
  * what the product was rounded by it would be too much. */
 static void
@@ -1772,6 +1989,10 @@ TEST_FUNCTION_START(slp_lower, state)
         for (iter = 0; iter < 20 && k0 == 1; iter++)
             _lower_ifma_sum(state, 20 + n_randint(state, 60), 1 + n_randint(state, 400), 1, 0);
 
+        /* one limb, below multiples of n */
+        for (iter = 0; iter < 4000 * flint_test_multiplier(); iter++)
+            _lower_loose(c, state, w);
+
         /* over doubles */
         for (iter = 0; iter < 5000 * flint_test_multiplier() && k0 == 1; iter++)
             _lower_doubles(c, state, (int) (iter % 5));
@@ -1781,6 +2002,7 @@ TEST_FUNCTION_START(slp_lower, state)
             _lower_doubles_late();
             _lower_doubles_full();
             _lower_tight(state);
+            _lower_loose_count();
             for (iter = 0; iter < 24; iter++)
             {
                 static const int hows[3] = { 0, SLP_LOWER_HALVES | SLP_LOWER_PIECE(2), SLP_LOWER_HALVES | SLP_LOWER_IFMA | SLP_LOWER_PIECE(2) };
