@@ -47,6 +47,7 @@
 #include "t-verify.c"
 #include "t-unroll.c"
 #include "t-widen.c"
+#include "t-words.c"
 #include "t-write.c"
 #include "t-x86.c"
 
@@ -90,6 +91,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_unroll),
     TEST_FUNCTION(slp_verify),
     TEST_FUNCTION(slp_widen),
+    TEST_FUNCTION(slp_words),
     TEST_FUNCTION(slp_write),
     TEST_FUNCTION(slp_x86),
 };

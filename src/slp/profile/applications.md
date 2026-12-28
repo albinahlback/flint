@@ -260,6 +260,7 @@ Found by the kernels in p-bench, in code the compiler can already make
   2p or 4p, or summed unreduced in more limbs and reduced once (blst's F_p^12 is
   1.5 to 2.3 times as fast so), and the final subtraction of a Montgomery product
   skipped when its result feeds another.
+  This is being made (2026-12-28), for the ring mpn_mod; see "Residues of several limbs".
 - **reassociation that weighs throughput** (dmat_r, see "Extension
   kernels in p-bench").
 - **variable shift counts tested once**, **subtractions in product carry
@@ -570,6 +571,38 @@ model above:
   addresses that are not consecutive.
 - **what the batch kernels show** (see "Batch kernels in p-bench"): code for
   many lanes that does not fit in registers.
+
+## Residues of several limbs
+
+How integers mod n of k > 1 limbs are held and reduced is several choices, that mostly
+do not depend on each other.  First (started 2026-12-28) those marked *now*; the
+others are to do.
+
+- **range**: in memory [0, n), *now*.  While computing, any range that is known,
+  with a sign too, so that spare top bits of n are used where there are some, *now*.
+  To do: values in memory below 2 n or 4 n, or in (-n, n), if the caller allows it.
+- **form**: x itself, *now*.  To do: Montgomery's, x 2^(64 k) mod n, for odd n, as a
+  layout of arrays, or only inside, where it is estimated to be faster.
+- **digits**: limbs of 64 bits, *now*.  To do: digits of 51 or 52 bits with room for
+  carries, for products by IFMA and for vectors.
+- **reduction**, by the kind of n:
+  - any n: Barrett's, *now*;
+  - n = 2^b: the low bits, *now*;
+  - odd n: Montgomery's, interleaved with a single product, or after a sum of them;
+  - n = 2^b - c, c small (2^255 - 19, 2^130 - 5): the high part times c is added to the
+    low one, twice; b need not be a multiple of 64;
+  - sparse n (the primes of NIST, secp256k1, Goldilocks' likes 2^448 - 2^224 - 1): the
+    high limbs are added and subtracted at the places that n says;
+  - n whose top or bottom limb is 2^64 - 1 or 1 (P-256, BLS12-381's r): products of the
+    general ways that become shifts or nothing;
+  - n = n1 n2, or n of many small factors: by residues.
+
+A way to reduce says what range it takes, what range it leaves, and what it is
+estimated to cost; the pass picks among those that n allows.  Measured before starting
+(limb programs, BLS12-381's p, cycles, M4 and Zen 4): a product by CIOS 77, 165; product
+and REDC 90, 183; product and Barrett 90, 165; F_p^2 with every sum reduced 293, 559, with
+2 reductions 207, 392; F_p^12 7100, 15900, with 12 Montgomery reductions 3830, 10240, with
+12 of Barrett's 3940, 10280.
 
 ## Division by divisor
 

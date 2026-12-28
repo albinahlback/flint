@@ -1439,4 +1439,42 @@ unsigned _slp_x86_folded(unsigned op);
  * offset entry of b, and returns its offset. */
 size_t _slp_x86_boxed(slp_buf_ptr b, const slp_t p, size_t entry);
 
+/* Integers of several limbs (see words.c) ***********************************/
+
+/* An integer in [-neg, pos], held in limbs mod 2^(64 nr), the least first.  neg and
+ * pos are of as many limbs as said, the last not 0 (none for 0). */
+typedef struct
+{
+    slong nr;                   /* >= 1 */
+    slp_val * limb;             /* scalars over the limb ring */
+    ulong * neg, * pos;
+    slong neg_nr, pos_nr;
+}
+slp_words_struct;
+
+typedef struct
+{
+    slp_ptr q;                  /* the program made, over limbs of 64 bits */
+    slp_arena_ptr a;            /* for all that a slp_words_struct points to */
+    slp_val zero, none;         /* the limb and the carry 0 */
+}
+slp_words_ctx_struct;
+
+void _slp_words_init(slp_words_ctx_struct * o, slp_ptr q, slp_arena_ptr a);
+
+/* The least nr that the range of x fits, in two's complement if neg is not 0. */
+slong _slp_words_size(const slp_words_struct * x);
+
+/* Sets r to the integer of these limbs (all are copied), or to the constant x >= 0. */
+void _slp_words_set(slp_words_struct * r, slp_words_ctx_struct * o, const slp_val * limb, slong nr,
+        nn_srcptr neg, slong neg_nr, nn_srcptr pos, slong pos_nr);
+void _slp_words_const(slp_words_struct * r, slp_words_ctx_struct * o, nn_srcptr x, slong nr);
+
+/* Appends instructions to q for m >= 1 limbs of x + y, x - y, -x and x y.  An operand of
+ * less than m limbs must fit in those it has.  r may be an operand. */
+void _slp_words_add(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, const slp_words_struct * y, slong m);
+void _slp_words_sub(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, const slp_words_struct * y, slong m);
+void _slp_words_neg(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, slong m);
+void _slp_words_mul(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, const slp_words_struct * y, slong m);
+
 #endif
