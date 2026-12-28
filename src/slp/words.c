@@ -236,13 +236,56 @@ _muladd(slp_words_ctx_struct * o, slp_val * hi, slp_val * lo, slp_val x, slp_val
     slp_adc(q, hi, &no, h, o->zero, cy);
 }
 
+/* The nr limbs t: the products x_i y_j of the limbs of x and y (from x->nr on, xt, and yt)
+ * for i < xn, j < yn and i + j >= lo, each times 2^(64 (i + j - lo)), and the high words
+ * of those with i + j = lo - 1, mod 2^(64 nr). */
+static void
+_rows(slp_words_ctx_struct * o, slp_val * t, const slp_words_struct * x, slong xn, slp_val xt,
+        const slp_words_struct * y, slong yn, slp_val yt, slong lo, slong nr)
+{
+    slp_ptr q = o->q;
+    slong i, j, k;
+
+    for (k = 0; k < nr; k++)
+        t[k] = o->zero;
+    for (i = 0; i < yn; i++)
+    {
+        slp_val b = (i < y->nr) ? y->limb[i] : yt, c = o->zero;
+
+        if (i + xn < lo)
+            continue;
+        if (i < lo)
+        {
+            /* (where the row has no more than this, t[0] is still 0) */
+            j = lo - 1 - i;
+            slp_fit_length(q, 1, 1, 0);
+            c = slp_mulhi(q, (j < x->nr) ? x->limb[j] : xt, b);
+        }
+        for (j = FLINT_MAX(lo - i, 0); j < xn && i + j - lo < nr; j++)
+        {
+            slp_val a = (j < x->nr) ? x->limb[j] : xt;
+
+            k = i + j - lo;
+            if (k < nr - 1)
+                _muladd(o, &c, &t[k], a, b, t[k], c);
+            else
+            {
+                /* (of the last limb only what is below 2^64) */
+                slp_fit_length(q, 3, 3, 0);
+                t[k] = slp_add(q, slp_add(q, t[k], c), slp_mul(q, a, b));
+            }
+        }
+        if (i + xn - lo < nr)
+            t[i + xn - lo] = c;
+    }
+}
+
 void
 _slp_words_mul(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, const slp_words_struct * y, slong m)
 {
-    slp_ptr q = o->q;
     slp_words_struct t;
     /* (two's complement is right mod 2^(64 m) with all the limbs to there) */
-    slong xn = (x->neg_nr == 0) ? FLINT_MIN(x->nr, m) : m, yn = (y->neg_nr == 0) ? FLINT_MIN(y->nr, m) : m, i, j, k;
+    slong xn = (x->neg_nr == 0) ? FLINT_MIN(x->nr, m) : m, yn = (y->neg_nr == 0) ? FLINT_MIN(y->nr, m) : m, k;
     slp_val xt, yt;
     nn_ptr z;
 
@@ -253,28 +296,7 @@ _slp_words_mul(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_s
     yt = _extension(o, y, yn);
 
     _new(&t, o, m);
-    for (k = 0; k < m; k++)
-        t.limb[k] = o->zero;
-    for (i = 0; i < yn; i++)
-    {
-        slp_val b = (i < y->nr) ? y->limb[i] : yt, c = o->zero;
-
-        for (j = 0; j < xn && i + j < m; j++)
-        {
-            slp_val a = (j < x->nr) ? x->limb[j] : xt;
-
-            if (i + j < m - 1)
-                _muladd(o, &c, &t.limb[i + j], a, b, t.limb[i + j], c);
-            else
-            {
-                /* (of the last limb only what is below 2^64) */
-                slp_fit_length(q, 3, 3, 0);
-                t.limb[m - 1] = slp_add(q, slp_add(q, t.limb[m - 1], c), slp_mul(q, a, b));
-            }
-        }
-        if (i + xn < m)
-            t.limb[i + xn] = c;
-    }
+    _rows(o, t.limb, x, xn, xt, y, yn, yt, 0, m);
 
     t.neg_nr = _range_mul(&t.neg, o, x->neg, x->neg_nr, y->pos, y->pos_nr);
     k = _range_mul(&z, o, x->pos, x->pos_nr, y->neg, y->neg_nr);
@@ -282,5 +304,252 @@ _slp_words_mul(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_s
     t.pos_nr = _range_mul(&t.pos, o, x->pos, x->pos_nr, y->pos, y->pos_nr);
     k = _range_mul(&z, o, x->neg, x->neg_nr, y->neg, y->neg_nr);
     _range_max(&t.pos, &t.pos_nr, z, k);
+    *r = t;
+}
+
+slong
+_slp_words_mulhi(slp_words_struct * r, slp_val * guard, slp_words_ctx_struct * o, const slp_words_struct * x,
+        const slp_words_struct * y, slong k, slong m)
+{
+    slp_words_struct t;
+    slong lo = FLINT_MAX(k - 1, 0), nr = k - lo + m, n = FLINT_MIN(x->nr, y->nr), i;
+    slp_val * l = _slp_arena_alloc(o->a, nr * sizeof(slp_val));
+
+    FLINT_ASSERT(k >= 0);
+    FLINT_ASSERT(x->neg_nr == 0 && x->nr >= _slp_words_size(x));
+    FLINT_ASSERT(y->neg_nr == 0 && y->nr >= _slp_words_size(y));
+
+    _rows(o, l, x, x->nr, SLP_NONE, y, y->nr, SLP_NONE, lo, nr);
+    _new(&t, o, m);
+    for (i = 0; i < m; i++)
+        t.limb[i] = l[k - lo + i];
+    if (guard != NULL)
+        *guard = (k == 0) ? o->zero : l[0];
+
+    t.neg = _slp_arena_alloc(o->a, sizeof(ulong));
+    t.neg_nr = 0;
+    t.pos_nr = _range_mul(&t.pos, o, x->pos, x->pos_nr, y->pos, y->pos_nr);
+    t.pos += FLINT_MIN(k, t.pos_nr);
+    t.pos_nr = FLINT_MAX(t.pos_nr - k, 0);
+    *r = t;
+
+    /* With B = 2^64, left out are the low words of the at most c1 = min(k - 1, n) products of
+       column k - 2, less than c1 B^(k - 1) together, and the columns below it, of at most
+       c2 = min(k - 2, n) products each, less than c2 B^(k - 1).  In whole guard limbs that
+       is at most c1 + c2 - 1. */
+    return (k < 2) ? 0 : FLINT_MIN(k - 1, n) + FLINT_MIN(k - 2, n) - 1;
+}
+
+void
+_slp_words_sqr(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, slong m)
+{
+    slp_ptr q = o->q;
+    slp_words_struct t;
+    slong n = FLINT_MIN(x->nr, m), i, j, k;
+    slp_val c, d, e;
+    nn_ptr z;
+
+    if (x->neg_nr != 0)
+    {
+        _slp_words_mul(&t, o, x, x, m);
+        t.neg_nr = 0;
+        *r = t;
+        return;
+    }
+    FLINT_ASSERT(m <= x->nr || x->nr >= _slp_words_size(x));
+
+    /* the products x_i x_j for i < j, by rows, */
+    _new(&t, o, m);
+    for (k = 0; k < m; k++)
+        t.limb[k] = o->zero;
+    for (i = 0; i < n; i++)
+    {
+        c = o->zero;
+        for (j = i + 1; j < n && i + j < m; j++)
+        {
+            if (i + j < m - 1)
+                _muladd(o, &c, &t.limb[i + j], x->limb[j], x->limb[i], t.limb[i + j], c);
+            else
+            {
+                slp_fit_length(q, 3, 3, 0);
+                t.limb[m - 1] = slp_add(q, slp_add(q, t.limb[m - 1], c), slp_mul(q, x->limb[j], x->limb[i]));
+            }
+        }
+        if (i + 1 < n && i + n < m)
+            t.limb[i + n] = c;
+    }
+
+    /* twice that, and the squares x_i^2 */
+    slp_fit_length(q, 3 * m, 6 * m, 0);
+    c = d = o->none;
+    e = o->zero;
+    for (k = 0; k < m; k++)
+        slp_adc(q, &t.limb[k], &c, t.limb[k], t.limb[k], c);
+    for (k = 0; k < m; k++)
+    {
+        slp_val s = e;
+
+        if (k % 2 == 0)
+        {
+            s = e = o->zero;
+            if (k / 2 < n && k == m - 1)
+                s = slp_mul(q, x->limb[k / 2], x->limb[k / 2]);
+            else if (k / 2 < n)
+                slp_mulfull(q, &s, &e, x->limb[k / 2], x->limb[k / 2]);
+        }
+        slp_adc(q, &t.limb[k], &d, t.limb[k], s, d);
+    }
+
+    t.neg = _slp_arena_alloc(o->a, sizeof(ulong));
+    t.neg_nr = 0;
+    t.pos_nr = _range_mul(&z, o, x->pos, x->pos_nr, x->pos, x->pos_nr);
+    t.pos = z;
+    *r = t;
+}
+
+/* Shifts and corrections *****************************************************/
+
+/* r = floor(x / 2^k), or if up the least integer that is no less; returns its size */
+static slong
+_range_shr(nn_ptr * r, slp_words_ctx_struct * o, nn_srcptr x, slong xn, slong k, int up)
+{
+    slong w = k / 64, n = FLINT_MAX(xn - w, 0);
+    nn_ptr z = _slp_arena_alloc(o->a, (n + 1) * sizeof(ulong));
+
+    if (n != 0 && k % 64 != 0)
+        up &= (mpn_rshift(z, x + w, n, k % 64) != 0 || !flint_mpn_zero_p(x, w));
+    else
+    {
+        flint_mpn_copyi(z, x + FLINT_MIN(w, xn), n);
+        up &= !flint_mpn_zero_p(x, FLINT_MIN(w, xn));
+    }
+    z[n] = 0;
+    if (up)
+        z[n] = (n == 0) ? 1 : mpn_add_1(z, z, n, 1);
+    *r = z;
+    return _normal(z, n + 1);
+}
+
+static slong
+_range_shl(nn_ptr * r, slp_words_ctx_struct * o, nn_srcptr x, slong xn, slong k)
+{
+    slong w = k / 64;
+    nn_ptr z = _slp_arena_alloc(o->a, (xn + w + 1) * sizeof(ulong));
+
+    flint_mpn_zero(z, w);
+    z[xn + w] = 0;
+    if (xn != 0 && k % 64 != 0)
+        z[xn + w] = mpn_lshift(z + w, x, xn, k % 64);
+    else
+        flint_mpn_copyi(z + w, x, xn);
+    *r = z;
+    return _normal(z, xn + w + 1);
+}
+
+void
+_slp_words_shl(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, slong k, slong m)
+{
+    slp_ptr q = o->q;
+    slp_words_struct t;
+    slong w = k / 64, i;
+    slp_val xt = _extension(o, x, m - w), last = o->zero, up, down;
+
+    _new(&t, o, m);
+    slp_fit_length(q, 3 * m, 3 * m + 2, 0);
+    up = slp_const_z64(q, k % 64);
+    down = slp_const_z64(q, 64 - k % 64);
+    for (i = 0; i < m; i++)
+    {
+        slp_val a = (i < w) ? o->zero : (i - w < x->nr) ? x->limb[i - w] : xt;
+
+        t.limb[i] = a;
+        if (k % 64 != 0 && i >= w)
+        {
+            t.limb[i] = slp_mul_2exp(q, a, up);
+            if (i > w)
+                t.limb[i] = slp_or(q, t.limb[i], slp_div_2exp(q, last, down));
+        }
+        last = a;
+    }
+    t.neg_nr = _range_shl(&t.neg, o, x->neg, x->neg_nr, k);
+    t.pos_nr = _range_shl(&t.pos, o, x->pos, x->pos_nr, k);
+    *r = t;
+}
+
+void
+_slp_words_shr(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, slong k, slong m)
+{
+    slp_ptr q = o->q;
+    slp_words_struct t;
+    slong w = k / 64, i;
+    slp_val xt = _extension(o, x, w + m + (k % 64 != 0)), up, down;
+
+    _new(&t, o, m);
+    slp_fit_length(q, 3 * m, 3 * m + 2, 0);
+    down = slp_const_z64(q, k % 64);
+    up = slp_const_z64(q, 64 - k % 64);
+    for (i = 0; i < m; i++)
+    {
+        slp_val a = (i + w < x->nr) ? x->limb[i + w] : xt, b = (i + w + 1 < x->nr) ? x->limb[i + w + 1] : xt;
+
+        t.limb[i] = a;
+        if (k % 64 != 0)
+        {
+            t.limb[i] = slp_div_2exp(q, a, down);
+            if (b != o->zero)
+                t.limb[i] = slp_or(q, t.limb[i], slp_mul_2exp(q, b, up));
+        }
+    }
+    t.neg_nr = _range_shr(&t.neg, o, x->neg, x->neg_nr, k, 1);
+    t.pos_nr = _range_shr(&t.pos, o, x->pos, x->pos_nr, k, 0);
+    *r = t;
+}
+
+void
+_slp_words_correct(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, nn_srcptr y, slong yn, slong m)
+{
+    slp_ptr q = o->q;
+    slp_words_struct t, d, c;
+    slong n = _slp_words_size(x), k;
+    slp_val b = o->none;
+    nn_ptr z;
+
+    yn = _normal(y, yn);
+    FLINT_ASSERT(yn != 0 && x->neg_nr == 0 && x->nr >= n);
+
+    /* (it never is so great) */
+    if (x->pos_nr < yn || (x->pos_nr == yn && mpn_cmp(x->pos, y, yn) < 0))
+    {
+        slp_words_struct zero;
+
+        t = *x;
+        if (m > x->nr)
+        {
+            _slp_words_const(&zero, o, NULL, 0);
+            _slp_words_add(&t, o, x, &zero, m);
+        }
+        t.nr = m;
+        *r = t;
+        return;
+    }
+
+    _slp_words_const(&c, o, y, yn);
+    _new(&d, o, n);
+    slp_fit_length(q, n + FLINT_MIN(m, n), 2 * n + FLINT_MIN(m, n), 0);
+    for (k = 0; k < n; k++)
+        slp_sbb(q, &d.limb[k], &b, x->limb[k], (k < yn) ? c.limb[k] : o->zero, b);
+    _new(&t, o, m);
+    for (k = 0; k < m; k++)
+        t.limb[k] = (k < n) ? slp_sel(q, b, x->limb[k], d.limb[k]) : o->zero;
+
+    /* less than y, or what is left of the most */
+    t.neg = _slp_arena_alloc(o->a, sizeof(ulong));
+    t.neg_nr = 0;
+    t.pos = _slp_arena_alloc(o->a, x->pos_nr * sizeof(ulong));
+    mpn_sub(t.pos, x->pos, x->pos_nr, y, yn);
+    t.pos_nr = _normal(t.pos, x->pos_nr);
+    z = _slp_arena_alloc(o->a, yn * sizeof(ulong));
+    mpn_sub_1(z, y, yn, 1);
+    _range_max(&t.pos, &t.pos_nr, z, _normal(z, yn));
     *r = t;
 }

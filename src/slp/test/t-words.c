@@ -59,7 +59,86 @@ _words_range(fmpz_t neg, fmpz_t pos, const slp_words_struct * x)
         fmpz_set_ui_array(pos, x->pos, x->pos_nr);
 }
 
-/* Random sums and products of integers with known ranges, against fmpz: each limb, that
+enum { ADD, SUB, NEG, MUL, SQR, SHL, SHR, MULHI, CORRECT, NR_KINDS };
+
+/* An op: of values s[0] and s[1], or of s[0] and a count k or a constant y;
+ * and of a MULHI the guard limb, and the most that is missing in it. */
+typedef struct
+{
+    int op;
+    slong s[2], k;
+    ulong y[WORDS_MOST];
+    slong yn;
+    slp_val guard;
+    slong err;
+}
+_words_op_struct;
+
+static void
+_words_do(slp_words_struct * r, slp_words_ctx_struct * o, _words_op_struct * f, const slp_words_struct * u,
+        const slp_words_struct * w, slong m)
+{
+    switch (f->op)
+    {
+        case ADD: _slp_words_add(r, o, u, w, m); break;
+        case SUB: _slp_words_sub(r, o, u, w, m); break;
+        case NEG: _slp_words_neg(r, o, u, m); break;
+        case MUL: _slp_words_mul(r, o, u, w, m); break;
+        case SQR: _slp_words_sqr(r, o, u, m); break;
+        case SHL: _slp_words_shl(r, o, u, f->k, m); break;
+        case SHR: _slp_words_shr(r, o, u, f->k, m); break;
+        case MULHI: f->err = _slp_words_mulhi(r, &f->guard, o, u, w, f->k / 64, m); break;
+        default: _slp_words_correct(r, o, u, f->y, f->yn, m);
+    }
+}
+
+/* Its result v[k]; of MULHI, got if that and the guard limb may be given, else -1 */
+static void
+_words_value(fmpz * v, slong k, const _words_op_struct * f, const fmpz_t got, ulong guard)
+{
+    const fmpz * u = v + f->s[0], * w = v + f->s[1];
+    fmpz_t t;
+
+    fmpz_init(t);
+    switch (f->op)
+    {
+        case ADD: fmpz_add(v + k, u, w); break;
+        case SUB: fmpz_sub(v + k, u, w); break;
+        case NEG: fmpz_neg(v + k, u); break;
+        case MUL: fmpz_mul(v + k, u, w); break;
+        case SQR: fmpz_mul(v + k, u, u); break;
+        case SHL: fmpz_mul_2exp(v + k, u, f->k); break;
+        case SHR: fmpz_fdiv_q_2exp(v + k, u, f->k); break;
+        case MULHI:
+            /* t = what is missing, in guard limbs */
+            fmpz_mul(t, u, w);
+            fmpz_mul_2exp(t, t, 64);
+            fmpz_fdiv_q_2exp(t, t, 64 * (f->k / 64));
+            fmpz_mul_2exp(v + k, got, 64);
+            fmpz_add_ui(v + k, v + k, guard);
+            fmpz_sub(t, t, v + k);
+            if (fmpz_sgn(t) >= 0 && fmpz_cmp_si(t, f->err) <= 0)
+                fmpz_set(v + k, got);
+            else
+                fmpz_set_si(v + k, -1);
+            break;
+        default:
+            fmpz_set_ui_array(t, f->y, f->yn);
+            if (fmpz_cmp(u, t) >= 0)
+                fmpz_sub(v + k, u, t);
+            else
+                fmpz_set(v + k, u);
+    }
+    fmpz_clear(t);
+}
+
+static int
+_words_fits(const slp_words_struct * x)
+{
+    return x->nr >= _slp_words_size(x);
+}
+
+/* Random formulas in integers with known ranges, against fmpz: each limb, that
  * ranges hold, also where all is as great as it may be, and _slp_words_size. */
 TEST_FUNCTION_START(slp_words, state)
 {
@@ -82,7 +161,8 @@ TEST_FUNCTION_START(slp_words, state)
         slp_code_t f;
         fmpz neg[WORDS_IN], pos[WORDS_IN], v[WORDS_ALL];
         fmpz_t lo, hi, t;
-        int op[WORDS_ALL], s[WORDS_ALL][2], code;
+        int is_const[WORDS_IN], code;
+        _words_op_struct op[WORDS_ALL];
         slong at[WORDS_ALL + 1], k, j, run;
 
         _slp_arena_reset(&a);
@@ -96,7 +176,7 @@ TEST_FUNCTION_START(slp_words, state)
         rp = slp_output(p, SLP_MAIN);
         ap = slp_input(p, SLP_MAIN);
         slp_fit_length(p, 0, 4, 0);
-        slp_arr_len(p, rp, slp_const_z64(p, WORDS_ALL * WORDS_MOST));
+        slp_arr_len(p, rp, slp_const_z64(p, WORDS_ALL * (WORDS_MOST + 1)));
         slp_arr_len(p, ap, slp_const_z64(p, 4 * WORDS_IN));
         i0 = slp_const_z64(p, 0);
         _slp_words_init(&o, p, &a);
@@ -127,53 +207,80 @@ TEST_FUNCTION_START(slp_words, state)
             {
                 /* a constant */
                 _slp_words_const(x + k, &o, m, nr);
-                op[k] = 1;
+                is_const[k] = 1;
             }
             else
             {
                 _slp_words_set(x + k, &o, l, nr, n, 5, m, 5);
-                op[k] = 0;
+                is_const[k] = 0;
             }
         }
 
         for (k = WORDS_IN; k < WORDS_ALL; k++)
         {
+            _words_op_struct * f = op + k;
             const slp_words_struct * u, * w;
             slp_words_struct r;
-            slong m;
+            slong m, size, most = WORDS_MOST;
 
-            /* (products only of what is not too large) */
-            s[k][0] = n_randint(state, k);
-            s[k][1] = n_randint(state, k);
-            op[k] = n_randint(state, 5);
-            u = x + s[k][0];
-            w = x + s[k][1];
-            if (op[k] >= 3 && u->neg_nr + u->pos_nr + w->neg_nr + w->pos_nr > WORDS_MOST)
-                op[k] = n_randint(state, 3);
+            f->s[0] = n_randint(state, k);
+            f->s[1] = n_randint(state, k);
+            f->op = n_randint(state, NR_KINDS);
+            f->k = n_randint(state, 4) ? n_randint(state, 320) : 64 * n_randint(state, 5);
+            f->err = 0;
+            f->guard = o.zero;
+            u = x + f->s[0];
+            w = x + f->s[1];
 
-            /* what it takes, or fewer, or more, but no more than the operands are known to */
-            r = *u;
-            if (op[k] == 0) _slp_words_add(&r, &o, u, w, 1);
-            else if (op[k] == 1) _slp_words_sub(&r, &o, u, w, 1);
-            else if (op[k] == 2) _slp_words_neg(&r, &o, u, 1);
-            else _slp_words_mul(&r, &o, u, w, 1);
+            /* products and shifts only of what is not too large, */
+            size = _slp_words_size(u);
+            if ((f->op == MUL || f->op == MULHI) && size + _slp_words_size(w) > WORDS_MOST)
+                f->op = ADD;
+            if ((f->op == SQR && 2 * size > WORDS_MOST) || (f->op == SHL && size + 6 > WORDS_MOST))
+                f->op = SUB;
+            /* and those that need all of their operands, or none below 0, if so */
+            if (f->op == MULHI && (u->neg_nr != 0 || w->neg_nr != 0 || !_words_fits(u) || !_words_fits(w)))
+                f->op = MUL;
+            if (f->op == CORRECT && (u->neg_nr != 0 || !_words_fits(u) || u->pos_nr == 0 || u->pos_nr > WORDS_MOST))
+                f->op = NEG;
+            if (f->op == CORRECT)
+            {
+                fmpz_set_ui_array(t, u->pos, u->pos_nr);
+                /* (about half of the most, and at times more than it) */
+                fmpz_fdiv_q_2exp(t, t, n_randint(state, 3));
+                fmpz_add_ui(t, t, 1 + n_randint(state, 2));
+                f->yn = (fmpz_bits(t) + 63) / 64;
+                if (f->yn > WORDS_MOST)
+                    f->op = NEG;
+                else
+                    _words_get(f->y, t, f->yn);
+            }
+
+            /* no more limbs than the operands are known to */
+            if (!_words_fits(u))
+                most = u->nr;
+            if (f->op == SHR && !_words_fits(u))
+                most -= f->k / 64 + (f->k % 64 != 0);
+            if ((f->op == ADD || f->op == SUB || f->op == MUL) && !_words_fits(w))
+                most = FLINT_MIN(most, w->nr);
+            if (most < 1)
+            {
+                f->op = NEG;
+                most = u->nr;
+            }
+
+            /* what it takes, or fewer, or more */
+            _words_do(&r, &o, f, u, w, 1);
             m = _slp_words_size(&r) + (n_randint(state, 4) == 0);
-            if (n_randint(state, 4) == 0)
+            if (n_randint(state, 4) == 0 && f->op != MULHI)
                 m = 1 + n_randint(state, m);
-            m = FLINT_MIN(m, WORDS_MOST);
-            if (u->nr < _slp_words_size(u))
-                m = FLINT_MIN(m, u->nr);
-            if (op[k] != 2 && w->nr < _slp_words_size(w))
-                m = FLINT_MIN(m, w->nr);
+            m = FLINT_MIN(m, most);
 
             /* (sometimes r is an operand) */
             r = *u;
             if (n_randint(state, 2))
                 u = &r;
-            if (op[k] == 0) _slp_words_add(&r, &o, u, w, m);
-            else if (op[k] == 1) _slp_words_sub(&r, &o, u, w, m);
-            else if (op[k] == 2) _slp_words_neg(&r, &o, u, m);
-            else _slp_words_mul(&r, &o, u, w, m);
+            _words_do(&r, &o, f, u, w, m);
             x[k] = r;
             if (r.nr != m)
                 TEST_FUNCTION_FAIL("%wd limbs, not %wd\n", r.nr, m);
@@ -186,6 +293,12 @@ TEST_FUNCTION_START(slp_words, state)
             for (j = 0; j < x[k].nr; j++)
                 slp_store(p, rp, i0, (int32_t) (at[k] + j), x[k].limb[j]);
             at[k + 1] = at[k] + x[k].nr;
+            if (k >= WORDS_IN)
+            {
+                /* (guards after all the values) */
+                slp_fit_length(p, 1, 0, 0);
+                slp_store(p, rp, i0, (int32_t) (WORDS_ALL * WORDS_MOST + k), op[k].guard);
+            }
 
             /* the size: enough, and one limb less is not */
             _words_range(lo, hi, x + k);
@@ -217,14 +330,14 @@ TEST_FUNCTION_START(slp_words, state)
 
         for (run = 0; run < 6; run++)
         {
-            ulong in[4 * WORDS_IN], out[2][WORDS_ALL * WORDS_MOST], want[WORDS_MOST];
+            ulong in[4 * WORDS_IN], out[2][WORDS_ALL * (WORDS_MOST + 1)], want[WORDS_MOST];
             void * args[2];
             int z;
 
             for (k = 0; k < WORDS_IN; k++)
             {
                 /* the ends of the range at first */
-                if (op[k] == 1 || (run < 2 && (n_randint(state, 4) != 0 || run == 0)))
+                if (is_const[k] || (run < 2 && (n_randint(state, 4) != 0 || run == 0)))
                     fmpz_set(v + k, pos + k);
                 else if (run < 4 && n_randint(state, 2))
                     fmpz_neg(v + k, neg + k);
@@ -237,16 +350,6 @@ TEST_FUNCTION_START(slp_words, state)
                 }
                 _words_get(in + 4 * k, v + k, 4);
             }
-            for (k = WORDS_IN; k < WORDS_ALL; k++)
-            {
-                const fmpz * u = v + s[k][0], * w = v + s[k][1];
-
-                if (op[k] == 0) fmpz_add(v + k, u, w);
-                else if (op[k] == 1) fmpz_sub(v + k, u, w);
-                else if (op[k] == 2) fmpz_neg(v + k, u);
-                else fmpz_mul(v + k, u, w);
-            }
-
             for (z = 0; z < 1 + (code == SLP_SUCCESS); z++)
             {
                 args[0] = out[z];
@@ -257,13 +360,18 @@ TEST_FUNCTION_START(slp_words, state)
                     ((void (*)(ulong *, const ulong *)) f->entry)(out[1], in);
                 for (k = 0; k < WORDS_ALL; k++)
                 {
+                    if (k >= WORDS_IN)
+                    {
+                        fmpz_set_ui_array(t, out[z] + at[k], x[k].nr);
+                        _words_value(v, k, op + k, t, out[z][WORDS_ALL * WORDS_MOST + k]);
+                    }
                     _words_get(want, v + k, x[k].nr);
                     _words_range(lo, hi, x + k);
                     fmpz_neg(lo, lo);
                     if (mpn_cmp(want, out[z] + at[k], x[k].nr) != 0 || fmpz_cmp(v + k, lo) < 0 || fmpz_cmp(v + k, hi) > 0)
                     {
                         slp_print(p);
-                        flint_printf("\nvalue %wd of %wd limbs, op %d, %s: ", k, x[k].nr, op[k], z ? "compiled" : "run");
+                        flint_printf("\nvalue %wd of %wd limbs, op %d, %s: ", k, x[k].nr, (k < WORDS_IN) ? -1 : op[k].op, z ? "compiled" : "run");
                         fmpz_print(v + k);
                         flint_printf(" in [");
                         fmpz_print(lo);

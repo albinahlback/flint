@@ -1476,5 +1476,24 @@ void _slp_words_add(slp_words_struct * r, slp_words_ctx_struct * o, const slp_wo
 void _slp_words_sub(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, const slp_words_struct * y, slong m);
 void _slp_words_neg(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, slong m);
 void _slp_words_mul(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, const slp_words_struct * y, slong m);
+void _slp_words_sqr(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, slong m);
+
+/* The same for x 2^k and floor(x / 2^k), k >= 0.  The latter takes m limbs of x from the one
+ * of bit k on, and one more if k is not a multiple of 64. */
+void _slp_words_shl(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, slong k, slong m);
+void _slp_words_shr(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, slong k, slong m);
+
+/* The same for floor(x y / 2^(64 k)), or 1 less, for x, y >= 0 that fit their limbs: the
+ * precise high product at limb k - 1, that is the products x_i y_j with i + j >= k - 1 and the
+ * high words of those with i + j = k - 2.  Its lowest limb goes to guard, if not NULL.
+ * With e the value returned, r and the guard below it are together at most e less than
+ * floor(x y / 2^(64 (k - 1))), so that r is right if guard < 2^64 - e, which fails for about
+ * one in 2^64 / e.  e = 0 for k <= 2. */
+slong _slp_words_mulhi(slp_words_struct * r, slp_val * guard, slp_words_ctx_struct * o, const slp_words_struct * x,
+        const slp_words_struct * y, slong k, slong m);
+
+/* The same for x - y if x >= y, else x, for x >= 0 that fits its limbs, and the constant
+ * y > 0. */
+void _slp_words_correct(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_struct * x, nn_srcptr y, slong yn, slong m);
 
 #endif
