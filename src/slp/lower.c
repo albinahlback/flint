@@ -98,7 +98,9 @@
  * this is below 2^192, or 2^128 for W = 32, it is carried in as many limbs as it takes, and the
  * result of the loop is reduced.  For W = 32 and n < 2^31, a chain that would
  * take more than 2 limbs is instead kept below n 2^W, in 2: with a term of at
- * most n 2^W added, its high limb is less than 2 n, and is reduced.
+ * most n 2^W added, its high limb is less than 2 n, and is reduced.  What is carried in
+ * two limbs of 64 bits is said to carry nothing out of them by an ASSUME, which lets
+ * the target add to it by two chains (see unroll.c).
  *
  * On vectors of limbs of 64 bits that have only products of halves of them, a sum of
  * two products or more, for n < 2^62 and outside such chains, is kept in columns
@@ -958,8 +960,9 @@ _reduce(slp_lower_struct * o, const slp_val * a, int nr, const ulong * b)
     return _divide(o, hi, lo);
 }
 
-/* r = x + y, in the r->nr limbs that it fits in */
-static void
+/* r = x + y, in the r->nr limbs that it fits in; returns what is carried out of them,
+ * which is 0, or SLP_NONE if they are one */
+static slp_val
 _wide_add(slp_lower_struct * o, _wide_struct * r, const _wide_struct * x, const _wide_struct * y)
 {
     slp_ptr q = o->q;
@@ -969,7 +972,7 @@ _wide_add(slp_lower_struct * o, _wide_struct * r, const _wide_struct * x, const 
     if (r->nr == 1)
     {
         r->limb[0] = slp_add(q, x->limb[0], y->limb[0]);
-        return;
+        return SLP_NONE;
     }
     carry = _zero(o);
 
@@ -980,6 +983,7 @@ _wide_add(slp_lower_struct * o, _wide_struct * r, const _wide_struct * x, const 
 
         slp_adc(q, r->limb + i, &carry, a, b, carry);
     }
+    return carry;
 }
 
 /* r = m - y for the constant m, also setting the bound of r to m */
@@ -2988,7 +2992,11 @@ _lower_sum(slp_lower_struct * o, slp_ins_srcptr ins)
 
     if (r != NULL)
     {
-        _wide_add(o, r, x, y);
+        slp_val carry = _wide_add(o, r, x, y);
+
+        /* (for _slp_unroll, of what a loop carries in two limbs of 64 bits) */
+        if (o->acc[ins->out0] != NULL && r->nr == 2 && !r->fold && o->w == 64 && o->lanes == 1)
+            slp_assume(q, slp_not(q, carry));
         if (r->fold)
             r->limb[1] = _correct(o, r->limb[1]);
     }

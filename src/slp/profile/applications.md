@@ -553,8 +553,10 @@ model above:
   poly1305 3% slower).  Sums of two words of which an ASSUME says that they do not
   overflow are, on Zen 4, instead added to by adcx and adox in turns, for even and odd
   products (nm_dot2 from 1.87 to 1.58 for n = 256, and from 2.55 to 2.33 for n = 16).  On the
-  Xeon that takes 1.66, against 1.54, as such a loop cannot end by dec and jnz.  To be
-  done: such ASSUMEs for the sums that programs over Z/nZ are lowered to.
+  Xeon that takes 1.66, against 1.54, as such a loop cannot end by dec and jnz.  Sums
+  that programs over Z/nZ are lowered to say so where the length is known to be small
+  enough for two limbs (zdot50_m from 1.86 to 1.59 on Zen 4 for n = 256, and from 2.52 to 2.37
+  for n = 16), as it also is in the loops over what vectors leave.
 - **the mark of independence proved**, instead of only trusted
   (slp_loop_independent; slp_run checks it when debugging), at least in
   simple cases.

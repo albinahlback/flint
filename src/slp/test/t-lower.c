@@ -1314,6 +1314,71 @@ _lower_doubles_late(void)
     }
 }
 
+/* What a loop carries in two limbs is said to carry nothing out of them, also where it
+ * nearly does: with 16 products a[i]^2, 1 or 2 an iteration, and a[0], for n just below 2^62 and
+ * a[i] = n - 1.  Not for a greater n, where it takes three limbs. */
+static void
+_lower_tight(flint_rand_t state)
+{
+    slong k, i;
+
+    for (k = 0; k < 40; k++)
+    {
+        ulong n = (k % 4 < 2) ? (UWORD(1) << 62) - 1 - 2 * n_randint(state, 1 + k)
+                              : (UWORD(1) << 62) + 1 + 2 * n_randint(state, 1 + k), x[16];
+        int two = k % 2, wide = k % 4 >= 2;
+        int64_t most = two ? 8 : 16, len;
+        gr_ctx_t ctx, limb;
+        slp_t p, q;
+        slp_arr ap;
+        slp_val m, s, i0;
+        slp_loop l;
+
+        _lower_ctx(ctx, limb, n, 64, 64);
+        slp_init(p, ctx);
+        slp_init(q, limb);
+        slp_fit_length(p, 40, 40, 20);
+        ap = slp_input(p, SLP_MAIN);
+        m = slp_scalar(p, SLP_Z64);
+        slp_arr_len(p, ap, slp_const_z64(p, 16));
+        slp_assume(p, slp_le(p, m, slp_const_z64(p, most)));
+        i0 = slp_const_z64(p, 0);
+        s = slp_load(p, ap, i0, 0);
+        l = slp_loop_begin(p, m, 0, 1, 1, &s);
+        s = slp_load(p, ap, l.index, 0);
+        s = slp_fma(p, s, s, slp_loop_carried(l, 0));
+        if (two)
+        {
+            slp_val y = slp_load(p, ap, l.index, 8);
+
+            s = slp_fma(p, y, y, s);
+        }
+        slp_loop_end(p, l, &s, &s);
+        slp_return(p, s);
+
+        if (_lower(q, p, 0) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS)
+            _lower_fail(p, q, n, "a sum near 2^128 not lowered");
+        /* (the fact on m is there too) */
+        if (_lower_carried(q) != (wide ? 3 : 2) || _lower_count(q, SLP_OP_ASSUME) != 1 + (wide ? 0 : 1 + two))
+            _lower_fail(p, q, n, "a sum near 2^128: not the facts on its carries");
+        for (len = 0; len <= most; len++)
+        {
+            uint64_t r[2][2] = { { 0, 0 }, { 0, 0 } };
+            void * args[2] = { x, &len };
+
+            for (i = 0; i < 16; i++)
+                x[i] = n - 1;
+            if (slp_run(r[0], p, args, SLP_RUN_DEBUG) != GR_SUCCESS
+                    || slp_run(r[1], q, args, SLP_RUN_DEBUG) != GR_SUCCESS || r[0][0] != r[1][0])
+                _lower_fail(p, q, n, "a sum near 2^128: wrong, or a fact that does not hold");
+        }
+        slp_clear(q);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+        gr_ctx_clear(limb);
+    }
+}
+
 TEST_FUNCTION_START(slp_lower, state)
 {
 #if FLINT_BITS == 64
@@ -1585,6 +1650,7 @@ TEST_FUNCTION_START(slp_lower, state)
         {
             _lower_doubles_copy();
             _lower_doubles_late();
+            _lower_tight(state);
         }
         if (k0 == 1 && (_slp_lower_has_doubles(UINT32_MAX) || !_slp_lower_has_doubles((UWORD(1) << 32) + 1)
                     || !_slp_lower_has_doubles((UWORD(1) << 50) - 1) || _slp_lower_has_doubles((UWORD(1) << 50) + 1)
