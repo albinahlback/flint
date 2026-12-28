@@ -4951,7 +4951,7 @@ typedef struct
     const char * name;
     void (* build)(slp_t p, gr_ctx_t ctx, slong n);
     slong n;
-    slong m;            /* a multiple of 64, the most lanes */
+    slong m;            /* a last block that is not full is padded, and its time counted */
     int nr_args;
     batch_arg args[BATCH_ARGS];
     int nr_ret;         /* 0 or 1, a MAIN value */
@@ -5454,7 +5454,8 @@ _batch_version_init(batch_version * V, const slp_plan_t plan, void * f, const ba
         else if (k < K->nr_args)
             V->word[nr++] = (uint64_t) K->n;
     }
-    V->word[nr++] = (uint64_t) K->m;
+    /* (the lanes are to divide it: the last block is whole, as in the arrays) */
+    V->word[nr++] = (uint64_t) ((K->m + plan->lanes - 1) / plan->lanes * plan->lanes);
     V->fn.f = f;
     V->fn.k = (int) nr;
 }
