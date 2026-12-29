@@ -271,11 +271,12 @@ Found by the kernels in p-bench, in code the compiler can already make
   code fits in the cache.
 - **one-limb sums in several registers**, added at the end (zdot21_m, see
   "Programs over Z/nZ in p-bench"): done only by vectors, of 32-bit limbs.
-- **constants of straight-line code made once**: a constant used several
-  times outside loops is still made at each use (the twiddles of the
-  FFT codelets; the inverses and moduli of mat_nmod and fq_mul, 176 movk
-  in a 4 x 4 product; and n's limbs in reductions of several limbs, 240 of 451 instructions
-  in Montgomery's of 6 limbs).
+- **constants of straight-line code**: made once since 2026-12-29 (_slp_isel_constants), if by
+  two instructions or more, or of 64 bits on x86-64, with no label or end of a loop
+  between.  mat_nmod 4 0.80 of the time on M4 and 0.88 on Zen 4, fq_mul 8 0.84 on M4, dfft 16
+  0.73 on Zen 4.  zmul62 takes 1.12 on Zen 4 in p-bench, but the same as before when its
+  loop is timed alone: not explained.  On x86-64 a constant spilled is made again; a slot
+  instead gave shorter code, and no gain.
 - **andn and bic from not and and**, and **fewer spills of many live
   values on x86**, the pointers to arrays among them (keccak, see
   "Integer kernels in p-bench").
@@ -611,12 +612,18 @@ longer if need be.  Left:
   which nothing looks for.
 
 Montgomery's (2026-12-29), all residues taken to be in that form, against Barrett's, for
-BLS12-381's p, cycles on M4 and Zen 4: product 82, 142
-against 86, 153; F_p^2 235, 425 against 236, 404; F_p^12 3915, 8140 against 4020, 8560.  Rows of it took 3 additions a product until they
-were summed as networks of their own (_levels in columns.c).  What holds both back is that
-constants are made again at each use: 240 of 451 instructions of a reduction of 6 limbs on
-M4.  By hand on Zen 4, with n read from memory and the two chains of a row in turns, it takes
-about 3/4 of the time.
+BLS12-381's p, cycles, with constants made once:
+
+|        | M4, Barrett | M4, Montgomery | Zen 4, Barrett | Zen 4, Montgomery |
+|--------|------|------|------|------|
+| product | 72 | 73 | 153 | 147 |
+| F_p^2 product | 203 | 246 | 408 | 430 |
+| F_p^12 product | 3970 | 3800 | 8640 | 8220 |
+
+For 128 bits a product takes 15 and 10 on M4, 27 and 18 on Zen 4.  Rows of the reduction
+took 3 additions a product until they were summed as networks of their own (_levels in
+columns.c).  On Zen 4 a reduction of 6 limbs alone takes 85; by hand, with the two chains of
+a row in turns, about 3/4 of that, which is what is left to do there.
 
 A way to reduce says what range it takes, what range it leaves, and what it is
 estimated to cost; the pass picks among those that n allows.  Measured before starting

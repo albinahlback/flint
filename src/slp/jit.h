@@ -654,6 +654,10 @@ void _slp_isel_schedule(slp_mir_ptr m, slong top, const uint32_t * cin, slong nr
  * vtop is the number of virtual registers at top. */
 void _slp_isel_hoist(slp_mir_ptr m, slong top, slong vtop, slp_arena_ptr a);
 
+/* Replaces constants that m makes in straight-line code, by several instructions or a wide
+ * immediate, by the same ones made not long before. */
+void _slp_isel_constants(slp_mir_ptr m, slp_arena_ptr a);
+
 /* Scheduling (sched.c) ******************************************************/
 
 /* The dependency graph of nr instructions: the successors of instruction i

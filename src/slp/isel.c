@@ -1434,3 +1434,144 @@ _slp_isel_hoist(slp_mir_ptr m, slong top, slong vtop, slp_arena_ptr a)
     memcpy(m->ins + top, buf, i * sizeof(slp_mins_struct));
     m->nr_ins = top + i;
 }
+
+/* Constants of straight-line code *********************************************/
+
+/* isel makes a constant wherever it is used.  Here a constant is a register
+ * defined once and not given before, by a target op that takes no uses and
+ * that the hook constant takes, or by a pure one whose uses are all
+ * constants, as movk after movz.
+ *
+ * One made again is replaced by the last one made of the same value (by
+ * the same ops) if
+ *
+ *   - that is made or used after the last label before, so that it is made
+ *     whichever way the code got here, and after the end of the last loop,
+ *     which it would otherwise take a register through;
+ *   - it is made or used at most CONSTANT_REACH instructions before;
+ *   - it takes two instructions or more, or an immediate of 64 bits on
+ *     x86-64: others are not worth a register;
+ *   - no tied op writes the register, as movk that of movz.
+ *
+ * What is then without a use goes with _slp_mir_dce.  Where registers are
+ * too few, the spiller makes a constant of one instruction again, and gives
+ * others a slot. */
+#define CONSTANT_REACH 200
+
+void
+_slp_isel_constants(slp_mir_ptr m, slp_arena_ptr a)
+{
+    const slp_backend_struct * B = _slp_backend(m->arch);
+    slong nr_vreg = m->nr_vreg, ix, k, i, mask, nr = 0;
+    slong * table, * last;
+    uint32_t * first, * now, * rep;
+    uint8_t * ndef, * taken, * cost, * seen;
+
+    if (B->constant == NULL)
+        return;
+
+    ndef = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1));
+    taken = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1));
+    cost = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1));
+    memset(ndef, 0, nr_vreg);
+    memset(taken, 0, nr_vreg);
+    memset(cost, 0, nr_vreg);
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        const uint32_t * o = m->opnd + x->opnd;
+
+        for (k = 0; k < x->nr_def; k++)
+            ndef[o[k]] = FLINT_MIN(ndef[o[k]] + 1, 2);
+        if (_tied(m, x))
+            taken[o[x->nr_def]] = 1;
+        nr += (x->op >= SLP_MIR_TARGET && x->nr_use == 0 && x->nr_def == 1
+                && B->constant(x->op));
+    }
+    if (nr < 2)
+        return;
+
+    /* first[v], for a constant v: the first of the same value;
+       now[v], for a first one v: the last one made that is shared;
+       last[v]: where v was last made or used;
+       rep[v]: what v is replaced by */
+    first = _slp_arena_alloc(a, nr_vreg * sizeof(uint32_t));
+    now = _slp_arena_alloc(a, nr_vreg * sizeof(uint32_t));
+    rep = _slp_arena_alloc(a, nr_vreg * sizeof(uint32_t));
+    last = _slp_arena_alloc(a, nr_vreg * sizeof(slong));
+    for (k = 0; k < nr_vreg; k++)
+    {
+        first[k] = rep[k] = (uint32_t) k;
+        now[k] = SLP_NONE;
+        last[k] = -1;
+    }
+    for (mask = 1; mask < 2 * m->nr_ins; mask = 2 * mask + 1)
+        ;
+    table = _slp_arena_alloc(a, (mask + 1) * sizeof(slong));
+    for (i = 0; i <= mask; i++)
+        table[i] = -1;
+
+    seen = _slp_arena_alloc(a, FLINT_MAX(m->nr_label, 1));
+    memset(seen, 0, FLINT_MAX(m->nr_label, 1));
+
+    nr = 0;                     /* (the last label or end of a loop) */
+    for (ix = 0; ix < m->nr_ins; ix++)
+    {
+        const slp_mins_struct * x = m->ins + ix;
+        uint32_t * o = m->opnd + x->opnd, v, u;
+        slong c = 1;
+        int ok;
+
+        if (x->op == SLP_MIR_LABEL)
+        {
+            nr = ix;
+            seen[x->aux] = 1;
+        }
+        else if (x->op >= SLP_MIR_TARGET
+                && (_slp_mop_info(m, x->op)->flags & SLP_MOP_BRANCH) && seen[x->aux])
+            nr = ix;
+
+        for (k = x->nr_def; k < x->nr_def + x->nr_use; k++)
+        {
+            o[k] = rep[o[k]];
+            last[o[k]] = ix;
+        }
+
+        if (x->op < SLP_MIR_TARGET || x->nr_def != 1 || ndef[v = o[0]] != 1
+                || m->vreg[v].reg != SLP_NOREG
+                || (m->vreg[v].flags & ~SLP_VREG_WIDE) != 0 || m->vreg[v].cls == SLP_RC_FLAGS)
+            continue;
+        ok = (x->nr_use == 0) ? B->constant(x->op)
+            : !(_slp_mop_info(m, x->op)->flags & _IMPURE);
+        for (k = 0; k < x->nr_use && ok; k++)
+        {
+            ok = (cost[o[1 + k]] != 0);
+            c += cost[o[1 + k]];
+        }
+        if (!ok)
+            continue;
+        cost[v] = (uint8_t) FLINT_MIN(c, 100);
+        if (m->arch == SLP_ARCH_X86_64 && x->nr_use == 0
+                && (x->imm < INT32_MIN || x->imm > (int64_t) UINT32_MAX))
+            cost[v] = 2;
+
+        for (i = (slong) (_hash(m, x, first) & (ulong) mask); table[i] >= 0; i = (i + 1) & mask)
+            if (_same(m, x, m->ins + table[i], first))
+                break;
+        if (table[i] >= 0)
+            first[v] = m->opnd[m->ins[table[i]].opnd];
+        else
+            table[i] = ix;
+
+        if (taken[v] || cost[v] < 2)
+            continue;
+        u = now[first[v]];
+        if (u != SLP_NONE && last[u] >= nr && last[u] >= ix - CONSTANT_REACH)
+            rep[v] = u;
+        else
+        {
+            now[first[v]] = v;
+            last[v] = ix;
+        }
+    }
+}

@@ -883,6 +883,7 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     status = B->isel(&c->mir, &c->work, t, &c->arena);
     if (status == SLP_SUCCESS)
     {
+        _slp_isel_constants(&c->mir, &c->arena);
         _slp_mir_dce(&c->mir, &c->arena);
         if (B->fold != NULL)
             B->fold(&c->mir, &c->arena);
