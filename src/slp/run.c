@@ -36,7 +36,10 @@
  * among them is a carried value, which the copy may overwrite before
  * reading it; else CLS_MAIN.  A SEAM has CLS_WORD if its values are
  * words, else CLS_MAIN, and a LOOP_BEGIN has CLS_WORD if its loop has
- * SEAMs.  Everything else has CLS_NONE. */
+ * SEAMs.  Everything else has CLS_NONE.
+ *
+ * Each function has values of its own, set up at its first call and used by
+ * all later ones, as none is called while it runs. */
 
 enum { CLS_NONE, CLS_WORD, CLS_Z64, CLS_CARRY, CLS_LIMB, CLS_UINT, CLS_FLOAT, CLS_MAIN, CLS_SWAP };
 
@@ -86,9 +89,13 @@ _indep_struct;
  * float ring (as the bits of the double, or of the float in the low half),
  * are stored as words in w; other MAIN values in the gr vector m.  Both are
  * indexed by value, and by lane: lane l of value v is at v + l nr_vals. */
-typedef struct
+typedef struct slp_runner
 {
     slp_srcptr p;
+    struct slp_runner * main;   /* that of the program */
+    struct slp_runner * func;   /* of the program: those of its functions, with
+                                   p = NULL before the first call; or NULL */
+    const uint32_t * ret;       /* the slots of the RETURN that ended it */
     gr_ctx_struct * ctx;
     slong sz;
     int limb;               /* over the limb ring, its width w, else 0 */
@@ -131,9 +138,9 @@ _indep_free(_indep_struct * d)
     flint_free(d);
 }
 
-/* Frees what slp_run allocated. */
+/* Frees what slp_run allocated for R, */
 static void
-_clear(slp_runner * R)
+_clear_one(slp_runner * R)
 {
     _indep_free(R->ind);
     if (R->nr_gr != 0)
@@ -142,11 +149,32 @@ _clear(slp_runner * R)
         flint_free(R->mem);
 }
 
+/* and for the program and all of its functions. */
+static void
+_clear(slp_runner * R)
+{
+    slong f;
+
+    R = R->main;
+    if (R->func != NULL)
+    {
+        for (f = 0; f < R->p->funcs->nr; f++)
+            if (R->func[f].p != NULL)
+                _clear_one(R->func + f);
+        flint_free(R->func);
+    }
+    _clear_one(R);
+}
+
 /* (the throw may be caught) */
 FLINT_NORETURN static void
 _fail(slp_runner * R, slong ix, const char * what)
 {
+    slp_func f = R->p->func;
+
     _clear(R);
+    if (f != SLP_NONE)
+        flint_throw(FLINT_ERROR, "slp_run: function %wd, instruction %wd: %s\n", (slong) f, ix, what);
     flint_throw(FLINT_ERROR, "slp_run: instruction %wd: %s\n", ix, what);
 }
 
@@ -357,6 +385,7 @@ _decode(slp_runner * R, int64_t * stack)
         switch (op)
         {
             case SLP_OP_RETURN:
+            case SLP_OP_CALL:
             case SLP_OP_ASSUME:
                 break;
             case SLP_OP_LOOP_BEGIN:
@@ -455,9 +484,9 @@ _decode(slp_runner * R, int64_t * stack)
     }
 }
 
-/* Copies the arguments and constants into their slots. */
+/* Copies the arguments into their slots. */
 static int
-_load_entry(slp_runner * R, void * const * args, int debug)
+_load_args(slp_runner * R, void * const * args, int debug)
 {
     slp_srcptr p = R->p;
     slong ix;
@@ -489,6 +518,17 @@ _load_entry(slp_runner * R, void * const * args, int debug)
                     status |= gr_set(M(v), args[ix], R->ctx);
         }
     }
+
+    return status;
+}
+
+/* Copies the constants into their slots, where nothing writes. */
+static int
+_load_constants(slp_runner * R)
+{
+    slp_srcptr p = R->p;
+    slong ix;
+    int status = GR_SUCCESS;
 
     for (ix = 0; ix < p->nr_vals; ix++)
     {
@@ -1334,6 +1374,8 @@ _run_lanes(slp_runner * R, slong ix, int debug)
     return status;
 }
 
+FLINT_STATIC_NOINLINE int _call(slp_runner * R, slong ix, const uint32_t * s, slp_val r, int debug);
+
 /* Runs the decoded program from instruction 0.  Only the cases that may
  * fail check the status, through TRY. */
 #define TRY(expr) do { int _st = (expr); if (_st != GR_SUCCESS) return _st; } while (0)
@@ -1359,7 +1401,13 @@ _run(uint64_t * ret, slp_runner * R, int debug)
             case CODE(CLS_NONE, SLP_OP_RETURN):
                 if (ret != NULL && s[0] != SLP_NONE) ret[0] = _ret_word(R, s[0]);
                 if (ret != NULL && s[1] != SLP_NONE) ret[1] = _ret_word(R, s[1]);
+                R->ret = s;
                 return GR_SUCCESS;
+
+            case CODE(CLS_NONE, SLP_OP_CALL):
+                TRY(_call(R, ix, s, r, debug));
+                ix++;
+                break;
 
             case CODE(CLS_NONE, SLP_OP_LOOP_BEGIN):
             {
@@ -1739,20 +1787,123 @@ _run(uint64_t * ret, slp_runner * R, int debug)
 FLINT_STATIC_NOINLINE int _run_fast(uint64_t * ret, slp_runner * R) { return _run(ret, R, 0); }
 FLINT_STATIC_NOINLINE int _run_debug(uint64_t * ret, slp_runner * R) { return _run(ret, R, 1); }
 
-/* Programs whose scratch fits in this many bytes run without allocating. */
+/* Sets R up to run p, the program of main or one of its functions, but for
+ * its arguments, in the size bytes at stack if that is enough. */
+static int
+_setup(slp_runner * R, slp_srcptr p, slp_runner * main, uint64_t * stack, slong size, int debug)
+{
+    slong ix, nr_tmp = 1, nr_main = 0, nr_ins = FLINT_MAX(p->nr_ins, 1);
+    slong lanes = 1, nr_vals;
+    slong gr_bytes, bytes;
+    char * mem;
+
+    R->p = p;
+    R->main = main;
+    R->func = NULL;
+    R->ret = NULL;
+    R->ctx = p->ctx;
+    R->sz = p->ctx->sizeof_elem;
+    R->limb = _slp_ctx_limb(p->ctx);
+    R->mask = (R->limb == 64) ? UWORD_MAX : (UWORD(1) << R->limb) - 1;
+    R->flt = _slp_ctx_float(p->ctx);
+    R->ind = debug ? _indep_new(p) : NULL;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_LOOP_END || p->ins[ix].op == SLP_OP_DO_END)
+            nr_tmp = FLINT_MAX(nr_tmp, p->ins[ix].nr_in);
+
+    for (ix = 0; ix < p->nr_vals; ix++)
+        lanes = FLINT_MAX(lanes, p->vals[ix].lanes);
+    R->lanes = lanes;
+    nr_vals = lanes * p->nr_vals;
+    nr_tmp *= lanes;
+
+    if (!R->limb && !R->flt)
+        for (ix = 0; ix < p->nr_vals && nr_main == 0; ix++)
+            nr_main = (p->vals[ix].type == SLP_MAIN);
+
+    /* One block: the MAIN values and their temporaries as a gr vector,
+       unless there are none, then the words, ordered by decreasing
+       alignment.  The stack for _decode shares its room with trip, which
+       is only written while running. */
+    gr_bytes = nr_main ? (nr_vals + nr_tmp) * R->sz : 0;
+    gr_bytes = (gr_bytes + 7) & ~(slong) 7;
+    bytes = gr_bytes
+          + (nr_vals + nr_tmp + nr_ins) * sizeof(uint64_t)
+          + p->nr_arrs * sizeof(void *)
+          + nr_ins * sizeof(slp_dins_struct);
+    mem = (bytes <= size) ? (char *) stack : flint_malloc(bytes);
+
+    R->mem = mem;
+    R->on_heap = (mem != (char *) stack);
+    R->nr_gr = nr_main ? nr_vals + nr_tmp : 0;
+    R->m = nr_main ? (gr_ptr) mem : NULL;
+    R->tm = nr_main ? GR_ENTRY(R->m, nr_vals, R->sz) : NULL;
+    R->w = (uint64_t *) (mem + gr_bytes);
+    R->tw = R->w + nr_vals;
+    R->trip = (int64_t *) (R->tw + nr_tmp);
+    R->base = (void **) (R->trip + nr_ins);
+    R->dins = (slp_dins_struct *) (R->base + p->nr_arrs);
+
+    if (nr_main)
+        _gr_vec_init(R->m, nr_vals + nr_tmp, R->ctx);
+
+    _decode(R, R->trip);
+    return _load_constants(R);
+}
+
+/* Runs instruction ix of R, a CALL of slots s and first result r.  (Not
+ * inlined, as it would take registers from _run.) */
+FLINT_STATIC_NOINLINE int
+_call(slp_runner * R, slong ix, const uint32_t * s, slp_val r, int debug)
+{
+    slp_ins_srcptr ins = R->p->ins + ix;
+    slp_runner * G = R->main->func + s[ins->nr_in];
+    slong k;
+    int status = GR_SUCCESS;
+
+    if (G->p == NULL)
+        status = _setup(G, R->p->funcs->body[s[ins->nr_in]], R->main, NULL, 0, debug);
+
+    for (k = 0; k < ins->nr_in; k++)
+    {
+        slp_val v = G->p->args[k].idx;
+
+        if (_is_word(R, s[k]))
+            G->w[v] = W(s[k]);
+        else
+            status |= gr_set(GR_ENTRY(G->m, v, R->sz), M(s[k]), R->ctx);
+    }
+
+    if (status == GR_SUCCESS)
+        status = debug ? _run_debug(NULL, G) : _run_fast(NULL, G);
+
+    for (k = 0; k < ins->nr_out && status == GR_SUCCESS; k++)
+    {
+        if (_is_word(R, r + k))
+            W(r + k) = G->w[G->ret[k]];
+        else
+            status = gr_set(M(r + k), GR_ENTRY(G->m, G->ret[k], R->sz), R->ctx);
+    }
+
+    return status;
+}
+
+/* Programs whose scratch fits in this many bytes run without allocating
+   (if they call no functions). */
 #define SLP_RUN_STACK 2048
 
 int
 slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags)
 {
     slp_runner R;
-    slong ix, nr_tmp = 1, nr_main = 0, nr_ins = FLINT_MAX(p->nr_ins, 1);
-    slong lanes = 1, nr_vals;
-    slong gr_bytes, bytes;
+    slong ix;
     int debug = (flags & SLP_RUN_DEBUG) != 0;
     int status;
     uint64_t stack[SLP_RUN_STACK / sizeof(uint64_t)];
-    char * mem;
+
+    if (p->func != SLP_NONE)
+        flint_throw(FLINT_ERROR, "slp_run: the body of a function, not a program\n");
 
     if (debug)
     {
@@ -1763,60 +1914,14 @@ slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags)
             flint_throw(FLINT_ERROR, "slp_run: invalid program (error %d at %wd)\n", code, where);
     }
 
-    R.p = p;
-    R.ctx = p->ctx;
-    R.sz = p->ctx->sizeof_elem;
-    R.limb = _slp_ctx_limb(p->ctx);
-    R.mask = (R.limb == 64) ? UWORD_MAX : (UWORD(1) << R.limb) - 1;
-    R.flt = _slp_ctx_float(p->ctx);
-    R.ind = debug ? _indep_new(p) : NULL;
-
-    for (ix = 0; ix < p->nr_ins; ix++)
-        if (p->ins[ix].op == SLP_OP_LOOP_END || p->ins[ix].op == SLP_OP_DO_END)
-            nr_tmp = FLINT_MAX(nr_tmp, p->ins[ix].nr_in);
-
-    for (ix = 0; ix < p->nr_vals; ix++)
-        lanes = FLINT_MAX(lanes, p->vals[ix].lanes);
-    R.lanes = lanes;
-    nr_vals = lanes * p->nr_vals;
-    nr_tmp *= lanes;
-
-    if (!R.limb && !R.flt)
-        for (ix = 0; ix < p->nr_vals && nr_main == 0; ix++)
-            nr_main = (p->vals[ix].type == SLP_MAIN);
-
-    /* One block: the MAIN values and their temporaries as a gr vector,
-       unless there are none, then the words, ordered by decreasing
-       alignment.  The stack for _decode shares its room with trip, which
-       is only written while running. */
-    gr_bytes = nr_main ? (nr_vals + nr_tmp) * R.sz : 0;
-    gr_bytes = (gr_bytes + 7) & ~(slong) 7;
-    bytes = gr_bytes
-          + (nr_vals + nr_tmp + nr_ins) * sizeof(uint64_t)
-          + p->nr_arrs * sizeof(void *)
-          + nr_ins * sizeof(slp_dins_struct);
-    mem = (bytes <= SLP_RUN_STACK) ? (char *) stack : flint_malloc(bytes);
-
-    R.mem = mem;
-    R.on_heap = (mem != (char *) stack);
-    R.nr_gr = nr_main ? nr_vals + nr_tmp : 0;
-    R.m = nr_main ? (gr_ptr) mem : NULL;
-    R.tm = nr_main ? GR_ENTRY(R.m, nr_vals, R.sz) : NULL;
-    R.w = (uint64_t *) (mem + gr_bytes);
-    R.tw = R.w + nr_vals;
-    R.trip = (int64_t *) (R.tw + nr_tmp);
-    R.base = (void **) (R.trip + nr_ins);
-    R.dins = (slp_dins_struct *) (R.base + p->nr_arrs);
-
-    if (nr_main)
-        _gr_vec_init(R.m, nr_vals + nr_tmp, R.ctx);
+    status = _setup(&R, p, &R, stack, SLP_RUN_STACK, debug);
+    if (p->funcs != NULL && p->funcs->nr != 0)
+        R.func = flint_calloc(p->funcs->nr, sizeof(slp_runner));
 
     for (ix = 0; ix < p->nr_arrs; ix++)
         R.base[ix] = args[p->arrs[ix].arg];
 
-    _decode(&R, R.trip);
-
-    status = _load_entry(&R, args, debug);
+    status |= _load_args(&R, args, debug);
     if (status == GR_SUCCESS)
         status = debug ? _run_debug(ret, &R) : _run_fast(ret, &R);
 

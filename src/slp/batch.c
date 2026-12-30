@@ -288,10 +288,23 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
     slong k, ix, nr_slots = 4, nr_ins = p->nr_ins;
     slp_ins_srcptr ret = NULL;
     slp_arena_struct a;
-    int w = plan->lanes;
+    int w = plan->lanes, status;
 
     if (!plan->batch || w < 1 || plan->nr_args != p->nr_args)
         return SLP_ERR_ARG;
+
+    /* (the bodies of functions in place of their calls) */
+    if (_slp_has_op(p, SLP_OP_CALL))
+    {
+        slp_t t;
+
+        slp_init(t, p->ctx);
+        status = slp_inline(t, p);
+        if (status == SLP_SUCCESS)
+            status = slp_batch(q, t, plan);
+        slp_clear(t);
+        return status;
+    }
 
     for (ix = 0; ix < nr_ins; ix++)
     {

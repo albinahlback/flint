@@ -46,13 +46,21 @@
  * times; this bound takes the place of the trip count.
  *
  * Outside loops, an arm of an if may end with an early return.  A block
- * ending with an if whose arms both return ends there. */
+ * ending with an if whose arms both return ends there.
+ *
+ * Functions are made before what calls them, as programs of their own, with a
+ * spec of their arguments, into which a call guards what it passes.  What they
+ * may return, the ranges of the operands of all their RETURNs, is then known
+ * of the results of calls. */
 
 #define MAIN_NZ  1               /* known to be nonzero */
 #define MAIN_ODD 2               /* known to be odd */
 
 #define CONST_PERMILLE 100      /* operands that are new constants */
 #define SINK_PERMILLE 750       /* stores and returns of unused values */
+
+#define MAX_RET 6               /* values returned by a function */
+#define MAX_WORK 10000          /* instructions run in the calls of a body */
 
 /* Rings *********************************************************************/
 
@@ -168,6 +176,7 @@ slp_randtest_opts_init(slp_randtest_opts_ptr o, gr_ctx_t ctx, int preset)
     o->w_op[SLP_OP_LOAD_IF] = 2;
     o->w_op[SLP_OP_STORE_IF] = 2;
     o->w_op[SLP_OP_BITS] = 2;
+    o->w_op[SLP_OP_CALL] = 40;
 
     if (preset == SLP_RAND_LOOP || preset == SLP_RAND_NEST || preset == SLP_RAND_MIXED)
     {
@@ -222,6 +231,18 @@ _spec_push(slp_randtest_spec_t spec)
 
 /* Generator state ***********************************************************/
 
+/* A function that may be called. */
+typedef struct
+{
+    slp_srcptr p;
+    slp_randtest_spec_t spec;
+    int nr_ret;
+    int64_t ret_lo[MAX_RET];    /* as lo and hi of slp_gen, of what it returns */
+    int64_t ret_hi[MAX_RET];
+    double work;                /* at most so many instructions are run */
+}
+slp_gen_func;
+
 typedef struct
 {
     slp_ptr p;
@@ -272,11 +293,21 @@ typedef struct
     ulong w_loop;
     ulong w_do;
     ulong w_if;
+    ulong w_call;
+
+    const slp_gen_func * func;  /* the functions that may be called */
+    slong nr_func;
+    double times;               /* how often this place is come to, at most, */
+    double max_times;           /* the largest that this was, */
+    double work;                /* and instructions run in calls, at most */
 
     slp_val sizes[2];           /* size arguments */
 
     int nr_ret;
-    uint8_t ret_type[2];
+    uint8_t ret_type[MAX_RET];
+    int64_t ret_lo[MAX_RET];
+    int64_t ret_hi[MAX_RET];
+    int any_ret;                /* there was a RETURN */
 }
 slp_gen;
 
@@ -1684,6 +1715,80 @@ _declare(slp_gen * g)
     }
 }
 
+/* Calls *********************************************************************/
+
+/* A value for a size argument with spec a. */
+static slp_val
+_size_into(slp_gen * g, slp_randtest_arg_srcptr a)
+{
+    /* the sizes are m0 + k mult for 0 <= k <= K */
+    int64_t m0 = ((a->lo + a->mult - 1) / a->mult) * a->mult, K = (a->hi - m0) / a->mult;
+    int b = FLINT_BIT_COUNT(K + 1) - 1;
+    slp_val v, c;
+
+    if (b == 0 || _n_randint(g->state, 4) == 0)
+        return _z64_const(g, m0 + a->mult * (int64_t) _n_randint(g->state, K + 1));
+
+    v = _z64_fit_nonneg(g, _pick(g, SLP_Z64), _n_randint(g->state, b + 1));
+    if (a->mult != 1)
+    {
+        c = _z64_const(g, a->mult);
+        _room(g);
+        v = _res(g, slp_mul(g->p, v, c), g->lo[v] * a->mult, g->hi[v] * a->mult);
+    }
+    c = _z64_const(g, m0);
+    _room(g);
+    return _res(g, slp_add(g->p, v, c), g->lo[v] + m0, g->hi[v] + m0);
+}
+
+/* A call of a random function, or a MOVE if none is short enough. */
+static void
+_gen_call(slp_gen * g)
+{
+    const slp_gen_func * f;
+    slp_val * args, res[MAX_RET];
+    slong k, nr = 0, pick;
+
+#define CALL_OK(f) (g->work + g->times * (f)->work <= MAX_WORK)
+    for (k = 0; k < g->nr_func; k++)
+        nr += CALL_OK(g->func + k);
+    if (nr == 0)
+    {
+        _gen_z64(g, SLP_OP_MOVE);
+        return;
+    }
+    pick = _n_randint(g->state, nr);
+    for (k = 0; ; k++)
+        if (CALL_OK(g->func + k) && pick-- == 0)
+            break;
+#undef CALL_OK
+    f = g->func + k;
+    g->work += g->times * f->work;
+
+    args = flint_malloc((f->p->nr_args + 1) * sizeof(slp_val));
+    for (k = 0; k < f->p->nr_args; k++)
+    {
+        slp_randtest_arg_srcptr a = f->spec->args + k;
+        int t = f->p->vals[f->p->args[k].idx].type;
+
+        if (a->kind == SLP_RAND_ARG_SIZE)
+            args[k] = _size_into(g, a);
+        else if (t == SLP_Z64)
+            args[k] = _z64_into(g, _pick(g, t), a);
+        else if (t == SLP_MAIN)
+            args[k] = _main_fit(g, _pick(g, t), a->hi);
+        else
+            args[k] = _pick(g, t);
+        g->used[args[k]] = 1;
+    }
+
+    slp_fit_length(g->p, 1, f->nr_ret, 1 + f->p->nr_args);
+    slp_call(g->p, res, f->p->func, args);
+    for (k = 0; k < f->nr_ret; k++)
+        _res(g, res[k], f->ret_lo[k], f->ret_hi[k]);
+    flint_free(args);
+}
+
 /* Driver ********************************************************************/
 
 /* Steps are drawn in two stages: an instruction, a load, a store or a
@@ -1986,6 +2091,7 @@ _gen_loop(slp_gen * g, slong end)
     slp_val * next = init + nr_c, * res = next + nr_c;
     slp_val n, tri, idx;
     slong mark[SLP_TYPE_COUNT];
+    double times = g->times;
     int32_t min, mult;
     int t;
     slp_loop l;
@@ -2016,6 +2122,8 @@ _gen_loop(slp_gen * g, slong end)
     g->fr_tri[g->depth] = tri;
     g->depth++;
     g->nest++;
+    g->times *= g->hi[n];
+    g->max_times = FLINT_MAX(g->max_times, g->times);
 
     _gen_block(g, end);
 
@@ -2036,6 +2144,7 @@ _gen_loop(slp_gen * g, slong end)
 
     g->depth--;
     g->nest--;
+    g->times = times;
 
     slp_fit_length(p, 1, nr_c, 1 + nr_c);
     slp_loop_end(p, l, next, res);
@@ -2054,14 +2163,28 @@ _gen_loop(slp_gen * g, slong end)
 static void
 _gen_return(slp_gen * g)
 {
-    slp_val v[2] = { SLP_NONE, SLP_NONE };
+    slp_val v[MAX_RET];
     int k;
 
     for (k = 0; k < g->nr_ret; k++)
-        v[k] = _pick_sink(g, g->ret_type[k]);
+    {
+        int64_t lo, hi;
 
-    _room(g);
-    slp_return2(g->p, v[0], v[1]);
+        v[k] = _pick_sink(g, g->ret_type[k]);
+        lo = g->lo[v[k]];
+        hi = g->hi[v[k]];
+        if (g->any_ret)
+        {
+            lo = (g->ret_type[k] == SLP_MAIN) ? (lo & g->ret_lo[k]) : FLINT_MIN(lo, g->ret_lo[k]);
+            hi = FLINT_MAX(hi, g->ret_hi[k]);
+        }
+        g->ret_lo[k] = lo;
+        g->ret_hi[k] = hi;
+    }
+    g->any_ret = 1;
+
+    slp_fit_length(g->p, 1, 0, 1 + g->nr_ret);
+    slp_return_n(g->p, v, g->nr_ret);
 }
 
 /* An arm of an if, until there are about end instructions; returns 1 if it
@@ -2177,6 +2300,7 @@ _gen_do(slp_gen * g, slong end)
     slp_val * next = init + nr_c + 2, * res = next + nr_c + 2;
     slp_val cnt, cnt1, more, cond, test;
     slong mark[SLP_TYPE_COUNT];
+    double times = g->times;
     int t;
     slp_do h;
 
@@ -2202,6 +2326,8 @@ _gen_do(slp_gen * g, slong end)
 
     g->nest++;
     g->nr_do++;
+    g->times *= T;
+    g->max_times = FLINT_MAX(g->max_times, g->times);
 
     _gen_block(g, end);
 
@@ -2236,6 +2362,7 @@ _gen_do(slp_gen * g, slong end)
 
     g->nest--;
     g->nr_do--;
+    g->times = times;
 
     slp_fit_length(p, 1, nr, 2 + nr);
     slp_do_end(p, h, test, next, res);
@@ -2269,13 +2396,14 @@ _gen_step(slp_gen * g, slong end)
     slong k, lo, hi;
     slp_op_t op;
 
-    if (g->w_ins + g->w_load + g->w_store + w_loop + w_do + w_if == 0)
+    if (g->w_ins + g->w_load + g->w_store + w_loop + w_do + w_if + g->w_call == 0)
     {
         _gen_z64(g, SLP_OP_MOVE);
         return 0;
     }
 
-    r = _n_randint(g->state, g->w_ins + g->w_load + g->w_store + w_loop + w_do + w_if);
+    r = _n_randint(g->state,
+            g->w_ins + g->w_load + g->w_store + w_loop + w_do + w_if + g->w_call);
 
     if (r < g->w_load)
     {
@@ -2307,6 +2435,13 @@ _gen_step(slp_gen * g, slong end)
 
     if (r < w_if)
         return _gen_if(g, end);
+    r -= w_if;
+
+    if (r < g->w_call)
+    {
+        _gen_call(g);
+        return 0;
+    }
 
     /* the first candidate whose cumulative weight exceeds r */
     r = _n_randint(g->state, g->total_w);
@@ -2346,10 +2481,12 @@ _gen_block(slp_gen * g, slong end)
  * CARRIED_INS per carried value, for its trip count, guards, conditions and
  * returns.  Every instruction comes with at most 6 + 2 m values, outputs
  * and constants, where m is the most carried values or results of a
- * construct. */
+ * construct.  A call instead comes with at most CALL_INS instructions for each
+ * argument, and has one value for each besides its results. */
 #define STEP_INS 16
 #define FRAME_INS 32
 #define CARRIED_INS 12
+#define CALL_INS 3
 
 /* Clamped so that the bounds are only used for allocation. */
 #define BOUND_MAX (WORD(1) << 28)
@@ -2362,22 +2499,33 @@ _slp_randtest_bounds(slong * nr_ins, slong * nr_vals, slong * nr_ext,
     slong mc = FLINT_MAX(o->max_carried, 0) + 2;       /* do loops add 2 */
     slong m = FLINT_MAX(mc, FLINT_MAX(o->max_res, 0));
     slong s = FLINT_MAX(o->nr_scalars, 0), a = FLINT_MAX(o->nr_arrays, 0);
-    slong ins;
+    slong ins, step = STEP_INS;
+
+    /* (functions have at most s + 2 arguments) */
+    if (o->nr_funcs > 0)
+    {
+        step = FLINT_MAX(step, 1 + CALL_INS * (s + 2));
+        m = FLINT_MAX(m, MAX_RET + s + 2);
+    }
 
     n = FLINT_MIN(n, BOUND_MAX);
-    ins = n + 2 + STEP_INS + d * (FRAME_INS + CARRIED_INS * mc);
+    ins = n + 2 + step + d * (FRAME_INS + CARRIED_INS * mc);
 
     /* scalars, arrays, at most 2 sizes, and a derived length per array */
     *nr_args = s + 2 * a + 2;
     *nr_ins = ins;
     *nr_vals = FLINT_MIN(*nr_args + a + ins * (6 + 2 * m), BOUND_MAX);
-    /* only loops and ifs (of at least 2 instructions) use ext slots */
-    *nr_ext = FLINT_MIN((ins / 2 + 1) * (4 + m), BOUND_MAX);
+    /* only loops and ifs (of at least 2 instructions), and calls, use ext
+       slots */
+    *nr_ext = FLINT_MIN((o->nr_funcs > 0 ? ins : ins / 2 + 1) * (4 + m), BOUND_MAX);
 }
 
-void
-slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
-        slp_randtest_opts_srcptr o)
+/* Sets p, which is empty, to a random program that may call the nr_func
+ * functions func, or if f is not NULL, to a random function, which f is set
+ * to but for its spec. */
+static void
+_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
+        slp_randtest_opts_srcptr o, const slp_gen_func * func, slong nr_func, slp_gen_func * f)
 {
     slp_gen g;
     slong nr_ins, nr_vals, nr_ext, nr_args, depth = FLINT_MAX(o->max_depth, 0);
@@ -2385,7 +2533,6 @@ slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
     char * cur;
     int t, k;
 
-    _slp_reset(p, p->ctx);
     _slp_randtest_bounds(&nr_ins, &nr_vals, &nr_ext, &nr_args, o);
     slp_fit_length(p, nr_ins, nr_vals, nr_ext);
     _slp_fit_tables(p, nr_args, FLINT_MAX(o->nr_arrays, 0), nr_vals, nr_vals);
@@ -2439,13 +2586,20 @@ slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
     g.w_loop = o->w_op[SLP_OP_LOOP_BEGIN];
     g.w_do = o->w_op[SLP_OP_DO_BEGIN];
     g.w_if = (ulong) o->w_op[SLP_OP_IF] + o->w_op[SLP_OP_ELSE];
+    g.w_call = (nr_func > 0) ? o->w_op[SLP_OP_CALL] : 0;
+    g.func = func;
+    g.nr_func = nr_func;
+    g.times = g.max_times = 1;
 
     spec->nr_args = 0;
     spec->edge = o->edge;
 
-    g.nr_ret = (o->nr_ret >= 0) ? FLINT_MIN(o->nr_ret, 2) : _n_randint(state, 3);
+    /* (a function may return elements of any ring) */
+    g.nr_ret = (o->nr_ret >= 0) ? FLINT_MIN(o->nr_ret, (f != NULL) ? MAX_RET : 2)
+                                : _n_randint(state, 3);
     for (k = 0; k < g.nr_ret; k++)
-        g.ret_type[k] = _rand_type(&g, g.ring == RING_LIMB || _slp_ctx_nmod(p->ctx), 1);
+        g.ret_type[k] = _rand_type(&g,
+                f != NULL || g.ring == RING_LIMB || _slp_ctx_nmod(p->ctx), 1);
 
     _declare(&g);
     _cand_init(&g);
@@ -2464,4 +2618,43 @@ slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
             flint_free(g.pool[t]);
     flint_free(g.extra);
     flint_free(g.block);
+
+    if (f != NULL)
+    {
+        f->p = p;
+        f->nr_ret = g.nr_ret;
+        memcpy(f->ret_lo, g.ret_lo, sizeof(g.ret_lo));
+        memcpy(f->ret_hi, g.ret_hi, sizeof(g.ret_hi));
+        f->work = p->nr_ins * g.max_times + g.work;
+    }
+}
+
+void
+slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
+        slp_randtest_opts_srcptr o)
+{
+    slong nr = FLINT_MAX(o->nr_funcs, 0), k;
+    slp_gen_func * func = flint_malloc((nr + 1) * sizeof(slp_gen_func));
+
+    _slp_reset(p, p->ctx);
+
+    for (k = 0; k < nr; k++)
+    {
+        slp_randtest_opts_struct b = *o;
+        int depth = _n_randint(state, 4);
+
+        b.nr_ins = _n_randint(state, FLINT_MAX(o->nr_ins / 2, 0) + 1);
+        b.nr_scalars = _n_randint(state, FLINT_MAX(o->nr_scalars, 0) + 1);
+        b.nr_arrays = 0;
+        b.max_depth = FLINT_MIN(o->max_depth, depth);
+        b.nr_ret = _n_randint(state, MAX_RET + 1);
+        slp_randtest_spec_init(func[k].spec);
+        _randtest(slp_func_body(p, slp_func_new(p)), func[k].spec, state, &b, func, k, func + k);
+    }
+
+    _randtest(p, spec, state, o, func, nr, NULL);
+
+    for (k = 0; k < nr; k++)
+        slp_randtest_spec_clear(func[k].spec);
+    flint_free(func);
 }

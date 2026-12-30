@@ -96,6 +96,7 @@ _randtest_opts(slp_randtest_opts_ptr o, gr_ctx_t ctx, flint_rand_t state)
     o->max_bits = 1 + n_randint(state, 300);
     o->locality = n_randint(state, 1001);
     o->edge = n_randint(state, 1001);
+    o->nr_funcs = n_randint(state, 2) ? 0 : 1 + n_randint(state, 4);
 
     if (n_randint(state, 4) == 0)
     {

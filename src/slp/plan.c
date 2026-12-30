@@ -496,6 +496,19 @@ slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     if (plan->nr_args != p->nr_args)
         return SLP_ERR_ARG;
 
+    /* (the bodies of functions in place of their calls) */
+    if (_slp_has_op(p, SLP_OP_CALL))
+    {
+        slp_t t;
+
+        slp_init(t, p->ctx);
+        status = slp_inline(t, p);
+        if (status == SLP_SUCCESS)
+            status = slp_plan(plan, c, t, opts);
+        slp_clear(t);
+        return status;
+    }
+
     plan->target = (opts != NULL && opts->target != NULL) ? *opts->target : c->host;
     plan->fp = (opts != NULL) ? opts->fp : 0;
     plan->objective = (opts != NULL) ? opts->objective : SLP_OBJECTIVE_DEFAULT;

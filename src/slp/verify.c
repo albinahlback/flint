@@ -17,7 +17,11 @@
  * by nr_ins.  A value is visible while the scope defining it is open.
  *
  * A block returns if it ends with a RETURN, or with an IF whose two arms
- * both return.  Nothing may follow in a block that returns. */
+ * both return.  Nothing may follow in a block that returns.
+ *
+ * Functions are verified in their order, each before what may call it, so
+ * that a call can go by the arguments and the returned values of its
+ * function. */
 typedef struct
 {
     slp_srcptr p;
@@ -37,7 +41,7 @@ typedef struct
     int flt;                /* over a float ring */
     int ordered;
     int nr_ret;             /* number of values returned, or -1 */
-    uint8_t ret_type[2];
+    uint8_t ret_type[256];
 }
 slp_verifier;
 
@@ -45,10 +49,29 @@ slp_verifier;
 
 /* Tables ********************************************************************/
 
+/* Whether p is what the body of a function must be, as far as its tables go. */
+static int
+_verify_body(slp_srcptr p)
+{
+    slong ix;
+
+    if (p->funcs == NULL || (slong) p->func >= p->funcs->nr || p->funcs->body[p->func] != p)
+        return SLP_ERR_FORMAT;
+
+    /* only scalars, as the ring has them */
+    for (ix = 0; ix < p->nr_args; ix++)
+        if (p->args[ix].is_array || p->args[ix].word != 0)
+            return SLP_ERR_ARG;
+    return (p->nr_arrs == 0) ? SLP_SUCCESS : SLP_ERR_ARRAY;
+}
+
 static int
 _verify_tables(slp_srcptr p)
 {
     slong ix;
+
+    if (p->func != SLP_NONE)
+        TRY(_verify_body(p));
 
     for (ix = 0; ix < p->nr_vals; ix++)
     {
@@ -221,22 +244,24 @@ _check_last(const slp_verifier * V, slong ix)
 static int
 _verify_return(slp_verifier * V, slong ix, const uint32_t * s)
 {
-    uint8_t t[2];
-    int k, nr;
+    uint8_t t[256];
+    int k, nr = V->p->ins[ix].nr_in;
 
-    if (s[0] == SLP_NONE)
+    if (nr == 2 && s[0] == SLP_NONE)
     {
         if (s[1] != SLP_NONE)
             return SLP_ERR_FORMAT;
         nr = 0;
     }
-    else
-        nr = (s[1] == SLP_NONE) ? 1 : 2;
+    else if (nr == 2 && s[1] == SLP_NONE)
+        nr = 1;
 
     for (k = 0; k < nr; k++)
     {
         TRY(_use(t + k, V, s[k]));
-        TRY(_check_type(V, SLP_OP_RETURN, t[k]));
+        /* (a function may return elements of any ring) */
+        if (V->p->func == SLP_NONE)
+            TRY(_check_type(V, SLP_OP_RETURN, t[k]));
     }
 
     /* not in a loop, and last in its block */
@@ -260,6 +285,31 @@ _verify_return(slp_verifier * V, slong ix, const uint32_t * s)
                 return SLP_ERR_RETURN;
     }
 
+    return SLP_SUCCESS;
+}
+
+/* Checks the call ins, of operands s, whose types are t, and sets res to the types of its
+ * results. */
+static int
+_verify_call(uint8_t * res, slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, const uint8_t * t)
+{
+    const uint32_t * v = NULL;
+    slp_func f = s[ins->nr_in];
+    slp_srcptr g;
+    slong k;
+
+    /* one made before this (and SLP_NONE, of a program, is after all) */
+    if (p->funcs == NULL || (slong) f >= p->funcs->nr || f >= p->func)
+        return SLP_ERR_HANDLE;
+
+    g = p->funcs->body[f];
+    if (ins->nr_in != g->nr_args || ins->nr_out != _slp_returned(&v, g))
+        return SLP_ERR_FORMAT;
+    for (k = 0; k < ins->nr_in; k++)
+        if (t[k] != g->vals[g->args[k].idx].type)
+            return SLP_ERR_TYPE;
+    for (k = 0; k < ins->nr_out; k++)
+        res[k] = g->vals[v[k]].type;
     return SLP_SUCCESS;
 }
 
@@ -287,6 +337,9 @@ _verify_ins(uint8_t * res, uint32_t * scope, slp_verifier * V, slong ix,
 
     switch (op)
     {
+        case SLP_OP_CALL:
+            return _verify_call(res, p, ins, s, t);
+
         case SLP_OP_LOAD:
             TRY(_check_arr(p, s[1], 0));
             if (t[0] != SLP_Z64)
@@ -581,6 +634,12 @@ _verify_format(const uint32_t ** s, slp_srcptr p, slp_ins_srcptr ins)
 
     switch (ins->op)
     {
+        case SLP_OP_RETURN:
+            if (ins->nr_in < 2 || (ins->nr_in > 2 && p->func == SLP_NONE) || ins->nr_out != 0)
+                return SLP_ERR_FORMAT;
+            break;
+        case SLP_OP_CALL:
+            break;      /* (see _verify_call) */
         case SLP_OP_LOOP_BEGIN:
             if (ins->nr_in < 1 || ins->nr_out != ins->nr_in)
                 return SLP_ERR_FORMAT;
@@ -675,8 +734,15 @@ _verify_lanes(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s)
     switch (ins->op)
     {
         case SLP_OP_RETURN:
-            for (k = 0; k < 2; k++)
+            for (k = 0; k < nr_in; k++)
                 ok &= (s[k] == SLP_NONE || LANES(s[k]) == 1);
+            break;
+
+        case SLP_OP_CALL:
+            for (k = 0; k < nr_in; k++)
+                ok &= (LANES(s[k]) == 1);
+            for (k = 0; k < ins->nr_out; k++)
+                ok &= (LANES(r + k) == 1);
             break;
 
         case SLP_OP_LOOP_BEGIN:
@@ -812,11 +878,11 @@ _verify(slong * where, slp_verifier * V)
     return SLP_SUCCESS;
 }
 
-int
-slp_verify(slong * where, const slp_t p)
+/* As slp_verify, but for the functions, which are valid if p may call them. */
+static int
+_verify_one(slong * where, slp_srcptr p)
 {
     slp_verifier V;
-    slong w;
     int status;
 
     V.p = p;
@@ -834,7 +900,7 @@ slp_verify(slong * where, const slp_t p)
     V.ordered = (gr_ctx_is_ordered_ring(p->ctx) == T_TRUE);
     V.nr_ret = -1;
 
-    status = _verify(&w, &V);
+    status = _verify(where, &V);
 
     flint_free(V.scope);
     flint_free(V.open);
@@ -842,6 +908,28 @@ slp_verify(slong * where, const slp_t p)
     flint_free(V.arm);
     flint_free(V.done);
     flint_free(V.then_done);
+
+    return status;
+}
+
+int
+slp_verify(slong * where, const slp_t p)
+{
+    slong w, f, nr = (p->funcs == NULL) ? 0 : FLINT_MIN((ulong) p->funcs->nr, (ulong) p->func);
+    int status = SLP_SUCCESS;
+
+    for (f = 0; f < nr && status == SLP_SUCCESS; f++)
+    {
+        slp_srcptr g = p->funcs->body[f];
+
+        w = -1;
+        status = (g->func != (slp_func) f || g->funcs != p->funcs || g->ctx != p->ctx)
+            ? SLP_ERR_FORMAT : _verify_one(&w, g);
+        if (status != SLP_SUCCESS)
+            w = -2 - f;
+    }
+    if (status == SLP_SUCCESS)
+        status = _verify_one(&w, p);
 
     if (where != NULL)
         *where = w;

@@ -44,7 +44,8 @@ slp_type_t;
 /* Status codes **************************************************************/
 
 #define SLP_SUCCESS             0
-#define SLP_ERR_HANDLE          1   /* invalid or undefined value or array */
+#define SLP_ERR_HANDLE          1   /* invalid or undefined value or array, or
+                                       a function that may not be called */
 #define SLP_ERR_TYPE            2   /* type mismatch, or op not available for
                                        the context */
 #define SLP_ERR_SCOPE           3   /* value used outside the block defining it */
@@ -145,6 +146,10 @@ slp_type_t;
  * to be used, or only once).  BITS makes CARRYs, 1 to 64, of the bits of a
  * scalar Z64: with n = 2^k - 1 those that are 1 in the first k lanes only.
  *
+ * CALL does what the body of function func does on its arguments (see
+ * "Functions" below), and its results are what that returns: it is the same
+ * as if the body were there in its place.
+ *
  * LOAD_IF and STORE_IF are LOAD and STORE under a condition c, which has as
  * many lanes as the value, or is a scalar, for all of them.  In a lane where c
  * is 0, a LOAD_IF gives 0 and a STORE_IF stores nothing, and the element is not
@@ -188,7 +193,10 @@ slp_type_t;
  * over a float ring. */
 typedef enum
 {
-    SLP_OP_RETURN,          /* in: v1, v2 (SLP_NONE if absent) */
+    SLP_OP_RETURN,          /* in: v1, v2 (SLP_NONE if absent), and in the
+                               body of a function maybe more */
+    SLP_OP_CALL,            /* in: arg...       imm: func
+                             * -> what it returns */
     SLP_OP_LOOP_BEGIN,      /* in: n, init...   imm: min, mult
                              * out: index, carried... */
     SLP_OP_LOOP_END,        /* in: next...      imm: loop (its index value)
@@ -343,6 +351,7 @@ typedef const slp_ins_struct * slp_ins_srcptr;
 
 typedef uint32_t slp_val;
 typedef uint32_t slp_arr;
+typedef uint32_t slp_func;
 
 /* Value table ***************************************************************/
 
@@ -450,7 +459,21 @@ slp_cond;
 
 /* Programs ******************************************************************/
 
+struct slp_struct;
+
+/* The functions of a program, by slp_func (see "Functions" below).  A body
+ * stays where it is when others are added. */
 typedef struct
+{
+    struct slp_struct ** body;
+    slong nr;
+    slong alloc;
+}
+slp_funcs_struct;
+
+typedef slp_funcs_struct * slp_funcs_ptr;
+
+typedef struct slp_struct
 {
     slp_ins_ptr ins;            /* instruction records */
     slong nr_ins;
@@ -487,6 +510,11 @@ typedef struct
     slong nr_cst;
     slong alloc_cst;
     slong sz_cst;               /* the element size cst was allocated for */
+
+    slp_funcs_ptr funcs;        /* functions, or NULL if there are none; those
+                                   of a body are those of its program */
+    slp_func func;              /* which of them this is the body of, or
+                                   SLP_NONE for a program, which owns them */
 
     gr_ctx_struct * ctx;
 
@@ -867,8 +895,9 @@ void slp_fit_length(slp_t p, slong nr_ins, slong nr_vals, slong nr_ext);
 /* As slp_fit_length, for the tables filled by the declaration functions. */
 void _slp_fit_tables(slp_t p, slong nr_args, slong nr_arrs, slong nr_cst64, slong nr_cst);
 
-/* Empties p, keeping its allocations, for a program over ctx.  The old
- * context must still exist if p has MAIN constants. */
+/* Empties p, keeping its allocations, for a program over ctx, without
+ * functions if p is no body of one.  The old context must still exist if p
+ * has MAIN constants. */
 void _slp_reset(slp_t p, gr_ctx_t ctx);
 
 /* Arguments *****************************************************************/
@@ -903,9 +932,59 @@ slp_val slp_const_z64(slp_t p, int64_t c);
 slp_val slp_const_carry(slp_t p, int c);
 slp_val slp_const_main(slp_t p, gr_srcptr c);
 
+/* Functions *****************************************************************/
+
+/* Code that a program p has in several places can be a function of it, so
+ * that the compiler may have it once in memory, and jump there and back:
+ *
+ *     f = slp_func_new(p);
+ *     g = slp_func_body(p, f);
+ *     x = slp_scalar(g, SLP_MAIN);
+ *     ... slp_fit_length(g, ...), and code in g that computes y ...
+ *     slp_return_n(g, y, nr);
+ *     ...
+ *     slp_call(p, res, f, args);
+ *
+ * The body g is a program over the ring of p, whose arguments are scalars,
+ * and which may have loops and ifs.  It sees no values of p but those it is
+ * given.  It may return any number of values, up to 255, by slp_return_n.
+ * It belongs to p, and is not to be cleared.
+ *
+ * A body may call the functions of p made before its own (by slp_call with g
+ * for p), so that none calls itself.  All of them are made by
+ * slp_func_new(p), not from a body.
+ *
+ * What a program computes does not depend on what is in functions: the
+ * compiler may always put the body in place of a call. */
+slp_func slp_func_new(slp_t p);
+
+/* p is the program, or the body of any of its functions. */
+SLP_INLINE struct slp_struct * slp_func_body(const slp_t p, slp_func f) { return p->funcs->body[f]; }
+
+/* Appends a call of f, whose body must be complete, to p, a program or a
+ * later body.  args are as many values as f has arguments, and res (if not
+ * NULL) is set to as many as it returns.  Uses 1 + (the number of arguments)
+ * operand slots, and as many values as f returns. */
+void slp_call(slp_t p, slp_val * res, slp_func f, const slp_val * args);
+
+/* Sets v (if not NULL) to the values that the last RETURN of p has, and
+ * returns how many.  (All that a valid program has return the same types.) */
+slong _slp_returned(const uint32_t ** v, const slp_t p);
+
+/* Sets q, which must be empty, over the ring of p, and not p, to the program
+ * p with the bodies of functions in place of all calls, and so without
+ * functions.  RETURNs in ifs of a body become results of ifs.  Returns
+ * SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if such an if would have more than 255
+ * results; q is then only good for being cleared or reset. */
+int slp_inline(slp_t q, const slp_t p);
+
+/* Whether p, or if it is a program one of its functions, has an op. */
+int _slp_has_op(const slp_t p, slp_op_t op);
+
 /* Input and output **********************************************************/
 
-/* Writes p as text.  Also works on invalid programs: bad ids, opcodes and
+/* Writes p as text, after its functions if it is a program (and not the body
+ * of one).  Also works on invalid programs: bad ids, opcodes and
  * loop nesting are printed as such instead of being followed. */
 int slp_write(gr_stream_t out, const slp_t p);
 #ifdef FLINT_HAVE_FILE
@@ -919,7 +998,8 @@ int slp_get_str(char ** s, const slp_t p);
 /* Returns SLP_SUCCESS if p is a valid program and an SLP_ERR_* code
  * otherwise.  If where is not NULL, it is set to the index of the offending
  * instruction, or to -1 if the error is in the argument, array or value
- * tables.
+ * tables, or to -2 - f if it is in function f (slp_verify on the body of f
+ * then says where).  The functions that p may call are verified first.
  *
  * Besides types and scopes, it checks that a RETURN is not inside a loop,
  * that all RETURNs give the same number and types of values, and that a
@@ -933,7 +1013,8 @@ int slp_verify(slong * where, const slp_t p);
 
 #define SLP_RUN_DEBUG 1
 
-/* Runs p, which must be valid (see slp_verify).  args[k] points to argument
+/* Runs p, which must be valid (see slp_verify), and a program, not the body
+ * of a function.  args[k] points to argument
  * k, in the order of declaration: for a scalar, to an int64_t (Z64), an int
  * (CARRY, 0 or 1) or an element of the context (MAIN); for an array, to its
  * first entry, of type int64_t (Z64) or an element of the context (MAIN).
@@ -948,7 +1029,7 @@ int slp_verify(slong * where, const slp_t p);
  * its loop facts, division by zero, Z64 overflow, a bad shift count, an
  * operand violating a precondition, a false ASSUME, iterations not
  * independent in a loop said to have them so) throws, naming the
- * instruction. */
+ * instruction, and the function it is in, if any. */
 int slp_run(uint64_t * ret, const slp_t p, void * const * args, int flags);
 
 /* Evaluates op (MOVE to SET_BITS) on scalars as slp_run does.  type gives the types of its
@@ -964,7 +1045,7 @@ int _slp_eval(void * const * out, slp_op_t op, const uint8_t * type,
 
 /* Passes set q to a program with the same signature as p that behaves the
  * same where p succeeds, on any arguments.  q may be p.  Values are
- * renumbered.
+ * renumbered.  p must have no calls (see slp_inline): these throw if it has.
  *
  * slp_dce removes code whose results are not used: instructions besides
  * stores and returns, and loops and ifs containing neither and with unused
@@ -1144,7 +1225,8 @@ int slp_compiler_fread_costs(slp_compiler_t c, FILE * fp);
 
 /* Sets c->work to p optimised: for now, slp_simplify then slp_dce.  c->work refers
  * to the context of p, which must exist until the next call, or until
- * slp_compiler_clear if c->work has MAIN constants.  p must be valid; builds
+ * slp_compiler_clear if c->work has MAIN constants.  p must be valid, and
+ * without calls, for which this throws (see slp_inline); builds
  * with assertions check this with slp_verify, and check the output of
  * each pass likewise. */
 void slp_compiler_optimize(slp_compiler_t c, const slp_t p);
@@ -1469,7 +1551,8 @@ int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr o
  * independent iterations.  Returns SLP_SUCCESS, SLP_ERR_ARG if
  * plan is not one for a batch of p, or SLP_ERR_UNSUPPORTED if p has a RETURN
  * other than as its last instruction, or SEAMs; q is then only good for
- * being cleared or reset. */
+ * being cleared or reset.  Functions of p are put in place of their calls
+ * first, here and in slp_plan (see slp_inline). */
 int slp_batch(slp_t q, const slp_t p, const slp_plan_t plan);
 
 /* Compiles p into f as slp_compile does, but as plan, from slp_plan, says:
@@ -1489,7 +1572,8 @@ int slp_compile_plan(slp_code_t f, slp_compiler_t c, const slp_t p, const slp_pl
 /* Weights are relative; a weight of 0 disables.  w_op weights the
  * instructions MOVE to SET_BITS, and the constructs LOAD, STORE, LOOP_BEGIN (a
  * for loop), DO_BEGIN (a do loop), IF (an if), ELSE (an if with an else
- * arm) and RETURN (an early return).  w_type weights the type of the first
+ * arm), RETURN (an early return) and CALL (where there are functions to
+ * call).  w_type weights the type of the first
  * operand.  Ops that may fail or whose results may grow without bound over
  * the ring (such as DIV_2EXP over Z or INV over a ring that is not a field)
  * are never generated, whatever their weight. */
@@ -1502,6 +1586,7 @@ typedef struct
     int max_carried;            /* carried values of a loop */
     int max_res;                /* results of an if */
     int nr_ret;                 /* values returned, or -1 for random */
+    int nr_funcs;               /* functions, at first 0 */
     int64_t max_n;              /* largest size argument */
     slong max_bits;             /* over Z: bound on the bits of MAIN values */
     uint16_t w_op[SLP_OP_COUNT];
@@ -1575,14 +1660,16 @@ void slp_randtest_spec_clear(slp_randtest_spec_t spec);
 /* Sets p to a random valid program over its context, and spec to the
  * arguments it may be given.  Whatever arguments satisfy spec, the program
  * has no undefined behaviour and no MAIN operation fails: the generator
- * inserts guards (masks, selects) where needed.  The ring must be the limb
+ * inserts guards (masks, selects) where needed.  Its functions, if o asks for
+ * any, are random too, may call earlier ones, and need not all be called; how
+ * much is done in calls is bounded, however they are nested.  The ring must be the limb
  * ring, Z, finite or a float ring.  p and spec keep their allocations, and
  * are grown to the bounds below at most once. */
 void slp_randtest(slp_t p, slp_randtest_spec_t spec, flint_rand_t state,
         slp_randtest_opts_srcptr o);
 
 /* Upper bounds on the instructions, values, ext slots and arguments of a
- * program from slp_randtest with options o. */
+ * program from slp_randtest with options o, without its functions. */
 void _slp_randtest_bounds(slong * nr_ins, slong * nr_vals, slong * nr_ext,
         slong * nr_args, slp_randtest_opts_srcptr o);
 
@@ -2104,6 +2191,29 @@ SLP_INLINE void slp_return2(slp_t p, slp_val a, slp_val b)
     ins->out0 = SLP_NONE;
     ins->in[0] = a;
     ins->in[1] = b;
+
+    p->nr_ins++;
+}
+
+/* Returns the nr values v, at most 255.  More than 2 only in the body of a
+ * function.  Uses nr operand slots. */
+SLP_INLINE void slp_return_n(slp_t p, const slp_val * v, slong nr)
+{
+    slp_ins_ptr ins = p->ins + p->nr_ins;
+    uint32_t * s;
+    slong k;
+
+    ins->op = SLP_OP_RETURN;
+    ins->flags = 0;
+    ins->nr_in = FLINT_MAX(nr, 2);
+    ins->nr_out = 0;
+    ins->out0 = SLP_NONE;
+
+    s = _slp_ins_alloc_slots(p, ins, FLINT_MAX(nr, 2));
+    for (k = 0; k < nr; k++)
+        s[k] = v[k];
+    for (; k < 2; k++)
+        s[k] = SLP_NONE;
 
     p->nr_ins++;
 }

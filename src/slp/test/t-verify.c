@@ -135,6 +135,55 @@ _early_return(slp_t p, gr_ctx_t ctx)
     slp_return(p, n);
 }
 
+/* Functions, over ring:
+ *
+ *     $0 (x, k)  ->  x + x, k, x       $1 (x, k)  ->  x + x, by $0 in an if
+ *
+ * and a program that calls $1 in a loop. */
+static void
+_functions(slp_t p, gr_ctx_t ctx)
+{
+    slp_ptr g;
+    slp_val v[3], r[3], c;
+    slp_arr a;
+    slp_loop l;
+    slp_cond h;
+
+    slp_init(p, ctx);
+
+    slp_func_new(p);
+    g = slp_func_body(p, 0);
+    slp_fit_length(g, 2, 8, 8);
+    v[2] = slp_scalar(g, SLP_MAIN);
+    v[1] = slp_scalar(g, SLP_Z64);
+    v[0] = slp_add(g, v[2], v[2]);
+    slp_return_n(g, v, 3);
+
+    slp_func_new(p);
+    g = slp_func_body(p, 1);
+    slp_fit_length(g, 8, 8, 8);
+    v[0] = slp_scalar(g, SLP_MAIN);
+    v[1] = slp_scalar(g, SLP_Z64);
+    c = slp_lt(g, v[1], slp_const_z64(g, 3));       /* 0 */
+    h = slp_if(g, c, 0);
+    slp_call(g, r, 0, v);                           /* 2 */
+    slp_return_n(g, r, 1);
+    slp_else(g, h, NULL);
+    slp_return_n(g, v, 1);
+    slp_fi(g, h, NULL, NULL);
+
+    slp_fit_length(p, 8, 8, 8);
+    a = slp_inplace(p, SLP_MAIN);
+    c = slp_scalar(p, SLP_Z64);
+    slp_arr_len(p, a, c);
+    l = slp_loop_begin(p, c, 1, 1, 0, NULL);        /* 0 */
+    v[1] = slp_loop_index(l);
+    v[0] = slp_load(p, a, v[1], 0);
+    slp_call(p, r, 1, v);                           /* 2 */
+    slp_store(p, a, v[1], 0, r[0]);
+    slp_loop_end(p, l, NULL, NULL);
+}
+
 TEST_FUNCTION_START(slp_verify, state)
 {
     gr_ctx_t limb, zz, zn;
@@ -971,6 +1020,81 @@ TEST_FUNCTION_START(slp_verify, state)
             if (_check_verify(p, ok ? SLP_SUCCESS : SLP_ERR_TYPE,
                               ok ? -1 : 0, "float op over another ring"))
                 TEST_FUNCTION_FAIL("ring %d, case %d\n", j, k);
+            slp_clear(p);
+        }
+    }
+
+    /* functions, and what is wrong with some */
+    {
+        gr_ctx_struct * rings[3] = { limb, zz, zn };
+        int j, k;
+
+        for (j = 0; j < 3; j++)
+        for (k = 0; k < 17; k++)
+        {
+            slp_ptr f0, f1;
+            slp_t p;
+            slong where = -1;
+            int code = SLP_SUCCESS;
+
+            _functions(p, rings[j]);
+            f0 = slp_func_body(p, 0);
+            f1 = slp_func_body(p, 1);
+            switch (k)
+            {
+                case 0: break;
+                /* a function that is not there, in the program */
+                case 1: slp_ins_slots(p, p->ins + 2)[2] = 2; code = SLP_ERR_HANDLE; where = 2; break;
+                /* calls of itself, and of a later one */
+                case 2: slp_ins_slots(f1, f1->ins + 2)[2] = 1; code = SLP_ERR_HANDLE; where = -3; break;
+                case 3: f0->ins[0].op = SLP_OP_CALL; f0->ins[0].in[2] = 1; code = SLP_ERR_HANDLE; where = -2; break;
+                /* another function, with more results */
+                case 4: slp_ins_slots(p, p->ins + 2)[2] = 0; code = SLP_ERR_FORMAT; where = 2; break;
+                /* an argument too few, and one of another type */
+                case 5: p->ins[2].nr_in = 1; p->ins[2].in[1] = 1; code = SLP_ERR_FORMAT; where = 2; break;
+                case 6: slp_ins_slots(p, p->ins + 2)[1] = p->ins[1].out0; code = SLP_ERR_TYPE; where = 2; break;
+                /* a result of another type, and of several lanes */
+                case 7: p->vals[p->ins[2].out0].type = SLP_Z64; code = SLP_ERR_TYPE; where = 2; break;
+                case 8: p->vals[p->ins[2].out0].lanes = 2; code = SLP_ERR_LANES; where = 2; break;
+                case 9: p->vals[p->ins[1].out0].lanes = 2; code = SLP_ERR_LANES; where = 2; break;
+                /* arrays, and narrower arguments */
+                case 10: slp_arr_len(f0, slp_input(f0, SLP_Z64), 1); code = SLP_ERR_ARG; where = -2; break;
+                case 11: f1->args[0].word = 32; code = SLP_ERR_ARG; where = -3; break;
+                /* RETURNs of different types, and none on a path */
+                case 12: slp_ins_slots(f1, f1->ins + 5)[0] = 1; code = SLP_ERR_RETURN; where = -3; break;
+                case 13: f1->ins[5].op = SLP_OP_ASSUME; f1->ins[5].nr_in = 1; f1->ins[5].in[0] = f1->ins[0].out0;
+                         code = SLP_ERR_RETURN; where = -3; break;
+                /* an undefined value returned after others, and one that is absent */
+                case 14: slp_ins_slots(f0, f0->ins + 1)[2] = 99; code = SLP_ERR_HANDLE; where = -2; break;
+                case 15: slp_ins_slots(f0, f0->ins + 1)[2] = SLP_NONE; code = SLP_ERR_HANDLE; where = -2; break;
+                /* another ring */
+                default: f0->ctx = rings[(j + 1) % 3]; code = SLP_ERR_FORMAT; where = -2; break;
+            }
+            if (_check_verify(p, code, where, "functions"))
+                TEST_FUNCTION_FAIL("ring %d, case %d\n", j, k);
+            /* the body that is wrong says where itself, and those before it are right */
+            if (where < -1 && k != 16)
+            {
+                static const slong at[17] = { [2] = 2, [10] = -1, [11] = -1, [12] = 5, [13] = 6, [14] = 1, [15] = 1 };
+
+                if (_check_verify(slp_func_body(p, -2 - where), code, at[k], "the body of a function")
+                        || (where == -3 && _check_verify(f0, SLP_SUCCESS, -1, "a function before it")))
+                    TEST_FUNCTION_FAIL("ring %d, case %d\n", j, k);
+            }
+            slp_clear(p);
+        }
+
+        /* a program returns at most two */
+        {
+            slp_t p;
+            slp_val v[3];
+
+            slp_init(p, limb);
+            slp_fit_length(p, 1, 0, 0);
+            v[0] = v[1] = v[2] = slp_scalar(p, SLP_Z64);
+            slp_return_n(p, v, 3);
+            if (_check_verify(p, SLP_ERR_FORMAT, 0, "three values returned"))
+                TEST_FUNCTION_FAIL("return\n");
             slp_clear(p);
         }
     }

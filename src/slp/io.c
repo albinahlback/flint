@@ -63,6 +63,15 @@ _write_arr(gr_stream_t out, slp_srcptr p, slp_arr a)
 }
 
 static int
+_write_func(gr_stream_t out, slp_srcptr p, slp_func f)
+{
+    char buf[32];
+
+    snprintf(buf, sizeof(buf), (p->funcs == NULL || (slong) f >= p->funcs->nr) ? "$?%" PRIu32 : "$%" PRIu32, f);
+    return gr_stream_write(out, buf);
+}
+
+static int
 _write_type(gr_stream_t out, uint8_t type)
 {
     char buf[32];
@@ -198,7 +207,13 @@ _write_signature(gr_stream_t out, slp_srcptr p, int width)
     int status;
     slong ix;
 
-    status = gr_stream_write(out, "fn (");
+    status = gr_stream_write(out, "fn ");
+    if (p->func != SLP_NONE)
+    {
+        status |= _write_func(out, p, p->func);
+        status |= gr_stream_write(out, " ");
+    }
+    status |= gr_stream_write(out, "(");
 
     for (ix = 0; ix < p->nr_args; ix++)
     {
@@ -650,6 +665,17 @@ _write_ins(gr_stream_t out, slp_srcptr p, int width,
                     (ins->nr_in == 2 && s[1] == SLP_NONE) ? 1 : ins->nr_in);
             break;
 
+        case SLP_OP_CALL:
+            status |= _write_outs(out, p, width, ins);
+            status |= gr_stream_write(out, "call ");
+            status |= _write_func(out, p, s[ins->nr_in]);
+            if (ins->nr_in != 0)
+            {
+                status |= gr_stream_write(out, " ");
+                status |= _write_vals(out, p, width, s, ins->nr_in);
+            }
+            break;
+
         default:
             status |= _write_outs(out, p, width, ins);
             status |= gr_stream_write(out, info->name);
@@ -684,11 +710,18 @@ int
 slp_write(gr_stream_t out, const slp_t p)
 {
     int width = _val_width(p);
-    int status;
+    int status = GR_SUCCESS;
     slong * match;
     slong ix, depth = 0;
 
-    status = _write_signature(out, p, width);
+    if (p->funcs != NULL && p->func == SLP_NONE)
+        for (ix = 0; ix < p->funcs->nr; ix++)
+        {
+            status |= slp_write(out, p->funcs->body[ix]);
+            status |= gr_stream_write(out, "\n");
+        }
+
+    status |= _write_signature(out, p, width);
     status |= _write_constants(out, p, width);
 
     match = flint_malloc(FLINT_MAX(p->nr_ins, 1) * sizeof(slong));

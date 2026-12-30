@@ -200,6 +200,8 @@ _slp_compiler_optimize(slp_compiler_t c, const slp_t p, uint32_t fp)
 void
 slp_compiler_optimize(slp_compiler_t c, const slp_t p)
 {
+    if (_slp_has_op(p, SLP_OP_CALL))
+        flint_throw(FLINT_ERROR, "slp_compiler_optimize: a program with calls\n");
     _slp_compiler_optimize(c, p, 0);
 }
 
@@ -840,17 +842,28 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     const slp_target_struct * t = (opts != NULL && opts->target != NULL) ? opts->target : &c->host;
     const slp_backend_struct * B = _slp_backend(t->arch);
     size_t boxed;
-    slong ix;
     int status;
 
     if (B == NULL || B->isel == NULL)
         return SLP_ERR_UNSUPPORTED;
     /* (SEAMs are made by unrolling, which the passes before it do not
        expect) */
-    for (ix = 0; ix < p->nr_ins; ix++)
-        if (p->ins[ix].op == SLP_OP_SEAM)
-            return SLP_ERR_UNSUPPORTED;
-    _slp_compiler_optimize(c, p, (opts != NULL) ? opts->fp : 0);
+    if (_slp_has_op(p, SLP_OP_SEAM))
+        return SLP_ERR_UNSUPPORTED;
+    if (_slp_has_op(p, SLP_OP_CALL))
+    {
+        _check(p, NULL);
+        _slp_reset(&c->alt, p->ctx);
+        status = slp_inline(&c->alt, p);
+        if (status == SLP_SUCCESS)
+            _slp_compiler_optimize(c, &c->alt, (opts != NULL) ? opts->fp : 0);
+        /* (the ring may be gone when this is used next) */
+        _slp_reset(&c->alt, c->limb);
+        if (status != SLP_SUCCESS)
+            return status;
+    }
+    else
+        _slp_compiler_optimize(c, p, (opts != NULL) ? opts->fp : 0);
 
     /* limbs, not elements of Z/nZ, and values of the lanes that registers
        have */

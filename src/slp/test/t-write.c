@@ -72,6 +72,59 @@ TEST_FUNCTION_START(slp_write, state)
         gr_ctx_clear(ctx);
     }
 
+    /* functions */
+    {
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_ptr g;
+        slp_val v[3], r[3];
+        char * s;
+
+        gr_ctx_init_fmpz(ctx);
+        slp_init(p, ctx);
+        slp_func_new(p);
+        g = slp_func_body(p, 0);
+        slp_fit_length(g, 2, 3, 0);
+        v[0] = slp_scalar(g, SLP_MAIN);
+        v[1] = slp_scalar(g, SLP_Z64);
+        v[2] = slp_add(g, v[0], v[0]);
+        slp_return_n(g, v, 3);
+        slp_func_new(p);
+        slp_fit_length(p, 3, 5, 0);
+        v[0] = slp_scalar(p, SLP_MAIN);
+        v[1] = slp_scalar(p, SLP_Z64);
+        slp_call(p, r, 0, v);
+        slp_call(p, NULL, 1, NULL);
+        slp_return(p, r[1]);
+
+        if (_check_str(p,
+            "fn $0 (%0: main, %1: z64)\n"
+            "    %2 = add %0, %0\n"
+            "    return %0, %1, %2\n"
+            "\n"
+            "fn $1 ()\n"
+            "\n"
+            "fn (%0: main, %1: z64)\n"
+            "    %2, %3, %4 = call $0 %0, %1\n"
+            "    call $1\n"
+            "    return %3\n"))
+            TEST_FUNCTION_FAIL("functions\n");
+        if (_check_str(g,
+            "fn $0 (%0: main, %1: z64)\n"
+            "    %2 = add %0, %0\n"
+            "    return %0, %1, %2\n"))
+            TEST_FUNCTION_FAIL("one function\n");
+
+        p->ins[1].in[0] = 7;
+        slp_get_str(&s, p);
+        if (_check_contains(s, "call $?7"))
+            TEST_FUNCTION_FAIL("a function that is not there\n");
+        flint_free(s);
+
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
     /* lanes */
     {
         gr_ctx_t ctx;

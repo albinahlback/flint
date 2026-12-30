@@ -32,6 +32,7 @@ const slp_op_info_struct slp_op_info[SLP_OP_COUNT] =
 {
     /*                        name           imm in out types      flags */
     [SLP_OP_RETURN]        = {"return",        0, 2, 0, Z | C | M, L | F},
+    [SLP_OP_CALL]          = {"call",          1, V, V, Z | C | M, F},
     [SLP_OP_LOOP_BEGIN]    = {"loop_begin",    2, V, V, Z | C | M, F},
     [SLP_OP_LOOP_END]      = {"loop_end",      1, V, V, Z | C | M, F},
     [SLP_OP_SEAM]          = {"seam",          1, V, V, Z | C | M, F},

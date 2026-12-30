@@ -297,6 +297,7 @@ TEST_FUNCTION_START(slp_batch, state)
         slp_randtest_opts_init(&o, ctx, n_randint(state, SLP_RAND_MIXED + 1));
         o.nr_ins = 1 + n_randint(state, 40);
         o.nr_ret = (int) n_randint(state, 3);
+        o.nr_funcs = n_randint(state, 3) ? 0 : 1 + n_randint(state, 3);
         if (n_randint(state, 8) != 0)
             o.w_op[SLP_OP_RETURN] = 0;
         slp_randtest(p, spec, state, &o);

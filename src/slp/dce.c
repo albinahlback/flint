@@ -571,6 +571,9 @@ slp_dce(slp_t q, const slp_t p)
     slp_arena_struct a;
     slp_t t;
 
+    if (_slp_has_op(p, SLP_OP_CALL))
+        flint_throw(FLINT_ERROR, "slp_dce: a program with calls\n");
+
     _slp_arena_init(&a);
     slp_init(t, p->ctx);
 

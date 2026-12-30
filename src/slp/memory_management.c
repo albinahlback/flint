@@ -48,6 +48,9 @@ slp_init(slp_t p, gr_ctx_t ctx)
     p->alloc_cst = 0;
     p->sz_cst = 0;
 
+    p->funcs = NULL;
+    p->func = SLP_NONE;
+
     p->ctx = ctx;
     p->ins_flags = 0;
 }
@@ -120,9 +123,26 @@ _slp_fit_tables(slp_t p, slong nr_args, slong nr_arrs, slong nr_cst64, slong nr_
     }
 }
 
+/* Clears the functions of p, if p owns them, but not their table. */
+static void
+_clear_funcs(slp_t p)
+{
+    slong k;
+
+    if (p->funcs == NULL || p->func != SLP_NONE)
+        return;
+    for (k = 0; k < p->funcs->nr; k++)
+    {
+        slp_clear(p->funcs->body[k]);
+        flint_free(p->funcs->body[k]);
+    }
+    p->funcs->nr = 0;
+}
+
 void
 _slp_reset(slp_t p, gr_ctx_t ctx)
 {
+    _clear_funcs(p);
     if (p->nr_cst != 0)
         _gr_vec_clear(p->cst, p->nr_cst, p->ctx);
 
@@ -150,6 +170,13 @@ _slp_reset(slp_t p, gr_ctx_t ctx)
 void
 slp_clear(slp_t p)
 {
+    _clear_funcs(p);
+    if (p->funcs != NULL && p->func == SLP_NONE)
+    {
+        flint_free(p->funcs->body);
+        flint_free(p->funcs);
+    }
+
     /* (the context of an empty program may be NULL) */
     if (p->nr_cst != 0)
         _gr_vec_clear(p->cst, p->nr_cst, p->ctx);

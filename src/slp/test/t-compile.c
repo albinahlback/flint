@@ -1865,6 +1865,7 @@ TEST_FUNCTION_START(slp_compile, state)
         o.nr_ins = 1 + n_randint(state, 80);
         o.nr_ret = (int) n_randint(state, 4) - 1;
         o.nr_scalars = n_randint(state, 12);
+        o.nr_funcs = n_randint(state, 2) ? 0 : 1 + n_randint(state, 3);
         o.edge = n_randint(state, 1001);
         o.locality = n_randint(state, 1001);
         if (over_z)
