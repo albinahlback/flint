@@ -600,7 +600,9 @@ Done (2026-12-28, lower_mpn.c): products and sums stay unreduced while all that 
 are sums; which do is a minimum cut.  So do sums carried by loops of any length, a limb
 longer if need be.  Left:
 
-- sums as factors, (a + b)(c + d), not corrected where n has spare bits;
+- sums as factors, (a + b)(c + d), not corrected where n has spare bits: in F_p^12 of
+  BLS12-381 84 of the 97 corrections are of such sums (blst makes 48 for its factors),
+  and up to 8 p fits in 6 limbs;
 - wide values through ifs (a sum under a condition), and through SEL;
 - products by a small constant or 2^k as terms, by shifts;
 - F_p^12 on Zen 4 takes 8570 cycles, blst's 7040 (as many instructions).  It took 10600: a
@@ -610,6 +612,15 @@ longer if need be.  Left:
   the 12 reductions: 107 cycles each by Barrett (the product modulo n less the product),
   68 for blst's by Montgomery.  Loads and stores of arrays can meet in the same way,
   which nothing looks for.
+- F_p^12 is one block of 131 KB, which no instruction cache of x86 holds.  On Golden Cove
+  (perf, 2026-12-30) it takes 9500 to 10000 cycles, blst's 5900: all of its uops are decoded
+  anew (none of blst's), and 59% of the issue slots are empty for want of uops (3% of
+  blst's).  Copies of the F_p^2 product one after another take 343 cycles each up to 26 KB,
+  531 from 53 KB on.  So blocks that occur often should be subroutines there.  On Zen 4 this
+  is not measured: products alone take 53 cycles each up to 213 KB of code, but F_p^12 ran at
+  15.5 to 15.9 bytes a cycle in all four versions timed, whatever their arithmetic, so its
+  sums and moves may be held up by it.  38% of the bytes are moves to and from the
+  stack, 7.7 bytes each, and 9% are the limbs of p, 10 bytes each.
 
 Montgomery's (2026-12-29), all residues taken to be in that form, against Barrett's, for
 BLS12-381's p, cycles:
@@ -629,6 +640,23 @@ On Zen 4 a reduction of 6 limbs alone takes 65 (blst's 68), and a product and th
   words of a sum go before a row of products that starts in the same column (86 -> 65);
 - the top limb of a product mod 2^(64 m) is added by ADC, as by ADD no network was found
   in all of the low product.
+
+Still to do, of these and of Montgomery's form:
+
+- how a program says that data is in Montgomery's form: proposed is by array and by scalar
+  argument, plain by default.  Then the pass can choose the reduction by its cost, and use
+  _slp_words_redc also for wide sums and for sums carried by loops;
+- a word that is not 0 taken as a carry is cmp, setne, movzx, bt on x86 (in fe25519), where
+  neg or add r, -1 does it;
+- to measure: copies of a block of code, up to more than 32 KB of them, on Zen 4 with sums
+  and moves in the block, not products alone; the chains in turns on the Xeon, where only
+  F_p^12 was timed; and why zmul62 takes 12% longer on Zen 4 in p-bench since constants are
+  made once, but not when its loop is timed alone.
+
+After modular arithmetic, on the same integers (words.c), each with a design first: exact
+integers of bounded size, fixed point, floats.  A high product there is precise from limb
+k - 1 on, and that limb tells if the ones above it are sure to be right; if not, which is
+rare, the full product is made.  That branch is not written: Barrett's does not need it.
 
 Chains left alone put in turns by twos, whatever their products, was tried: 128 bits' F_p^12
 1131 -> 1388, others a few percent either way.  The factor in rdx changes at each step then.
