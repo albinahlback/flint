@@ -1896,18 +1896,25 @@ _plan_rows(slp_col_struct * o, slp_col_net * N, uint32_t nt, int late)
     A.nrow = nrow;
     _plan_words(o, &A, m, ac, used, carry, na);
 
-    /* the rows by their first column, then their last */
+    /* the rows by their first column, words before products (whose two chains
+       then both add to words there, so that a target of two carries makes
+       them in turns: products put in empty columns add their high halves
+       alone, and the words after in a chain that waits for that one), then
+       by their last */
     A.ord = ord = _slp_arena_alloc(o->a, FLINT_MAX(A.nrow, 1) * sizeof(slong));
     for (i = 0; i < A.nrow; i++)
         ord[i] = i;
 #define FIRST(r) (rkind[r] ? P[row[rstart[r]]].c : ac[row[rstart[r]]])
 #define LAST(r) (rkind[r] ? P[row[rstart[(r) + 1] - 1]].c : ac[row[rstart[(r) + 1] - 1]])
+#define WORDS(r) (rkind[r] == 0)
     for (i = 1; i < A.nrow; i++)
         for (j = i; j > 0 && (FIRST(ord[j]) < FIRST(ord[j - 1])
-                || (FIRST(ord[j]) == FIRST(ord[j - 1]) && LAST(ord[j]) < LAST(ord[j - 1]))); j--)
+                || (FIRST(ord[j]) == FIRST(ord[j - 1]) && (WORDS(ord[j]) > WORDS(ord[j - 1])
+                    || (WORDS(ord[j]) == WORDS(ord[j - 1]) && LAST(ord[j]) < LAST(ord[j - 1]))))); j--)
             FLINT_SWAP(slong, ord[j], ord[j - 1]);
 #undef FIRST
 #undef LAST
+#undef WORDS
     if (late)
     {
         /* those with a value carried last, in the same order */

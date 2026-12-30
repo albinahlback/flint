@@ -490,6 +490,76 @@ _cx_turns(slp_compiler_t c, gr_ctx_t ctx, const slp_target_struct * host, flint_
     return ok;
 }
 
+/* l + 38 h, for l and h of 4 limbs, with ADX: both halves of each product by mulx, as an imul for
+ * the low ones would end the carries of the two chains. */
+static int
+_cx_small(slp_compiler_t c, gr_ctx_t ctx, const slp_target_struct * host, flint_rand_t state)
+{
+    ulong z[8], u[5], v[5];
+    void * args[2] = { u, z };
+    slp_val i0, d, w[5], lo, hi[4], b;
+    slp_target_struct t;
+    slp_opts_struct opts;
+    slp_code_t code;
+    slp_arr r, a;
+    slp_t p;
+    slong k, nr[2] = { 0, 0 };
+    int ok;
+
+    for (k = 0; k < 8; k++)
+        z[k] = n_randtest(state);
+    slp_init(p, ctx);
+    slp_fit_length(p, 60, 80, 10);
+    r = slp_output(p, SLP_MAIN);
+    a = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, r, slp_const_z64(p, 5));
+    slp_arr_len(p, a, slp_const_z64(p, 8));
+    i0 = slp_const_z64(p, 0);
+    d = slp_const_main(p, (ulong []) { 38 });
+    b = slp_const_carry(p, 0);
+    for (k = 0; k < 4; k++)
+    {
+        slp_mulfull(p, &lo, hi + k, slp_load(p, a, i0, k + 4), d);
+        slp_adc(p, w + k, &b, slp_load(p, a, i0, k), lo, b);
+    }
+    slp_adc(p, w + 4, &b, hi[3], slp_const_main(p, (ulong []) { 0 }), b);
+    slp_assume(p, slp_not(p, b));
+    b = slp_const_carry(p, 0);
+    for (k = 1; k < 5; k++)
+        slp_adc(p, w + k, &b, w[k], (k < 4) ? hi[k - 1] : slp_const_main(p, (ulong []) { 0 }), b);
+    slp_assume(p, slp_not(p, b));
+    for (k = 0; k < 5; k++)
+        slp_store(p, r, i0, k, w[k]);
+    slp_return(p, SLP_NONE);
+
+    _cx_target(&t, &opts, SLP_X86_BMI2 | SLP_X86_ADX);
+    slp_code_init(code);
+    ok = (slp_compile(code, c, p, &opts) == SLP_SUCCESS);
+    for (k = 0; ok && k < c->mir.nr_ins; k++)
+    {
+        nr[0] += (c->mir.ins[k].op == X86M_IMUL || c->mir.ins[k].op == X86M_IMULI
+                || c->mir.ins[k].op == X86M_SETCC);
+        nr[1] += (c->mir.ins[k].op == X86M_ADOX);
+    }
+    ok = ok && nr[0] == 0 && nr[1] >= 3;
+    if (ok && _CX_RUNS && (host->features & t.features) == t.features)
+    {
+        v[4] = mpn_mul_1(v, z + 4, 4, 38);
+        v[4] += mpn_add_n(v, v, z, 4);
+        ((_cx_boxed_fn) code->boxed)(NULL, args);
+        for (k = 0; k < 5; k++)
+            ok = ok && (u[k] == v[k]);
+    }
+    if (!ok)
+    {
+        _slp_mir_print(&c->mir);
+        flint_printf("%wd imul and setcc, %wd adox\n", nr[0], nr[1]);
+    }
+    slp_code_clear(code);
+    slp_clear(p);
+    return ok;
+}
+
 /* Loops of a few ops on carried values, elements and each other, the next values being
  * any of these: carried values are read after what is made of them, passed around, or
  * made by several ops one after the other. */
@@ -1497,6 +1567,9 @@ TEST_FUNCTION_START(slp_compile_x86, state)
     for (k = 0; k < 100; k++)
         if (!_cx_turns(c, limb, host, state))
             TEST_FUNCTION_FAIL("two chains in turns\n");
+    for (k = 0; k < 20; k++)
+        if (!_cx_small(c, limb, host, state))
+            TEST_FUNCTION_FAIL("a product by a small constant, in turns\n");
     for (iter = 0; iter < 3000 * flint_test_multiplier(); iter++)
         if (!_cx_carried(c, limb, _cx_features(state, host), state))
             TEST_FUNCTION_FAIL("ops on carried values\n");

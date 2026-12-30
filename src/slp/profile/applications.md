@@ -612,18 +612,26 @@ longer if need be.  Left:
   which nothing looks for.
 
 Montgomery's (2026-12-29), all residues taken to be in that form, against Barrett's, for
-BLS12-381's p, cycles, with constants made once:
+BLS12-381's p, cycles:
 
 |        | M4, Barrett | M4, Montgomery | Zen 4, Barrett | Zen 4, Montgomery |
 |--------|------|------|------|------|
-| product | 72 | 73 | 153 | 147 |
-| F_p^2 product | 203 | 246 | 408 | 430 |
-| F_p^12 product | 3970 | 3800 | 8640 | 8220 |
+| product | 70 | 71 | 151 | 125 |
+| F_p^2 product | 206 | 231 | 417 | 384 |
+| F_p^12 product | 3870 | 3740 | 8580 | 8280 |
 
-For 128 bits a product takes 15 and 10 on M4, 27 and 18 on Zen 4.  Rows of the reduction
-took 3 additions a product until they were summed as networks of their own (_levels in
-columns.c).  On Zen 4 a reduction of 6 limbs alone takes 85; by hand, with the two chains of
-a row in turns, about 3/4 of that, which is what is left to do there.
+On Zen 4 a reduction of 6 limbs alone takes 65 (blst's 68), and a product and that 127
+(blst's 123).  Three things in the code of such rows, all of 2026-12-29:
+
+- rows of the reduction took 3 additions a product until they were summed as networks of
+  their own (_levels in columns.c);
+- their two chains are made in turns (adcx, adox) only if both add to words there: the
+  words of a sum go before a row of products that starts in the same column (86 -> 65);
+- the top limb of a product mod 2^(64 m) is added by ADC, as by ADD no network was found
+  in all of the low product.
+
+Chains left alone put in turns by twos, whatever their products, was tried: 128 bits' F_p^12
+1131 -> 1388, others a few percent either way.  The factor in rdx changes at each step then.
 
 A way to reduce says what range it takes, what range it leaves, and what it is
 estimated to cost; the pass picks among those that n allows.  Measured before starting
@@ -744,7 +752,7 @@ before):
 |---|---|---|---|---|
 | mont_fr | 36.6 (lat 66) / 77.2 (lat 83) | 35.3 / 73.5 | 35.3 / 84.6 | 29.5 (lat 60) / 63.7 (lat 71) |
 | mont_fp | 79.4 (lat 105) / 170 | 79.5 / 162 | 79.5 / 177 | 61.0 (lat 87) / 124 |
-| fe25519 | 25.1 / 49.2 | 22.9 / 44.8 | 23.0 / 69.2 | |
+| fe25519 | 16.9 / 37.0 | 22.9 / 44.8 | 23.0 / 69.2 | |
 | poly1305 (n = 256) | 15.4 / 18.8 | 14.3 / 16.1 | 14.3 / 26.2 | |
 
 The JIT is at clang on M4 for Montgomery and 5 to 8% behind it

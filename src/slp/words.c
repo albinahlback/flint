@@ -274,8 +274,11 @@ _rows(slp_words_ctx_struct * o, slp_val * t, const slp_words_struct * x, slong x
             else
             {
                 /* (of the last limb only what is below 2^64) */
-                slp_fit_length(q, 3, 3, 0);
-                t[k] = slp_add(q, slp_add(q, t[k], c), slp_mul(q, a, b));
+                slp_val no;
+
+                slp_fit_length(q, 3, 5, 0);
+                slp_adc(q, &t[k], &no, t[k], c, o->none);
+                slp_adc(q, &t[k], &no, t[k], slp_mul(q, a, b), o->none);
             }
         }
         if (i + xn - lo < nr)
@@ -381,8 +384,11 @@ _slp_words_sqr(slp_words_struct * r, slp_words_ctx_struct * o, const slp_words_s
                 _muladd(o, &c, &t.limb[i + j], x->limb[j], x->limb[i], t.limb[i + j], c);
             else
             {
-                slp_fit_length(q, 3, 3, 0);
-                t.limb[m - 1] = slp_add(q, slp_add(q, t.limb[m - 1], c), slp_mul(q, x->limb[j], x->limb[i]));
+                slp_val no;
+
+                slp_fit_length(q, 3, 5, 0);
+                slp_adc(q, &t.limb[m - 1], &no, t.limb[m - 1], c, o->none);
+                slp_adc(q, &t.limb[m - 1], &no, t.limb[m - 1], slp_mul(q, x->limb[j], x->limb[i]), o->none);
             }
         }
         if (i + 1 < n && i + n < m)

@@ -741,6 +741,27 @@ _col_product_ref(ulong * r, const ulong * x, const ulong * y, slong n, int kind)
     }
 }
 
+/* The number of chains of ADCs of p that start while a carry of another is still to be used. */
+static slong
+_columns_turns(const slp_t p)
+{
+    slong ix, y, end = -1, r = 0;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr x = p->ins + ix;
+
+        if (x->op != SLP_OP_ADC)
+            continue;
+        if (p->vals[x->in[2]].kind != SLP_VAL_INS)
+            r += (end > ix);
+        for (y = ix + 1; y < p->nr_ins; y++)
+            if (p->ins[y].op == SLP_OP_ADC && p->ins[y].in[2] == x->out0 + 1)
+                end = FLINT_MAX(end, y);
+    }
+    return r;
+}
+
 TEST_FUNCTION_START(slp_columns, state)
 {
     slong iter, nr_rewritten = 0, nr_rows = 0;
@@ -1284,8 +1305,10 @@ TEST_FUNCTION_START(slp_columns, state)
     }
 
     /* a product of n limbs and Montgomery's reduction of it: the product and each row are
-       networks of their own, though each row is made from the sum of those before */
-    for (iter = 0; iter < 60 * flint_test_multiplier(); iter++)
+       networks of their own, though each row is made from the sum of those before; or
+       the low n limbs of the product alone.  With two carries, the two chains of each row
+       are made in turns, but for the first of a product, which has one (and short ones) */
+    for (iter = 0; iter < 120 * flint_test_multiplier(); iter++)
     {
         slp_t p, q;
         slp_arr rp, ap, bp;
@@ -1293,8 +1316,8 @@ TEST_FUNCTION_START(slp_columns, state)
         slp_words_ctx_struct o;
         slp_words_struct x, y;
         ulong m[8], top[8], u[8], v[8], r[2][8];
-        slong n = 2 + n_randint(state, 5), i, j, nr;
-        int carries = 1 + iter % 2;
+        slong n = 2 + n_randint(state, 5), i, j, nr, nr_turns;
+        int carries = 1 + iter % 2, low = (iter % 8 >= 4);
 
         for (i = 0; i < n; i++)
         {
@@ -1324,8 +1347,9 @@ TEST_FUNCTION_START(slp_columns, state)
         }
         _slp_words_set(&x, &o, l[0], n, NULL, 0, top, n);
         _slp_words_set(&y, &o, l[1], n, NULL, 0, top, n);
-        _slp_words_mul(&x, &o, &x, &y, 0);
-        _slp_words_redc(&x, &o, &x, m, n, n);
+        _slp_words_mul(&x, &o, &x, &y, low ? n : 0);
+        if (!low)
+            _slp_words_redc(&x, &o, &x, m, n, n);
         slp_fit_length(p, n, 0, 0);
         for (i = 0; i < n; i++)
             slp_store(p, rp, i0, (int32_t) i, x.limb[i]);
@@ -1334,10 +1358,13 @@ TEST_FUNCTION_START(slp_columns, state)
         slp_compiler_optimize(c, p);
         _slp_arena_reset(&a);
         nr = _slp_columns(q, &c->work, carries, &a);
-        if (nr < n + 1 || slp_verify(NULL, q) != SLP_SUCCESS)
+        nr_turns = _columns_turns(q);
+        if (nr < (low ? 1 : n + 1) || slp_verify(NULL, q) != SLP_SUCCESS
+                || nr_turns < ((carries == 1) ? 0 : low ? n - 3 : (n == 2) ? 2 : 2 * n - 1))
         {
             slp_print(p);
-            TEST_FUNCTION_FAIL("Montgomery's reduction of %wd limbs: %wd networks\n", n, nr);
+            TEST_FUNCTION_FAIL("%s of %wd limbs, %d carries: %wd networks, %wd in turns\n",
+                    low ? "low product" : "Montgomery's reduction", n, carries, nr, nr_turns);
         }
         for (j = 0; j < 20; j++)
         {

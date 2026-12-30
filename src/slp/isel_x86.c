@@ -788,7 +788,8 @@ _half_cmp(const void * x, const void * y)
  * the product of the same values in one straight run of p, each to the
  * other, so that both are made by one mulx (or mul), at the first, as the
  * columns pass splits products into halves in different columns (which
- * would else be made by imul, clobbering the flags, and mulx). */
+ * would else be made by imul, clobbering the flags, and mulx), by a small
+ * constant too. */
 static void
 _twins(x86_isel_struct * o)
 {
@@ -805,13 +806,11 @@ _twins(x86_isel_struct * o)
     for (ix = 0; ix < p->nr_ins; ix++)
     {
         slp_ins_srcptr x = p->ins + ix;
-        int64_t c;
 
         if (x->op <= SLP_OP_FI)
             run++;
         else if ((x->op == SLP_OP_MUL || x->op == SLP_OP_MULLO || x->op == SLP_OP_MULHI)
-                 && p->vals[x->out0].lanes == 1
-                 && !_imm(o, x->in[1], &c) && !_imm(o, x->in[0], &c))
+                 && p->vals[x->out0].lanes == 1)
         {
             h[n].run = run;
             h[n].a = FLINT_MIN(x->in[0], x->in[1]);
