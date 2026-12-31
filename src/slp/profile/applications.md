@@ -278,6 +278,8 @@ Found by the kernels in p-bench, in code the compiler can already make
   scalars, interleaved, then of vectors, with the function itself for the rest; then other
   representations of its arguments and results (digits of another radix), each
   chosen once for all calls.  Floats, in FPRs, can come any time after (2).
+  To do: a sum that a loop carries, given to a function in the loop, bars that argument from
+  being wide in all calls.
   To do, not urgent: calls with more than 254 arguments or results, counted in limbs over
   Z/nZ with n of several limbs.  The counts nr_in and nr_out of an instruction are bytes, and so
   such functions are put in place of their calls (_slp_lower_mpn_fits).
@@ -667,6 +669,12 @@ longer if need be.  Left:
 
   On Golden Cove, M, W and R execute 1700 instructions more than with Montgomery's reduction
   above, about 140 for each reduction.  Programs with no marked functions get no R.
+
+  Arguments may be wide too, for all calls of a function or none.  With the sums and
+  differences in F_p^2 and the products by u + 1 marked as well (besides M; Golden Cove, M4):
+  9735 cycles if one function also makes the sums that are factors, as these must be
+  reduced and so all are, and 7385, 3817 with those apart, which is slower than in place
+  (6793, 3415): too little work for a call.
 
 Montgomery's (2026-12-29), all residues taken to be in that form, against Barrett's, for
 BLS12-381's p, cycles:

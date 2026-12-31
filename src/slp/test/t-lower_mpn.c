@@ -440,11 +440,11 @@ _mpn_count_fp2(gr_ctx_t ctx, slp_t q, slp_arena_ptr a, int uses)
     return nr;
 }
 
-/* Appends nr sums and products to p, of the values v, of which there are *nv, and more after that,
+/* Appends nr sums and products, or only sums, to p, of the values v, of which there are *nv, and more after that,
  * and at most calls calls of functions f < nf, of na[f] arguments and nr_ret[f] results. */
 static void
 _mpn_rand(slp_t p, flint_rand_t state, slp_val * v, slong * nv, slong nr, const slong * na, const slong * nr_ret,
-        slong nf, slong calls)
+        slong nf, slong calls, int sums)
 {
     slong k, j, f;
 
@@ -466,19 +466,197 @@ _mpn_rand(slp_t p, flint_rand_t state, slp_val * v, slong * nv, slong nr, const 
             calls--;
             continue;
         }
-        switch (n_randint(state, 9))
+        switch (sums ? 5 + (int) n_randint(state, 3) : (int) n_randint(state, 9))
         {
             case 0: r = slp_mul(p, x[0], x[1]); break;
             /* (of fewer limbs than other products) */
             case 8: r = slp_mul_2exp(p, x[0], slp_const_z64(p, n_randint(state, 70))); break;
             case 1: r = slp_fma(p, x[0], x[1], x[2]); break;
-            case 2: r = slp_neg(p, x[0]); break;
+            case 7: r = slp_neg(p, x[0]); break;
             case 3: r = slp_sel(p, slp_eq(p, x[0], x[1]), x[1], x[2]); break;
             case 4: case 5: r = slp_sub(p, x[0], x[1]); break;
-            default: r = slp_add(p, x[0], x[1]);
+            default: r = slp_add(p, x[0], x[1]); /* (2, 6) */
         }
         v[(*nv)++] = r;
     }
+}
+
+/* f(x, y) = x + y, f(f(a b, c d), a c): what f is given and returns is to be reduced once, after all. */
+static void
+_mpn_test_arguments(gr_ctx_t ctx, slp_t q, slp_arena_ptr a)
+{
+    slp_t p;
+    slp_ptr g;
+    slp_arr rp, ap;
+    slp_val z, x[4], u[2];
+    slp_func f;
+    int i;
+
+    slp_init(p, ctx);
+    f = slp_func_new(p);
+    g = slp_func_body(p, f);
+    slp_fit_length(g, 10, 10, 0);
+    x[0] = slp_scalar(g, SLP_MAIN);
+    x[1] = slp_scalar(g, SLP_MAIN);
+    x[0] = slp_add(g, x[0], x[1]);
+    slp_return_n(g, x, 1);
+
+    slp_fit_length(p, 40, 40, 10);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, rp, slp_const_z64(p, 1));
+    slp_arr_len(p, ap, slp_const_z64(p, 4));
+    z = slp_const_z64(p, 0);
+    for (i = 0; i < 4; i++)
+        x[i] = slp_load(p, ap, z, i);
+    u[0] = slp_mul(p, x[0], x[1]);
+    u[1] = slp_mul(p, x[2], x[3]);
+    slp_call(p, u, f, u);
+    u[1] = slp_mul(p, x[0], x[2]);
+    slp_call(p, u, f, u);
+    slp_store(p, rp, z, 0, u[0]);
+
+    _slp_arena_reset(a);
+    if (_slp_lower_mpn_mod(q, p, 0, a) != SLP_SUCCESS)
+        _mpn_fail(p, NULL, ctx, "not lowered");
+    if (_mpn_count(q) <= 3 * 16 || _mpn_count(q) > 3 * 16 + 30 || _mpn_count(slp_func_body(q, f)) != 0
+            || slp_func_body(q, f)->nr_args <= 8)
+        _mpn_fail(p, q, ctx, "arguments of functions");
+    slp_clear(p);
+}
+
+/* Wide arguments of far different ranges, the greatest first, for functions whose own sums are to be
+ * right for all of them:
+ *
+ *     g(x, y) = x + y,  f(x, y, e) = ((c + g(x, y) + e^2)^2, (g(x, y) + e^2)^2),
+ *
+ * with c = y + 5 e made by a loop,
+ *
+ * and a sum that a loop carries, given in the loop to another function as g (as it bars that
+ * argument). */
+static void
+_mpn_test_ranges(flint_rand_t state, slp_compiler_t comp, slp_arena_ptr arena)
+{
+    gr_ctx_t limb;
+    slong iter;
+
+    gr_ctx_init_limb(limb);
+    for (iter = 0; iter < 40 * flint_test_multiplier(); iter++)
+    {
+        slong k = 2 + n_randint(state, 5), i, run;
+        ulong x[2 * MPN_MOD_MAX_LIMBS], r[3][5 * MPN_MOD_MAX_LIMBS];
+        gr_ctx_t ctx;
+        fmpz_t n;
+        slp_t p, q;
+        slp_ptr h;
+        slp_code_t code;
+        slp_arr rp, ap;
+        slp_val z, a, b, u, v, w[3], c[2], t;
+        slp_func f, g[2];
+        slp_loop l;
+        int jit, calls, y;
+
+        fmpz_init(n);
+        _mpn_modulus(n, state, k);
+        GR_MUST_SUCCEED(gr_ctx_init_mpn_mod(ctx, n));
+        slp_init(p, ctx);
+        for (i = 0; i < 2; i++)
+        {
+            g[i] = slp_func_new(p);
+            h = slp_func_body(p, g[i]);
+            slp_fit_length(h, 10, 10, 10);
+            a = slp_scalar(h, SLP_MAIN);
+            b = slp_scalar(h, SLP_MAIN);
+            w[0] = slp_add(h, a, b);
+            slp_return_n(h, w, 1);
+        }
+
+        f = slp_func_new(p);
+        h = slp_func_body(p, f);
+        slp_fit_length(h, 20, 20, 20);
+        w[0] = slp_scalar(h, SLP_MAIN);
+        w[1] = slp_scalar(h, SLP_MAIN);
+        w[2] = slp_scalar(h, SLP_MAIN);
+        l = slp_loop_begin(h, slp_const_z64(h, 5), 0, 1, 1, w + 1);
+        t = slp_add(h, slp_loop_carried(l, 0), w[2]);
+        slp_loop_end(h, l, &t, &u);
+        slp_call(h, &v, g[0], w);
+        /* (there is something to reduce in any case) */
+        u = slp_fma(h, w[2], w[2], slp_add(h, u, v));
+        v = slp_fma(h, w[2], w[2], v);
+        c[0] = slp_mul(h, u, u);
+        c[1] = slp_mul(h, v, v);
+        slp_return_n(h, c, 2);
+
+        slp_fit_length(p, 60, 60, 30);
+        rp = slp_output(p, SLP_MAIN);
+        ap = slp_input(p, SLP_MAIN);
+        slp_arr_len(p, rp, slp_const_z64(p, 5));
+        slp_arr_len(p, ap, slp_const_z64(p, 2));
+        z = slp_const_z64(p, 0);
+        a = slp_load(p, ap, z, 0);
+        b = slp_load(p, ap, z, 1);
+        u = slp_mul(p, a, b);
+        for (i = 0; i < 8; i++)
+            u = slp_add(p, u, u);
+        w[0] = u;
+        w[1] = slp_add(p, u, a);
+        w[2] = b;
+        slp_call(p, c, f, w);
+        slp_store(p, rp, z, 0, c[0]);
+        slp_store(p, rp, z, 3, c[1]);
+        w[0] = a;
+        w[1] = b;
+        slp_call(p, c, f, w);
+        slp_store(p, rp, z, 1, c[0]);
+        slp_store(p, rp, z, 4, c[1]);
+
+        /* c0 += a b, c1 += b g(c0, a), 50 times */
+        w[0] = a;
+        w[1] = b;
+        l = slp_loop_begin(p, slp_const_z64(p, 50), 0, 1, 2, w);
+        c[0] = slp_fma(p, a, b, slp_loop_carried(l, 0));
+        w[0] = c[0];
+        w[1] = a;
+        slp_call(p, &v, g[1], w);
+        c[1] = slp_fma(p, v, b, slp_loop_carried(l, 1));
+        slp_loop_end(p, l, c, w);
+        slp_store(p, rp, z, 2, slp_add(p, w[0], w[1]));
+
+        slp_init(q, limb);
+        slp_code_init(code);
+        calls = n_randint(state, 2);
+        jit = _mpn_lower(q, code, comp, p, calls ? SLP_CALLS_ALWAYS : SLP_CALLS_NEVER, arena);
+        /* (else this tests nothing; of 2^b, none is wide) */
+        fmpz_sub_ui(n, n, 1);
+        if (!calls && fmpz_bits(n) != fmpz_popcnt(n) && slp_func_body(q, f)->nr_args <= 3 * k)
+            _mpn_fail(p, q, ctx, "no wide arguments");
+        for (run = 0; run < 8; run++)
+        {
+            for (i = 0; i < 2; i++)
+                if (run == 0)
+                    mpn_sub_1(x + i * k, MPN_MOD_CTX_MODULUS(ctx), k, 1);
+                else
+                    _mpn_elem(x + i * k, state, ctx);
+            for (y = 0; y < 2 + jit; y++)
+            {
+                void * args[2] = { r[y], x };
+
+                if (y < 2 && slp_run(NULL, (y == 0) ? p : q, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                    _mpn_fail(p, q, ctx, "slp_run of functions");
+                if (y == 2)
+                    ((_mpn_boxed_fn) code->boxed)(NULL, args);
+                if (y > 0 && mpn_cmp(r[0], r[y], 5 * k) != 0)
+                    _mpn_fail(p, q, ctx, (y == 1) ? "ranges of functions, run" : "ranges of functions, compiled");
+            }
+        }
+        slp_code_clear(code);
+        slp_clear(p);
+        slp_clear(q);
+        gr_ctx_clear(ctx);
+        fmpz_clear(n);
+    }
+    gr_ctx_clear(limb);
 }
 
 /* Programs with functions whose arguments and results may be more limbs than a CALL can have,
@@ -517,7 +695,7 @@ _mpn_test_calls(flint_rand_t state, slp_compiler_t c)
             slp_fit_length(g, 2, 150, 150);
             for (nv = 0; nv < na[f]; nv++)
                 v[nv] = slp_scalar(g, SLP_MAIN);
-            _mpn_rand(g, state, v, &nv, n_randint(state, 20), na, nr_ret, f, 2);
+            _mpn_rand(g, state, v, &nv, n_randint(state, 20), na, nr_ret, f, 2, (int) n_randint(state, 2));
             for (j = 0; j < nr_ret[f]; j++)
                 ret[j] = v[nv - 1 - (slong) n_randint(state, FLINT_MIN(nv, 12))];
             slp_fit_length(g, 1, 0, 150);
@@ -532,7 +710,7 @@ _mpn_test_calls(flint_rand_t state, slp_compiler_t c)
         zero = slp_const_z64(p, 0);
         for (nv = 0; nv < 6; nv++)
             v[nv] = slp_load(p, in, zero, (int32_t) nv);
-        _mpn_rand(p, state, v, &nv, 10, na, nr_ret, nf, 3);
+        _mpn_rand(p, state, v, &nv, 10, na, nr_ret, nf, 3, 0);
         slp_fit_length(p, 1, 10, 10);
         l = slp_loop_begin(p, slp_const_z64(p, 3), 0, 1, 3, v + nv - 3);
         for (j = 0; j < 3; j++)
@@ -541,14 +719,14 @@ _mpn_test_calls(flint_rand_t state, slp_compiler_t c)
             slong top = nv;
 
             nv += 3;
-            _mpn_rand(p, state, v, &nv, 10, na, nr_ret, nf, 2);
+            _mpn_rand(p, state, v, &nv, 10, na, nr_ret, nf, 2, 0);
             for (j = 0; j < 3; j++)
                 car[j] = v[nv - 1 - j];
             slp_fit_length(p, 1, 10, 10);
             nv = top + 3;
             slp_loop_end(p, l, car, v + top);
         }
-        _mpn_rand(p, state, v, &nv, 10, na, nr_ret, nf, 2);
+        _mpn_rand(p, state, v, &nv, 10, na, nr_ret, nf, 2, 0);
         slp_fit_length(p, 10, 0, 0);
         for (j = 0; j < 8; j++)
             slp_store(p, out, zero, (int32_t) j, v[nv - 1 - j]);
@@ -614,6 +792,7 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
     slp_compiler_init(comp);
 
     _mpn_test_calls(state, comp);
+    _mpn_test_ranges(state, comp, &arena);
 
     /* each op, against gr, by slp_run */
     for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
@@ -833,6 +1012,9 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
             _mpn_test_results(ctx, q, &arena, 1, 1);
             slp_clear(q);
         }
+        slp_init(q, limb);
+        _mpn_test_arguments(ctx, q, &arena);
+        slp_clear(q);
         if (c[0] > 4 * 16 + 2 * 30 || c[1] > 16 + 30)
             TEST_FUNCTION_FAIL("%wd and %wd products of limbs\n", c[0], c[1]);
         gr_ctx_clear(ctx);
