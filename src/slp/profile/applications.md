@@ -270,8 +270,8 @@ Found by the kernels in p-bench, in code the compiler can already make
   "Batch kernels in p-bench").  Find the subroutines that are of most use, such that the
   code fits in the cache.
 - **functions** (see "Functions" in slp.h), marked by the user for now, in steps: (1) the IR, and
-  their code in place of each call: done; (2) calls, over the limb rings: done on arm64
-  (SLP_CALLS_ALWAYS); (3) F_p^12 on limbs timed on Golden Cove, to go on only if calls gain;
+  their code in place of each call: done; (2) calls, over the limb rings: done
+  (SLP_CALLS_ALWAYS); (3, done: 9407 -> 5460 cycles) F_p^12 on limbs timed on Golden Cove;
   (4) programs over Z/nZ, with the ranges of arguments and results for each function; (5) the choice
   between calls and code in place, by an estimate of what a call takes; (6) for a function
   called in a loop, versions of it that do several iterations: first of
@@ -630,6 +630,25 @@ longer if need be.  Left:
   15.5 to 15.9 bytes a cycle in all four versions timed, whatever their arithmetic, so its
   sums and moves may be held up by it.  38% of the bytes are moves to and from the
   stack, 7.7 bytes each, and 9% are the limbs of p, 10 bytes each.
+- With functions (SLP_CALLS_ALWAYS, 2026-12-31), F_p^12 written on limbs with sums left
+  unreduced and 12 reductions of Montgomery's.  M is the unreduced F_p^2 product (called 18
+  times), R the reduction (12), W the unreduced F_p^6 product (3, itself calling M).  Cycles,
+  bytes of code, and uops that Golden Cove decodes anew:
+
+  | functions | Golden Cove | code | decoded | M4 | code |
+  |-----------|------|------|------|------|------|
+  | none | 9407 | 120443 | 91% | 3581 | 85224 |
+  | M | 6382 | 66280 | 71% | 3304 | 40128 |
+  | R | 8351 | 99112 | | 4045 | 82720 |
+  | W | 7822 | 66216 | | 3851 | 45952 |
+  | M, R | 6125 | 51432 | 57% | 3304 | 25696 |
+  | M, R, W | 5460 | 36328 | 37% | 3536 | 18864 |
+  | blst | 5912 | | 0% | 3926 | |
+
+  With all three, 7% more instructions are executed than with none.  The M4, whose cache holds
+  all of them, gains 8% by M; R alone costs it 13%, W alone 8%, and W besides M and R 7%.
+  Not timed: Zen 4, and programs that fit the cache without functions, where calls should
+  only cost.
 
 Montgomery's (2026-12-29), all residues taken to be in that form, against Barrett's, for
 BLS12-381's p, cycles:
