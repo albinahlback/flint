@@ -654,17 +654,19 @@ longer if need be.  Left:
   Not timed: Zen 4, and programs that fit the cache without functions, where calls should
   only cost.
 - The same product over gr_ctx_init_mpn_mod, with only M and W marked.  The compiler finds
-  that their results are to stay unreduced (lower_mpn.c, one cut for all functions), and makes
-  12 reductions, by Barrett's, each in place.  Cycles and bytes:
+  that their results are to stay unreduced (lower_mpn.c, one cut for all functions), makes
+  12 reductions, by Barrett's, and where there are calls a function R of these.  Cycles and
+  bytes; "in place" is without R:
 
-  | functions | Golden Cove | code | M4 | code |
-  |-----------|------|------|------|------|
-  | none | 10105 | 129441 | 3955 | 93336 |
-  | M | 7353 | 71080 | 3803 | 45872 |
-  | W | 9001 | 71080 | 4326 | 53360 |
-  | M, W | 7470 | 54952 | 4007 | 38480 |
+  | functions | Golden Cove, in place | with R | code | M4, in place | with R | code |
+  |-----------|------|------|------|------|------|------|
+  | none | 10105 | | 129441 | 3955 | | 93336 |
+  | M | 7353 | 6805 | 53352 | 3803 | 3424 | 26528 |
+  | W | 9001 | 8360 | 53352 | 4326 | 3926 | 34016 |
+  | M, W | 7470 | 6430 | 37224 | 4007 | 3659 | 19136 |
 
-  The reductions are to be made a function too: that gains 20% besides M and W above.
+  On Golden Cove, M, W and R execute 1700 instructions more than with Montgomery's reduction
+  above, about 140 for each reduction.  Programs with no marked functions get no R.
 
 Montgomery's (2026-12-29), all residues taken to be in that form, against Barrett's, for
 BLS12-381's p, cycles:

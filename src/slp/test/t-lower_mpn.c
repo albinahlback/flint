@@ -115,7 +115,7 @@ _mpn_lower(slp_t q, slp_code_t f, slp_compiler_t c, const slp_t p, slp_calls_t c
     int status;
 
     _slp_arena_reset(a);
-    if (_slp_lower_mpn_mod(q, p, a) != SLP_SUCCESS)
+    if (_slp_lower_mpn_mod(q, p, calls == SLP_CALLS_ALWAYS, a) != SLP_SUCCESS)
         _mpn_fail(p, NULL, p->ctx, "not lowered");
     status = slp_verify(&where, q);
     if (status != SLP_SUCCESS)
@@ -335,9 +335,9 @@ _mpn_count(slp_srcptr q)
 
 /* With n of 4 limbs: f(a, b) = (a b, a b - a), and a program that calls it three times and either adds
  * the results up or uses each one as a factor.  What f returns is to be reduced after the sums in the
- * former, and in f in the latter. */
+ * former, and in f in the latter: by a function for all six if calls. */
 static void
-_mpn_test_results(gr_ctx_t ctx, slp_t q, slp_arena_ptr a, int factors)
+_mpn_test_results(gr_ctx_t ctx, slp_t q, slp_arena_ptr a, int factors, int calls)
 {
     slp_t p;
     slp_ptr g;
@@ -376,8 +376,16 @@ _mpn_test_results(gr_ctx_t ctx, slp_t q, slp_arena_ptr a, int factors)
     slp_store(p, rp, z, 1, s[1]);
 
     _slp_arena_reset(a);
-    if (_slp_lower_mpn_mod(q, p, a) != SLP_SUCCESS)
+    if (_slp_lower_mpn_mod(q, p, calls, a) != SLP_SUCCESS)
         _mpn_fail(p, NULL, ctx, "not lowered");
+    if (calls)
+    {
+        if (q->funcs->nr != 2 || _mpn_count(q) != 4 * 16 || _mpn_count(slp_func_body(q, 1)) != 16
+                || _mpn_count(slp_func_body(q, 0)) > 30 || _mpn_count(slp_func_body(q, 0)) == 0)
+            _mpn_fail(p, q, ctx, "reductions as functions");
+        slp_clear(p);
+        return;
+    }
     c[0] = _mpn_count(q);
     c[1] = _mpn_count(slp_func_body(q, f));
     nr = _slp_returned(NULL, slp_func_body(q, f));
@@ -425,7 +433,7 @@ _mpn_count_fp2(gr_ctx_t ctx, slp_t q, slp_arena_ptr a, int uses)
         }
     }
     _slp_arena_reset(a);
-    if (_slp_lower_mpn_mod(q, p, a) != SLP_SUCCESS)
+    if (_slp_lower_mpn_mod(q, p, 0, a) != SLP_SUCCESS)
         _mpn_fail(p, NULL, ctx, "not lowered");
     nr = _mpn_count(q);
     slp_clear(p);
@@ -816,7 +824,13 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
             c[i] = _mpn_count_fp2(ctx, q, &arena, (i == 0) ? 0 : 8);
             slp_clear(q);
             slp_init(q, limb);
-            _mpn_test_results(ctx, q, &arena, (int) i);
+            _mpn_test_results(ctx, q, &arena, (int) i, 0);
+            slp_clear(q);
+        }
+        if (iter == 1)
+        {
+            slp_init(q, limb);
+            _mpn_test_results(ctx, q, &arena, 1, 1);
             slp_clear(q);
         }
         if (c[0] > 4 * 16 + 2 * 30 || c[1] > 16 + 30)

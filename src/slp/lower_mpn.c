@@ -39,10 +39,25 @@
  *
  * u is floor(x / n) or a little less, so that x - u n is known from its low limbs.  How
  * much less follows from the greatest x can be, and from that how it is corrected.  For
- * n = 2^b it is the low bits. */
+ * n = 2^b it is the low bits.
+ *
+ * Barrett's is long, so where calls are wanted, it is made a function where it occurs twice or more
+ * for x of as many limbs, one for all of these: for the least range that has all of theirs.  To know
+ * them, the program is lowered once without such functions. */
 
 /* At most this many n are taken away by corrections alone. */
 #define MAX_CORRECT 4
+
+/* The reductions of integers of some number of limbs, which is less than MAX_RED. */
+#define MAX_RED 64
+
+typedef struct
+{
+    slong nr;                   /* how many there are */
+    slp_words_struct range;     /* one that has the ranges of all (no limbs, but how many) */
+    slp_func func;              /* the function that does them, or SLP_NONE */
+}
+_red_struct;
 
 /* The program or the body of a function, and what is chosen for it. */
 typedef struct
@@ -71,6 +86,9 @@ typedef struct
     _prog_struct * prog;        /* by function, and last the program */
     slong nr_prog;
     const _prog_struct * cur;   /* that of p */
+    _red_struct * red;          /* by the limbs of what is reduced, or NULL for no functions */
+    int noting;                 /* red is being made */
+    slong nr_red;               /* the functions made for them, before those of p */
     slp_arena_ptr a;
     slong k;                    /* limbs of n */
     nn_srcptr n;
@@ -330,94 +348,6 @@ _shorten(slp_words_struct * x, slp_lower_mpn_struct * o, const fmpz_t n)
     fmpz_clear(g);
 }
 
-/* x that fits its limbs, reduced to k limbs in [0, n) */
-static slp_val *
-_reduce(slp_lower_mpn_struct * o, const slp_words_struct * y)
-{
-    slp_words_struct x = *y;
-    slp_val * r = _new(o);
-    fmpz_t top, n, f;
-    slong j;
-
-    if (o->mask)
-    {
-        _low_bits(r, o, &x);
-        return r;
-    }
-
-    fmpz_init(top);
-    fmpz_init(n);
-    fmpz_init(f);
-    fmpz_set_ui_array(n, o->n, o->k);
-
-    if (x.neg_nr != 0)
-    {
-        /* a multiple of n on top, for it to be no less than 0 */
-        slp_words_struct c;
-        slong nr;
-        nn_ptr z;
-
-        fmpz_set_ui_array(f, x.neg, x.neg_nr);
-        _most(top, &x);
-        z = _multiple(f, &nr, o, f, n);
-        fmpz_add(top, top, f);
-        _slp_words_const(&c, &o->w, z, nr);
-        _slp_words_add(&x, &o->w, &x, &c, fmpz_size(top));
-        _known(&x, o, top);
-    }
-
-    _most(top, &x);
-    fmpz_mul_ui(f, n, MAX_CORRECT);
-    if (fmpz_cmp(top, f) >= 0)
-    {
-        _shorten(&x, o, n);
-        _most(top, &x);
-        _barrett(&x, o, top, n);
-    }
-
-    while (_most(top, &x), fmpz_cmp(top, n) >= 0)
-    {
-        slong nr;
-        nn_ptr z;
-
-        /* the greatest 2^j n that x may be */
-        fmpz_fdiv_q(f, top, n);
-        fmpz_mul_2exp(f, n, fmpz_bits(f) - 1);
-        nr = fmpz_size(f);
-        z = _slp_arena_alloc(o->a, nr * sizeof(ulong));
-        fmpz_get_ui_array(z, nr, f);
-        _slp_words_correct(&x, &o->w, &x, z, nr, nr);
-    }
-
-    for (j = 0; j < o->k; j++)
-        r[j] = (j < x.nr) ? x.limb[j] : o->w.zero;
-    fmpz_clear(top);
-    fmpz_clear(n);
-    fmpz_clear(f);
-    return r;
-}
-
-/* Instructions ***************************************************************/
-
-/* The result x of the op that makes r, in range: as it is if r is wide, or reduced. */
-static void
-_done(slp_lower_mpn_struct * o, slp_val r, const slp_words_struct * x)
-{
-    if (o->late[r])
-    {
-        o->wide[r] = _slp_arena_alloc(o->a, sizeof(slp_words_struct));
-        *o->wide[r] = *x;
-    }
-    else
-        o->limb[r] = _reduce(o, x);
-}
-
-static const uint32_t *
-_slots(slp_srcptr p, slp_ins_srcptr ins)
-{
-    return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
-}
-
 /* Appends an op with these slots, whose results are of types type (one value each); returns
  * the first. */
 static slp_val
@@ -450,6 +380,177 @@ _put(slp_lower_mpn_struct * o, int op, int flags, const uint32_t * t, slong nr_i
     }
     q->nr_ins++;
     return res;
+}
+
+/* x, known to fit m limbs, with those */
+static void
+_extend(slp_words_struct * x, slp_lower_mpn_struct * o, slong m)
+{
+    slp_words_struct zero;
+
+    /* (what its limbs may hold can be more than it is: see _carry) */
+    if (x->nr >= m)
+    {
+        x->nr = m;
+        return;
+    }
+    _slp_words_const(&zero, &o->w, NULL, 0);
+    _slp_words_add(x, &o->w, x, &zero, m);
+}
+
+/* Notes that x is to be reduced by a quotient, in red. */
+static void
+_note(slp_lower_mpn_struct * o, const slp_words_struct * x)
+{
+    slong nr = _slp_words_size(x);
+    _red_struct * R;
+    fmpz_t neg, pos, f;
+
+    if (nr >= MAX_RED)
+        return;
+    R = o->red + nr;
+    fmpz_init(neg);
+    fmpz_init(pos);
+    fmpz_init(f);
+    _least(neg, x);
+    _most(pos, x);
+    if (R->nr++ != 0)
+    {
+        _least(f, &R->range);
+        if (fmpz_cmp(neg, f) < 0)
+            fmpz_set(neg, f);
+        _most(f, &R->range);
+        if (fmpz_cmp(pos, f) < 0)
+            fmpz_set(pos, f);
+    }
+    _range(&R->range, o, neg, pos);
+    /* (one more if some have the top bit and others a sign) */
+    R->range.nr = _slp_words_size(&R->range);
+    R->range.limb = NULL;
+    fmpz_clear(neg);
+    fmpz_clear(pos);
+    fmpz_clear(f);
+}
+
+/* Sets r to x reduced by a call of the function for that; returns 0 if there is none. */
+static int
+_reduce_call(slp_val * r, slp_lower_mpn_struct * o, const slp_words_struct * y)
+{
+    slong nr = _slp_words_size(y), j;
+    const _red_struct * R;
+    slp_words_struct x = *y;
+    uint32_t t[MAX_RED + 2];
+    uint8_t type[MPN_MOD_MAX_LIMBS];
+    slp_val v;
+
+    if (nr >= MAX_RED || (R = o->red + nr)->func == SLP_NONE)
+        return 0;
+    _extend(&x, o, R->range.nr);
+    for (j = 0; j < x.nr; j++)
+        t[j] = x.limb[j];
+    t[x.nr] = R->func;
+    for (j = 0; j < o->k; j++)
+        type[j] = SLP_MAIN;
+    v = _put(o, SLP_OP_CALL, 0, t, x.nr, x.nr + 1, type, o->k);
+    for (j = 0; j < o->k; j++)
+        r[j] = v + j;
+    return 1;
+}
+
+/* x that fits its limbs, reduced to k limbs in [0, n) */
+static slp_val *
+_reduce(slp_lower_mpn_struct * o, const slp_words_struct * y)
+{
+    slp_words_struct x = *y;
+    slp_val * r = _new(o);
+    fmpz_t top, n, f;
+    slong j, nr = 0;
+    nn_ptr z = NULL;
+
+    if (o->mask)
+    {
+        _low_bits(r, o, &x);
+        return r;
+    }
+
+    fmpz_init(top);
+    fmpz_init(n);
+    fmpz_init(f);
+    fmpz_set_ui_array(n, o->n, o->k);
+
+    _most(top, &x);
+    if (x.neg_nr != 0)
+    {
+        /* a multiple of n on top, for it to be no less than 0 */
+        fmpz_set_ui_array(f, x.neg, x.neg_nr);
+        z = _multiple(f, &nr, o, f, n);
+        fmpz_add(top, top, f);
+    }
+    fmpz_mul_ui(f, n, MAX_CORRECT);
+    if (o->red != NULL && fmpz_cmp(top, f) >= 0)
+    {
+        if (o->noting)
+            _note(o, &x);
+        else if (_reduce_call(r, o, &x))
+            goto done;
+    }
+
+    if (x.neg_nr != 0)
+    {
+        slp_words_struct c;
+
+        _slp_words_const(&c, &o->w, z, nr);
+        _slp_words_add(&x, &o->w, &x, &c, fmpz_size(top));
+        _known(&x, o, top);
+    }
+
+    if (fmpz_cmp(top, f) >= 0)
+    {
+        _shorten(&x, o, n);
+        _most(top, &x);
+        _barrett(&x, o, top, n);
+    }
+
+    while (_most(top, &x), fmpz_cmp(top, n) >= 0)
+    {
+        /* the greatest 2^j n that x may be */
+        fmpz_fdiv_q(f, top, n);
+        fmpz_mul_2exp(f, n, fmpz_bits(f) - 1);
+        nr = fmpz_size(f);
+        z = _slp_arena_alloc(o->a, nr * sizeof(ulong));
+        fmpz_get_ui_array(z, nr, f);
+        _slp_words_correct(&x, &o->w, &x, z, nr, nr);
+    }
+
+    for (j = 0; j < o->k; j++)
+        r[j] = (j < x.nr) ? x.limb[j] : o->w.zero;
+
+done:
+    fmpz_clear(top);
+    fmpz_clear(n);
+    fmpz_clear(f);
+    return r;
+}
+
+/* Instructions ***************************************************************/
+
+/* The result x of the op that makes r, in range: as it is if r is wide, or reduced. */
+static void
+_done(slp_lower_mpn_struct * o, slp_val r, const slp_words_struct * x)
+{
+    if (o->late[r])
+    {
+        o->wide[r] = _slp_arena_alloc(o->a, sizeof(slp_words_struct));
+        *o->wide[r] = *x;
+    }
+    else
+        o->limb[r] = _reduce(o, x);
+}
+
+static const uint32_t *
+_slots(slp_srcptr p, slp_ins_srcptr ins)
+{
+    return (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
 }
 
 /* The most iterations of the loop that ins begins. */
@@ -505,22 +606,6 @@ _passed(const slp_lower_mpn_struct * o, slp_ins_srcptr ins, slong k)
     else if (ins->op != SLP_OP_RETURN)
         return NULL;
     return (k < g->nr_out && g->out_late[k]) ? g->range + k : NULL;
-}
-
-/* x, known to fit m limbs, with those */
-static void
-_extend(slp_words_struct * x, slp_lower_mpn_struct * o, slong m)
-{
-    slp_words_struct zero;
-
-    /* (what its limbs may hold can be more than it is: see _carry) */
-    if (x->nr >= m)
-    {
-        x->nr = m;
-        return;
-    }
-    _slp_words_const(&zero, &o->w, NULL, 0);
-    _slp_words_add(x, &o->w, x, &zero, m);
 }
 
 /* The slot k of ins, where a wide value goes on as one that is carried: that, or SLP_NONE. */
@@ -600,7 +685,7 @@ _copy(slp_lower_mpn_struct * o, slong ix)
             t[nr++] = SLP_NONE;
     nr_in = nr;
     for (; k < slp_ins_nr_slots(ins); k++)
-        t[nr++] = s[k];
+        t[nr++] = s[k] + ((ins->op == SLP_OP_CALL) ? o->nr_red : 0);
     /* (see _copy in lower.c) */
     if (ins->op == SLP_OP_LOOP_END)
         t[nr_in] = o->map[s[ins->nr_in]];
@@ -1425,11 +1510,49 @@ _slp_lower_mpn_fits(const slp_t g)
     return nr_in <= MAX_LIMBS && nr_out <= MAX_LIMBS;
 }
 
-int
-_slp_lower_mpn_mod(slp_t q, const slp_t p, slp_arena_ptr a)
+/* The functions of p, after those for reductions, and p. */
+static int
+_programs(slp_lower_mpn_struct * o, slp_ptr q)
 {
-    slong nr_func = (p->funcs == NULL) ? 0 : p->funcs->nr, f;
+    slong f;
+    int status;
+
+    for (f = 0; f < o->nr_prog - 1; f++)
+    {
+        status = _program(o, slp_func_body(q, slp_func_new(q)), o->prog + f);
+        if (status != SLP_SUCCESS)
+            return status;
+    }
+    return _program(o, q, o->prog + f);
+}
+
+/* The function of q that does the reductions R. */
+static void
+_reduction(slp_lower_mpn_struct * o, slp_ptr q, _red_struct * R)
+{
+    slp_words_struct x = R->range;
+    slong j;
+
+    R->func = slp_func_new(q);
+    o->q = slp_func_body(q, R->func);
+    x.limb = _slp_arena_alloc(o->a, x.nr * sizeof(slp_val));
+    slp_fit_length(o->q, 0, x.nr, 0);
+    for (j = 0; j < x.nr; j++)
+        x.limb[j] = slp_scalar(o->q, SLP_MAIN);
+    _slp_words_init(&o->w, o->q, o->a);
+    /* (in place) */
+    x.limb = _reduce(o, &x);
+    slp_fit_length(o->q, 1, 0, o->k);
+    slp_return_n(o->q, x.limb, o->k);
+}
+
+int
+_slp_lower_mpn_mod(slp_t q, const slp_t p, int calls, slp_arena_ptr a)
+{
     slp_lower_mpn_struct o;
+    _red_struct * red;
+    slong j;
+    int status, any = 0;
 
     FLINT_ASSERT(_slp_ctx_mpn_mod(p->ctx) != 0);
     FLINT_ASSERT(_slp_ctx_limb(q->ctx) == 64);
@@ -1442,17 +1565,33 @@ _slp_lower_mpn_mod(slp_t q, const slp_t p, slp_arena_ptr a)
     o.bits = 64 * (o.k - 1) + ((o.top[o.k - 1] == 0) ? 0 : FLINT_BIT_COUNT(o.top[o.k - 1]));
     /* (n has one bit more than n - 1 if it is a power of 2, and only then) */
     o.mask = (64 * (o.k - 1) + FLINT_BIT_COUNT(o.n[o.k - 1]) != o.bits);
-
     _choose(&o, p);
 
-    /* (each function keeps its number) */
-    for (f = 0; f < nr_func; f++)
+    red = _slp_arena_alloc(a, MAX_RED * sizeof(_red_struct));
+    for (j = 0; j < MAX_RED; j++)
     {
-        slp_ptr g = slp_func_body(q, slp_func_new(q));
-        int status = _program(&o, g, o.prog + f);
-
-        if (status != SLP_SUCCESS)
-            return status;
+        red[j].nr = 0;
+        red[j].func = SLP_NONE;
     }
-    return _program(&o, q, o.prog + nr_func);
+    o.nr_red = 0;
+    o.noting = 1;
+    o.red = calls ? red : NULL;
+    status = _programs(&o, q);
+    for (j = 0; j < MAX_RED; j++)
+        any |= (red[j].nr > 1);
+    if (status != SLP_SUCCESS || !any)
+        return status;
+
+    /* once more, with these functions */
+    _slp_reset(q, q->ctx);
+    o.noting = 0;
+    o.red = NULL;
+    for (j = 0; j < MAX_RED; j++)
+        if (red[j].nr > 1)
+        {
+            _reduction(&o, q, red + j);
+            o.nr_red++;
+        }
+    o.red = red;
+    return _programs(&o, q);
 }

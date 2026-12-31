@@ -447,16 +447,17 @@ _lower_split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_st
     return status;
 }
 
-/* c->work, over Z/nZ with n of several limbs, on limbs and optimised, and then split. */
+/* c->work, over Z/nZ with n of several limbs, on limbs and optimised, and then split; with functions
+ * for reductions if calls. */
 static int
-_lower_words(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t)
+_lower_words(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, int calls)
 {
     int status;
 
     FLINT_SWAP(slp_struct, c->zn, c->work);
     _slp_arena_reset(&c->arena);
     _slp_reset(&c->work, c->limb);
-    status = _slp_lower_mpn_mod(&c->work, &c->zn, &c->arena);
+    status = _slp_lower_mpn_mod(&c->work, &c->zn, calls, &c->arena);
     if (status == SLP_SUCCESS)
     {
         _check(&c->work, "_slp_lower_mpn_mod");
@@ -768,7 +769,7 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     slong ix;
 
     if (_slp_ctx_mpn_mod(ctx))
-        return _lower_words(c, B, t);
+        return _lower_words(c, B, t, 0);
 
     /* Z/nZ is lowered after widening, as what it is lowered to for sums is no
        longer seen to be one.  Elements of 32 bits or fewer are computed with in
@@ -945,7 +946,7 @@ _compile_calls(slp_compiler_t c, const slp_backend_struct * B, const slp_target_
         if (!_may_call(&c->work))
             status = SLP_ERR_UNSUPPORTED;
         else if (_slp_ctx_mpn_mod(p->ctx))
-            status = _lower_words(c, B, t);
+            status = _lower_words(c, B, t, 1);
     }
 
     if (status == SLP_SUCCESS)
