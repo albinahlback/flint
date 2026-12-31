@@ -136,10 +136,10 @@ _func_prog(slp_t p, gr_ctx_t ctx, gr_srcptr c, int inl)
 
 typedef void (* _func_boxed_fn)(uint64_t *, void * const *);
 
-/* Compiles p, for the host if that can be, and for both targets to see that it can be done.
- * Returns whether it runs, as f. */
+/* Compiles p, for the host if that can be, and for both targets to see that it can be done,
+ * with what calls says done with its functions.  Returns whether it runs, as f. */
 static int
-_func_compile(slp_code_t f, slp_compiler_t c, const slp_t p)
+_func_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_calls_t calls)
 {
     static const slp_arch_t arch[2] = { SLP_ARCH_ARM64, SLP_ARCH_X86_64 };
     slp_target_struct t;
@@ -149,6 +149,7 @@ _func_compile(slp_code_t f, slp_compiler_t c, const slp_t p)
     memset(&t, 0, sizeof(t));
     memset(&o, 0, sizeof(o));
     o.target = &t;
+    o.calls = calls;
     for (k = 0; k < 2; k++)
     {
         int status;
@@ -164,7 +165,41 @@ _func_compile(slp_code_t f, slp_compiler_t c, const slp_t p)
             flint_throw(FLINT_ERROR, "not compiled for target %d: error %d\n", k, status);
         }
     }
-    return slp_compile(f, c, p, NULL) == SLP_SUCCESS;
+    o.target = NULL;
+    return slp_compile(f, c, p, &o) == SLP_SUCCESS;
+}
+
+/* The calls in p and its functions. */
+static slong
+_func_calls(slp_srcptr p)
+{
+    slong nr = 0, k;
+
+    for (k = 0; k < p->nr_ins; k++)
+        nr += (p->ins[k].op == SLP_OP_CALL);
+    if (p->func == SLP_NONE && p->funcs != NULL)
+        for (k = 0; k < p->funcs->nr; k++)
+            nr += _func_calls(p->funcs->body[k]);
+    return nr;
+}
+
+/* Whether all functions of q have one RETURN, their last instruction. */
+static int
+_func_one_return(const slp_t q)
+{
+    slong f, ix;
+
+    for (f = 0; q->funcs != NULL && f < q->funcs->nr; f++)
+    {
+        slp_srcptr g = q->funcs->body[f];
+
+        for (ix = 0; ix < g->nr_ins; ix++)
+            if ((g->ins[ix].op == SLP_OP_RETURN) != (ix == g->nr_ins - 1))
+                return 0;
+        if (g->nr_ins == 0)
+            return 0;
+    }
+    return 1;
 }
 
 /* slp_inline and slp_compile on random programs with functions, against slp_run.  Returns 1
@@ -209,7 +244,35 @@ _test_inline(flint_rand_t state)
                 || slp_verify(NULL, q) != SLP_SUCCESS || _slp_has_op(q, SLP_OP_CALL)
                 || !slp_randtest_equivalent(p, q, spec, state, 6));
 
-        if (!bad && iter % 4 != 2 && _func_compile(code, c, p))
+        /* some functions kept, and their bodies optimised */
+        if (!bad)
+        {
+            slp_arena_struct a;
+            uint8_t keep[4];
+            slong nr = 0;
+
+            for (k = 0; k < 4; k++)
+            {
+                keep[k] = (n_randint(state, 3) != 0);
+                nr += (k < p->funcs->nr && keep[k]);
+            }
+            _slp_arena_init(&a);
+            _slp_reset(q, R);
+            bad = (_slp_inline(q, p, keep, &a) != SLP_SUCCESS || slp_verify(NULL, q) != SLP_SUCCESS
+                    || ((q->funcs == NULL) ? 0 : q->funcs->nr) != nr || !_func_one_return(q)
+                    || (nr == p->funcs->nr && _func_calls(q) != _func_calls(p))
+                    || !slp_randtest_equivalent(p, q, spec, state, 6));
+            if (!bad)
+            {
+                slp_simplify(q, q);
+                slp_dce(q, q);
+                bad = (slp_verify(NULL, q) != SLP_SUCCESS || !_func_one_return(q)
+                        || !slp_randtest_equivalent(p, q, spec, state, 6));
+            }
+            _slp_arena_clear(&a);
+        }
+
+        if (!bad && iter % 4 != 2 && _func_compile(code, c, p, n_randint(state, 4) ? SLP_CALLS_ALWAYS : SLP_CALLS_DEFAULT))
         {
             slp_randtest_args_t b, d;
             const uint32_t * v;
@@ -290,7 +353,195 @@ _test_inline(flint_rand_t state)
     return 0;
 }
 
-/* The passes that take no calls, and a batch of a program with calls.  Returns 1 (after printing)
+/* A value of p at random: one of the nr in v, those made last more often. */
+static slp_val
+_func_pick(flint_rand_t state, const slp_val * v, slong nr)
+{
+    return v[n_randint(state, 2) ? nr - 1 - (slong) n_randint(state, FLINT_MIN(nr, 4)) : (slong) n_randint(state, nr)];
+}
+
+/* Appends nr random instructions to p, on the limbs v, of which there are *nv, and more after
+ * that.  Functions f < nf, of na[f] arguments and nr_ret[f] results, are called, at most calls
+ * times.  If loops, there may be one, with more in it. */
+static void
+_func_rand(slp_t p, flint_rand_t state, slp_val * v, slong * nv, slong nr, const slong * na,
+        const slong * nr_ret, slong nf, slong calls, int loops)
+{
+    slp_val a[64], c = SLP_NONE;
+    slong k, j, f;
+
+    for (k = 0; k < nr; k++)
+    {
+        slp_val x = _func_pick(state, v, *nv), y = _func_pick(state, v, *nv);
+        ulong w;
+
+        slp_fit_length(p, 4, 70, 70);
+        /* (only what a loop carries is used after it) */
+        if (loops && n_randint(state, 20) == 0)
+        {
+            slong nr_car = n_randint(state, n_randint(state, 3) ? 5 : 40), top = *nv;
+            slp_loop l;
+
+            for (j = 0; j < nr_car; j++)
+                a[j] = _func_pick(state, v, *nv);
+            l = slp_loop_begin(p, slp_const_z64(p, 3), 0, 1, nr_car, a);
+            for (j = 0; j < nr_car; j++)
+                v[(*nv)++] = slp_loop_carried(l, j);
+            _func_rand(p, state, v, nv, 20, na, nr_ret, nf, calls, 0);
+            for (j = 0; j < nr_car; j++)
+                a[j] = _func_pick(state, v, *nv);
+            slp_fit_length(p, 1, 70, 70);
+            slp_loop_end(p, l, a, v + top);
+            *nv = top + nr_car;
+            loops = 0;
+            continue;
+        }
+        switch (n_randint(state, 8))
+        {
+            case 0: v[(*nv)++] = slp_mullo(p, x, y); break;
+            case 1: v[(*nv)++] = slp_mulhi(p, x, y); break;
+            case 2:
+                w = n_randtest(state);
+                v[(*nv)++] = slp_xor(p, x, slp_const_main(p, &w));
+                break;
+            /* (a carry is often used after a call) */
+            case 3: c = slp_lt(p, x, y); break;
+            case 4: if (c != SLP_NONE) v[(*nv)++] = slp_sel(p, c, x, y); break;
+            case 5:
+                if (nf > 0 && calls > 0)
+                {
+                    f = n_randint(state, nf);
+                    for (j = 0; j < na[f]; j++)
+                        a[j] = _func_pick(state, v, *nv);
+                    slp_call(p, v + *nv, (slp_func) f, a);
+                    *nv += nr_ret[f];
+                    calls--;
+                }
+                break;
+            default: v[(*nv)++] = slp_add(p, x, y);
+        }
+    }
+}
+
+/* Programs whose functions have up to 60 arguments and results, that call each other, also in
+ * loops, compiled with calls against slp_run.  Returns 1 (after printing) if they are wrong. */
+static int
+_test_calls(flint_rand_t state)
+{
+    gr_ctx_t ctx[2];
+    slp_compiler_t c;
+    slp_code_t code;
+    slong iter, nr_calls = 0, nr_run = 0;
+
+    gr_ctx_init_limb(ctx[0]);
+    gr_ctx_init_uint(ctx[1], 32);
+    slp_compiler_init(c);
+    slp_code_init(code);
+
+    for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
+    {
+        gr_ctx_struct * R = ctx[iter % 4 == 3];
+        slong nf = 1 + n_randint(state, 4), most = 1 + n_randint(state, 60), na[4], nr_ret[4], f, k, nv;
+        slong nr_in = 1 + n_randint(state, 40);
+        slp_val v[4000], ret[64], zero;
+        slp_arr in, out;
+        slp_t p;
+        uint64_t u[40], r1[32], r2[32];
+        uint32_t u32[40], s1[32], s2[32];
+        void * args[2];
+        int bad = 0, ok;
+
+        slp_init(p, R);
+        for (f = 0; f < nf; f++)
+        {
+            slp_ptr g = slp_func_body(p, slp_func_new(p));
+            ulong w = 5;
+
+            na[f] = n_randint(state, most + 1);
+            nr_ret[f] = n_randint(state, most + 1);
+            slp_fit_length(g, 10, 70, 70);
+            for (k = 0; k < na[f]; k++)
+                v[k] = slp_scalar(g, SLP_MAIN);
+            nv = na[f];
+            v[nv++] = slp_const_main(g, &w);
+            _func_rand(g, state, v, &nv, n_randint(state, 60), na, nr_ret, f, 3, 1);
+            /* (sometimes with 700 values live at once, in a frame of more than a page) */
+            if (n_randint(state, 50) == 0)
+            {
+                slong top = nv;
+
+                slp_fit_length(g, 2100, 2100, 0);
+                for (k = 0; k < 700; k++, nv++)
+                    v[nv] = slp_mulhi(g, v[nv - 1], v[k % top]);
+                for (k = 0; k < 700; k++, nv++)
+                    v[nv] = slp_mullo(g, slp_add(g, v[nv - 1], v[top + k]), v[k % top]);
+            }
+            for (k = 0; k < nr_ret[f]; k++)
+                ret[k] = _func_pick(state, v, nv);
+            slp_fit_length(g, 1, 0, 70);
+            slp_return_n(g, ret, nr_ret[f]);
+        }
+
+        slp_fit_length(p, 50, 60, 20);
+        in = slp_input(p, SLP_MAIN);
+        out = slp_output(p, SLP_MAIN);
+        slp_arr_len(p, in, slp_const_z64(p, nr_in));
+        slp_arr_len(p, out, slp_const_z64(p, 32));
+        zero = slp_const_z64(p, 0);
+        for (nv = 0; nv < nr_in; nv++)
+            v[nv] = slp_load(p, in, zero, (int32_t) nv);
+        _func_rand(p, state, v, &nv, n_randint(state, 80), na, nr_ret, nf, 8, 1);
+        slp_fit_length(p, 33, 0, 0);
+        for (k = 0; k < 32; k++)
+            slp_store(p, out, zero, (int32_t) k, _func_pick(state, v, nv));
+        slp_return(p, SLP_NONE);
+
+        bad = (slp_verify(NULL, p) != SLP_SUCCESS);
+        if (!bad)
+        {
+            ok = _func_compile(code, c, p, SLP_CALLS_ALWAYS);
+            nr_run += ok;
+            nr_calls += ok && (c->nr_func > 0);
+            for (k = 0; k < 40; k++)
+                u32[k] = (uint32_t) (u[k] = n_randtest(state));
+            args[0] = (iter % 4 == 3) ? (void *) u32 : (void *) u;
+            args[1] = (iter % 4 == 3) ? (void *) s1 : (void *) r1;
+            bad = (slp_run(NULL, p, args, SLP_RUN_DEBUG) != GR_SUCCESS);
+            args[1] = (iter % 4 == 3) ? (void *) s2 : (void *) r2;
+            if (ok)
+            {
+                uint64_t none[2];
+
+                ((_func_boxed_fn) code->boxed)(none, args);
+                bad |= (iter % 4 == 3) ? memcmp(s1, s2, sizeof(s1)) != 0 : memcmp(r1, r2, sizeof(r1)) != 0;
+            }
+        }
+        if (bad)
+        {
+            slp_print(p);
+            flint_printf("calls, iteration %wd: wrong\n", iter);
+            return 1;
+        }
+        slp_clear(p);
+    }
+
+    /* (most have a call that stays) */
+    if (c->host.arch == SLP_ARCH_ARM64 && 2 * nr_calls < nr_run)
+    {
+        flint_printf("only %wd of %wd programs with calls\n", nr_calls, nr_run);
+        return 1;
+    }
+    if (flint_test_multiplier() > 20)
+        flint_printf("(%wd of %wd with calls) ", nr_calls, nr_run);
+
+    slp_code_clear(code);
+    slp_compiler_clear(c);
+    gr_ctx_clear(ctx[0]);
+    gr_ctx_clear(ctx[1]);
+    return 0;
+}
+
+/* The passes that take no bodies alone, and a batch of a program with calls.  Returns 1 (after printing)
  * if they are wrong. */
 static int
 _test_batch(void)
@@ -333,7 +584,7 @@ _test_batch(void)
     slp_call(p, &r, 0, &x);
     slp_store(p, out, slp_const_z64(p, 0), 0, r);
 
-    for (k = 0; k < 3; k++)
+    for (k = 0; k < 2; k++)
     {
         volatile int thrown = 0;
 
@@ -341,15 +592,13 @@ _test_batch(void)
         if (setjmp(_func_jmp) != 0)
             thrown = 1;
         else if (k == 0)
-            slp_dce(q, p);
-        else if (k == 1)
-            slp_simplify(q, p);
+            slp_dce(q, g);
         else
-            slp_compiler_optimize(c, p);
+            slp_simplify(q, g);
         _func_expect_throw = 0;
-        if (!thrown || strstr(_func_msg, "calls") == NULL)
+        if (!thrown || strstr(_func_msg, "body") == NULL)
         {
-            flint_printf("pass %wd took calls\n", k);
+            flint_printf("pass %wd took a body\n", k);
             return 1;
         }
     }
@@ -416,10 +665,10 @@ _test_run(flint_rand_t state)
         uint64_t v1[2] = { 0 }, v2[2] = { 0 };
         int s1, s2;
 
-        GR_TMP_INIT_VEC(x, 2, R);
-        GR_TMP_INIT(c, R);
-        GR_TMP_INIT_VEC(r1, 8, R);
-        GR_TMP_INIT_VEC(r2, 8, R);
+        x = gr_heap_init_vec(2, R);
+        c = gr_heap_init(R);
+        r1 = gr_heap_init_vec(8, R);
+        r2 = gr_heap_init_vec(8, R);
         if (_slp_ctx_float(R))
         {
             /* (finite, as gr has it) */
@@ -442,7 +691,7 @@ _test_run(flint_rand_t state)
         args[0] = r2;
         s2 = slp_run(v2, q, args, SLP_RUN_DEBUG);
         /* compiled, but for the rings that have no code */
-        if (s1 == GR_SUCCESS && iter % 7 != 2 && iter % 7 != 6 && _func_compile(code, comp, p))
+        if (s1 == GR_SUCCESS && iter % 7 != 2 && iter % 7 != 6 && _func_compile(code, comp, p, SLP_CALLS_DEFAULT))
         {
             args[0] = r2;
             ((_func_boxed_fn) code->boxed)(v2, args);
@@ -465,10 +714,10 @@ _test_run(flint_rand_t state)
 
         slp_clear(p);
         slp_clear(q);
-        GR_TMP_CLEAR_VEC(x, 2, R);
-        GR_TMP_CLEAR(c, R);
-        GR_TMP_CLEAR_VEC(r1, 8, R);
-        GR_TMP_CLEAR_VEC(r2, 8, R);
+        gr_heap_clear_vec(x, 2, R);
+        gr_heap_clear(c, R);
+        gr_heap_clear_vec(r1, 8, R);
+        gr_heap_clear_vec(r2, 8, R);
     }
 
     /* an op that fails, and one that is undefined, in a function called by another:
@@ -541,6 +790,8 @@ TEST_FUNCTION_START(slp_func, state)
         TEST_FUNCTION_FAIL("slp_run\n");
     if (_test_batch())
         TEST_FUNCTION_FAIL("batch\n");
+    if (_test_calls(state))
+        TEST_FUNCTION_FAIL("");
     if (_test_inline(state))
         TEST_FUNCTION_FAIL("slp_inline\n");
 

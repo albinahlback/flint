@@ -22,6 +22,11 @@ static const slp_mop_info_struct _pseudo_info[] = {
     { "copy",  0, 0, 0, 0, SLP_MOP_VARIABLE },
     { "spill", 0, 0, 0, 1, 0 },
     { "reload", 0, 0, 1, 0, 0 },
+    { "call",  0, 0, 0, 0, SLP_MOP_VARIABLE },
+    { "out.store", 0, 0, 0, 1, 0 },
+    { "out.load", 0, 0, 1, 0, 0 },
+    { "in.load", 0, 0, 1, 0, 0 },
+    { "in.store", 0, 0, 0, 1, 0 },
 };
 
 const slp_backend_struct *
@@ -96,6 +101,9 @@ _slp_mir_reset(slp_mir_ptr m, slp_arch_t arch)
     m->nr_vreg = 0;
     m->nr_label = 0;
     m->nr_slot = 0;
+    m->iface = NULL;
+    m->self = NULL;
+    m->nr_out = 0;
     m->wide = (arch == SLP_ARCH_X86_64) ? 4 : 2;    /* (x86-64: 8 with zmm, set by isel) */
 }
 
@@ -261,8 +269,10 @@ _slp_mir_print(const slp_mir_struct * m)
             _print_vreg(m, o[x->nr_def + k]);
         }
 
-        if (x->imm != 0 || x->op == SLP_MIR_ARG)
+        if (x->imm != 0 || x->op == SLP_MIR_ARG || (x->op >= SLP_MIR_OUT_STORE && x->op <= SLP_MIR_IN_STORE))
             flint_printf(" #%wd", (slong) x->imm);
+        if (x->op == SLP_MIR_CALL)
+            flint_printf(" $%u", (unsigned) x->aux);
         if (info->flags & SLP_MOP_CC)
             flint_printf(" %s", B->cond_name[x->cc]);
         if (info->flags & SLP_MOP_BRANCH)
@@ -411,7 +421,7 @@ _slp_mir_dce(slp_mir_ptr m, slp_arena_ptr a)
 
         dead[ix] = 0;
 
-        if (x->op == SLP_MIR_RET || x->op == SLP_MIR_LABEL || x->nr_def == 0)
+        if (x->op == SLP_MIR_RET || x->op == SLP_MIR_LABEL || x->op == SLP_MIR_CALL || x->nr_def == 0)
             continue;
         if (x->op >= SLP_MIR_TARGET
                 && (_slp_mop_info(m, x->op)->flags & (SLP_MOP_STORE | SLP_MOP_BRANCH)))

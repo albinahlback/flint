@@ -136,6 +136,7 @@ TEST_FUNCTION_START(slp_compiler, state)
             slp_randtest_opts_init(&o, ctx, n_randint(state, SLP_RAND_MIXED + 1));
             o.nr_ins = n_randint(state, 2) ? n_randint(state, 40) : n_randint(state, 400);
             o.nr_ret = -1;
+            o.nr_funcs = n_randint(state, 2) ? 0 : 1 + n_randint(state, 3);
 
             slp_init(p, ctx);
             slp_init(q, ctx);

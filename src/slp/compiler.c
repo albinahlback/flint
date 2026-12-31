@@ -112,9 +112,10 @@ slp_compiler_init(slp_compiler_t c)
     slp_init(&c->best, NULL);
     slp_init(&c->one, NULL);
     _slp_mir_init(&c->mir);
-    c->code.data = NULL;
-    c->code.len = 0;
-    c->code.alloc = 0;
+    memset(&c->code, 0, sizeof(slp_buf_struct));
+    memset(&c->fcode, 0, sizeof(slp_buf_struct));
+    _slp_arena_init(&c->farena);
+    c->nr_func = 0;
     slp_target_host(&c->host);
     c->costs = NULL;
     c->caches = 0;
@@ -137,6 +138,8 @@ slp_compiler_clear(slp_compiler_t c)
     slp_clear(&c->one);
     _slp_mir_clear(&c->mir);
     flint_free(c->code.data);
+    flint_free(c->fcode.data);
+    _slp_arena_clear(&c->farena);
     flint_free(c->costs);
     gr_ctx_clear(c->limb);
     gr_ctx_clear(c->limb32);
@@ -200,8 +203,6 @@ _slp_compiler_optimize(slp_compiler_t c, const slp_t p, uint32_t fp)
 void
 slp_compiler_optimize(slp_compiler_t c, const slp_t p)
 {
-    if (_slp_has_op(p, SLP_OP_CALL))
-        flint_throw(FLINT_ERROR, "slp_compiler_optimize: a program with calls\n");
     _slp_compiler_optimize(c, p, 0);
 }
 
@@ -836,14 +837,162 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     return status;
 }
 
+/* Unrolls the loops of *p, and rewrites its networks of carries, for t, by which it may become
+ * another program: r and s are for those (over any ring, and empty if what they were is
+ * not needed; if *p is the body of a function, so is what it becomes). */
+static void
+_shape(slp_srcptr * p, slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t,
+        slp_ptr r, slp_ptr s)
+{
+    int body = ((*p)->func != SLP_NONE), k;
+
+    for (k = 0; k < 2; k++)
+    {
+        slp_ptr q = (k == 0) ? r : s;
+        slong nr;
+
+        _slp_arena_reset(&c->arena);
+        _slp_reset(q, (*p)->ctx);
+        if (body)
+            q = slp_func_body(q, slp_func_new(q));
+        if (k == 0)
+            nr = _slp_unroll(q, *p, B->carries(t), B->wide(t), B->enters(t),
+                    (_slp_tune(t->model) & SLP_TUNE_TURNS) != 0, &c->arena);
+        else
+            nr = _slp_columns(q, *p, B->carries(t), &c->arena);
+        if (nr != 0)
+        {
+            _check((k == 0) ? r : s, (k == 0) ? "_slp_unroll" : "_slp_columns");
+            *p = q;
+        }
+    }
+}
+
+/* Appends to b the machine code of p for t.  If p calls functions, or is one, I is the
+ * interfaces of the functions, and self its own or NULL. */
+static int
+_machine_code(slp_buf_ptr b, slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t,
+        slp_srcptr p, const slp_iface_struct * I, slp_iface_struct * self)
+{
+    slp_mir_ptr m = &c->mir;
+    int status;
+
+    _slp_arena_reset(&c->arena);
+    _slp_mir_reset(m, t->arch);
+    m->features = t->features;
+    m->model = t->model;
+    m->iface = I;
+    m->self = self;
+    status = B->isel(m, p, t, &c->arena);
+    if (status == SLP_SUCCESS)
+    {
+        _slp_isel_constants(m, &c->arena);
+        _slp_mir_dce(m, &c->arena);
+        if (B->fold != NULL)
+            B->fold(m, &c->arena);
+        _slp_sched(m, &c->arena);
+        status = _slp_flags(m, &c->arena);
+    }
+    if (status == SLP_SUCCESS && B->peep != NULL)
+        B->peep(m, &c->arena);
+    if (status == SLP_SUCCESS)
+        status = _slp_regalloc(m, &c->arena);
+    if (status == SLP_SUCCESS && self != NULL)
+        status = _slp_iface_set(m, &c->arena);
+    if (status == SLP_SUCCESS)
+        B->emit(b, m, &c->arena);
+    return status;
+}
+
+/* Whether a CALL can be one in code for t of p, optimised, with the bodies of its functions. */
+static int
+_may_call(const slp_t p, const slp_target_struct * t)
+{
+    slong f;
+
+    if (t->arch != SLP_ARCH_ARM64 || !_slp_ctx_limb(p->ctx) || !_slp_has_op(p, SLP_OP_CALL)
+            || _has_lanes(p) || _has_split_ops(p))
+        return 0;
+    for (f = 0; f < p->funcs->nr; f++)
+        if (_has_lanes(p->funcs->body[f]) || _has_split_ops(p->funcs->body[f]))
+            return 0;
+    return 1;
+}
+
+/* Sets c->code to the machine code of p for t, with those of its functions that are called
+ * after it, and c->work to p as it is compiled.  Returns SLP_ERR_UNSUPPORTED if p must have
+ * its functions put in place of the calls.  (Loops are not widened, and those of
+ * a program or function that calls others are not unrolled.) */
+static int
+_compile_calls(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, const slp_t p, uint32_t fp)
+{
+    slong nr = p->funcs->nr, f, nr_reg;
+    uint8_t * keep;
+    const uint8_t * order;
+    slp_iface_struct * I;
+    int status;
+
+    _slp_arena_reset(&c->farena);
+    keep = _slp_arena_alloc(&c->farena, nr);
+    memset(keep, 1, nr);
+    _slp_reset(&c->alt, p->ctx);
+    status = _slp_inline(&c->alt, p, keep, &c->farena);
+    if (status == SLP_SUCCESS)
+    {
+        _check(&c->alt, "_slp_inline");
+        _slp_compiler_optimize(c, &c->alt, fp);
+        if (!_may_call(&c->work, t))
+            status = SLP_ERR_UNSUPPORTED;
+    }
+
+    if (status == SLP_SUCCESS)
+    {
+        /* (some registers are left, for what is live besides the results) */
+        nr_reg = _slp_regs(&order, t->arch, t->features, SLP_RC_GPR) - 4;
+        I = _slp_ifaces(&c->work, nr_reg, &c->farena);
+        c->fcode.len = 0;
+        for (f = 0; f < nr && status == SLP_SUCCESS; f++)
+        {
+            slp_srcptr g = c->work.funcs->body[f];
+
+            if (I[f].calls == 0)
+                continue;
+            if (!_slp_has_op(g, SLP_OP_CALL))
+                _shape(&g, c, B, t, &c->tmp, &c->alt);
+            I[f].at = c->fcode.len;
+            status = _machine_code(&c->fcode, c, B, t, g, I, I + f);
+            c->nr_func++;
+        }
+    }
+    if (status == SLP_SUCCESS)
+    {
+        c->code.len = 0;
+        status = _machine_code(&c->code, c, B, t, &c->work, I, NULL);
+    }
+    if (status == SLP_SUCCESS)
+    {
+        _slp_buf_fit(&c->code, c->fcode.len);
+        memcpy(c->code.data + c->code.len, c->fcode.data, c->fcode.len);
+        c->code.len += c->fcode.len;
+    }
+    else
+        c->nr_func = 0;
+
+    /* (the ring may be gone when this is used next) */
+    _slp_reset(&c->alt, c->limb);
+    return status;
+}
+
 int
 slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
 {
     const slp_target_struct * t = (opts != NULL && opts->target != NULL) ? opts->target : &c->host;
     const slp_backend_struct * B = _slp_backend(t->arch);
+    slp_srcptr q = &c->work;
     size_t boxed;
     int status;
 
+    c->nr_func = 0;
     if (B == NULL || B->isel == NULL)
         return SLP_ERR_UNSUPPORTED;
     /* (SEAMs are made by unrolling, which the passes before it do not
@@ -853,6 +1002,9 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     if (_slp_has_op(p, SLP_OP_CALL))
     {
         _check(p, NULL);
+        if (opts != NULL && opts->calls == SLP_CALLS_ALWAYS
+                && _compile_calls(c, B, t, p, opts->fp) == SLP_SUCCESS)
+            goto done;
         _slp_reset(&c->alt, p->ctx);
         status = slp_inline(&c->alt, p);
         if (status == SLP_SUCCESS)
@@ -872,46 +1024,19 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
         return status;
 
     /* (what unroll makes needs no simplifying) */
-    _slp_arena_reset(&c->arena);
-    _slp_reset(&c->tmp, c->work.ctx);
-    if (_slp_unroll(&c->tmp, &c->work, B->carries(t), B->wide(t), B->enters(t),
-                (_slp_tune(t->model) & SLP_TUNE_TURNS) != 0, &c->arena) != 0)
-    {
-        _check(&c->tmp, "_slp_unroll");
+    _shape(&q, c, B, t, &c->tmp, &c->alt);
+    if (q == &c->tmp)
         FLINT_SWAP(slp_struct, c->work, c->tmp);
-    }
+    else if (q == &c->alt)
+        FLINT_SWAP(slp_struct, c->work, c->alt);
+    _slp_reset(&c->alt, c->limb);
 
-    _slp_arena_reset(&c->arena);
-    _slp_reset(&c->tmp, c->work.ctx);
-    if (_slp_columns(&c->tmp, &c->work, B->carries(t), &c->arena) != 0)
-    {
-        _check(&c->tmp, "_slp_columns");
-        FLINT_SWAP(slp_struct, c->work, c->tmp);
-    }
-
-    _slp_arena_reset(&c->arena);
-    _slp_mir_reset(&c->mir, t->arch);
-    c->mir.features = t->features;
-    c->mir.model = t->model;
-    status = B->isel(&c->mir, &c->work, t, &c->arena);
-    if (status == SLP_SUCCESS)
-    {
-        _slp_isel_constants(&c->mir, &c->arena);
-        _slp_mir_dce(&c->mir, &c->arena);
-        if (B->fold != NULL)
-            B->fold(&c->mir, &c->arena);
-        _slp_sched(&c->mir, &c->arena);
-        status = _slp_flags(&c->mir, &c->arena);
-    }
-    if (status == SLP_SUCCESS && B->peep != NULL)
-        B->peep(&c->mir, &c->arena);
-    if (status == SLP_SUCCESS)
-        status = _slp_regalloc(&c->mir, &c->arena);
+    c->code.len = 0;
+    status = _machine_code(&c->code, c, B, t, &c->work, NULL, NULL);
     if (status != SLP_SUCCESS)
         return status;
 
-    c->code.len = 0;
-    B->emit(&c->code, &c->mir, &c->arena);
+done:
     boxed = B->boxed(&c->code, &c->work, 0);
 
     if (t->arch != c->host.arch)

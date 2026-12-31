@@ -170,6 +170,7 @@ TEST_FUNCTION_START(slp_dce, state)
         o.max_carried = n_randint(state, 7);
         o.max_res = n_randint(state, 7);
         o.nr_ret = n_randint(state, 4) - 1;
+        o.nr_funcs = n_randint(state, 2) ? 0 : 1 + n_randint(state, 3);
         o.max_n = 1 + n_randint(state, 20);
         o.edge = n_randint(state, 1001);
 

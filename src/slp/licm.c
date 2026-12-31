@@ -17,7 +17,7 @@
 /* Finds the instructions of p to move out of loops, for _slp_simplify,
  * which moves them while it rebuilds p.
  *
- * An instruction other than a control op, STORE, ASSUME or RETURN is moved
+ * An instruction other than a control op but CALL, STORE, ASSUME or RETURN is moved
  * out of the blocks (loops and ifs) around it that its operands are defined
  * outside of, as far out as allowed, to just before the outermost of them.
  * It must leave a loop to move: out of an if alone it stays put, and it
@@ -91,13 +91,19 @@ _word_const(slp_srcptr p, slp_val v, int limb, uint64_t * w)
  * MOVE and SEL are counted, but for Z/nZ, where sums, products, comparisons
  * and shifts by constants do not.  Over a float ring nothing
  * fails, and only a negative 2^k count and GET_Z64, FROM_WORD and TO_WORD out
- * of range are undefined. */
+ * of range are undefined.  A CALL counts as one that may. */
 int
 _slp_safe(slp_srcptr p, slp_ins_srcptr ins, const uint32_t * s, int limb, int flt)
 {
-    uint8_t type = p->vals[s[0]].type;
-    int word = (type != SLP_MAIN || limb);
+    uint8_t type;
+    int word;
     uint64_t w;
+
+    /* (it may have no operands) */
+    if (ins->op == SLP_OP_CALL)
+        return 0;
+    type = p->vals[s[0]].type;
+    word = (type != SLP_MAIN || limb);
 
     if (flt && (ins->op == SLP_OP_SET_Z64 || ins->op == SLP_OP_SET_BITS))
         return 1;

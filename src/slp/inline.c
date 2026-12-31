@@ -51,6 +51,8 @@ typedef struct
 {
     slp_ptr q;
     slp_arena_ptr a;
+    const slp_func * call;      /* by function: what it is in q, or SLP_NONE for its body
+                                   in place of its calls */
     _frame_struct * func;
     slp_val zero[SLP_TYPE_COUNT];
     int status;
@@ -176,7 +178,7 @@ _none(_inline_struct * o, slp_srcptr p, slp_val v)
     return slp_broadcast(o->q, o->zero[type], lanes);
 }
 
-/* Copies instruction ix of F, which is no call. */
+/* Copies instruction ix of F. */
 static void
 _copy(_inline_struct * o, _frame_struct * F, slong ix)
 {
@@ -199,6 +201,8 @@ _copy(_inline_struct * o, _frame_struct * F, slong ix)
         t[nr_in] = F->map[s[nr_in]];
     else if (ins->op == SLP_OP_DO_END || ins->op == SLP_OP_ELSE || ins->op == SLP_OP_FI)
         t[nr_in] = F->ins[s[nr_in]];
+    else if (ins->op == SLP_OP_CALL)
+        t[nr_in] = o->call[s[nr_in]];
     else if (ins->op == SLP_OP_PERM)
         t[nr_in] = _slp_perm_add(q, p->perm + s[nr_in], p->vals[ins->out0].lanes);
     else if (_slp_op_index((slp_op_t) ins->op) >= 0)
@@ -250,6 +254,15 @@ _fi(_inline_struct * o, slp_cond h, const slp_val * y, slp_val * res)
 }
 
 static void _call(_inline_struct * o, _frame_struct * F, slong ix);
+
+/* Whether instruction ix of F is a call that the body takes the place of. */
+static int
+_inlined(const _inline_struct * o, const _frame_struct * F, slong ix)
+{
+    slp_ins_srcptr ins = F->p->ins + ix;
+
+    return ins->op == SLP_OP_CALL && o->call[_slots(F->p, ins)[ins->nr_in]] == SLP_NONE;
+}
 
 /* How many values _body gives. */
 static slong
@@ -321,7 +334,7 @@ _body(_inline_struct * o, _frame_struct * F, slp_val * out, slong ix, slong hi,
             continue;
         }
 
-        if (ins->op == SLP_OP_CALL)
+        if (_inlined(o, F, ix))
         {
             _call(o, F, ix++);
             continue;
@@ -463,32 +476,77 @@ _slp_has_op(const slp_t p, slp_op_t op)
     return 0;
 }
 
-int
-slp_inline(slp_t q, const slp_t p)
+/* Appends p, a program or the body of a function, to q, which is empty but for
+ * its functions.  Of a function, all RETURNs become one, at its end. */
+static int
+_append(slp_t q, const slp_t p, const slp_func * call, slp_arena_ptr a)
 {
     slong nr_func = (p->funcs == NULL) ? 0 : p->funcs->nr, k;
     _inline_struct o;
     _frame_struct F;
-    slp_arena_struct a;
 
-    _slp_arena_init(&a);
     o.q = q;
-    o.a = &a;
-    o.func = _slp_arena_alloc(&a, (nr_func + 1) * sizeof(_frame_struct));
+    o.a = a;
+    o.call = call;
+    o.func = _slp_arena_alloc(a, (nr_func + 1) * sizeof(_frame_struct));
     o.status = SLP_SUCCESS;
     for (k = 0; k < nr_func; k++)
         o.func[k].p = NULL;
     for (k = 0; k < SLP_TYPE_COUNT; k++)
         o.zero[k] = SLP_NONE;
 
-    _frame_init(&F, p, &a);
+    _frame_init(&F, p, a);
     _declare(&o, &F);
+
+    if (p->func != SLP_NONE)
+    {
+        slong nr = _slp_returned(NULL, p);
+        slp_val * out = _slp_arena_alloc(a, (_width(&F, F.all, -1) + 1) * sizeof(slp_val));
+
+        _body(&o, &F, out, 0, p->nr_ins, NULL, F.all, -1);
+        if (o.status == SLP_SUCCESS)
+        {
+            slp_fit_length(q, 1, 0, nr);
+            slp_return_n(q, out, nr);
+        }
+        return o.status;
+    }
+
     for (k = 0; k < p->nr_ins && o.status == SLP_SUCCESS; k++)
-        if (p->ins[k].op == SLP_OP_CALL)
+        if (_inlined(&o, &F, k))
             _call(&o, &F, k);
         else
             _copy(&o, &F, k);
-
-    _slp_arena_clear(&a);
     return o.status;
+}
+
+int
+_slp_inline(slp_t q, const slp_t p, const uint8_t * keep, slp_arena_ptr a)
+{
+    slong nr_func = (p->funcs == NULL) ? 0 : p->funcs->nr, k;
+    slp_func * call = _slp_arena_alloc(a, (nr_func + 1) * sizeof(slp_func));
+    int status = SLP_SUCCESS;
+
+    /* (a body calls only those before it) */
+    for (k = 0; k < nr_func && status == SLP_SUCCESS; k++)
+    {
+        call[k] = SLP_NONE;
+        if (keep == NULL || !keep[k])
+            continue;
+        call[k] = slp_func_new(q);
+        status = _append(slp_func_body(q, call[k]), p->funcs->body[k], call, a);
+    }
+    return (status == SLP_SUCCESS) ? _append(q, p, call, a) : status;
+}
+
+int
+slp_inline(slp_t q, const slp_t p)
+{
+    slp_arena_struct a;
+    int status;
+
+    _slp_arena_init(&a);
+    status = _slp_inline(q, p, NULL, &a);
+    _slp_arena_clear(&a);
+    return status;
 }

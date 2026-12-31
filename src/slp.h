@@ -625,11 +625,23 @@ typedef enum
 }
 slp_objective_t;
 
+/* What becomes of the functions of a program (see "Functions" below). */
+typedef enum
+{
+    SLP_CALLS_DEFAULT,          /* for now, as SLP_CALLS_NEVER */
+    SLP_CALLS_NEVER,            /* their code is put in place of each call */
+    SLP_CALLS_ALWAYS            /* they are called, where that is supported: on
+                                   arm64, over the limb rings, in programs with no
+                                   values of several lanes (else as above) */
+}
+slp_calls_t;
+
 typedef struct
 {
     const slp_target_struct * target;   /* NULL for the host */
     uint32_t fp;                        /* SLP_FP_*: 0 for strict IEEE */
     slp_objective_t objective;
+    slp_calls_t calls;
 }
 slp_opts_struct;
 
@@ -1045,7 +1057,8 @@ int _slp_eval(void * const * out, slp_op_t op, const uint8_t * type,
 
 /* Passes set q to a program with the same signature as p that behaves the
  * same where p succeeds, on any arguments.  q may be p.  Values are
- * renumbered.  p must have no calls (see slp_inline): these throw if it has.
+ * renumbered.  Functions of p, which is not the body of one itself, are done each
+ * by itself, and stay, called or not, with the arguments and results they have.
  *
  * slp_dce removes code whose results are not used: instructions besides
  * stores and returns, and loops and ifs containing neither and with unused
@@ -1128,6 +1141,11 @@ typedef struct
     slong nr_label;
     slong nr_slot;              /* stack slots of spilled registers */
     int wide;                   /* the slots that a vector takes */
+    /* (see "Calls" in jit.h) */
+    const struct slp_iface_struct * iface;  /* of the functions called */
+    struct slp_iface_struct * self; /* if it is a function: its own; else NULL */
+    slong nr_out;               /* words at the bottom of the frame, for the
+                                   functions called */
 }
 slp_mir_struct;
 
@@ -1185,6 +1203,10 @@ typedef struct
     slp_struct one;             /* and not widened, but lowered and split */
     slp_mir_struct mir;
     slp_buf_struct code;        /* the machine code of the last compilation */
+    slp_buf_struct fcode;       /* that of its functions, before it is put after
+                                   that of the program */
+    slp_arena_struct farena;    /* what is kept while functions are compiled */
+    slong nr_func;              /* the functions in code that are called */
     slp_target_struct host;     /* detected at init */
     struct slp_costs_struct * costs;    /* measured of it, or NULL */
     double cache[2];            /* the bytes of its caches of levels 2 and 3, */
@@ -1225,8 +1247,7 @@ int slp_compiler_fread_costs(slp_compiler_t c, FILE * fp);
 
 /* Sets c->work to p optimised: for now, slp_simplify then slp_dce.  c->work refers
  * to the context of p, which must exist until the next call, or until
- * slp_compiler_clear if c->work has MAIN constants.  p must be valid, and
- * without calls, for which this throws (see slp_inline); builds
+ * slp_compiler_clear if c->work has MAIN constants.  p must be valid; builds
  * with assertions check this with slp_verify, and check the output of
  * each pass likewise. */
 void slp_compiler_optimize(slp_compiler_t c, const slp_t p);
@@ -1235,6 +1256,12 @@ void slp_compiler_optimize(slp_compiler_t c, const slp_t p);
  * _slp_simplify; with any, it runs both passes twice, as what simplify
  * makes of the relaxations may leave loops in the second round. */
 void _slp_compiler_optimize(slp_compiler_t c, const slp_t p, uint32_t fp);
+
+/* As slp_inline, but the functions f of p with keep[f] not 0 (none, if keep is
+ * NULL) stay, in their order, and so do the calls of them.  Each of them then has one
+ * RETURN, its last instruction (of no values, if it returns none).  Scratch memory
+ * comes from a. */
+int _slp_inline(slp_t q, const slp_t p, const uint8_t * keep, slp_arena_ptr a);
 
 /* As slp_dce, with scratch memory from a.  q must be empty and not p. */
 void _slp_dce(slp_t q, const slp_t p, slp_arena_ptr a);

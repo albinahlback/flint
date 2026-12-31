@@ -1385,17 +1385,25 @@ _instruction(slp_simplify_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
     slp_op_t op = (slp_op_t) ins->op;
     slong nr_in = ins->nr_in, lanes, k;
-    unsigned fl = _flags(o, ins, s);
-    uint32_t t[4];
+    unsigned fl;
+    uint32_t t[UINT8_MAX];
     unsigned c;         /* bit k: t[k] is a constant */
-
-    FLINT_ASSERT(nr_in <= 4);
 
     for (k = 0; k < nr_in; k++)
         t[k] = _val(o, s[k]);
+
+    /* (of any number of operands) */
+    if (op == SLP_OP_RETURN || op == SLP_OP_CALL)
+    {
+        _emit(o, op, 0, 1, nr_in, ins, s, t);
+        return;
+    }
+
+    FLINT_ASSERT(nr_in <= 4);
+    fl = _flags(o, ins, s);
     lanes = (ins->nr_out != 0) ? o->p->vals[ins->out0].lanes : 1;
 
-    if (op == SLP_OP_LOAD || op == SLP_OP_STORE || op == SLP_OP_RETURN)
+    if (op == SLP_OP_LOAD || op == SLP_OP_STORE)
     {
         _emit(o, op, fl, lanes, nr_in, ins, s, t);
         return;
@@ -1952,6 +1960,11 @@ _slp_simplify(slp_t q, const slp_t p, uint32_t fp, slp_arena_ptr a)
     slp_simplify_struct o;
     slong extra, room, k;
 
+    /* (the functions, each by itself) */
+    if (p->func == SLP_NONE && p->funcs != NULL)
+        for (k = 0; k < p->funcs->nr; k++)
+            _slp_simplify(slp_func_body(q, slp_func_new(q)), p->funcs->body[k], fp, a);
+
     o.p = p;
     o.q = q;
     o.ctx = p->ctx;
@@ -2019,8 +2032,8 @@ slp_simplify(slp_t q, const slp_t p)
     slp_arena_struct a;
     slp_t t;
 
-    if (_slp_has_op(p, SLP_OP_CALL))
-        flint_throw(FLINT_ERROR, "slp_simplify: a program with calls\n");
+    if (p->func != SLP_NONE || q->func != SLP_NONE)
+        flint_throw(FLINT_ERROR, "slp_simplify: the body of a function\n");
 
     _slp_arena_init(&a);
     slp_init(t, p->ctx);

@@ -322,11 +322,9 @@ _copy_ins(slp_dce_out_struct * o, slp_srcptr p, slp_ins_srcptr ins, const uint32
 {
     slp_ptr q = o->q;
     slong nr_slots = slp_ins_nr_slots(ins), k;
-    uint32_t t[4];
+    uint32_t t[UINT8_MAX];
     uint32_t * u;
     slp_ins_ptr out;
-
-    FLINT_ASSERT(ins->nr_in <= 4);
 
     /* constants first, as they reserve their own space */
     for (k = 0; k < ins->nr_in; k++)
@@ -530,6 +528,11 @@ _slp_dce(slp_t q, const slp_t p, slp_arena_ptr a)
     slong n = p->nr_ins, v = p->nr_vals, ix, k, width, depth;
     uint32_t * stack;
 
+    /* (the functions, each by itself) */
+    if (p->func == SLP_NONE && p->funcs != NULL)
+        for (k = 0; k < p->funcs->nr; k++)
+            _slp_dce(slp_func_body(q, slp_func_new(q)), p->funcs->body[k], a);
+
     d.p = p;
     d.live = _slp_arena_alloc(a, v);
     d.keep = _slp_arena_alloc(a, n);
@@ -571,8 +574,8 @@ slp_dce(slp_t q, const slp_t p)
     slp_arena_struct a;
     slp_t t;
 
-    if (_slp_has_op(p, SLP_OP_CALL))
-        flint_throw(FLINT_ERROR, "slp_dce: a program with calls\n");
+    if (p->func != SLP_NONE || q->func != SLP_NONE)
+        flint_throw(FLINT_ERROR, "slp_dce: the body of a function\n");
 
     _slp_arena_init(&a);
     slp_init(t, p->ctx);

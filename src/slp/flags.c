@@ -321,6 +321,12 @@ _slp_flags(slp_mir_ptr m, slp_arena_ptr a)
             e.kind = _RET;
         else if (x->op == SLP_MIR_COPY)
             e.kind = _COPY;
+        else if (x->op == SLP_MIR_CALL)
+        {
+            /* (a function may write any flags) */
+            e.kind = _CLOBBER;
+            e.writes = SLP_FLAGS_ALL;
+        }
         else if (x->op >= SLP_MIR_TARGET)
         {
             unsigned fl = info[x->op - SLP_MIR_TARGET].flags;

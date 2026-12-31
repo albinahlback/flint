@@ -131,6 +131,7 @@ typedef struct
     int limb;                   /* MAIN is limbs of this width, or 0 */
     uint64_t mask;              /* ... 2^limb - 1 */
     int cssc;                   /* ctz and cnt of general registers */
+    uint32_t lr;                /* of a function: where it returns to */
 }
 a64_isel_struct;
 
@@ -1869,6 +1870,144 @@ _from_words(a64_isel_struct * o, uint32_t a, int sz)
 
 /* Instructions **************************************************************/
 
+/* Calls (see "Calls" in jit.h) *********************************************/
+
+/* The arguments of the function o->p, and where it returns to: x30 is free for other values once
+ * that is copied, but no argument may be there, as the BL writes it. */
+static void
+_func_args(a64_isel_struct * o)
+{
+    slp_srcptr p = o->p;
+    uint32_t v = _gpr(o);
+    slong k;
+
+    o->m->vreg[v].reg = A64_LR;
+    _op(o, SLP_MIR_ARG, 1, 0, OPS(v))->imm = A64_LR;
+    for (k = 0; k < p->nr_args; k++)
+    {
+        uint32_t w = _gpr(o);
+
+        _op(o, SLP_MIR_ARG, 1, 0, OPS(w))->imm = 64 + k;
+        o->map[p->args[k].idx] = w;
+    }
+    o->lr = _gpr(o);
+    o->m->vreg[o->lr].pref = A64_LR;
+    _op(o, SLP_MIR_COPY, 1, 1, OPS(o->lr, v));
+}
+
+/* The RETURN ins of a function (operands s). */
+static void
+_func_return(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+{
+    slp_iface_struct * I = o->m->self;
+    uint32_t use[64];
+    slong k, j, n = 1;
+
+    FLINT_ASSERT(o->depth == 0 && I->nr_out <= ins->nr_in);
+    use[0] = o->lr;
+    for (k = 0; k < I->nr_out; k++)
+    {
+        uint32_t v;
+
+        if (I->out[k] == SLP_NONE)
+            continue;
+        v = _get(o, s[k]);
+        if (I->out[k] >= 64)
+        {
+            _op(o, SLP_MIR_IN_STORE, 0, 1, &v)->imm = I->out[k] - 64;
+            continue;
+        }
+        if (o->m->vreg[v].flags & SLP_VREG_ZERO)
+        {
+            v = _gpr(o);
+            _op(o, A64M_MOVZ, 1, 0, &v)->imm = 0;
+        }
+        for (j = 1; j < n && use[j] != v; j++)
+            ;
+        if (j == n)
+            use[n++] = v;
+        I->out[k] = (uint32_t) j;
+    }
+    _op(o, SLP_MIR_RET, 0, n, use);
+}
+
+/* The CALL ins (operands s). */
+static void
+_call(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+{
+    uint32_t f = s[ins->nr_in], ops[2 * 64], pin[64], v;
+    const slp_iface_struct * I = o->m->iface + f;
+    uint64_t left = I->clobber | (UINT64_C(1) << A64_LR);
+    slong k, n = 0, nd = 0;
+
+    /* the arguments (those in registers got first, so that nothing is
+       between the copy and the call) */
+    for (k = 0; k < ins->nr_in; k++)
+        if (I->in[k] != SLP_NONE && I->in[k] >= 64)
+        {
+            v = _get(o, s[k]);
+            _op(o, SLP_MIR_OUT_STORE, 0, 1, &v)->imm = I->in[k] - 64;
+        }
+    for (k = 0; k < ins->nr_in; k++)
+        if (I->in[k] < 64)
+        {
+            ops[64 + n] = v = _get(o, s[k]);
+            if (o->m->vreg[v].pref == SLP_NOREG && o->m->vreg[v].reg == SLP_NOREG)
+                o->m->vreg[v].pref = (uint8_t) I->in[k];
+            ops[n] = _gpr(o);
+            o->m->vreg[ops[n++]].reg = (uint8_t) I->in[k];
+        }
+    if (n > 0)
+    {
+        memmove(ops + n, ops + 64, n * sizeof(uint32_t));
+        _op(o, SLP_MIR_COPY, n, n, ops);
+    }
+
+    /* the call, defining the registers with results and the others written */
+    for (k = 0; k < 64; k++)
+        pin[k] = SLP_NONE;
+    memmove(ops + 64, ops, n * sizeof(uint32_t));
+    for (k = 0; k < I->nr_out; k++)
+        if (I->out[k] < 64)
+            left |= UINT64_C(1) << I->out[k];
+    for (k = 0; k < 64; k++)
+        if ((left >> k) & 1)
+        {
+            pin[k] = (k >= SLP_FPR0) ? _fpr(o) : _gpr(o);
+            o->m->vreg[pin[k]].reg = (uint8_t) k;
+            ops[nd++] = pin[k];
+        }
+    memmove(ops + nd, ops + 64, n * sizeof(uint32_t));
+    _op(o, SLP_MIR_CALL, nd, n, ops)->aux = f;
+    o->m->nr_out = FLINT_MAX(o->m->nr_out, I->nr_word);
+
+    /* the results */
+    for (k = n = 0; k < I->nr_out; k++)
+        if (I->out[k] < 64)
+        {
+            ops[n] = _gpr(o);
+            ops[64 + n] = pin[I->out[k]];
+            _set(o, ins->out0 + k, ops[n++]);
+            if (n == 64)
+            {
+                _op(o, SLP_MIR_COPY, n, n, ops);
+                n = 0;
+            }
+        }
+    if (n > 0)
+    {
+        memmove(ops + n, ops + 64, n * sizeof(uint32_t));
+        _op(o, SLP_MIR_COPY, n, n, ops);
+    }
+    for (k = 0; k < I->nr_out; k++)
+        if (I->out[k] != SLP_NONE && I->out[k] >= 64)
+        {
+            v = _gpr(o);
+            _op(o, SLP_MIR_OUT_LOAD, 1, 0, &v)->imm = I->out[k] - 64;
+            _set(o, ins->out0 + k, v);
+        }
+}
+
 static int
 _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
@@ -2146,8 +2285,18 @@ _instruction(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             return SLP_SUCCESS;
         }
 
+        case SLP_OP_CALL:
+            _call(o, ins, s);
+            return SLP_SUCCESS;
+
         case SLP_OP_RETURN:
         {
+            if (p->func != SLP_NONE)
+            {
+                _func_return(o, ins, s);
+                return SLP_SUCCESS;
+            }
+
             /* in x0 and x1, or d0 and d1 if all are doubles (and doubles
                as their bits, if not) */
             uint32_t v[2];
@@ -2934,6 +3083,9 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_a
        parallel copy out of them (which costs nothing where they can stay),
        and are taken first, before a register is given to one from the
        stack. */
+    if (p->func != SLP_NONE)
+        _func_args(&o);
+    else
     {
         uint32_t ops[32];
         slong nr_pin = 0, nx = 0, nd = 0, nst = 0, j;
@@ -3005,7 +3157,7 @@ _slp_arm64_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_a
     for (o.ix = 0; o.ix < p->nr_ins && status == SLP_SUCCESS; o.ix++)
     {
         slp_ins_srcptr ins = p->ins + o.ix;
-        int cf = (ins->op <= SLP_OP_FI);
+        int cf = (ins->op <= SLP_OP_FI || ins->op == SLP_OP_CALL);
 
         if (cf && !(ins->op == SLP_OP_LOOP_END && o.block[o.depth - 1].ptrs))
             _pair(&o, o.run);

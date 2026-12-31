@@ -573,7 +573,9 @@ typedef struct
     int far;                    /* the word of the frame that keeps x16 or x17
                                    while it addresses a slot (see _slot_far),
                                    or -1 if all are in reach */
-    unsigned frame;             /* bytes below the incoming sp: the saved
+    int out;                    /* words for the functions called, below the
+                                   saved registers (even) */
+    unsigned frame;             /* bytes below the incoming sp: those, the saved
                                    registers, then the slots */
 }
 a64_emit_struct;
@@ -697,12 +699,41 @@ _save(a64_emit_struct * e, int load)
     }
 }
 
+/* (the words for the functions called are below what sp is while registers are
+ * saved, to be in reach) */
+static void
+_prologue(a64_emit_struct * e)
+{
+    _sp_adjust(e->b, e->frame - 8 * e->out, 1);
+    _save(e, 0);
+    if (e->out != 0)
+        _sp_adjust(e->b, 8 * e->out, 1);
+}
+
 static void
 _epilogue(a64_emit_struct * e)
 {
+    if (e->out != 0)
+        _sp_adjust(e->b, 8 * e->out, 0);
     _save(e, 1);
-    _sp_adjust(e->b, e->frame, 0);
+    _sp_adjust(e->b, e->frame - 8 * e->out, 0);
     _slp_put32(e->b, a64_ret());
+}
+
+/* As _sp_adjust down, for a function, in whose arguments x16 may be. */
+static void
+_func_prologue(a64_emit_struct * e)
+{
+    unsigned frame = e->frame;
+
+    FLINT_ASSERT(frame < 32768);
+    for (; frame >= 4096; frame -= 4096)
+    {
+        _slp_put32(e->b, a64_addsub_imm(A64_SUBI, A64_SP, A64_SP, 1, 1));
+        _slp_put32(e->b, a64_ldst(A64_STR, A64_ZR, A64_SP, 0));
+    }
+    if (frame != 0)
+        _slp_put32(e->b, a64_addsub_imm(A64_SUBI, A64_SP, A64_SP, frame, 0));
 }
 
 /* rd = rn, for both GPRs or both FPRs (then 16 bytes, if wide) */
@@ -1028,9 +1059,13 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
     for (k = 0; k < (slong) sizeof(_saved); k++)
         if ((used >> _saved[k]) & 1)
             e.save[e.nr_save++] = _saved[k];
-    e.slot0 = e.nr_save;
+    /* (a function saves none) */
+    if (m->self != NULL)
+        e.nr_save = 0;
+    e.out = (int) (m->nr_out + (m->nr_out & 1));
+    e.slot0 = e.out + e.nr_save;
     e.far = -1;
-    if (8 * (e.nr_save + 2 + m->nr_slot) > 32768)
+    if (8 * (e.slot0 + 2 + m->nr_slot) > 32768)
         e.far = e.slot0++;
     if (e.slot0 % 2 != 0)
         for (k = 0; k < m->nr_vreg; k++)
@@ -1048,10 +1083,12 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         label[k] = SIZE_MAX;
 
     /* the prologue */
-    _slp_buf_fit(b, 4 * 24);
+    _slp_buf_fit(b, 4 * 32);
 
-    _sp_adjust(b, e.frame, 1);
-    _save(&e, 0);
+    if (m->self != NULL)
+        _func_prologue(&e);
+    else
+        _prologue(&e);
 
     for (ix = 0; ix < m->nr_ins; ix++)
     {
@@ -1061,19 +1098,27 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         uint32_t w;
 
         /* the longest besides copies: return moves and an epilogue */
-        _slp_buf_fit(b, 4 * 20);
+        _slp_buf_fit(b, 4 * 24);
 
         switch (x->op)
         {
             case SLP_MIR_ARG:
-                /* in a register (imm), or passed on the stack (in its
-                   word imm - 64), to a GPR */
-                if (x->imm < 64)
+                /* in a register (imm, or that given, in a function), or
+                   passed on the stack (in its word imm - 64), to a GPR */
+                if (_slp_is_param(m, x))
+                    ;
+                else if (x->imm < 64)
                     FLINT_ASSERT(_reg(&e, x, 0) == (unsigned) x->imm);
                 else
                     _ldr_sp(b, _reg(&e, x, 0), e.frame + 8 * (x->imm - 64));
                 continue;
             case SLP_MIR_RET:
+                if (m->self != NULL)
+                {
+                    _sp_adjust(b, e.frame, 0);
+                    _slp_put32(b, a64_br(A64_RET, _reg(&e, x, 0)));
+                    continue;
+                }
                 FLINT_ASSERT(x->nr_use <= 2);
                 _ret_moves(b, (x->nr_use >= 1) ? (int) _reg(&e, x, 0) : -1,
                               (x->nr_use >= 2) ? (int) _reg(&e, x, 1) : -1);
@@ -1090,6 +1135,29 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 k = _reg(&e, x, 0);
                 _slot_ldst(&e, 1, k, x->imm, _is_wide(&e, x, 0));
                 continue;
+            case SLP_MIR_CALL:
+                fix_at[nr_fix] = b->len;
+                fix_ins[nr_fix++] = ix;
+                _slp_put32(b, A64_NOP);
+                continue;
+            case SLP_MIR_OUT_STORE:
+            case SLP_MIR_OUT_LOAD:
+                _slp_put32(b, a64_ldst(x->op == SLP_MIR_OUT_LOAD ? A64_LDR : A64_STR,
+                            _reg(&e, x, 0), A64_SP, 8 * x->imm));
+                continue;
+            case SLP_MIR_IN_STORE:
+                _slp_put32(b, a64_ldst(A64_STR, _reg(&e, x, 0), A64_SP, e.frame + 8 * x->imm));
+                continue;
+            case SLP_MIR_IN_LOAD:
+            {
+                const slp_vreg_struct * v = m->vreg + m->opnd[x->opnd];
+                unsigned r = (v->spill != SLP_NONE) ? SLP_FPR0 + 31 : _reg(&e, x, 0);
+
+                _slp_put32(b, _ldst_d(a64_ldst(A64_LDR, r & 31, A64_SP, e.frame + 8 * x->imm), r));
+                if (v->spill != SLP_NONE)
+                    _slot_ldst(&e, 0, r, v->spill, 0);
+                continue;
+            }
             case SLP_MIR_COPY:
                 if (_has_slot(&e, x))
                 {
@@ -1275,9 +1343,26 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         _slp_put32(b, w);
     }
 
+    /* (the functions are before each other in one buffer, which goes after the code of
+       the program) */
+    if (m->iface != NULL)
+    {
+        _slp_buf_fit(b, SLP_FUNC_ALIGN);
+        while (b->len % SLP_FUNC_ALIGN != 0)
+            _slp_put32(b, A64_NOP);
+    }
+
     for (k = 0; k < nr_fix; k++)
     {
         slp_mins_srcptr x = m->ins + fix_ins[k];
+
+        if (x->op == SLP_MIR_CALL)
+        {
+            size_t to = m->iface[x->aux].at + (m->self != NULL ? 0 : b->len);
+
+            _slp_set32(b, fix_at[k], a64_b(A64_BL, (int64_t) to - (int64_t) fix_at[k]));
+            continue;
+        }
 
         FLINT_ASSERT(label[x->aux] != SIZE_MAX);
         _slp_set32(b, fix_at[k], _branch(&e, x, fix_at[k], label[x->aux]));

@@ -269,6 +269,15 @@ Found by the kernels in p-bench, in code the compiler can already make
   one body, which for W = 64 may be larger than the instruction cache (see
   "Batch kernels in p-bench").  Find the subroutines that are of most use, such that the
   code fits in the cache.
+- **functions** (see "Functions" in slp.h), marked by the user for now, in steps: (1) the IR, and
+  their code in place of each call: done; (2) calls, over the limb rings: done on arm64
+  (SLP_CALLS_ALWAYS); (3) F_p^12 on limbs timed on Golden Cove, to go on only if calls gain;
+  (4) programs over Z/nZ, with the ranges of arguments and results for each function; (5) the choice
+  between calls and code in place, by an estimate of what a call takes; (6) for a function
+  called in a loop, versions of it that do several iterations: first of
+  scalars, interleaved, then of vectors, with the function itself for the rest; then other
+  representations of its arguments and results (digits of another radix), each
+  chosen once for all calls.  Floats, in FPRs, can come any time after (2).
 - **one-limb sums in several registers**, added at the end (zdot21_m, see
   "Programs over Z/nZ in p-bench"): done only by vectors, of 32-bit limbs.
 - **constants of straight-line code**: made once since 2026-12-29 (_slp_isel_constants), if by

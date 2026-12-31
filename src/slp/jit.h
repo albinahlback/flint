@@ -126,12 +126,20 @@ typedef enum
 {
     SLP_MIR_ARG,                /* def: an argument, where imm says (as
                                    the target numbers them) */
-    SLP_MIR_RET,                /* use: the returned words (0, 1 or 2) */
+    SLP_MIR_RET,                /* use: the returned words (0, 1 or 2); of a
+                                   function, see "Calls" */
     SLP_MIR_LABEL,              /* label aux */
     SLP_MIR_COPY,               /* def k = use k, for all k at once; an
                                    operand may be in a stack slot */
     SLP_MIR_SPILL,              /* use: stored to slot imm (and the next) */
     SLP_MIR_RELOAD,             /* def: loaded from slot imm (and the next) */
+    SLP_MIR_CALL,               /* function aux is called (see "Calls") */
+    SLP_MIR_OUT_STORE,          /* use: stored to word imm for a function called */
+    SLP_MIR_OUT_LOAD,           /* def: loaded from word imm, after the call */
+    SLP_MIR_IN_LOAD,            /* def, which may be in a slot: argument imm of the
+                                   function, loaded from its word (by
+                                   _slp_iface_set: word imm) */
+    SLP_MIR_IN_STORE,           /* use: a result stored to word imm */
     SLP_MIR_TARGET              /* the first op of a target */
 }
 slp_mir_pseudo_t;
@@ -305,6 +313,70 @@ typedef struct
                                            which units for words are busy */
 }
 slp_machine_struct;
+
+/* Calls (call.c) ************************************************************/
+
+/* The functions that a program calls are compiled before it, each after those it
+ * calls, so that what each does with the registers is known where it is called.  The
+ * code of a function has an interface of its own:
+ *
+ *   - An argument is in a register, that which _slp_assign gave it, or in a word of
+ *     an area at the bottom of the caller's frame, just above that of the function,
+ *     which loads it where it is used: an argument for which no register is left is
+ *     never stored by the function (see SLP_MIR_IN_LOAD in spill.c).
+ *   - A result is in the register that it was in at the end, if it is one of those
+ *     that _slp_ifaces finds best to have there, or else in a word of the area.
+ *     Words of results and of arguments are not shared.
+ *   - No register is saved.  Those the function writes, and the functions that it
+ *     calls, are in clobber, and are defs of the CALL, so that values live across it
+ *     are in others, or in slots.
+ *
+ * In the MIR of a function, argument k is the def of an ARG with imm = 64 + k, at the
+ * top, and the last instruction is a RET, which uses first the return address, if
+ * that is in a register on the target (then ARG with its number as imm defines it), and
+ * then the results in registers.
+ *
+ * The caller stores the arguments in words (OUT_STORE), copies the others to registers given
+ * before (pinned) by one parallel COPY, and after the CALL, which uses those and defines the
+ * registers with results and all others written, copies the results from their registers
+ * and loads the others (OUT_LOAD). */
+typedef struct slp_iface_struct
+{
+    slong nr_in;
+    slong nr_out;
+    uint32_t * in;              /* of each argument: its register, 64 + its word, or
+                                   SLP_NONE if it is not used */
+    uint32_t * out;             /* of each result, likewise; while the function is
+                                   compiled, a number below 64 is that of the use of RET */
+    uint64_t clobber;           /* the registers written, a bit each */
+    slong nr_word;              /* the words of the area */
+    size_t at;                  /* where the code starts, among that of the functions */
+    double calls;               /* how often it is called, estimated; 0 if never */
+}
+slp_iface_struct;
+
+/* The code of functions starts at multiples of this. */
+#define SLP_FUNC_ALIGN 16
+
+/* At most this many slots and words for calls in the frame of a function. */
+#define SLP_FUNC_SLOTS 3000
+
+/* The interfaces of the functions of p, with all that is known before they are compiled:
+ * where they return their results, at most nr_reg of them in registers.  These are the ones that
+ * callers use the soonest after their calls (calls in loops counting for more), and of
+ * those used as soon, the ones that the function makes last.  With memory from a. */
+slp_iface_struct * _slp_ifaces(const slp_t p, slong nr_reg, slp_arena_ptr a);
+
+/* Whether the instruction x of m is the def of an argument of a function. */
+static inline int
+_slp_is_param(const slp_mir_struct * m, const slp_mins_struct * x)
+{
+    return x->op == SLP_MIR_ARG && m->self != NULL && x->imm >= 64;
+}
+
+/* Sets the rest of m->self but at, from the registers given to m, and the words of the arguments
+ * loaded.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED if the frame is too large. */
+int _slp_iface_set(slp_mir_ptr m, slp_arena_ptr a);
 
 /* What the passes that are not of a target need of it. */
 typedef struct

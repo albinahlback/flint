@@ -148,17 +148,20 @@ _simplify_height(const slp_t p, slp_val v)
     return h + 1;
 }
 
-/* The number of instructions _slp_licm moves out of loops in p. */
+/* The number of instructions _slp_licm moves out of loops in p, and in its functions. */
 static slong
 _simplify_licm(const slp_t p)
 {
     slp_arena_struct a;
     slp_licm_struct h;
-    slong n;
+    slong n, k;
 
     _slp_arena_init(&a);
     n = _slp_licm(&h, p, &a);
     _slp_arena_clear(&a);
+    if (p->func == SLP_NONE && p->funcs != NULL)
+        for (k = 0; k < p->funcs->nr; k++)
+            n += _simplify_licm(p->funcs->body[k]);
 
     return n;
 }
@@ -208,6 +211,7 @@ TEST_FUNCTION_START(slp_simplify, state)
         o.max_carried = n_randint(state, 7);
         o.max_res = n_randint(state, 7);
         o.nr_ret = n_randint(state, 4) - 1;
+        o.nr_funcs = n_randint(state, 2) ? 0 : 1 + n_randint(state, 3);
         o.max_n = 1 + n_randint(state, 20);
         o.edge = n_randint(state, 1001);
         o.locality = n_randint(state, 1001);

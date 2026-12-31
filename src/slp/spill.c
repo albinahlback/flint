@@ -68,6 +68,12 @@
  * Its uses are not kept from being spilled, as a base is: if one of them is
  * spilled, after all, the value gets a slot.
  *
+ * And so is an argument of a function (see "Calls" in jit.h), wherever it is used: its ARG
+ * is gone, and each instruction using it loads it from the word where the caller then has to
+ * store it, by an IN_LOAD, to a slot at once if it is copied to a value in one.  It costs as a
+ * load made again.  This is also so if _slp_assign finds no register for it, as an ARG left is one
+ * in a register.
+ *
  * Values whose ranges do not meet share a slot (see _give_slots), so that
  * the frame is as large as what is spilled at once, not in all.
  *
@@ -127,6 +133,13 @@ static int
 _loads(const slp_mir_struct * m, const slp_mins_struct * x)
 {
     return x->op >= SLP_MIR_TARGET && (_slp_mop_info(m, x->op)->flags & SLP_MOP_LOAD);
+}
+
+/* Likewise, or an argument of a function. */
+static int
+_reads(const slp_mir_struct * m, const slp_mins_struct * x)
+{
+    return _loads(m, x) || _slp_is_param(m, x);
 }
 
 /* The registers instruction ix needs, as above. */
@@ -448,9 +461,9 @@ _remade(slp_mir_ptr m, const slp_mins_struct * d, const uint32_t * opnd, uint32_
     o[0] = t;
     for (k = 0; k < d->nr_use; k++)
         o[1 + k] = opnd[d->opnd + 1 + k];
-    y = _slp_mir_add(m, d->op, 1, d->nr_use, o);
+    y = _slp_mir_add(m, _slp_is_param(m, d) ? SLP_MIR_IN_LOAD : d->op, 1, d->nr_use, o);
     y->aux = d->aux;
-    y->imm = d->imm;
+    y->imm = _slp_is_param(m, d) ? d->imm - 64 : d->imm;
     y->cc = d->cc;
     y->single = d->single;
     y->width = d->width;
@@ -607,7 +620,7 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
             {
                 v = o[k];
                 ops[k] = (uint32_t) v;
-                if (m->vreg[v].spill != SLP_NONE)
+                if (m->vreg[v].spill != SLP_NONE && x->op != SLP_MIR_IN_LOAD)
                 {
                     ops[k] = _temp(m, start, end, v, -1, -1);
                     m->vreg[ops[k]].reg = m->vreg[v].reg;
@@ -647,6 +660,8 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
         {
             start[v] = (moved[v] >= 0) ? moved[v] : newpos[L->start[v]];
             end[v] = FLINT_MAX(newpos[L->end[v]], late[v]);
+            /* (a value never used, made again after the copy that defined it) */
+            end[v] = FLINT_MAX(end[v], start[v]);
         }
     }
 
@@ -780,12 +795,12 @@ _remat(slong * remat, uint8_t * keep, double * cost, const slp_mir_struct * m,
         const uint32_t * o = m->opnd + x->opnd;
         uint32_t b;
 
-        if (x->nr_def != 1 || x->op < SLP_MIR_TARGET)
+        if (x->nr_def != 1 || (x->op < SLP_MIR_TARGET && !_slp_is_param(m, x)))
             continue;
         v = o[0];
         if (x->nr_use == 0)
         {
-            if (B->constant != NULL && B->constant(x->op) && ndef[v] == 1
+            if ((_slp_is_param(m, x) || (B->constant != NULL && B->constant(x->op))) && ndef[v] == 1
                     && L->start[v] == ix && L->end[v] > ix && _alloc(m, v)
                     && !(m->vreg[v].flags & (SLP_VREG_TEMP | SLP_VREG_ZERO)))
                 remat[v] = ix;
@@ -816,7 +831,7 @@ _remat(slong * remat, uint8_t * keep, double * cost, const slp_mir_struct * m,
        used, as on x86-64 a mov of an immediate, which takes an ALU where a
        load takes none) */
     for (v = 0; v < nr_vreg; v++)
-        if (remat[v] >= 0 && _loads(m, m->ins + remat[v]))
+        if (remat[v] >= 0 && _reads(m, m->ins + remat[v]))
             cost[v] = 0;
     for (ix = 0; ix < nr_ins; ix++)
     {
@@ -825,7 +840,7 @@ _remat(slong * remat, uint8_t * keep, double * cost, const slp_mir_struct * m,
         for (k = 0; k < x->nr_use; k++)
         {
             v = m->opnd[x->opnd + x->nr_def + k];
-            if (remat[v] >= 0 && _loads(m, m->ins + remat[v]))
+            if (remat[v] >= 0 && _reads(m, m->ins + remat[v]))
                 cost[v] += w[ix] / 2;
         }
     }
@@ -1032,7 +1047,8 @@ _slp_spill(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
 
         if (x->op == SLP_MIR_COPY)
             for (k = 0; k < x->nr_def; k++)
-                if (S.spill[o[k]])
+                if (S.spill[o[k]] && remat[o[x->nr_def + k]] >= 0
+                        && !_slp_is_param(m, m->ins + remat[o[x->nr_def + k]]))
                     remat[o[x->nr_def + k]] = -1;
     }
     /* (and for those made by an ALU op from a value spilled after all,
@@ -1067,16 +1083,33 @@ int
 _slp_spill_evicted(slp_mir_ptr m, slp_live_ptr L, slp_arena_ptr a)
 {
     uint8_t * which = _slp_arena_alloc(a, FLINT_MAX(m->nr_vreg, 1));
-    slong v;
+    slong * remat = NULL, ix, v;
 
     for (v = 0; v < m->nr_vreg; v++)
     {
         which[v] = (m->vreg[v].flags & SLP_VREG_EVICT) != 0;
         m->vreg[v].flags &= ~SLP_VREG_EVICT;
     }
+
+    /* (the arguments of a function, which nothing else defines, are at the top) */
+    if (m->self != NULL)
+    {
+        remat = _slp_arena_alloc(a, FLINT_MAX(m->nr_vreg, 1) * sizeof(slong));
+        for (v = 0; v < m->nr_vreg; v++)
+            remat[v] = -1;
+        for (ix = 0; ix < m->nr_ins && m->ins[ix].op == SLP_MIR_ARG; ix++)
+        {
+            v = m->opnd[m->ins[ix].opnd];
+            if (which[v] && _slp_is_param(m, m->ins + ix))
+            {
+                remat[v] = ix;
+                which[v] = 0;
+            }
+        }
+    }
     if (_give_slots(m, L, which, a) != SLP_SUCCESS)
         return SLP_ERR_UNSUPPORTED;
 
-    _rewrite(m, L, NULL, a);
+    _rewrite(m, L, remat, a);
     return SLP_SUCCESS;
 }
