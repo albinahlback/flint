@@ -104,6 +104,7 @@ _slp_mir_reset(slp_mir_ptr m, slp_arch_t arch)
     m->iface = NULL;
     m->self = NULL;
     m->nr_out = 0;
+    m->sp = SLP_NONE;
     m->wide = (arch == SLP_ARCH_X86_64) ? 4 : 2;    /* (x86-64: 8 with zmm, set by isel) */
 }
 
@@ -287,7 +288,7 @@ _slp_mir_print(const slp_mir_struct * m)
 /* Parallel copies ***********************************************************/
 
 slong
-_slp_pcopy_order(slp_move_struct * out, uint32_t * dst, uint32_t * src, slong n, uint32_t tmp)
+_slp_pcopy_order(slp_move_struct * out, uint32_t * dst, uint32_t * src, slong n, uint32_t tmp, slong longest)
 {
     slong i, j, k, nr = 0;
 
@@ -324,7 +325,15 @@ _slp_pcopy_order(slp_move_struct * out, uint32_t * dst, uint32_t * src, slong n,
         if (moved)
             continue;
 
-        if (tmp != SLP_NONE)
+        /* (the length of the cycle of dst[0], as all that is left are cycles) */
+        for (i = 0, j = 1; tmp != SLP_NONE && src[i] != dst[0]; j++)
+        {
+            for (k = 0; dst[k] != src[i]; k++)
+                ;
+            i = k;
+        }
+
+        if (tmp != SLP_NONE && j > longest)
         {
             uint32_t d = dst[0];
 

@@ -9,6 +9,7 @@
     (at your option) any later version.  See <https://www.gnu.org/licenses/>.
 */
 
+#include <string.h>
 #include "jit.h"
 
 /* The interfaces of functions: see "Calls" in jit.h. */
@@ -136,6 +137,151 @@ _slp_ifaces(const slp_t p, slong nr_reg, slp_arena_ptr a)
     return I;
 }
 
+/* The register that a call leaves the return address in, or SLP_NOREG if that is on the
+ * stack. */
+static unsigned
+_link(const slp_mir_struct * m)
+{
+    return (m->arch == SLP_ARCH_ARM64) ? A64_LR : SLP_NOREG;
+}
+
+uint32_t
+_slp_isel_params(slp_mir_ptr m, uint32_t * v, slong n)
+{
+    uint32_t o[2] = { SLP_NONE, SLP_NONE };
+    unsigned lr = _link(m);
+    slong k;
+
+    /* (the link register is free for other values once it is copied, but no argument
+       may be there, as the call writes it) */
+    if (lr != SLP_NOREG)
+    {
+        o[1] = _slp_mir_vreg(m, SLP_RC_GPR);
+        m->vreg[o[1]].reg = (uint8_t) lr;
+        _slp_mir_add(m, SLP_MIR_ARG, 1, 0, o + 1)->imm = lr;
+    }
+    for (k = 0; k < n; k++)
+    {
+        v[k] = _slp_mir_vreg(m, SLP_RC_GPR);
+        _slp_mir_add(m, SLP_MIR_ARG, 1, 0, v + k)->imm = 64 + k;
+    }
+    if (lr != SLP_NOREG)
+    {
+        o[0] = _slp_mir_vreg(m, SLP_RC_GPR);
+        m->vreg[o[0]].pref = (uint8_t) lr;
+        _slp_mir_add(m, SLP_MIR_COPY, 1, 1, o);
+    }
+    return o[0];
+}
+
+void
+_slp_isel_return(slp_mir_ptr m, uint32_t lr, const uint32_t * v)
+{
+    slp_iface_struct * I = m->self;
+    slong k, j, n = 0, n0;
+    uint32_t use[64];
+
+    if (lr != SLP_NONE)
+        use[n++] = lr;
+    n0 = n;
+    for (k = 0; k < I->nr_out; k++)
+    {
+        if (I->out[k] == SLP_NONE)
+            continue;
+        if (I->out[k] >= 64)
+        {
+            _slp_mir_add(m, SLP_MIR_IN_STORE, 0, 1, v + k)->imm = I->out[k] - 64;
+            continue;
+        }
+        for (j = n0; j < n && use[j] != v[k]; j++)
+            ;
+        if (j == n)
+            use[n++] = v[k];
+        I->out[k] = (uint32_t) j;
+    }
+    _slp_mir_add(m, SLP_MIR_RET, 0, n, use);
+}
+
+void
+_slp_isel_call(slp_mir_ptr m, uint32_t f, uint32_t * res, const uint32_t * v)
+{
+    const slp_iface_struct * I = m->iface + f;
+    uint32_t arg[64], pin[64], ops[2 * 64];
+    uint32_t dst[UINT8_MAX], from[UINT8_MAX], both[2 * UINT8_MAX];
+    uint64_t defs = I->clobber;
+    slong k, n = 0, nd = 0, nr = 0;
+
+    if (_link(m) != SLP_NOREG)
+        defs |= UINT64_C(1) << _link(m);
+
+    /* the arguments */
+    for (k = 0; k < I->nr_in; k++)
+        if (I->in[k] != SLP_NONE && I->in[k] >= 64)
+            _slp_mir_add(m, SLP_MIR_OUT_STORE, 0, 1, v + k)->imm = I->in[k] - 64;
+    for (k = 0; k < I->nr_in; k++)
+        if (I->in[k] < 64)
+        {
+            slp_vreg_struct * u = m->vreg + v[k];
+
+            if (u->pref == SLP_NOREG && u->reg == SLP_NOREG)
+                u->pref = (uint8_t) I->in[k];
+            from[n] = v[k];
+            arg[n] = _slp_mir_vreg(m, SLP_RC_GPR);
+            m->vreg[arg[n++]].reg = (uint8_t) I->in[k];
+        }
+    if (n > 0)
+    {
+        memcpy(ops, arg, n * sizeof(uint32_t));
+        memcpy(ops + n, from, n * sizeof(uint32_t));
+        _slp_mir_add(m, SLP_MIR_COPY, n, n, ops);
+    }
+
+    /* the call, defining the registers with results and the others written */
+    for (k = 0; k < I->nr_out; k++)
+        if (I->out[k] < 64)
+            defs |= UINT64_C(1) << I->out[k];
+    for (k = 0; k < 64; k++)
+        if ((defs >> k) & 1)
+        {
+            pin[k] = _slp_mir_vreg(m, (k >= SLP_FPR0) ? SLP_RC_FPR : SLP_RC_GPR);
+            m->vreg[pin[k]].reg = (uint8_t) k;
+            ops[nd++] = pin[k];
+        }
+    memcpy(ops + nd, arg, n * sizeof(uint32_t));
+    _slp_mir_add(m, SLP_MIR_CALL, nd, n, ops)->aux = f;
+    m->nr_out = FLINT_MAX(m->nr_out, I->nr_word);
+
+    /* the results */
+    for (k = 0; k < I->nr_out; k++)
+        if (I->out[k] < 64)
+        {
+            dst[nr] = res[k] = _slp_mir_vreg(m, SLP_RC_GPR);
+            from[nr++] = pin[I->out[k]];
+        }
+    if (nr > 0)
+    {
+        memcpy(both, dst, nr * sizeof(uint32_t));
+        memcpy(both + nr, from, nr * sizeof(uint32_t));
+        _slp_mir_add(m, SLP_MIR_COPY, nr, nr, both);
+    }
+    for (k = 0; k < I->nr_out; k++)
+        if (I->out[k] != SLP_NONE && I->out[k] >= 64)
+        {
+            res[k] = _slp_mir_vreg(m, SLP_RC_GPR);
+            _slp_mir_add(m, SLP_MIR_OUT_LOAD, 1, 0, res + k)->imm = I->out[k] - 64;
+        }
+}
+
+/* The word of argument k, given if it has none yet. */
+static uint32_t
+_word(slp_iface_struct * I, slong k)
+{
+    if (I->in[k] == SLP_NONE)
+        I->in[k] = 64 + (uint32_t) I->nr_word++;
+    FLINT_ASSERT(I->in[k] >= 64);
+    return I->in[k] - 64;
+}
+
 int
 _slp_iface_set(slp_mir_ptr m, slp_arena_ptr a)
 {
@@ -173,13 +319,10 @@ _slp_iface_set(slp_mir_ptr m, slp_arena_ptr a)
             I->in[x->imm - 64] = r;
         }
         else if (x->op == SLP_MIR_IN_LOAD)
-        {
-            k = x->imm;
-            if (I->in[k] == SLP_NONE)
-                I->in[k] = 64 + (uint32_t) I->nr_word++;
-            FLINT_ASSERT(I->in[k] >= 64);
-            x->imm = I->in[k] - 64;
-        }
+            x->imm = _word(I, x->imm);
+        /* (read by an op itself: at what the emitter has for an IN_LOAD) */
+        else if (m->sp != SLP_NONE && x->nr_use >= 2 && o[x->nr_def + 1] == m->sp)
+            x->imm = 8 * (m->nr_out + m->nr_slot + 1 + (slong) _word(I, x->imm));
 
         for (k = 0; k < x->nr_def; k++)
         {

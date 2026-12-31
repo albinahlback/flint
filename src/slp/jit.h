@@ -355,8 +355,9 @@ typedef struct slp_iface_struct
 }
 slp_iface_struct;
 
-/* The code of functions starts at multiples of this. */
-#define SLP_FUNC_ALIGN 16
+/* The code of functions starts at multiples of this (that of x86-64 has labels at
+ * multiples of 64). */
+#define SLP_FUNC_ALIGN(arch) ((arch) == SLP_ARCH_X86_64 ? 64 : 16)
 
 /* At most this many slots and words for calls in the frame of a function. */
 #define SLP_FUNC_SLOTS 3000
@@ -366,6 +367,16 @@ slp_iface_struct;
  * callers use the soonest after their calls (calls in loops counting for more), and of
  * those used as soon, the ones that the function makes last.  With memory from a. */
 slp_iface_struct * _slp_ifaces(const slp_t p, slong nr_reg, slp_arena_ptr a);
+
+/* Instruction selection of these.  _slp_isel_params, for the top of a function of n arguments,
+ * sets v[k] to the register of argument k, and returns that of the return address, or
+ * SLP_NONE.  _slp_isel_return ends it, with lr that, and v[k] the register of result k, which is not
+ * read if m->self->out[k] is SLP_NONE.  _slp_isel_call calls function f with the arguments in v (not
+ * read if they are not used), and sets res[k] to the register of each result that has one;
+ * res may be v. */
+uint32_t _slp_isel_params(slp_mir_ptr m, uint32_t * v, slong n);
+void _slp_isel_return(slp_mir_ptr m, uint32_t lr, const uint32_t * v);
+void _slp_isel_call(slp_mir_ptr m, uint32_t f, uint32_t * res, const uint32_t * v);
 
 /* Whether the instruction x of m is the def of an argument of a function. */
 static inline int
@@ -793,10 +804,10 @@ slp_move_struct;
  * dst distinct; locations, as the caller numbers them) as steps one after
  * the other, written to out, and returns their number (at most 2n).  A
  * move is made once its destination is read by no other move left; what
- * is left then is cycles, each broken by an exchange if tmp is SLP_NONE,
- * else by moving one destination to the location tmp first, from where it
- * is then read.  Copies to themselves are dropped.  Changes dst and src. */
-slong _slp_pcopy_order(slp_move_struct * out, uint32_t * dst, uint32_t * src, slong n, uint32_t tmp);
+ * is left then is cycles, each broken by exchanges if tmp is SLP_NONE or it is of
+ * at most longest locations, else by moving one destination to the location tmp first,
+ * from where it is then read.  Copies to themselves are dropped.  Changes dst and src. */
+slong _slp_pcopy_order(slp_move_struct * out, uint32_t * dst, uint32_t * src, slong n, uint32_t tmp, slong longest);
 
 /* A new virtual register of class cls. */
 uint32_t _slp_mir_vreg(slp_mir_ptr m, int cls);

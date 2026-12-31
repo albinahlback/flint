@@ -630,9 +630,9 @@ typedef enum
 {
     SLP_CALLS_DEFAULT,          /* for now, as SLP_CALLS_NEVER */
     SLP_CALLS_NEVER,            /* their code is put in place of each call */
-    SLP_CALLS_ALWAYS            /* they are called, where that is supported: on
-                                   arm64, over the limb rings, in programs with no
-                                   values of several lanes (else as above) */
+    SLP_CALLS_ALWAYS            /* they are called, where that is supported: over
+                                   the limb rings, in programs with no values of
+                                   several lanes (else as above) */
 }
 slp_calls_t;
 
@@ -1146,6 +1146,8 @@ typedef struct
     struct slp_iface_struct * self; /* if it is a function: its own; else NULL */
     slong nr_out;               /* words at the bottom of the frame, for the
                                    functions called */
+    uint32_t sp;                /* the stack pointer, if instructions of a function
+                                   may read arguments from memory; else SLP_NONE */
 }
 slp_mir_struct;
 

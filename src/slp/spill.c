@@ -572,15 +572,15 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
                     /* read from memory by the instruction itself, if it is of
                        the width of the load, or loaded (or made, a constant)
                        into a temporary */
-                    if (_loads(m, d) && k == 1 && j == nu && op == x->op && x->op >= SLP_MIR_TARGET
+                    if ((_loads(m, d) || (_slp_is_param(m, d) && m->sp != SLP_NONE)) && k == 1 && j == nu && op == x->op && x->op >= SLP_MIR_TARGET
                             && x->width == d->width && x->vec == d->vec
                             && B->folded != NULL && B->folded(x->op) != 0
                             && m->vreg[v].reg == SLP_NOREG)
                     {
                         op = B->folded(x->op);
-                        imm = d->imm;
+                        imm = _loads(m, d) ? d->imm : d->imm - 64;
                         aux = d->aux;
-                        ops[nd + k] = opnd[d->opnd + 1];
+                        ops[nd + k] = _loads(m, d) ? opnd[d->opnd + 1] : m->sp;
                         continue;
                     }
                     for (j = 0; j < k && o[nd + j] != (uint32_t) v; j++)

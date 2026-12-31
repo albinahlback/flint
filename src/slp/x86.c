@@ -1216,8 +1216,9 @@ typedef struct
     const slp_mir_struct * m;
     uint8_t save[6];            /* the callee-saved registers used */
     int nr_save;
-    unsigned frame;             /* bytes of the slots, below the saved
-                                   registers */
+    unsigned frame;             /* bytes of the words for the functions
+                                   called (at rsp), and of the slots after
+                                   them, below the saved registers */
     unsigned align;             /* what rsp is made a multiple of, if vectors
                                    are in slots, else 0; then the rsp before
                                    that is kept above the slots, and above it
@@ -1281,6 +1282,20 @@ static x86_mem
 _slot(const x86_emit_struct * e, slong k)
 {
     FLINT_ASSERT(k >= 0 && k < e->m->nr_slot);
+    return x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) (8 * (e->m->nr_out + k)));
+}
+
+/* Word k of the area for a function: that of the caller, in a function, above
+ * the return address, or that at rsp, for those called. */
+static x86_mem
+_in_word(const x86_emit_struct * e, slong k)
+{
+    return x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) (e->frame + 8 + 8 * k));
+}
+
+static x86_mem
+_out_word(slong k)
+{
     return x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) (8 * k));
 }
 
@@ -1292,7 +1307,7 @@ _reg(const x86_emit_struct * e, slp_mins_srcptr x, slong k)
     const slp_vreg_struct * v = e->m->vreg + e->m->opnd[x->opnd + k];
 
     FLINT_ASSERT(v->reg != SLP_NOREG);
-    FLINT_ASSERT(v->cls != SLP_RC_GPR || (v->reg < 16 && v->reg != X86_RSP));
+    FLINT_ASSERT(v->cls != SLP_RC_GPR || (v->reg < 16 && (v->reg != X86_RSP || (v->flags & SLP_VREG_ZERO))));
     FLINT_ASSERT(v->cls != SLP_RC_FPR || (v->reg >= SLP_FPR0 && v->reg < SLP_FPR0 + 32));
     return (v->cls == SLP_RC_FPR) ? v->reg - SLP_FPR0 : v->reg;
 }
@@ -1322,6 +1337,20 @@ _rsp_down(slp_buf_ptr b, unsigned n)
         b->len += x86_ri(AT(b), X86_SUBI, X86_R11, 1);
         b->len += x86_jcc8(AT(b), X86_NE, (int32_t) at - (int32_t) (b->len + 2));
         n %= _STEP;
+    }
+    if (n != 0)
+        b->len += x86_ri(AT(b), X86_SUBI, X86_RSP, (int32_t) n);
+}
+
+/* The same for a function, in which any register may hold an argument. */
+static void
+_func_down(slp_buf_ptr b, unsigned n)
+{
+    FLINT_ASSERT(n <= 8 * SLP_FUNC_SLOTS);
+    for (; n >= _STEP; n -= _STEP)
+    {
+        b->len += x86_ri(AT(b), X86_SUBI, X86_RSP, _STEP);
+        b->len += x86_rm(AT(b), X86_MOV, X86_R11, x86_addr(X86_RSP, X86_NOREG, 0, 0));
     }
     if (n != 0)
         b->len += x86_ri(AT(b), X86_SUBI, X86_RSP, (int32_t) n);
@@ -1412,23 +1441,6 @@ _ret_moves(slp_buf_ptr b, int r0, int r1)
             _mov(b, X86_RAX, r0);
         if (r1 != X86_RDX)
             _mov(b, X86_RDX, r1);
-    }
-}
-
-/* Sets register dst[k] to what src[k] holds, for all k at once, with each
- * cycle broken by xchg (which leaves the flags alone). */
-static void
-_parallel_copy(slp_buf_ptr b, uint32_t * dst, uint32_t * src, slong n)
-{
-    slp_move_struct mv[512];
-    slong k, nr = _slp_pcopy_order(mv, dst, src, n, SLP_NONE);
-
-    for (k = 0; k < nr; k++)
-    {
-        if (mv[k].swap)
-            b->len += x86_xchg(AT(b), mv[k].dst, mv[k].src);
-        else
-            _mov(b, mv[k].dst, mv[k].src);
     }
 }
 
@@ -1548,6 +1560,25 @@ _move(const x86_emit_struct * e, uint32_t d, uint32_t s, int wide)
     }
 }
 
+/* Sets register dst[k] to what src[k] holds, for all k at once, with each
+ * cycle broken by xchg (which leaves the flags alone), or if it is longer than
+ * LONG, by xmm15, in fewer uops. */
+#define LONG 4
+static void
+_parallel_copy(const x86_emit_struct * e, uint32_t * dst, uint32_t * src, slong n)
+{
+    slp_move_struct mv[512];
+    slong k, nr = _slp_pcopy_order(mv, dst, src, n, _LOC_C, LONG);
+
+    for (k = 0; k < nr; k++)
+    {
+        if (mv[k].swap)
+            e->b->len += x86_xchg(AT(e->b), mv[k].dst, mv[k].src);
+        else
+            _move(e, mv[k].dst, mv[k].src, 0);
+    }
+}
+
 /* Whether the pair k of the copy x is of flags (to the flags: nothing to
  * do). */
 static int
@@ -1642,7 +1673,7 @@ _copy_mem(const x86_emit_struct * e, slp_mins_srcptr x)
         wide |= _is_wide(e, x, i);
     }
 
-    n = _slp_pcopy_order(mv, dst, src, k, _LOC_C);
+    n = _slp_pcopy_order(mv, dst, src, k, _LOC_C, 0);
     for (k = 0; k < n; k++)
         _move(e, mv[k].dst, mv[k].src, wide);
 }
@@ -1794,7 +1825,11 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
     for (k = 0; k < (slong) sizeof(_saved); k++)
         if ((used >> _saved[k]) & 1)
             e.save[e.nr_save++] = _saved[k];
-    e.frame = 8 * (unsigned) m->nr_slot;
+    /* (a function saves none) */
+    if (m->self != NULL)
+        e.nr_save = 0;
+    e.frame = 8 * (unsigned) (m->nr_out + m->nr_slot);
+    FLINT_ASSERT(e.align == 0 || m->nr_out == 0);
 
     calm = _calm(m, a);
     label = _slp_arena_alloc(a, FLINT_MAX(m->nr_label, 1) * sizeof(size_t));
@@ -1804,7 +1839,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         label[k] = SIZE_MAX;
 
     /* the prologue */
-    _slp_buf_fit(b, 128);
+    _slp_buf_fit(b, 256);
     for (k = 0; k < e.nr_save; k++)
         b->len += x86_push(AT(b), e.save[k]);
     if (e.align != 0)
@@ -1815,6 +1850,8 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
         b->len += x86_ri(AT(b), X86_ANDI, X86_RSP, -(int32_t) e.align);
         b->len += x86_rm(AT(b), X86_MOV, X86_RAX, x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) e.frame));
     }
+    else if (m->self != NULL)
+        _func_down(b, e.frame);
     else
         _rsp_down(b, e.frame);
 
@@ -1836,7 +1873,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             for (k = 0; k < x[-1].nr_def; k++)
                 if (m->vreg[m->opnd[x[-1].opnd + k]].reg == e.k1)
                     e.k1 = X86_NOREG;
-        if (x->op == SLP_MIR_LABEL)
+        if (x->op == SLP_MIR_LABEL || x->op == SLP_MIR_CALL)
             e.k1 = X86_NOREG;
 
         switch (x->op)
@@ -1844,8 +1881,11 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
             case SLP_MIR_ARG:
                 /* in register _args[imm] if imm < 6, in xmm imm - 32 if
                    that is from 0 to 7, else in word imm - 64 of those
-                   passed on the stack, above the return address */
-                if (x->imm < 6)
+                   passed on the stack, above the return address; or
+                   in a function, in the register given */
+                if (_slp_is_param(m, x))
+                    ;
+                else if (x->imm < 6)
                     FLINT_ASSERT(!_is_x(&e, x, 0) && _reg(&e, x, 0) == _args[x->imm]);
                 else if (x->imm < 64)
                     FLINT_ASSERT(_is_x(&e, x, 0) && _reg(&e, x, 0) == x->imm - SLP_FPR0);
@@ -1858,6 +1898,13 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                    in order) */
                 int r[2] = { -1, -1 }, f[2] = { -1, -1 }, nr = 0, nf = 0;
 
+                if (m->self != NULL)
+                {
+                    if (e.frame != 0)
+                        b->len += x86_ri(AT(b), X86_ADDI, X86_RSP, (int32_t) e.frame);
+                    b->len += x86_ret(AT(b));
+                    continue;
+                }
                 FLINT_ASSERT(x->nr_use <= 2);
                 for (k = 0; k < x->nr_use; k++)
                     if (_is_x(&e, x, k))
@@ -1897,6 +1944,33 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                 else
                     b->len += x86_rm(AT(b), X86_LOAD, _reg(&e, x, 0), _slot(&e, x->imm));
                 continue;
+            case SLP_MIR_CALL:
+                b->len += x86_call(AT(b), 0);
+                fix_at[nr_fix] = b->len;
+                fix_ins[nr_fix++] = ix;
+                continue;
+            case SLP_MIR_OUT_STORE:
+                b->len += x86_rm(AT(b), X86_MOV, _reg(&e, x, 0), _out_word(x->imm));
+                continue;
+            case SLP_MIR_OUT_LOAD:
+                b->len += x86_rm(AT(b), X86_LOAD, _reg(&e, x, 0), _out_word(x->imm));
+                continue;
+            case SLP_MIR_IN_STORE:
+                b->len += x86_rm(AT(b), X86_MOV, _reg(&e, x, 0), _in_word(&e, x->imm));
+                continue;
+            case SLP_MIR_IN_LOAD:
+            {
+                const slp_vreg_struct * v = m->vreg + m->opnd[x->opnd];
+
+                if (v->spill == SLP_NONE)
+                    b->len += x86_rm(AT(b), X86_LOAD, _reg(&e, x, 0), _in_word(&e, x->imm));
+                else
+                {
+                    _ldx(&e, _XMM_MOVE, _in_word(&e, x->imm));
+                    _stx(&e, _XMM_MOVE, _slot(&e, v->spill));
+                }
+                continue;
+            }
             case SLP_MIR_COPY:
                 if (_has_slot(&e, x))
                 {
@@ -1927,7 +2001,7 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
                     }
                 }
 #endif
-                _parallel_copy(b, dst, src, n);
+                _parallel_copy(&e, dst, src, n);
                 continue;
             }
         }
@@ -2248,9 +2322,25 @@ _slp_x86_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
 
     /* (offsets from the end of the branch, or lea, in its last four bytes) */
     FLINT_ASSERT(stride_u == 0);
+    /* (the functions are in one buffer, which goes after the code of the program) */
+    if (m->iface != NULL && b->len % SLP_FUNC_ALIGN(m->arch) != 0)
+    {
+        unsigned n = SLP_FUNC_ALIGN(m->arch) - (unsigned) (b->len % SLP_FUNC_ALIGN(m->arch));
+
+        _slp_buf_fit(b, n);
+        b->len += x86_nops(AT(b), n);
+    }
     for (k = 0; k < nr_fix; k++)
     {
         slp_mins_srcptr x = m->ins + fix_ins[k];
+
+        if (x->op == SLP_MIR_CALL)
+        {
+            size_t to = m->iface[x->aux].at + (m->self != NULL ? 0 : b->len);
+
+            _slp_set32(b, fix_at[k] - 4, (uint32_t) ((int64_t) to - (int64_t) fix_at[k]));
+            continue;
+        }
 
         FLINT_ASSERT(label[x->aux] != SIZE_MAX);
         _slp_set32(b, fix_at[k] - 4, (uint32_t) ((int64_t) label[x->aux] - (int64_t) fix_at[k]));

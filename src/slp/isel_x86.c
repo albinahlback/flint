@@ -3354,6 +3354,23 @@ _vector(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
 /* Instructions **************************************************************/
 
+/* The CALL ins (operands s). */
+static void
+_call(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
+{
+    const slp_iface_struct * I = o->m->iface + s[ins->nr_in];
+    uint32_t v[UINT8_MAX];
+    slong k;
+
+    for (k = 0; k < ins->nr_in; k++)
+        if (I->in[k] != SLP_NONE)
+            v[k] = _get(o, s[k]);
+    _slp_isel_call(o->m, s[ins->nr_in], v, v);
+    for (k = 0; k < ins->nr_out; k++)
+        if (I->out[k] != SLP_NONE)
+            _set(o, ins->out0 + k, v[k]);
+}
+
 static int
 _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 {
@@ -3381,10 +3398,10 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
 
     /* (a value kept in rdx in a block is not kept out of it, where its
        range would go around the loop, over other uses of rdx) */
-    if (op <= SLP_OP_FI)
+    if (op <= SLP_OP_FI || op == SLP_OP_CALL)
         o->rdx_val = SLP_NONE;
     /* (nor is what was made in an arm) */
-    if (op <= SLP_OP_FI)
+    if (op <= SLP_OP_FI || op == SLP_OP_CALL)
         o->odd = SLP_NOREG;
 
     if (op > SLP_OP_FI && _slp_op_index(op) < 0
@@ -3696,8 +3713,23 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
             return SLP_SUCCESS;
         }
 
+        case SLP_OP_CALL:
+            _call(o, ins, s);
+            return SLP_SUCCESS;
+
         case SLP_OP_RETURN:
         {
+            if (p->func != SLP_NONE)
+            {
+                uint32_t u[UINT8_MAX];
+                slong k;
+
+                for (k = 0; k < o->m->self->nr_out; k++)
+                    if (o->m->self->out[k] != SLP_NONE)
+                        u[k] = _get(o, s[k]);
+                _slp_isel_return(o->m, SLP_NONE, u);
+                return SLP_SUCCESS;
+            }
             /* (as SysV: words in rax and rdx, doubles in xmm0 and xmm1,
                each in order) */
             static const uint8_t ret[2] = { X86_RAX, X86_RDX };
@@ -4372,6 +4404,18 @@ _slp_x86_isel(slp_mir_ptr m, const slp_t p, const slp_target_struct * t, slp_are
        in order (imm 64 on).  Those in registers are pinned only up to a
        parallel copy out of them, and are taken first, before a register
        is given to one from the stack. */
+    if (p->func != SLP_NONE)
+    {
+        uint32_t * v = _slp_arena_alloc(a, FLINT_MAX(p->nr_args, 1) * sizeof(uint32_t));
+
+        _slp_isel_params(m, v, p->nr_args);
+        for (k = 0; k < p->nr_args; k++)
+            o.map[p->args[k].idx] = v[k];
+        m->sp = _gpr(&o);
+        m->vreg[m->sp].reg = X86_RSP;
+        m->vreg[m->sp].flags = SLP_VREG_ZERO;
+    }
+    else
     {
         uint32_t ops[28];
         slong nr_pin = 0, nx = 0, nd = 0, nst = 0, j;

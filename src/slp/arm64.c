@@ -783,18 +783,23 @@ _ret_moves(slp_buf_ptr b, int r0, int r1)
 
 /* Sets register dst[k] to what src[k] holds, for all k at once, with each
  * cycle broken by swapping two registers with three EORs (which leave the
- * flags alone). */
+ * flags alone), or if it is longer than LONG, by d30, in fewer instructions. */
+#define LONG 4
 static void
 _parallel_copy(slp_buf_ptr b, uint32_t * dst, uint32_t * src, slong n)
 {
     slp_move_struct mv[512];
-    slong k, nr = _slp_pcopy_order(mv, dst, src, n, SLP_NONE);
+    slong k, nr = _slp_pcopy_order(mv, dst, src, n, SLP_FPR0 + 30, LONG);
 
     for (k = 0; k < nr; k++)
     {
         unsigned d = mv[k].dst, r = mv[k].src;
 
-        if (!mv[k].swap)
+        if (_IS_F(d))
+            _slp_put32(b, a64_rr(A64_FMOV_DX, d & 31, r));
+        else if (_IS_F(r))
+            _slp_put32(b, a64_rr(A64_FMOV_XD, d, r & 31));
+        else if (!mv[k].swap)
             _slp_put32(b, a64_mov(d, r));
         else
         {
@@ -950,7 +955,7 @@ _copy_mem(const a64_emit_struct * e, slp_mins_srcptr x)
         wide |= _is_wide(e, x, i);
     }
 
-    n = _slp_pcopy_order(mv, dst, src, k, _LOC_C);
+    n = _slp_pcopy_order(mv, dst, src, k, _LOC_C, 0);
     for (k = 0; k < n; k++)
     {
         _slp_buf_fit(e->b, 4);
@@ -1347,8 +1352,8 @@ _slp_arm64_emit(slp_buf_ptr b, const slp_mir_struct * m, slp_arena_ptr a)
        the program) */
     if (m->iface != NULL)
     {
-        _slp_buf_fit(b, SLP_FUNC_ALIGN);
-        while (b->len % SLP_FUNC_ALIGN != 0)
+        _slp_buf_fit(b, SLP_FUNC_ALIGN(m->arch));
+        while (b->len % SLP_FUNC_ALIGN(m->arch) != 0)
             _slp_put32(b, A64_NOP);
     }
 

@@ -904,13 +904,13 @@ _machine_code(slp_buf_ptr b, slp_compiler_t c, const slp_backend_struct * B, con
     return status;
 }
 
-/* Whether a CALL can be one in code for t of p, optimised, with the bodies of its functions. */
+/* Whether the calls in p, optimised, can stay. */
 static int
-_may_call(const slp_t p, const slp_target_struct * t)
+_may_call(const slp_t p)
 {
     slong f;
 
-    if (t->arch != SLP_ARCH_ARM64 || !_slp_ctx_limb(p->ctx) || !_slp_has_op(p, SLP_OP_CALL)
+    if (!_slp_ctx_limb(p->ctx) || !_slp_has_op(p, SLP_OP_CALL)
             || _has_lanes(p) || _has_split_ops(p))
         return 0;
     for (f = 0; f < p->funcs->nr; f++)
@@ -941,7 +941,7 @@ _compile_calls(slp_compiler_t c, const slp_backend_struct * B, const slp_target_
     {
         _check(&c->alt, "_slp_inline");
         _slp_compiler_optimize(c, &c->alt, fp);
-        if (!_may_call(&c->work, t))
+        if (!_may_call(&c->work))
             status = SLP_ERR_UNSUPPORTED;
     }
 
@@ -969,13 +969,13 @@ _compile_calls(slp_compiler_t c, const slp_backend_struct * B, const slp_target_
         c->code.len = 0;
         status = _machine_code(&c->code, c, B, t, &c->work, I, NULL);
     }
-    if (status == SLP_SUCCESS)
+    if (status == SLP_SUCCESS && c->fcode.len != 0)
     {
         _slp_buf_fit(&c->code, c->fcode.len);
         memcpy(c->code.data + c->code.len, c->fcode.data, c->fcode.len);
         c->code.len += c->fcode.len;
     }
-    else
+    if (status != SLP_SUCCESS)
         c->nr_func = 0;
 
     /* (the ring may be gone when this is used next) */

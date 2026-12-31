@@ -526,7 +526,7 @@ _test_calls(flint_rand_t state)
     }
 
     /* (most have a call that stays) */
-    if (c->host.arch == SLP_ARCH_ARM64 && 2 * nr_calls < nr_run)
+    if (2 * nr_calls < nr_run)
     {
         flint_printf("only %wd of %wd programs with calls\n", nr_calls, nr_run);
         return 1;
