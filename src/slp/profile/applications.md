@@ -653,6 +653,18 @@ longer if need be.  Left:
   all of them, gains 8% by M; R alone costs it 13%, W alone 8%, and W besides M and R 7%.
   Not timed: Zen 4, and programs that fit the cache without functions, where calls should
   only cost.
+- The same product over gr_ctx_init_mpn_mod, with only M and W marked.  The compiler finds
+  that their results are to stay unreduced (lower_mpn.c, one cut for all functions), and makes
+  12 reductions, by Barrett's, each in place.  Cycles and bytes:
+
+  | functions | Golden Cove | code | M4 | code |
+  |-----------|------|------|------|------|
+  | none | 10105 | 129441 | 3955 | 93336 |
+  | M | 7353 | 71080 | 3803 | 45872 |
+  | W | 9001 | 71080 | 4326 | 53360 |
+  | M, W | 7470 | 54952 | 4007 | 38480 |
+
+  The reductions are to be made a function too: that gains 20% besides M and W above.
 
 Montgomery's (2026-12-29), all residues taken to be in that form, against Barrett's, for
 BLS12-381's p, cycles:

@@ -20,10 +20,13 @@
 /* Programs over Z/nZ, n of k > 1 limbs, as programs over limbs, by the integers of
  * words.c.
  *
- * In memory and as arguments, also those of functions and what these return, values are in
- * [0, n) and k limbs.  Between instructions, products
- * and sums may be wide: any integer known to be in some range, of as many limbs as that takes,
- * if all that use them are sums in the same block.  Which are is chosen by _choose.
+ * In memory and as arguments, also those of functions, values are in [0, n) and k limbs.
+ * Between instructions, products and sums may be wide: any integer known to be in some
+ * range, of as many limbs as that takes, if all that use them are sums in the same block.
+ * Which are is chosen by _choose.
+ *
+ * So may the results of a function be, each one for all calls of it: then a caller that does not
+ * only add to it reduces it.
  *
  * A sum that a loop carries may be wide too, c -> c + d with d in a known range [-a, b]: after at
  * most T iterations it is in the range of what it began as and [-T a, T b].  Where the count of
@@ -41,21 +44,42 @@
 /* At most this many n are taken away by corrections alone. */
 #define MAX_CORRECT 4
 
+/* The program or the body of a function, and what is chosen for it. */
+typedef struct
+{
+    slp_srcptr p;
+    uint8_t * late;             /* by value of p: it is wide */
+    uint8_t * barred;           /* it may not be, as a loop carries it */
+    slp_words_struct ** step;   /* of one that a loop carries: the range of what an iteration
+                                   adds to it (no limbs) */
+    slong * node;               /* that of _cut, or -1 */
+    double weight;              /* how often it is expected to run */
+    /* of a function, by result */
+    slong nr_out;
+    const uint32_t * out;       /* the value returned */
+    uint8_t * out_late, * out_barred;
+    slong * out_node;
+    slp_words_struct * range;   /* of a wide one: its range, and as many limbs (but none here) */
+}
+_prog_struct;
+
 typedef struct
 {
     slp_words_ctx_struct w;
     slp_ptr q;
     slp_srcptr p;
+    _prog_struct * prog;        /* by function, and last the program */
+    slong nr_prog;
+    const _prog_struct * cur;   /* that of p */
     slp_arena_ptr a;
     slong k;                    /* limbs of n */
     nn_srcptr n;
     nn_ptr top;                 /* n - 1 */
     slong bits;                 /* n <= 2^bits, least */
     int mask;                   /* n = 2^bits */
-    uint8_t * late;             /* by value of p: it is wide */
+    const uint8_t * late;       /* by value of p: it is wide */
     slp_words_struct ** wide;   /* and then what it is */
-    slp_words_struct ** step;   /* of one that a loop carries: the range of what an iteration
-                                   adds to it (no limbs) */
+    slp_words_struct ** step;   /* as above */
     slp_val ** limb;            /* by value of p of type MAIN: its k limbs */
     slp_val * map;              /* and of another type: its value in q */
     uint32_t * ins;             /* by instruction of p that begins a block: that in q */
@@ -469,6 +493,36 @@ _carry(slp_lower_mpn_struct * o, slp_ins_srcptr ins, slp_val c, const slp_words_
     fmpz_clear(pos);
 }
 
+/* The range of what is wide outside of the program too: the value in slot k of ins if it is the
+ * RETURN of a function, or the result k if it is a CALL.  NULL if that is reduced, or there is none. */
+static const slp_words_struct *
+_passed(const slp_lower_mpn_struct * o, slp_ins_srcptr ins, slong k)
+{
+    const _prog_struct * g = o->cur;
+
+    if (ins->op == SLP_OP_CALL)
+        g = o->prog + _slots(o->p, ins)[ins->nr_in];
+    else if (ins->op != SLP_OP_RETURN)
+        return NULL;
+    return (k < g->nr_out && g->out_late[k]) ? g->range + k : NULL;
+}
+
+/* x, known to fit m limbs, with those */
+static void
+_extend(slp_words_struct * x, slp_lower_mpn_struct * o, slong m)
+{
+    slp_words_struct zero;
+
+    /* (what its limbs may hold can be more than it is: see _carry) */
+    if (x->nr >= m)
+    {
+        x->nr = m;
+        return;
+    }
+    _slp_words_const(&zero, &o->w, NULL, 0);
+    _slp_words_add(x, &o->w, x, &zero, m);
+}
+
 /* The slot k of ins, where a wide value goes on as one that is carried: that, or SLP_NONE. */
 static slp_val
 _carried(const slp_lower_mpn_struct * o, slp_ins_srcptr ins, slong k)
@@ -517,14 +571,18 @@ _copy(slp_lower_mpn_struct * o, slong ix)
                 _carry(o, ins, c, &x);
             m = o->wide[c]->nr;
             FLINT_ASSERT(m <= UINT8_MAX);
-            if (x.nr < m)
-            {
-                slp_words_struct zero;
-
-                _slp_words_const(&zero, &o->w, NULL, 0);
-                _slp_words_add(&x, &o->w, &x, &zero, m);
-            }
+            _extend(&x, o, m);
             for (j = 0; j < m; j++)
+                t[nr++] = x.limb[j];
+        }
+        else if (ins->op == SLP_OP_RETURN && _passed(o, ins, k) != NULL)
+        {
+            slp_words_struct x;
+
+            _get(&x, o, s[k]);
+            FLINT_ASSERT(_slp_words_size(&x) <= _passed(o, ins, k)->nr);
+            _extend(&x, o, _passed(o, ins, k)->nr);
+            for (j = 0; j < x.nr; j++)
                 t[nr++] = x.limb[j];
         }
         else if (s[k] != SLP_NONE && p->vals[s[k]].type == SLP_MAIN)
@@ -552,7 +610,8 @@ _copy(slp_lower_mpn_struct * o, slong ix)
     for (k = 0; k < ins->nr_out; k++)
     {
         slp_val v = ins->out0 + k, c = _carried(o, ins, k);
-        slong m = (p->vals[v].type != SLP_MAIN) ? 1 : (c != SLP_NONE) ? o->wide[c]->nr : o->k;
+        const slp_words_struct * w = _passed(o, ins, k);
+        slong m = (p->vals[v].type != SLP_MAIN) ? 1 : (c != SLP_NONE) ? o->wide[c]->nr : (w != NULL) ? w->nr : o->k;
 
         if (nr_out >= UINT8_MAX)
             return SLP_ERR_UNSUPPORTED;
@@ -567,10 +626,11 @@ _copy(slp_lower_mpn_struct * o, slong ix)
     for (k = 0; k < ins->nr_out; k++)
     {
         slp_val v = ins->out0 + k, c = _carried(o, ins, k);
+        const slp_words_struct * w = _passed(o, ins, k);
 
         if (p->vals[v].type != SLP_MAIN)
             o->map[v] = r++;
-        else if (c == SLP_NONE)
+        else if (c == SLP_NONE && w == NULL)
         {
             o->limb[v] = _new(o);
             for (j = 0; j < o->k; j++)
@@ -581,7 +641,7 @@ _copy(slp_lower_mpn_struct * o, slong ix)
                 o->wide[c]->limb[j] = r++;
         else
         {
-            slp_words_struct x = *o->wide[c];
+            slp_words_struct x = (w != NULL) ? *w : *o->wide[c];
 
             /* (what is reduced here comes after all the results) */
             x.limb = _slp_arena_alloc(o->a, x.nr * sizeof(slp_val));
@@ -789,72 +849,21 @@ _makes_wide(slp_srcptr p, slp_ins_srcptr ins)
 
 #define WEIGHT_MOST 1000000
 
-/* Sets late for the values that are to be wide, those carried by loops not if barred.
- *
- * Not to reduce the products x and y, but only x + y, saves a reduction; but if x is a term of ten
- * sums, ten may have to be made for that of x.  So this is a cut of least cost: the values are
- * nodes, on the side of s if wide and on that of t if not.  With B the cost of a reduction, and
- * counting limbs that are added, subtracted or selected,
- *
- *   - a product costs B if it is not wide;
- *   - a sum costs 2 k if wide, k + B if not wide but with a term that is, and 3 k if none is:
- *     then it is corrected;
- *   - what is used by anything but a sum, or the last operand of an FMA, or in another block,
- *     where it might be reduced more often, is not wide;
- *   - what a loop carries is wide if and only if what it is next is so, and has to be if what
- *     it begins as is; and then its result costs B if it is not wide;
- *
- * all times how often the block is expected to run.  (That any term is wide is a node of its own,
- * on the side of s if one of the terms is.)  Where there are several best ways, it is that
- * with the fewest wide values. */
+/* The edges of g, with those of its results. */
 static void
-_cut(slp_lower_mpn_struct * o, const uint8_t * barred)
+_edges(slp_flow_struct * F, slp_lower_mpn_struct * o, const _prog_struct * g, slong cost, slong any)
 {
-    slp_srcptr p = o->p;
-    slong nr_vals = p->nr_vals, nr = 0, ix, k = o->k, s = 0, t = 1, b = 0, i, j, any = WORD_MAX / 4;
-    /* (a high product, a low one, each with its additions, and a correction) */
-    slong cost = 4 * k * (k + 1) + 2 * k;
-    slong * node = _slp_arena_alloc(o->a, FLINT_MAX(nr_vals, 1) * sizeof(slong));
-    slong * block = _slp_arena_alloc(o->a, FLINT_MAX(nr_vals, 1) * sizeof(slong));
+    slp_srcptr p = g->p;
+    slong b = 0, k = o->k, s = 0, t = 1, ix, j;
+    const slong * node = g->node;
+    slong * block = _slp_arena_alloc(o->a, FLINT_MAX(p->nr_vals, 1) * sizeof(slong));
     slong * stack = _slp_arena_alloc(o->a, (p->nr_ins + 1) * sizeof(slong));
     double * weight = _slp_arena_alloc(o->a, (p->nr_ins + 1) * sizeof(double));
-    uint8_t * side;
-    slp_flow_struct f;
 
-    memset(o->late, 0, nr_vals);
-    for (i = 0; i < nr_vals; i++)
-        node[i] = -1;
-    /* (two for each, the second for the terms) */
-    for (ix = 0; ix < p->nr_ins; ix++)
-    {
-        slp_ins_srcptr ins = p->ins + ix;
-
-        if (_makes_wide(p, ins))
-            node[ins->out0] = 2 + 2 * nr++;
-        if (ins->op == SLP_OP_LOOP_END)
-        {
-            const uint32_t * u = _slots(p, ins);
-            slp_val c = u[ins->nr_in] + 1;
-
-            for (j = 0; j < ins->nr_in; j++)
-                if (p->vals[c + j].type == SLP_MAIN && !barred[c + j] && node[u[j]] != -1)
-                {
-                    node[c + j] = 2 + 2 * nr++;
-                    node[ins->out0 + j] = 2 + 2 * nr++;
-                }
-        }
-    }
-    if (nr == 0)
-        return;
-
-    /* (of each instruction at most three edges, one for each operand, and four for each value
-       carried) */
-    for (ix = 0, i = 3 * p->nr_ins; ix < p->nr_ins; ix++)
-        i += p->ins[ix].nr_in + 4 * p->ins[ix].nr_out;
-    _slp_flow_init(&f, 2 + 2 * nr, i, o->a);
-
+    for (j = 0; j < p->nr_vals; j++)
+        block[j] = 0;
     stack[0] = 0;
-    weight[0] = 1;
+    weight[0] = FLINT_MIN(g->weight, WEIGHT_MOST);
     for (ix = 0; ix < p->nr_ins; ix++)
     {
         slp_ins_srcptr ins = p->ins + ix;
@@ -873,23 +882,42 @@ _cut(slp_lower_mpn_struct * o, const uint8_t * barred)
             else if (ins->op == SLP_OP_LOOP_END)
                 c = u[ins->nr_in] + 1 + j;
 
-            if (block[u[j]] != stack[b])
-                _slp_flow_edge(&f, node[u[j]], t, any);
+            if (ins->op == SLP_OP_RETURN && j < g->nr_out && g->out_node[j] != -1)
+            {
+                _slp_flow_edge(F, node[u[j]], g->out_node[j], any);
+                _slp_flow_edge(F, g->out_node[j], node[u[j]], any);
+                _slp_flow_edge(F, g->out_node[j], t, k * w);
+            }
+            else if (block[u[j]] != stack[b])
+                _slp_flow_edge(F, node[u[j]], t, any);
             else if (c != SLP_NONE && node[c] != -1)
-                _slp_flow_edge(&f, node[u[j]], node[c], any);
+                _slp_flow_edge(F, node[u[j]], node[c], any);
             else if (sum)
-                _slp_flow_edge(&f, node[u[j]], v + 1, any);
+                _slp_flow_edge(F, node[u[j]], v + 1, any);
             else if (!(ins->op == SLP_OP_FMA && j == 2))
-                _slp_flow_edge(&f, node[u[j]], t, any);
+                _slp_flow_edge(F, node[u[j]], t, any);
         }
         if (sum)
         {
-            _slp_flow_edge(&f, s, v, 3 * k * w);
-            _slp_flow_edge(&f, v, t, 2 * k * w);
-            _slp_flow_edge(&f, v + 1, v, (cost - 2 * k) * w);
+            _slp_flow_edge(F, s, v, 3 * k * w);
+            _slp_flow_edge(F, v, t, 2 * k * w);
+            _slp_flow_edge(F, v + 1, v, (cost - 2 * k) * w);
         }
         else if (wide)
-            _slp_flow_edge(&f, s, v, cost * w);
+            _slp_flow_edge(F, s, v, cost * w);
+
+        if (ins->op == SLP_OP_CALL)
+        {
+            _prog_struct * h = o->prog + u[ins->nr_in];
+
+            h->weight = FLINT_MIN(h->weight + weight[b], WEIGHT_MOST);
+            for (j = 0; j < ins->nr_out; j++)
+                if (h->out_node[j] != -1)
+                {
+                    _slp_flow_edge(F, node[ins->out0 + j], h->out_node[j], any);
+                    _slp_flow_edge(F, h->out_node[j], node[ins->out0 + j], cost * w);
+                }
+        }
 
         /* blocks, by the instruction that begins them or goes on with another arm */
         switch (ins->op)
@@ -927,16 +955,109 @@ _cut(slp_lower_mpn_struct * o, const uint8_t * barred)
 
                 if (c == -1)
                     continue;
-                _slp_flow_edge(&f, c, node[u[j]], any);
-                _slp_flow_edge(&f, r, c, any);
-                _slp_flow_edge(&f, c, r, cost * (slong) weight[b]);
+                _slp_flow_edge(F, c, node[u[j]], any);
+                _slp_flow_edge(F, r, c, any);
+                _slp_flow_edge(F, c, r, cost * (slong) weight[b]);
             }
     }
+}
+
+/* Sets late for the values that are to be wide, and out_late for the results of functions, but not
+ * those that are barred.
+ *
+ * Not to reduce the products x and y, but only x + y, saves a reduction; but if x is a term of ten
+ * sums, ten may have to be made for that of x.  So this is a cut of least cost: the values are
+ * nodes, on the side of s if wide and on that of t if not.  With B the cost of a reduction, and
+ * counting limbs that are added, subtracted or selected,
+ *
+ *   - a product costs B if it is not wide;
+ *   - a sum costs 2 k if wide, k + B if not wide but with a term that is, and 3 k if none is:
+ *     then it is corrected;
+ *   - what is used by anything but a sum, or the last operand of an FMA, or in another block,
+ *     where it might be reduced more often, is not wide;
+ *   - what a loop carries is wide if and only if what it is next is so, and has to be if what
+ *     it begins as is; and then its result costs B if it is not wide;
+ *   - a result of a function is wide if and only if the value returned is, and has to be if that of any
+ *     call is; it costs k for each call then, to pass its limbs, and B for each where it is not wide
+ *     after that;
+ *
+ * all times how often the block is expected to run, over all calls of the function that it is
+ * in.  (That any term is wide is a node of its own, on the side of s if one of the terms is.)
+ * Where there are several best ways, it is that with the fewest wide values. */
+static void
+_cut(slp_lower_mpn_struct * o)
+{
+    slong nr = 0, max = 0, f, ix, j, k = o->k, s = 0, t = 1, any = WORD_MAX / 4;
+    /* (a high product, a low one, each with its additions, and a correction) */
+    slong cost = 4 * k * (k + 1) + 2 * k;
+    uint8_t * side;
+    slp_flow_struct F;
+
+    /* the nodes, two for each value that may be wide, the second for the terms; of functions
+       before those that call them */
+    for (f = 0; f < o->nr_prog; f++)
+    {
+        _prog_struct * g = o->prog + f;
+        slp_srcptr p = g->p;
+
+        memset(g->late, 0, p->nr_vals);
+        for (j = 0; j < p->nr_vals; j++)
+            g->node[j] = -1;
+        for (ix = 0; ix < p->nr_ins; ix++)
+        {
+            slp_ins_srcptr ins = p->ins + ix;
+            const uint32_t * u = _slots(p, ins);
+
+            /* (of each instruction at most three edges, one for each operand, or three where they are
+               returned, and four for each value carried) */
+            max += 3 + ((ins->op == SLP_OP_RETURN) ? 3 : 1) * ins->nr_in + 4 * ins->nr_out;
+            if (_makes_wide(p, ins))
+                g->node[ins->out0] = 2 + 2 * nr++;
+            else if (ins->op == SLP_OP_CALL)
+            {
+                for (j = 0; j < ins->nr_out; j++)
+                    if (o->prog[u[ins->nr_in]].out_node[j] != -1)
+                        g->node[ins->out0 + j] = 2 + 2 * nr++;
+            }
+            else if (ins->op == SLP_OP_LOOP_END)
+            {
+                slp_val c = u[ins->nr_in] + 1;
+
+                for (j = 0; j < ins->nr_in; j++)
+                    if (p->vals[c + j].type == SLP_MAIN && !g->barred[c + j] && g->node[u[j]] != -1)
+                    {
+                        g->node[c + j] = 2 + 2 * nr++;
+                        g->node[ins->out0 + j] = 2 + 2 * nr++;
+                    }
+            }
+        }
+        for (j = 0; j < g->nr_out; j++)
+        {
+            g->out_late[j] = 0;
+            g->out_node[j] = (g->out_barred[j] || g->node[g->out[j]] == -1) ? -1 : 2 + 2 * nr++;
+        }
+        g->weight = 0;
+    }
+    if (nr == 0)
+        return;
+
+    _slp_flow_init(&F, 2 + 2 * nr, max, o->a);
+    /* (from the program down, so that it is known how often each is called) */
+    o->prog[o->nr_prog - 1].weight = 1;
+    for (f = o->nr_prog - 1; f >= 0; f--)
+        _edges(&F, o, o->prog + f, cost, any);
 
     side = _slp_arena_alloc(o->a, 2 + 2 * nr);
-    _slp_flow_cut(side, &f, s, t);
-    for (i = 0; i < nr_vals; i++)
-        o->late[i] = (node[i] != -1 && side[node[i]]);
+    _slp_flow_cut(side, &F, s, t);
+    for (f = 0; f < o->nr_prog; f++)
+    {
+        _prog_struct * g = o->prog + f;
+
+        for (j = 0; j < g->p->nr_vals; j++)
+            g->late[j] = (g->node[j] != -1 && side[g->node[j]]);
+        for (j = 0; j < g->nr_out; j++)
+            g->out_late[j] = (g->out_node[j] != -1 && side[g->out_node[j]]);
+    }
 }
 
 /* What _steps knows of a value: it is in [-neg, pos], or if base is not SLP_NONE, it is the
@@ -944,13 +1065,19 @@ _cut(slp_lower_mpn_struct * o, const uint8_t * barred)
  * or one not simply added. */
 #define BASE_BAD (SLP_NONE - 1)
 
-/* Sets step for the wide values that loops carry.  Bars those that are not, in each iteration,
- * what they were and a number in a known range; returns whether it did. */
+/* The most limbs that the slots, or the results, of an op can be (see _copy). */
+#define MAX_LIMBS (UINT8_MAX - 1)
+
+/* Sets step for the wide values of g that loops carry, and range for its wide results.  Bars the
+ * values that are not, in each iteration, what they were and a number in a known range, and
+ * results that are too many limbs; returns whether it did. */
 static int
-_steps(slp_lower_mpn_struct * o, uint8_t * barred)
+_steps(slp_lower_mpn_struct * o, _prog_struct * g)
 {
-    slp_srcptr p = o->p;
-    slong nr_vals = p->nr_vals, ix, j;
+    slp_srcptr p = g->p;
+    uint8_t * barred = g->barred;
+    const uint8_t * late = g->late;
+    slong nr_vals = p->nr_vals, nr_limbs = 0, ix, j;
     slp_val * base = _slp_arena_alloc(o->a, FLINT_MAX(nr_vals, 1) * sizeof(slp_val));
     fmpz * neg = _fmpz_vec_init(nr_vals), * pos = _fmpz_vec_init(nr_vals);
     fmpz_t n;
@@ -976,7 +1103,7 @@ _steps(slp_lower_mpn_struct * o, uint8_t * barred)
         if (ins->op == SLP_OP_LOOP_BEGIN)
         {
             for (j = 1; j < ins->nr_out; j++)
-                if (o->late[r + j])
+                if (late[r + j])
                 {
                     fmpz_zero(pos + r + j);
                     base[r + j] = r + j;
@@ -991,12 +1118,12 @@ _steps(slp_lower_mpn_struct * o, uint8_t * barred)
 
             /* (too many limbs for an instruction: then none of them) */
             for (j = 0; j < ins->nr_in; j++)
-                nr += (p->vals[c + j].type != SLP_MAIN) ? 1 : o->late[c + j] ? 2 * o->k + 4 : o->k;
+                nr += (p->vals[c + j].type != SLP_MAIN) ? 1 : late[c + j] ? 2 * o->k + 4 : o->k;
             for (j = 0; j < ins->nr_in; j++)
             {
                 slp_words_struct * w;
 
-                if (p->vals[c + j].type != SLP_MAIN || !o->late[c + j])
+                if (p->vals[c + j].type != SLP_MAIN || !late[c + j])
                     continue;
                 if (base[u[j]] != c + j || nr >= UINT8_MAX)
                 {
@@ -1005,7 +1132,7 @@ _steps(slp_lower_mpn_struct * o, uint8_t * barred)
                     base[r + j] = BASE_BAD;
                     continue;
                 }
-                w = o->step[c + j] = _slp_arena_alloc(o->a, sizeof(slp_words_struct));
+                w = g->step[c + j] = _slp_arena_alloc(o->a, sizeof(slp_words_struct));
                 _range(w, o, neg + u[j], pos + u[j]);
                 _trips(n, p, begin);
                 base[r + j] = base[init[j]];
@@ -1020,7 +1147,7 @@ _steps(slp_lower_mpn_struct * o, uint8_t * barred)
                     any = 1;
                 }
                 /* (reduced, it is another number) */
-                if (!o->late[r + j])
+                if (!late[r + j])
                 {
                     base[r + j] = SLP_NONE;
                     fmpz_zero(neg + r + j);
@@ -1028,7 +1155,18 @@ _steps(slp_lower_mpn_struct * o, uint8_t * barred)
                 }
             }
         }
-        else if (_makes_wide(p, ins) && o->late[r])
+        else if (ins->op == SLP_OP_CALL)
+        {
+            const slp_words_struct * w = o->prog[u[ins->nr_in]].range;
+
+            for (j = 0; j < ins->nr_out; j++)
+                if (late[r + j])
+                {
+                    _least(neg + r + j, w + j);
+                    _most(pos + r + j, w + j);
+                }
+        }
+        else if (_makes_wide(p, ins) && late[r])
         {
             slp_val a = SLP_NONE, b = SLP_NONE;
 
@@ -1072,25 +1210,84 @@ _steps(slp_lower_mpn_struct * o, uint8_t * barred)
         }
     }
 
+    /* the results, those reduced first (if they are too many, that is seen later) */
+    for (j = 0; j < g->nr_out; j++)
+        nr_limbs += (p->vals[g->out[j]].type == SLP_MAIN) ? o->k : 1;
+    for (j = 0; j < g->nr_out; j++)
+    {
+        slp_words_struct * w = g->range + j;
+
+        if (!g->out_late[j])
+            continue;
+        _range(w, o, neg + g->out[j], pos + g->out[j]);
+        w->nr = _slp_words_size(w);
+        w->limb = NULL;
+        nr_limbs += w->nr - o->k;
+        if (nr_limbs > MAX_LIMBS)
+        {
+            nr_limbs -= w->nr - o->k;
+            g->out_barred[j] = 1;
+            any = 1;
+        }
+    }
+
     _fmpz_vec_clear(neg, nr_vals);
     _fmpz_vec_clear(pos, nr_vals);
     fmpz_clear(n);
     return any;
 }
 
+/* Sets prog, for p with its functions: what is wide. */
 static void
-_choose(slp_lower_mpn_struct * o)
+_choose(slp_lower_mpn_struct * o, slp_srcptr p)
 {
-    slong nr_vals = o->p->nr_vals;
-    uint8_t * barred = _slp_arena_alloc(o->a, FLINT_MAX(nr_vals, 1));
+    slong nr_func = (p->funcs == NULL) ? 0 : p->funcs->nr, f, ix, nr;
+    slp_arena_ptr a = o->a;
+    int again;
 
-    memset(o->late, 0, nr_vals);
-    memset(barred, 0, nr_vals);
+    o->nr_prog = nr_func + 1;
+    o->prog = _slp_arena_alloc(a, o->nr_prog * sizeof(_prog_struct));
+    for (f = 0; f <= nr_func; f++)
+    {
+        _prog_struct * g = o->prog + f;
+        slong nr_vals;
+
+        g->p = (f < nr_func) ? p->funcs->body[f] : p;
+        nr_vals = FLINT_MAX(g->p->nr_vals, 1);
+        g->late = _slp_arena_alloc(a, nr_vals);
+        g->barred = _slp_arena_alloc(a, nr_vals);
+        g->step = _slp_arena_alloc(a, nr_vals * sizeof(slp_words_struct *));
+        g->node = _slp_arena_alloc(a, nr_vals * sizeof(slong));
+        memset(g->late, 0, nr_vals);
+        memset(g->barred, 0, nr_vals);
+
+        g->out = NULL;
+        g->nr_out = (f < nr_func) ? _slp_returned(&g->out, g->p) : 0;
+        nr = FLINT_MAX(g->nr_out, 1);
+        g->out_late = _slp_arena_alloc(a, nr);
+        g->out_barred = _slp_arena_alloc(a, nr);
+        g->out_node = _slp_arena_alloc(a, nr * sizeof(slong));
+        g->range = _slp_arena_alloc(a, nr * sizeof(slp_words_struct));
+        memset(g->out_late, 0, nr);
+
+        /* (only where there is one RETURN, at the end, as _slp_inline leaves them) */
+        nr = 0;
+        for (ix = 0; ix < g->p->nr_ins; ix++)
+            nr += (g->p->ins[ix].op == SLP_OP_RETURN);
+        memset(g->out_barred, !(nr == 1 && g->p->ins[g->p->nr_ins - 1].op == SLP_OP_RETURN), FLINT_MAX(g->nr_out, 1));
+    }
     if (o->mask)
         return;
+
     do
-        _cut(o, barred);
-    while (_steps(o, barred));
+    {
+        _cut(o);
+        again = 0;
+        /* (of functions before those that call them) */
+        for (f = 0; f <= nr_func; f++)
+            again |= _steps(o, o->prog + f);
+    }
+    while (again);
 }
 
 /* The pass *******************************************************************/
@@ -1148,10 +1345,11 @@ _signature(slp_lower_mpn_struct * o)
     return SLP_SUCCESS;
 }
 
-/* Sets q, empty but for functions, to p: the program, or the body of a function. */
+/* Sets q, empty but for functions, to the program g or the body of the function that it is. */
 static int
-_program(slp_lower_mpn_struct * o, slp_ptr q, slp_srcptr p)
+_program(slp_lower_mpn_struct * o, slp_ptr q, const _prog_struct * g)
 {
+    slp_srcptr p = g->p;
     slp_arena_ptr a = o->a;
     slong ix, k;
     int status;
@@ -1162,6 +1360,9 @@ _program(slp_lower_mpn_struct * o, slp_ptr q, slp_srcptr p)
 
     o->q = q;
     o->p = p;
+    o->cur = g;
+    o->late = g->late;
+    o->step = g->step;
     o->ins = _slp_arena_alloc(a, FLINT_MAX(p->nr_ins, 1) * sizeof(uint32_t));
     o->map = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val));
     o->limb = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val *));
@@ -1171,10 +1372,7 @@ _program(slp_lower_mpn_struct * o, slp_ptr q, slp_srcptr p)
         o->limb[k] = NULL;
     }
 
-    o->late = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1));
     o->wide = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_words_struct *));
-    o->step = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_words_struct *));
-    _choose(o);
 
     status = _signature(o);
     if (status != SLP_SUCCESS)
@@ -1213,9 +1411,6 @@ _program(slp_lower_mpn_struct * o, slp_ptr q, slp_srcptr p)
     return SLP_SUCCESS;
 }
 
-/* The most limbs that the slots, or the results, of an op can be (see _copy). */
-#define MAX_LIMBS (UINT8_MAX - 1)
-
 int
 _slp_lower_mpn_fits(const slp_t g)
 {
@@ -1248,14 +1443,16 @@ _slp_lower_mpn_mod(slp_t q, const slp_t p, slp_arena_ptr a)
     /* (n has one bit more than n - 1 if it is a power of 2, and only then) */
     o.mask = (64 * (o.k - 1) + FLINT_BIT_COUNT(o.n[o.k - 1]) != o.bits);
 
+    _choose(&o, p);
+
     /* (each function keeps its number) */
     for (f = 0; f < nr_func; f++)
     {
         slp_ptr g = slp_func_body(q, slp_func_new(q));
-        int status = _program(&o, g, p->funcs->body[f]);
+        int status = _program(&o, g, o.prog + f);
 
         if (status != SLP_SUCCESS)
             return status;
     }
-    return _program(&o, q, p);
+    return _program(&o, q, o.prog + nr_func);
 }

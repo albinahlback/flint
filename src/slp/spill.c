@@ -488,7 +488,7 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
     uint32_t ops[2 * 256];
     /* the new place of the def of a value copied from one made again */
     slong * moved = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
-    /* the last such load from each base */
+    /* the last such place of each def, and the last such load from each base */
     slong * late = _slp_arena_alloc(a, FLINT_MAX(nr_vreg, 1) * sizeof(slong));
 
     for (v = 0; v < nr_vreg; v++)
@@ -548,6 +548,8 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
                         y = _remade(m, d, opnd, o[k]);
                         if (L->start[o[k]] == ix)
                             moved[o[k]] = m->nr_ins - 1;
+                        /* (even if it is not used after that) */
+                        late[o[k]] = m->nr_ins - 1;
                         if (_loads(m, d))
                             late[opnd[d->opnd + 1]] = m->nr_ins - 1;
                     }
@@ -660,8 +662,6 @@ _rewrite(slp_mir_ptr m, slp_live_ptr L, const slong * remat, slp_arena_ptr a)
         {
             start[v] = (moved[v] >= 0) ? moved[v] : newpos[L->start[v]];
             end[v] = FLINT_MAX(newpos[L->end[v]], late[v]);
-            /* (a value never used, made again after the copy that defined it) */
-            end[v] = FLINT_MAX(end[v], start[v]);
         }
     }
 

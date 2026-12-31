@@ -321,6 +321,74 @@ _mpn_high_in_loops(const slp_t q)
     return nr;
 }
 
+/* The products of limbs in q, not in its functions. */
+static slong
+_mpn_count(slp_srcptr q)
+{
+    slong ix, nr = 0;
+
+    for (ix = 0; ix < q->nr_ins; ix++)
+        nr += (q->ins[ix].op == SLP_OP_MULFULL || q->ins[ix].op == SLP_OP_MULHI || q->ins[ix].op == SLP_OP_MUL)
+            && q->vals[q->ins[ix].out0].type == SLP_MAIN;
+    return nr;
+}
+
+/* With n of 4 limbs: f(a, b) = (a b, a b - a), and a program that calls it three times and either adds
+ * the results up or uses each one as a factor.  What f returns is to be reduced after the sums in the
+ * former, and in f in the latter. */
+static void
+_mpn_test_results(gr_ctx_t ctx, slp_t q, slp_arena_ptr a, int factors)
+{
+    slp_t p;
+    slp_ptr g;
+    slp_arr rp, ap;
+    slp_val z, x[4], r[2], s[2];
+    slp_func f;
+    slong c[2], nr;
+    int i;
+
+    slp_init(p, ctx);
+    f = slp_func_new(p);
+    g = slp_func_body(p, f);
+    slp_fit_length(g, 10, 10, 0);
+    x[0] = slp_scalar(g, SLP_MAIN);
+    x[1] = slp_scalar(g, SLP_MAIN);
+    r[0] = slp_mul(g, x[0], x[1]);
+    r[1] = slp_sub(g, r[0], x[0]);
+    slp_return_n(g, r, 2);
+
+    slp_fit_length(p, 40, 40, 10);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, rp, slp_const_z64(p, 2));
+    slp_arr_len(p, ap, slp_const_z64(p, 4));
+    z = slp_const_z64(p, 0);
+    for (i = 0; i < 4; i++)
+        x[i] = slp_load(p, ap, z, i);
+    slp_call(p, s, f, x);
+    for (i = 1; i < 3; i++)
+    {
+        slp_call(p, r, f, x + i);
+        s[0] = factors ? slp_mul(p, s[0], r[0]) : slp_add(p, s[0], r[0]);
+        s[1] = factors ? slp_mul(p, s[1], r[1]) : slp_sub(p, s[1], r[1]);
+    }
+    slp_store(p, rp, z, 0, s[0]);
+    slp_store(p, rp, z, 1, s[1]);
+
+    _slp_arena_reset(a);
+    if (_slp_lower_mpn_mod(q, p, a) != SLP_SUCCESS)
+        _mpn_fail(p, NULL, ctx, "not lowered");
+    c[0] = _mpn_count(q);
+    c[1] = _mpn_count(slp_func_body(q, f));
+    nr = _slp_returned(NULL, slp_func_body(q, f));
+    if (factors ? (c[0] > 4 * (16 + 30) || c[1] <= 16 || nr != 8) : (c[0] == 0 || c[0] > 2 * 30 || c[1] != 16 || nr <= 8))
+    {
+        flint_printf("%wd and %wd products of limbs, %wd limbs returned, factors %d\n", c[0], c[1], nr, factors);
+        _mpn_fail(p, q, ctx, "results of functions");
+    }
+    slp_clear(p);
+}
+
 /* The products of limbs in this lowered: if uses is 0, the product of two elements of F_p^2, by
  * four products, which should be reduced as two sums; else a product that is a term of so many
  * sums, which should be reduced itself, once. */
@@ -330,7 +398,7 @@ _mpn_count_fp2(gr_ctx_t ctx, slp_t q, slp_arena_ptr a, int uses)
     slp_t p;
     slp_arr rp, ap;
     slp_val z, x[4], u, v;
-    slong ix, nr = 0;
+    slong nr;
     int i;
 
     slp_init(p, ctx);
@@ -359,9 +427,7 @@ _mpn_count_fp2(gr_ctx_t ctx, slp_t q, slp_arena_ptr a, int uses)
     _slp_arena_reset(a);
     if (_slp_lower_mpn_mod(q, p, a) != SLP_SUCCESS)
         _mpn_fail(p, NULL, ctx, "not lowered");
-    for (ix = 0; ix < q->nr_ins; ix++)
-        nr += (q->ins[ix].op == SLP_OP_MULFULL || q->ins[ix].op == SLP_OP_MULHI || q->ins[ix].op == SLP_OP_MUL)
-            && q->vals[q->ins[ix].out0].type == SLP_MAIN;
+    nr = _mpn_count(q);
     slp_clear(p);
     return nr;
 }
@@ -392,9 +458,11 @@ _mpn_rand(slp_t p, flint_rand_t state, slp_val * v, slong * nv, slong nr, const 
             calls--;
             continue;
         }
-        switch (n_randint(state, 8))
+        switch (n_randint(state, 9))
         {
             case 0: r = slp_mul(p, x[0], x[1]); break;
+            /* (of fewer limbs than other products) */
+            case 8: r = slp_mul_2exp(p, x[0], slp_const_z64(p, n_randint(state, 70))); break;
             case 1: r = slp_fma(p, x[0], x[1], x[2]); break;
             case 2: r = slp_neg(p, x[0]); break;
             case 3: r = slp_sel(p, slp_eq(p, x[0], x[1]), x[1], x[2]); break;
@@ -746,6 +814,9 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         {
             slp_init(q, limb);
             c[i] = _mpn_count_fp2(ctx, q, &arena, (i == 0) ? 0 : 8);
+            slp_clear(q);
+            slp_init(q, limb);
+            _mpn_test_results(ctx, q, &arena, (int) i);
             slp_clear(q);
         }
         if (c[0] > 4 * 16 + 2 * 30 || c[1] > 16 + 30)
