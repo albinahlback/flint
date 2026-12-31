@@ -455,7 +455,7 @@ _test_calls(flint_rand_t state)
         for (f = 0; f < nf; f++)
         {
             slp_ptr g = slp_func_body(p, slp_func_new(p));
-            ulong w = 5;
+            ulong w = n_randint(state, 2) ? 5 : 0;
 
             na[f] = n_randint(state, most + 1);
             nr_ret[f] = n_randint(state, most + 1);
@@ -478,6 +478,15 @@ _test_calls(flint_rand_t state)
             }
             for (k = 0; k < nr_ret[f]; k++)
                 ret[k] = _func_pick(state, v, nv);
+            /* (also many times the same constant) */
+            if (n_randint(state, 8) == 0)
+            {
+                slp_val c = slp_const_main(g, &w);
+
+                for (k = 0; k < nr_ret[f]; k++)
+                    if (n_randint(state, 4))
+                        ret[k] = c;
+            }
             slp_fit_length(g, 1, 0, 70);
             slp_return_n(g, ret, nr_ret[f]);
         }
@@ -691,7 +700,8 @@ _test_run(flint_rand_t state)
         args[0] = r2;
         s2 = slp_run(v2, q, args, SLP_RUN_DEBUG);
         /* compiled, but for the rings that have no code */
-        if (s1 == GR_SUCCESS && iter % 7 != 2 && iter % 7 != 6 && _func_compile(code, comp, p, SLP_CALLS_DEFAULT))
+        if (s1 == GR_SUCCESS && iter % 7 != 2 && iter % 7 != 6 && _func_compile(code, comp, p,
+                    n_randint(state, 2) ? SLP_CALLS_ALWAYS : SLP_CALLS_DEFAULT))
         {
             args[0] = r2;
             ((_func_boxed_fn) code->boxed)(v2, args);

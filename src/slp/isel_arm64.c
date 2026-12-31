@@ -1890,7 +1890,7 @@ _func_return(a64_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 _op(o, A64M_MOVZ, 1, 0, v + k)->imm = 0;
             }
         }
-    _slp_isel_return(o->m, o->lr, v);
+    _slp_isel_return(o->m, o->lr, v, s);
 }
 
 /* The CALL ins (operands s). */

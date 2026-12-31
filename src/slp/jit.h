@@ -371,11 +371,11 @@ slp_iface_struct * _slp_ifaces(const slp_t p, slong nr_reg, slp_arena_ptr a);
 /* Instruction selection of these.  _slp_isel_params, for the top of a function of n arguments,
  * sets v[k] to the register of argument k, and returns that of the return address, or
  * SLP_NONE.  _slp_isel_return ends it, with lr that, and v[k] the register of result k, which is not
- * read if m->self->out[k] is SLP_NONE.  _slp_isel_call calls function f with the arguments in v (not
+ * read if m->self->out[k] is SLP_NONE, and s[k] the value that it is.  _slp_isel_call calls function f with the arguments in v (not
  * read if they are not used), and sets res[k] to the register of each result that has one;
  * res may be v. */
 uint32_t _slp_isel_params(slp_mir_ptr m, uint32_t * v, slong n);
-void _slp_isel_return(slp_mir_ptr m, uint32_t lr, const uint32_t * v);
+void _slp_isel_return(slp_mir_ptr m, uint32_t lr, const uint32_t * v, const uint32_t * s);
 void _slp_isel_call(slp_mir_ptr m, uint32_t f, uint32_t * res, const uint32_t * v);
 
 /* Whether the instruction x of m is the def of an argument of a function. */
@@ -1619,8 +1619,13 @@ slong _slp_flow_cut(uint8_t * side, slp_flow_struct * f, slong s, slong t);
 /* Sets q, which must be empty and over the ring of limbs of 64 bits, to p, over
  * Z/nZ with n of k > 1 limbs (see _slp_ctx_mpn_mod), with scratch memory from a (see
  * lower_mpn.c).  An array of len elements is one of k len limbs, and a scalar
- * argument is k of them, the lowest first.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED for
+ * argument is k of them, the lowest first.  So are the arguments and results of functions,
+ * which keep their numbers and must all fit (see below).  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED for
  * what has no such form, with q then only good for being cleared or reset. */
 int _slp_lower_mpn_mod(slp_t q, const slp_t p, slp_arena_ptr a);
+
+/* Whether the arguments of the function g over such a ring, as limbs, and its results, are no more
+ * than a CALL may have. */
+int _slp_lower_mpn_fits(const slp_t g);
 
 #endif

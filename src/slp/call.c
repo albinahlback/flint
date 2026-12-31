@@ -175,7 +175,7 @@ _slp_isel_params(slp_mir_ptr m, uint32_t * v, slong n)
 }
 
 void
-_slp_isel_return(slp_mir_ptr m, uint32_t lr, const uint32_t * v)
+_slp_isel_return(slp_mir_ptr m, uint32_t lr, const uint32_t * v, const uint32_t * s)
 {
     slp_iface_struct * I = m->self;
     slong k, j, n = 0, n0;
@@ -193,10 +193,22 @@ _slp_isel_return(slp_mir_ptr m, uint32_t lr, const uint32_t * v)
             _slp_mir_add(m, SLP_MIR_IN_STORE, 0, 1, v + k)->imm = I->out[k] - 64;
             continue;
         }
+        /* (one register for a value returned twice, as _slp_ifaces counts, though a constant
+           may be made for each) */
+        for (j = 0; j < k && !(s[j] == s[k] && I->out[j] < 64); j++)
+            ;
+        if (j < k)
+        {
+            I->out[k] = I->out[j];
+            continue;
+        }
         for (j = n0; j < n && use[j] != v[k]; j++)
             ;
         if (j == n)
+        {
+            FLINT_ASSERT(n < 64);
             use[n++] = v[k];
+        }
         I->out[k] = (uint32_t) j;
     }
     _slp_mir_add(m, SLP_MIR_RET, 0, n, use);

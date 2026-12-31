@@ -20,7 +20,8 @@
 /* Programs over Z/nZ, n of k > 1 limbs, as programs over limbs, by the integers of
  * words.c.
  *
- * In memory and as arguments, values are in [0, n) and k limbs.  Between instructions, products
+ * In memory and as arguments, also those of functions and what these return, values are in
+ * [0, n) and k limbs.  Between instructions, products
  * and sums may be wide: any integer known to be in some range, of as many limbs as that takes,
  * if all that use them are sums in the same block.  Which are is chosen by _choose.
  *
@@ -503,6 +504,9 @@ _copy(slp_lower_mpn_struct * o, slong ix)
 
         if (nr >= UINT8_MAX)
             return SLP_ERR_UNSUPPORTED;
+        /* (what is absent comes last: see below) */
+        if (ins->op == SLP_OP_RETURN && s[k] == SLP_NONE)
+            continue;
         if (c != SLP_NONE)
         {
             slp_words_struct x;
@@ -533,6 +537,9 @@ _copy(slp_lower_mpn_struct * o, slong ix)
         else
             t[nr++] = _map(o, s[k]);
     }
+    if (ins->op == SLP_OP_RETURN)
+        while (nr < 2)
+            t[nr++] = SLP_NONE;
     nr_in = nr;
     for (; k < slp_ins_nr_slots(ins); k++)
         t[nr++] = s[k];
@@ -1141,49 +1148,38 @@ _signature(slp_lower_mpn_struct * o)
     return SLP_SUCCESS;
 }
 
-int
-_slp_lower_mpn_mod(slp_t q, const slp_t p, slp_arena_ptr a)
+/* Sets q, empty but for functions, to p: the program, or the body of a function. */
+static int
+_program(slp_lower_mpn_struct * o, slp_ptr q, slp_srcptr p)
 {
-    slp_lower_mpn_struct o;
+    slp_arena_ptr a = o->a;
     slong ix, k;
     int status;
-
-    FLINT_ASSERT(_slp_ctx_mpn_mod(p->ctx) != 0);
-    FLINT_ASSERT(_slp_ctx_limb(q->ctx) == 64);
 
     for (k = 0; k < p->nr_vals; k++)
         if (p->vals[k].lanes != 1)
             return SLP_ERR_UNSUPPORTED;
 
-    o.q = q;
-    o.p = p;
-    o.a = a;
-    o.k = MPN_MOD_CTX_NLIMBS(p->ctx);
-    o.n = MPN_MOD_CTX_MODULUS(p->ctx);
-    o.top = _slp_arena_alloc(a, o.k * sizeof(ulong));
-    mpn_sub_1(o.top, o.n, o.k, 1);
-    o.bits = 64 * (o.k - 1) + ((o.top[o.k - 1] == 0) ? 0 : FLINT_BIT_COUNT(o.top[o.k - 1]));
-    /* (n has one bit more than n - 1 if it is a power of 2, and only then) */
-    o.mask = (64 * (o.k - 1) + FLINT_BIT_COUNT(o.n[o.k - 1]) != o.bits);
-
-    o.ins = _slp_arena_alloc(a, FLINT_MAX(p->nr_ins, 1) * sizeof(uint32_t));
-    o.map = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val));
-    o.limb = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val *));
+    o->q = q;
+    o->p = p;
+    o->ins = _slp_arena_alloc(a, FLINT_MAX(p->nr_ins, 1) * sizeof(uint32_t));
+    o->map = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val));
+    o->limb = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val *));
     for (k = 0; k < p->nr_vals; k++)
     {
-        o.map[k] = SLP_NONE;
-        o.limb[k] = NULL;
+        o->map[k] = SLP_NONE;
+        o->limb[k] = NULL;
     }
 
-    o.late = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1));
-    o.wide = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_words_struct *));
-    o.step = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_words_struct *));
-    _choose(&o);
+    o->late = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1));
+    o->wide = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_words_struct *));
+    o->step = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_words_struct *));
+    _choose(o);
 
-    status = _signature(&o);
+    status = _signature(o);
     if (status != SLP_SUCCESS)
         return status;
-    _slp_words_init(&o.w, q, a);
+    _slp_words_init(&o->w, q, a);
 
     for (ix = 0; ix < p->nr_ins; ix++)
     {
@@ -1196,21 +1192,70 @@ _slp_lower_mpn_mod(slp_t q, const slp_t p, slp_arena_ptr a)
         for (k = 0; k < ins->nr_out; k++)
             any |= (p->vals[ins->out0 + k].type == SLP_MAIN);
 
-        if (!any || (ins->op <= SLP_OP_FI && ins->op != SLP_OP_RETURN && ins->op != SLP_OP_SEAM))
-            status = _copy(&o, ix);
+        /* (of a program, a residue is no word to return) */
+        if (!any || (ins->op <= SLP_OP_FI && !(ins->op == SLP_OP_RETURN && p->func == SLP_NONE)
+                    && ins->op != SLP_OP_SEAM))
+            status = _copy(o, ix);
         else if (ins->op >= SLP_OP_LOAD && ins->op <= SLP_OP_STORE_IF)
-            status = _memory(&o, ins);
+            status = _memory(o, ins);
         else if (ins->op == SLP_OP_EQ || ins->op == SLP_OP_NE)
         {
-            const slp_val * x = _limbs(&o, s[0]);
+            const slp_val * x = _limbs(o, s[0]);
 
-            o.map[ins->out0] = _equal(&o, x, _limbs(&o, s[1]), ins->op == SLP_OP_NE);
+            o->map[ins->out0] = _equal(o, x, _limbs(o, s[1]), ins->op == SLP_OP_NE);
         }
-        else if (ins->nr_out != 1 || p->vals[ins->out0].type != SLP_MAIN || !_ring(&o, ins))
+        else if (ins->nr_out != 1 || p->vals[ins->out0].type != SLP_MAIN || !_ring(o, ins))
             status = SLP_ERR_UNSUPPORTED;
         if (status != SLP_SUCCESS)
             return status;
     }
 
     return SLP_SUCCESS;
+}
+
+/* The most limbs that the slots, or the results, of an op can be (see _copy). */
+#define MAX_LIMBS (UINT8_MAX - 1)
+
+int
+_slp_lower_mpn_fits(const slp_t g)
+{
+    slong k = _slp_ctx_mpn_mod(g->ctx), nr_in = 0, nr_out = 0, nr, j;
+    const uint32_t * v = NULL;
+
+    for (j = 0; j < g->nr_args; j++)
+        nr_in += (g->vals[g->args[j].idx].type == SLP_MAIN) ? k : 1;
+    nr = _slp_returned(&v, g);
+    for (j = 0; j < nr; j++)
+        nr_out += (g->vals[v[j]].type == SLP_MAIN) ? k : 1;
+    return nr_in <= MAX_LIMBS && nr_out <= MAX_LIMBS;
+}
+
+int
+_slp_lower_mpn_mod(slp_t q, const slp_t p, slp_arena_ptr a)
+{
+    slong nr_func = (p->funcs == NULL) ? 0 : p->funcs->nr, f;
+    slp_lower_mpn_struct o;
+
+    FLINT_ASSERT(_slp_ctx_mpn_mod(p->ctx) != 0);
+    FLINT_ASSERT(_slp_ctx_limb(q->ctx) == 64);
+
+    o.a = a;
+    o.k = MPN_MOD_CTX_NLIMBS(p->ctx);
+    o.n = MPN_MOD_CTX_MODULUS(p->ctx);
+    o.top = _slp_arena_alloc(a, o.k * sizeof(ulong));
+    mpn_sub_1(o.top, o.n, o.k, 1);
+    o.bits = 64 * (o.k - 1) + ((o.top[o.k - 1] == 0) ? 0 : FLINT_BIT_COUNT(o.top[o.k - 1]));
+    /* (n has one bit more than n - 1 if it is a power of 2, and only then) */
+    o.mask = (64 * (o.k - 1) + FLINT_BIT_COUNT(o.n[o.k - 1]) != o.bits);
+
+    /* (each function keeps its number) */
+    for (f = 0; f < nr_func; f++)
+    {
+        slp_ptr g = slp_func_body(q, slp_func_new(q));
+        int status = _program(&o, g, p->funcs->body[f]);
+
+        if (status != SLP_SUCCESS)
+            return status;
+    }
+    return _program(&o, q, p);
 }

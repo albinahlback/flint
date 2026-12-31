@@ -278,6 +278,9 @@ Found by the kernels in p-bench, in code the compiler can already make
   scalars, interleaved, then of vectors, with the function itself for the rest; then other
   representations of its arguments and results (digits of another radix), each
   chosen once for all calls.  Floats, in FPRs, can come any time after (2).
+  To do, not urgent: calls with more than 254 arguments or results, counted in limbs over
+  Z/nZ with n of several limbs.  The counts nr_in and nr_out of an instruction are bytes, and so
+  such functions are put in place of their calls (_slp_lower_mpn_fits).
 - **one-limb sums in several registers**, added at the end (zdot21_m, see
   "Programs over Z/nZ in p-bench"): done only by vectors, of 32-bit limbs.
 - **constants of straight-line code**: made once since 2026-12-29 (_slp_isel_constants), if by
@@ -642,6 +645,7 @@ longer if need be.  Left:
   | R | 8351 | 99112 | | 4045 | 82720 |
   | W | 7822 | 66216 | | 3851 | 45952 |
   | M, R | 6125 | 51432 | 57% | 3304 | 25696 |
+  | M, W | 6832 | 51176 | | 3559 | 32080 |
   | M, R, W | 5460 | 36328 | 37% | 3536 | 18864 |
   | blst | 5912 | | 0% | 3926 | |
 

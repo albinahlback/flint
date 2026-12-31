@@ -910,7 +910,7 @@ _may_call(const slp_t p)
 {
     slong f;
 
-    if (!_slp_ctx_limb(p->ctx) || !_slp_has_op(p, SLP_OP_CALL)
+    if ((!_slp_ctx_limb(p->ctx) && !_slp_ctx_mpn_mod(p->ctx)) || !_slp_has_op(p, SLP_OP_CALL)
             || _has_lanes(p) || _has_split_ops(p))
         return 0;
     for (f = 0; f < p->funcs->nr; f++)
@@ -934,7 +934,8 @@ _compile_calls(slp_compiler_t c, const slp_backend_struct * B, const slp_target_
 
     _slp_arena_reset(&c->farena);
     keep = _slp_arena_alloc(&c->farena, nr);
-    memset(keep, 1, nr);
+    for (f = 0; f < nr; f++)
+        keep[f] = !_slp_ctx_mpn_mod(p->ctx) || _slp_lower_mpn_fits(p->funcs->body[f]);
     _slp_reset(&c->alt, p->ctx);
     status = _slp_inline(&c->alt, p, keep, &c->farena);
     if (status == SLP_SUCCESS)
@@ -943,10 +944,14 @@ _compile_calls(slp_compiler_t c, const slp_backend_struct * B, const slp_target_
         _slp_compiler_optimize(c, &c->alt, fp);
         if (!_may_call(&c->work))
             status = SLP_ERR_UNSUPPORTED;
+        else if (_slp_ctx_mpn_mod(p->ctx))
+            status = _lower_words(c, B, t);
     }
 
     if (status == SLP_SUCCESS)
     {
+        /* (of those that are kept) */
+        nr = c->work.funcs->nr;
         /* (some registers are left, for what is live besides the results) */
         nr_reg = _slp_regs(&order, t->arch, t->features, SLP_RC_GPR) - 4;
         I = _slp_ifaces(&c->work, nr_reg, &c->farena);

@@ -108,8 +108,9 @@ _mpn_fail(const slp_t p, const slp_t q, gr_ctx_t ctx, const char * what)
 
 /* q and, where there is a JIT, f set to p lowered and compiled; whether there is a f */
 static int
-_mpn_lower(slp_t q, slp_code_t f, slp_compiler_t c, const slp_t p, slp_arena_ptr a)
+_mpn_lower(slp_t q, slp_code_t f, slp_compiler_t c, const slp_t p, slp_calls_t calls, slp_arena_ptr a)
 {
+    slp_opts_struct o;
     slong where;
     int status;
 
@@ -122,7 +123,9 @@ _mpn_lower(slp_t q, slp_code_t f, slp_compiler_t c, const slp_t p, slp_arena_ptr
         flint_printf("error %d at %wd\n", status, where);
         _mpn_fail(p, q, p->ctx, "not valid");
     }
-    status = slp_compile(f, c, p, NULL);
+    memset(&o, 0, sizeof(o));
+    o.calls = calls;
+    status = slp_compile(f, c, p, &o);
     if (status != SLP_SUCCESS && c->host.arch != SLP_ARCH_UNKNOWN)
         _mpn_fail(p, q, p->ctx, "not compiled");
     return status == SLP_SUCCESS;
@@ -363,6 +366,165 @@ _mpn_count_fp2(gr_ctx_t ctx, slp_t q, slp_arena_ptr a, int uses)
     return nr;
 }
 
+/* Appends nr sums and products to p, of the values v, of which there are *nv, and more after that,
+ * and at most calls calls of functions f < nf, of na[f] arguments and nr_ret[f] results. */
+static void
+_mpn_rand(slp_t p, flint_rand_t state, slp_val * v, slong * nv, slong nr, const slong * na, const slong * nr_ret,
+        slong nf, slong calls)
+{
+    slong k, j, f;
+
+    for (k = 0; k < nr; k++)
+    {
+        slp_val a[140], x[3], r;
+
+        /* (often one of the last few) */
+        for (j = 0; j < 3; j++)
+            x[j] = v[n_randint(state, 2) ? *nv - 1 - (slong) n_randint(state, FLINT_MIN(*nv, 5)) : (slong) n_randint(state, *nv)];
+        slp_fit_length(p, 2, 140, 141);
+        if (calls > 0 && nf > 0 && n_randint(state, 6) == 0)
+        {
+            f = n_randint(state, nf);
+            for (j = 0; j < na[f]; j++)
+                a[j] = v[n_randint(state, *nv)];
+            slp_call(p, v + *nv, (slp_func) f, a);
+            *nv += nr_ret[f];
+            calls--;
+            continue;
+        }
+        switch (n_randint(state, 8))
+        {
+            case 0: r = slp_mul(p, x[0], x[1]); break;
+            case 1: r = slp_fma(p, x[0], x[1], x[2]); break;
+            case 2: r = slp_neg(p, x[0]); break;
+            case 3: r = slp_sel(p, slp_eq(p, x[0], x[1]), x[1], x[2]); break;
+            case 4: case 5: r = slp_sub(p, x[0], x[1]); break;
+            default: r = slp_add(p, x[0], x[1]);
+        }
+        v[(*nv)++] = r;
+    }
+}
+
+/* Programs with functions whose arguments and results may be more limbs than a CALL can have,
+ * called also in a loop. */
+static void
+_mpn_test_calls(flint_rand_t state, slp_compiler_t c)
+{
+    slong iter, nr_calls = 0, nr_run = 0;
+    slp_code_t code;
+
+    slp_code_init(code);
+    for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
+    {
+        slong k = 2 + n_randint(state, n_randint(state, 4) ? 3 : MPN_MOD_MAX_LIMBS - 1), nf = 1 + n_randint(state, 3);
+        slong most = n_randint(state, 3) ? 8 : 280 / k, na[3], nr_ret[3], f, nv, j, run;
+        slp_val v[1200], ret[140], zero, car[3];
+        slp_arr in, out;
+        slp_opts_struct o;
+        slp_loop l;
+        gr_ctx_t ctx;
+        fmpz_t n;
+        slp_t p;
+        ulong * x, * r[2];
+        int ok;
+
+        fmpz_init(n);
+        _mpn_modulus(n, state, k);
+        GR_MUST_SUCCEED(gr_ctx_init_mpn_mod(ctx, n));
+        slp_init(p, ctx);
+        for (f = 0; f < nf; f++)
+        {
+            slp_ptr g = slp_func_body(p, slp_func_new(p));
+
+            na[f] = 1 + n_randint(state, most);
+            nr_ret[f] = 1 + n_randint(state, most);
+            slp_fit_length(g, 2, 150, 150);
+            for (nv = 0; nv < na[f]; nv++)
+                v[nv] = slp_scalar(g, SLP_MAIN);
+            _mpn_rand(g, state, v, &nv, n_randint(state, 20), na, nr_ret, f, 2);
+            for (j = 0; j < nr_ret[f]; j++)
+                ret[j] = v[nv - 1 - (slong) n_randint(state, FLINT_MIN(nv, 12))];
+            slp_fit_length(g, 1, 0, 150);
+            slp_return_n(g, ret, nr_ret[f]);
+        }
+
+        slp_fit_length(p, 20, 30, 20);
+        out = slp_output(p, SLP_MAIN);
+        in = slp_input(p, SLP_MAIN);
+        slp_arr_len(p, out, slp_const_z64(p, 8));
+        slp_arr_len(p, in, slp_const_z64(p, 6));
+        zero = slp_const_z64(p, 0);
+        for (nv = 0; nv < 6; nv++)
+            v[nv] = slp_load(p, in, zero, (int32_t) nv);
+        _mpn_rand(p, state, v, &nv, 10, na, nr_ret, nf, 3);
+        slp_fit_length(p, 1, 10, 10);
+        l = slp_loop_begin(p, slp_const_z64(p, 3), 0, 1, 3, v + nv - 3);
+        for (j = 0; j < 3; j++)
+            v[nv + j] = slp_loop_carried(l, j);
+        {
+            slong top = nv;
+
+            nv += 3;
+            _mpn_rand(p, state, v, &nv, 10, na, nr_ret, nf, 2);
+            for (j = 0; j < 3; j++)
+                car[j] = v[nv - 1 - j];
+            slp_fit_length(p, 1, 10, 10);
+            nv = top + 3;
+            slp_loop_end(p, l, car, v + top);
+        }
+        _mpn_rand(p, state, v, &nv, 10, na, nr_ret, nf, 2);
+        slp_fit_length(p, 10, 0, 0);
+        for (j = 0; j < 8; j++)
+            slp_store(p, out, zero, (int32_t) j, v[nv - 1 - j]);
+
+        if (slp_verify(NULL, p) != SLP_SUCCESS)
+            _mpn_fail(p, NULL, ctx, "calls, not valid");
+        memset(&o, 0, sizeof(o));
+        o.calls = SLP_CALLS_ALWAYS;
+        ok = (slp_compile(code, c, p, &o) == SLP_SUCCESS);
+        if (!ok && c->host.arch != SLP_ARCH_UNKNOWN)
+            _mpn_fail(p, NULL, ctx, "calls, not compiled");
+        nr_run += ok;
+        nr_calls += ok && (c->nr_func > 0);
+
+        x = flint_malloc(6 * k * sizeof(ulong));
+        r[0] = flint_malloc(8 * k * sizeof(ulong));
+        r[1] = flint_malloc(8 * k * sizeof(ulong));
+        for (run = 0; run < 10 && ok; run++)
+        {
+            void * args[2] = { r[0], x };
+
+            for (j = 0; j < 6; j++)
+                if (run < 3)
+                {
+                    /* all n - 1, or 0 or that */
+                    flint_mpn_zero(x + j * k, k);
+                    if (run == 0 || n_randint(state, 2))
+                        mpn_sub_1(x + j * k, MPN_MOD_CTX_MODULUS(ctx), k, 1);
+                }
+                else
+                    _mpn_elem(x + j * k, state, ctx);
+            if (slp_run(NULL, p, args, SLP_RUN_DEBUG) != GR_SUCCESS)
+                _mpn_fail(p, NULL, ctx, "calls, slp_run");
+            args[0] = r[1];
+            ((_mpn_boxed_fn) code->boxed)(NULL, args);
+            if (mpn_cmp(r[0], r[1], 8 * k) != 0)
+                _mpn_fail(p, &c->work, ctx, "calls, compiled");
+        }
+        flint_free(x);
+        flint_free(r[0]);
+        flint_free(r[1]);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+        fmpz_clear(n);
+    }
+    if (2 * nr_calls < nr_run)
+        flint_throw(FLINT_ERROR, "slp_lower_mpn: only %wd of %wd programs with calls\n", nr_calls, nr_run);
+    if (flint_test_multiplier() > 20)
+        flint_printf("(%wd of %wd with calls) ", nr_calls, nr_run);
+    slp_code_clear(code);
+}
+
 /* _slp_lower_mpn_mod, and slp_compile over this ring. */
 TEST_FUNCTION_START(slp_lower_mpn, state)
 {
@@ -374,6 +536,8 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
     gr_ctx_init_limb(limb);
     _slp_arena_init(&arena);
     slp_compiler_init(comp);
+
+    _mpn_test_calls(state, comp);
 
     /* each op, against gr, by slp_run */
     for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
@@ -402,7 +566,7 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         _mpn_every_op(p, ctx, w, n_randint(state, n_randint(state, 2) ? 5 : 1000), scalars);
         slp_init(q, limb);
         slp_code_init(f);
-        jit = _mpn_lower(q, f, comp, p, &arena);
+        jit = _mpn_lower(q, f, comp, p, SLP_CALLS_DEFAULT, &arena);
 
         for (run = 0; run < 40; run++)
         {
@@ -467,7 +631,7 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         nr = _mpn_sums(p, ctx, state);
         slp_init(q, limb);
         slp_code_init(f);
-        jit = _mpn_lower(q, f, comp, p, &arena);
+        jit = _mpn_lower(q, f, comp, p, SLP_CALLS_DEFAULT, &arena);
 
         for (run = 0; run < 40; run++)
         {
@@ -518,7 +682,7 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         late = _mpn_loop(p, ctx, kind, len);
         slp_init(q, limb);
         slp_code_init(f);
-        jit = _mpn_lower(q, f, comp, p, &arena);
+        jit = _mpn_lower(q, f, comp, p, SLP_CALLS_DEFAULT, &arena);
         /* (of 2^b, there is nothing to it; and a loop of one iteration may as well) */
         fmpz_sub_ui(n, n, 1);
         if (late && fmpz_bits(n) == fmpz_popcnt(n))
@@ -610,12 +774,13 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         slp_randtest_opts_init(&o, ctx, (int) n_randint(state, 5));
         o.nr_ins = 5 + n_randint(state, 40);
         o.w_op[SLP_OP_INV] = 0;
+        o.nr_funcs = n_randint(state, 4);
         slp_init(p, ctx);
         slp_init(q, limb);
         slp_code_init(f);
         slp_randtest_spec_init(spec);
         slp_randtest(p, spec, state, &o);
-        jit = _mpn_lower(q, f, comp, p, &arena);
+        jit = _mpn_lower(q, f, comp, p, n_randint(state, 4) ? SLP_CALLS_ALWAYS : SLP_CALLS_NEVER, &arena);
 
         for (z = 0; z < 3; z++)
             slp_randtest_args_init(a[z], p);

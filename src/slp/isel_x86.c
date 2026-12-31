@@ -3727,7 +3727,7 @@ _instruction(x86_isel_struct * o, slp_ins_srcptr ins, const uint32_t * s)
                 for (k = 0; k < o->m->self->nr_out; k++)
                     if (o->m->self->out[k] != SLP_NONE)
                         u[k] = _get(o, s[k]);
-                _slp_isel_return(o->m, SLP_NONE, u);
+                _slp_isel_return(o->m, SLP_NONE, u, s);
                 return SLP_SUCCESS;
             }
             /* (as SysV: words in rax and rdx, doubles in xmm0 and xmm1,

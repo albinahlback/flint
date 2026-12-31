@@ -631,8 +631,9 @@ typedef enum
     SLP_CALLS_DEFAULT,          /* for now, as SLP_CALLS_NEVER */
     SLP_CALLS_NEVER,            /* their code is put in place of each call */
     SLP_CALLS_ALWAYS            /* they are called, where that is supported: over
-                                   the limb rings, in programs with no values of
-                                   several lanes (else as above) */
+                                   the limb rings and Z/nZ with n of several limbs,
+                                   in programs with no values of several lanes (else
+                                   as above) */
 }
 slp_calls_t;
 
