@@ -9,9 +9,11 @@ plan at the end.
 Status, in each table:
 
 - **now**: expressible in slp as it is (Z64, CARRY, limbs, doubles and
-  floats, loops, DO, IF, SEL), on both backends unless noted;
+  floats, Z/nZ, loops, DO, IF, SEL, functions), on both backends unless noted.
+  Batches and loops marked independent get vectors, where the ring has them; a
+  straight-line program of one instance is done by scalars;
 - **needs X**: waits for the compiler feature X (collected in "Compiler
-  features these need" at the end);
+  features these need" below);
 - **in p-bench**: built and timed already.
 
 ## Bounds
@@ -42,8 +44,9 @@ them is not the point here, but a bound is only as good as its
 algorithm, and should name it.
 
 For kernels that vectorize, the scalar bound is not the machine's bound.
-Both are given, as the JIT is scalar for now: a C compiler that
-vectorizes may legitimately beat it until the JIT has SIMD.  Under strict
+Both are given: the JIT has vectors only for batches and for loops marked
+independent, and elsewhere a C compiler that vectorizes may legitimately beat it.
+Under strict
 IEEE no C compiler may reassociate a floating-point reduction, so the
 fair comparisons are:
 - strict slp against clang/gcc -O3;
@@ -100,23 +103,24 @@ throughout, and C compilers are typically well behind it.
 
 Domains: polynomial and matrix arithmetic over finite fields (FLINT nmod,
 n_fft), multi-modular algorithms (CRT), primality and factoring, FHE,
-zero-knowledge proof systems.  These are written today as explicit Z64 or
-limb formulas; a modular ring as a MAIN type is listed as a future
-feature.
+zero-knowledge proof systems.  They can be written over Z/nZ
+(gr_ctx_init_nmod and the like, and gr_ctx_init_mpn_mod for n of several
+limbs), with the reductions left to the compiler, or as explicit Z64 or limb
+formulas.
 
 | Kernel | Where it is used | Reference | Bound's dominant term | Status |
 |---|---|---|---|---|
 | scalar times vector: Barrett (n_mulmod2_preinv), Shoup (fixed multiplier), Montgomery | nmod_vec, nmod_poly | FLINT `_nmod_vec_scalar_mul_nmod(_shoup)` | 2-3 high products per element | in p-bench (Shoup, against FLINT) |
-| dot product with delayed reduction (1, 2 or 3 limbs of accumulator by p's size) | nmod_mat, nmod_poly | FLINT `_nmod_vec_dot` (with its AVX2 variants) | 1 product per element (scalar) | in p-bench (2 and 3 limbs, scalar, against FLINT); needs SIMD to match the vector variants |
+| dot product with delayed reduction (1, 2 or 3 limbs of accumulator by p's size) | nmod_mat, nmod_poly | FLINT `_nmod_vec_dot` (with its AVX2 variants) | 1 product per element (scalar) | in p-bench (2 and 3 limbs, and over Z/nZ by scalars and vectors, against FLINT) |
 | NTT butterflies (Harvey's lazy reduction, Shoup twiddles), radix 2 and 4; straight-line NTT of 16..64 | n_fft, nmod_poly mul, FHE (SEAL, OpenFHE, Intel HEXL), ZK | FLINT n_fft, HEXL (AVX-512) | 1 Shoup product per butterfly | in p-bench (a radix-2 layer's loop) |
 | Goldilocks (2^64 - 2^32 + 1) mul and NTT | Plonky2 and other provers | plonky2 (Rust) | 1 full product + special reduction | in p-bench (mul) |
-| BabyBear, KoalaBear, Mersenne-31 mul and NTT (31-bit, Montgomery 32-bit) | Plonky3, SP1, RISC Zero | Plonky3 (NEON, AVX2, AVX-512) | one 32x32 product per element | now in Z64 (wasteful); needs 32-bit lanes and SIMD |
+| BabyBear, KoalaBear, Mersenne-31 mul and NTT (31-bit, Montgomery 32-bit) | Plonky3, SP1, RISC Zero | Plonky3 (NEON, AVX2, AVX-512) | one 32x32 product per element | in p-bench over Z/nZ for n = 998244353, on vectors (b_zmul30, b_zntt30); Plonky3 is not compared with |
 | n_powmod, strong probable-prime test, BPSW for 64-bit n | n_is_prime, n_factor | FLINT ulong_extras | recurrence: 64 x (mulmod latency) | in p-bench (n_powmod, against FLINT) |
 | ECM stage 1 (Montgomery ladder mod n of 1-2 limbs) | n_factor_ecm, fmpz_factor_ecm | FLINT | recurrence per ladder step, throughput across curves | now |
 | n_invmod, n_gcdinv | everything modular | FLINT | data-dependent loop | now |
 | Horner mod p, schoolbook polynomial mul with delayed reduction, multipoint evaluation leaves | nmod_poly | FLINT | 1 product per term | now |
 | CRT of 2-3 primes | multi-modular, fft_small | FLINT | few products per word | now |
-| small nmod_mat blocks, matrix-vector mod p | linear algebra, Gröbner bases (msolve) | FLINT, msolve (AVX2) | n^3 products | now (scalar); needs SIMD |
+| small nmod_mat blocks, matrix-vector mod p | linear algebra, Gröbner bases (msolve) | FLINT, msolve (AVX2) | n^3 products | in p-bench (4 x 4) |
 
 ## 3. Floating point used for exact arithmetic
 
@@ -125,10 +129,10 @@ algebra over small primes, the floating-point side of modular arithmetic.
 
 | Kernel | Where it is used | Reference | Bound's dominant term | Status |
 |---|---|---|---|---|
-| sd_fft butterflies: doubles mod p ~ 2^50, mulmod by FMA (q = round(a b p^-1), r = fma(a, b, -q p)) | fft_small: fmpz/nmod_poly/mpn mul | FLINT fft_small (hand-vectorised, machine_vectors) | FMAs per butterfly | now; needs SIMD to match |
-| dot mod p in doubles (p < 2^26, exact sums, then one reduction) | FFLAS-FFPACK, nmod_vec dot_u52 | FLINT dot_u52, FFLAS | 1 FMA per element | now (scalar) |
+| sd_fft butterflies: doubles mod p ~ 2^50, mulmod by FMA (q = round(a b p^-1), r = fma(a, b, -q p)) | fft_small: fmpz/nmod_poly/mpn mul | FLINT fft_small (hand-vectorised, machine_vectors) | FMAs per butterfly | now |
+| dot mod p in doubles (p < 2^26, exact sums, then one reduction) | FFLAS-FFPACK, nmod_vec dot_u52 | FLINT dot_u52, FFLAS | 1 FMA per element | now |
 | complex double FFT for integer multiplication | mpn_mul_complex | FLINT mpn_extras | FFT flop count | now |
-| exact integer matrix products in doubles | fmpz_mat via d_mat | FLINT | n^3 FMAs | now (scalar) |
+| exact integer matrix products in doubles | fmpz_mat via d_mat | FLINT | n^3 FMAs | now |
 | LLL size reduction with double Gram–Schmidt | fmpz_lll | FLINT d_lll | FMAs | now |
 
 ## 4. Floating point (IEEE doubles and floats)
@@ -139,22 +143,22 @@ finance, graphics, machine learning.
 
 | Kernel | Where it is used | Reference | Bound's dominant term | Status |
 |---|---|---|---|---|
-| dot, axpy, scaled nrm2, gemv | BLAS 1/2 | OpenBLAS, BLIS | FMA throughput (scalar) or memory | dot in p-bench; needs SIMD |
-| GEMM micro-kernel (mr x nr block of FMAs) | BLAS 3, ML | BLIS/OpenBLAS asm micro-kernels | FMA throughput | now (scalar); needs SIMD |
+| dot, axpy, scaled nrm2, gemv | BLAS 1/2 | OpenBLAS, BLIS | FMA throughput (scalar) or memory | dot in p-bench |
+| GEMM micro-kernel (mr x nr block of FMAs) | BLAS 3, ML | BLIS/OpenBLAS asm micro-kernels | FMA throughput | now |
 | polynomial evaluation: Horner vs Estrin, degree 6..20 | libm kernels (CORE-MATH, SLEEF, musl) | clang/gcc of the same C | strict: d FMA latencies; relaxed: ~log2 d of them | in p-bench (degree 15) |
 | exp, log, sin/cos in full: range reduction, table, polynomial | libm | CORE-MATH, glibc | ~a few FMA latencies + table load | now |
 | TwoSum, FastTwoSum, TwoProd (FMA); Kahan and Neumaier sums; Sum2, Dot2 (Ogita–Rump–Oishi); compensated Horner | accurate numerics; a test of the exact bit, since -ffast-math breaks them | the same C under clang/gcc -O3 | flops; recurrence of the running sum | Dot2, compensated Horner in p-bench |
 | double-double and quad-double add/mul/div/sqrt, dd dot and Horner | high-precision numerics | QD, CAMPARY | flops per operation | dd mul in p-bench |
 | orient2d/3d, incircle, insphere (filter, then exact expansions) | CGAL, Delaunay meshing | Shewchuk's predicates.c | flops of the filter | orient2d's filter in p-bench (IF for the exact stage) |
 | complex FFT codelets of 4..64 points (straight-line) | FFTW, signal processing | FFTW's genfft scalar codelets compiled by clang/gcc; FFTW's SIMD codelets | genfft's operation counts | radix-2 8 and 16 points in p-bench (genfft's split radix to add) |
-| stencils (2D 5-point, 3D 7-point), FIR filters | PDE solvers, DSP | the same C | FMAs or memory | now (scalar) |
+| stencils (2D 5-point, 3D 7-point), FIR filters | PDE solvers, DSP | the same C | FMAs or memory | now |
 | biquad IIR, Goertzel | DSP | the same C | recurrence: 2 FMA latencies per sample | now |
 | N-body forces (1/sqrt r^2), with relaxed approximate reciprocal sqrt | astrophysics, molecular dynamics | the same C | sqrt/div throughput | now (strict); needs an approximate rsqrt op relaxed |
 | SpMV in CSR (indirect loads) | sparse linear algebra | MKL, the same C | memory | now |
-| Black–Scholes | finance | the same C with libm | exp/log/erf | needs the libm items above |
+| Black–Scholes | finance | the same C with libm | exp/log/erf | in p-bench (b_bschol) |
 | interval and ball arithmetic (radius updates rounded up) | arb/mag, validated numerics | FLINT mag, arb | flops + rounding | now by nextafter on the bits; needs directed rounding to match |
 | fixed ODE steps (RK4 on Lorenz etc.), forward-mode AD (dual numbers, Taylor jets) of a fixed expression | ODEs, optimisation | the same C | flops | now |
-| small MLP layer (gemv + ReLU = max) in floats | ML inference | the same C, oneDNN | FMAs | now (scalar); needs SIMD, float16/bfloat16 |
+| small MLP layer (gemv + ReLU = max) in floats | ML inference | the same C, oneDNN | FMAs | now; needs float16/bfloat16 for those |
 | 4x4 transforms, quaternions, 3x3 SVD by Jacobi rotations | graphics, robotics | the same C | flops | now |
 | de Casteljau / de Boor evaluation, Newton polishing of polynomial roots | CAD, root finding | the same C | recurrence of FMAs | now |
 
@@ -165,7 +169,7 @@ arbitrary-precision libraries.
 
 | Kernel | Where it is used | Reference | Bound's dominant term | Status |
 |---|---|---|---|---|
-| Q15/Q31 FIR, biquad, FFT | CMSIS-DSP, audio codecs (Opus, AAC fixed-point builds) | CMSIS-DSP (NEON) | multiply-accumulates | needs 16/32-bit types and arrays, saturating and rounding-doubling ops (sqrdmulh), SIMD |
+| Q15/Q31 FIR, biquad, FFT | CMSIS-DSP, audio codecs (Opus, AAC fixed-point builds) | CMSIS-DSP (NEON) | multiply-accumulates | needs saturating and rounding-doubling ops (sqrdmulh), and vectors of 16-bit limbs |
 | CORDIC sin/cos/atan | embedded, FPGAs | the same C | recurrence: shift-add per bit | now |
 | multi-limb fixed point: nfixed dots, arb's Taylor series kernels in limbs | nfloat, arb exp/sin | FLINT | products per term | now |
 | fixed-point Newton reciprocal and rsqrt (n_preinvert_limb, recip_small) | division, sqrt | FLINT, GMP | recurrence of products | now |
@@ -182,7 +186,7 @@ and scheduling.
 | F_p^2, F_p^6, F_p^12 mul/sqr, cyclotomic squaring, Frobenius over 4- and 6-limb Montgomery fields | BN254, BLS12-381 pairings | blst, mcl | base-field products (Karatsuba counts) x Montgomery bound | in p-bench (F_p^2 and F_p^12 mul of BLS12-381, against blst) |
 | elliptic-curve point add/double (Jacobian, projective; EFD formulas), Montgomery ladder | ECDSA, X25519, MSM in ZK, ECM factoring | blst, OpenSSL, FLINT ECM | field products per EFD counts | in p-bench (G1 doubling, against blst) |
 | fq_nmod multiply (polynomial mul + reduction mod the defining polynomial), degree 2..16 | finite fields of prime power order | FLINT fq_nmod | d^2 (or Karatsuba) word products + reduction | in p-bench (d = 4, 8, against FLINT) |
-| GF(2^8) arithmetic by tables (Reed–Solomon encoding) | storage, coding theory | ISA-L | table loads | needs byte arrays; needs SIMD (pshufb/tbl) to compete |
+| GF(2^8) arithmetic by tables (Reed–Solomon encoding) | storage, coding theory | ISA-L | table loads | now (limbs of 8 bits); needs table lookups in vectors (pshufb/tbl) to compete |
 | polynomial mul of fixed degree (schoolbook, Karatsuba d = 4..32) over Z/p, doubles, limbs; division by a monic polynomial; Taylor shift | nmod_poly, fmpz_poly, arb_poly basecases | FLINT | products | now |
 | fixed n x n matrix products (n = 2..8), determinants (Bareiss over Z, LU over floats), 4x4 inverse, 3x3 symmetric eigenvalues | linear algebra, graphics | FLINT, Eigen fixed-size | n^3 products | in p-bench (4 x 4 products over Z/p and doubles) |
 | truncated power series inverse, exp, log by Newton, fixed length | gr_series, nmod_poly | FLINT | products | now |
@@ -200,31 +204,52 @@ sorting, encoding, game search.
 | splitmix64, xoshiro256**, PCG64 (128-bit LCG), Philox4x32-10, Threefry | Monte Carlo | the same C | recurrence of the state update | in p-bench (xoshiro256**, PCG64) |
 | Keccak-f[1600] | SHA-3, SHAKE | XKCP (asm) | ~ 25 lanes x 24 rounds of xor/andn/rotate | in p-bench |
 | SHA-512, BLAKE2b (64-bit) | hashing | OpenSSL asm | ARX per round | now |
-| ChaCha20, SHA-256, BLAKE2s, BLAKE3 (32-bit lanes) | TLS, hashing | OpenSSL asm | ARX per round | in p-bench (ChaCha20, SHA-256); needs SIMD (and SHA instructions) to compete |
+| ChaCha20, SHA-256, BLAKE2s, BLAKE3 (32-bit lanes) | TLS, hashing | OpenSSL asm | ARX per round | in p-bench (ChaCha20, SHA-256; batches of both on vectors); needs SHA instructions to compete for one message |
 | AES, GHASH, CRC32 | TLS, storage | OpenSSL, zlib-ng | the instructions | needs AES/PMULL/PCLMUL/CRC instructions |
 | sorting networks of 4..32 elements, median of k (branchless min/max), on Z64 and doubles | sorting, image filters | the same C, vectorised networks | comparators x (min + max) | in p-bench (16 limbs) |
 | prefix sums, delta decoding | databases, compression | the same C | recurrence: 1 add per element | now |
 | division by constants (multiply-high magic numbers) | everywhere | libdivide | 1 high product + shifts | in p-bench (by 7) |
 | magic-bitboard move generation (mul, shift, table load) | chess engines (Stockfish) | the same C | products and loads | now |
-| varint/LEB128 decode, base64 encode/decode | protobuf, serialisation | simdutf, the same C | bytes per cycle | needs byte arrays (and SIMD to compete) |
+| varint/LEB128 decode, base64 encode/decode | protobuf, serialisation | simdutf, the same C | bytes per cycle | now (limbs of 8 bits); needs vectors of these to compete |
 | popcount-based kernels (Hamming distance, bit-sliced logic) | similarity search, bioinformatics | the same C | popcount throughput | now |
 | Morton (Z-order) encoding | spatial indexing | the same C with pdep | pdep | needs pdep/pext (or slow shift networks now) |
 
 ## Compiler features these need
 
-For future reference, the features the kernels marked "needs" wait for,
-with the kernels each one opens up:
+### Next
+
+What is open as of 2027-01-01 after functions and iterations in turns, the first
+of these first:
+
+1. **The estimates with what was learnt from iterations in turns**: the three changes
+   made for these (the window, chains that wait for units too, and the rate of
+   instructions from outside the first cache; see "Iterations in turns") are used for that
+   choice alone.  They may make the choice between scalars and vectors, and of W, better
+   too.
+2. **Zen 4**: iterations in turns, functions, and the choice which of them are called are not
+   timed there.  Until they are, the constants for iterations in turns are those of Golden Cove.
+3. **Inputs that a function leaves intact** given back as further results, so that the caller need
+   not save them, or load them again, after the call.
+4. **Functions of more than 254 arguments or results**, which are now put in place of their
+   calls.  Not urgent, as most have fewer (see "functions" below).
+
+Only if a kernel needs them: versions of a function that do several iterations of the loop
+that calls it, by scalars and then by vectors, and W = 3 for iterations in turns.
+
+### By feature
+
+The features the kernels marked "needs" wait for, with the kernels each one opens up:
 
 - **SIMD lanes** (NEON/SVE, AVX2/AVX-512): every vectorisable table entry
-  above: dot, gemv, GEMM, NTT, sd_fft, CMSIS, 32-bit fields, ML.  Without
-  it, compare at the scalar bound and say so.  (Done for doubles and
-  floats: NEON, and 256 bits on x86-64, or 512 on Golden Cove or if the
-  target asks for them (vector_bits); see "SIMD and batching: what is left" below.)
+  above: dot, gemv, GEMM, NTT, sd_fft, CMSIS, 32-bit fields, ML.  (Done for doubles,
+  floats, and limbs of 32 and 64 bits, and so for Z/nZ with n of one limb: NEON, and 256
+  bits on x86-64, or 512 on Golden Cove, on Zen 4 where a plan estimates that to be better, or if
+  the target asks for them (vector_bits); see "SIMD and batching: what is left" below.)
 - **narrow integer types and arrays (8, 16, 32 bits)**: 31-bit fields,
   Q15/Q31, ChaCha/SHA-256/BLAKE3, byte codecs, GF(2^8).  (Done: limbs of
-  8, 16 and 32 bits, one width a program, and their arrays.)
-- **bit operations**: andn, pdep/pext (rotations, ctz and popcount
-  done).
+  8, 16 and 32 bits, one width a program, and their arrays; those of 8 and 16 have no vectors.)
+- **bit operations**: pdep/pext (rotations, ctz and popcount
+  done; andn and bic are never made, see below).
 - **casts between a float and its bits; round to nearest, floor, ceil**:
   libm functions, sd_fft's mulmod, nextafter.  (Done.)
 - **directed rounding modes**: interval and ball arithmetic.
@@ -238,8 +263,10 @@ with the kernels each one opens up:
   divisor" below): divisions by constants, divrem_1 and mod_1, a modular
   ring's reductions.
 - **a modular ring as MAIN** (Z/pZ, with mulmod and lazy reduction built
-  in): section 2 written as ring arithmetic, and extensions of it.
-- **calls**: kernels that use libm or each other.
+  in): section 2 written as ring arithmetic, and extensions of it.  (Done, for n
+  of one limb and of several.)
+- **calls**: kernels that use libm or each other.  (Done for functions of the
+  program itself, see "functions" below; not for code from elsewhere.)
 
 Found by the kernels in p-bench, in code the compiler can already make
 (not yet done):
@@ -249,7 +276,8 @@ Found by the kernels in p-bench, in code the compiler can already make
   Horner, compensated Horner: 75 to 90 cycles an element) overlaps only
   as far as the out-of-order window reaches.  dhorner takes 9.2 cycles
   an element on M4 against its scalar bound of 7.5 (Zen 4: 22.2 against
-  7.5), comphorn 47 against 37.5 (Zen 4: 93 against 52.5).
+  7.5), comphorn 47 against 37.5 (Zen 4: 93 against 52.5).  Done only over Z/nZ with n of
+  several limbs, for independent loops (see "Iterations in turns" below).
 - **several accumulators for a relaxed reduction**: done, by vectors, for
   loops marked independent (see "Sums across lanes" below), which ddot_r is
   not: it takes 1.7 cycles an element on M4 against 0.37 for clang.
@@ -262,23 +290,25 @@ Found by the kernels in p-bench, in code the compiler can already make
 - **variable shift counts tested once**, **subtractions in product carry
   chains**, **selects or branches for rare corrections** (see "Limb loops
   of step 4 in p-bench").
-- **x86 loop ends by dec and jnz** where no flags live across the back
-  edge, and the order of products on Zen 4 (see "nmod kernels in
-  p-bench").
+- **x86 loop ends by dec and jnz** on Zen 4, where a loop with a mulx ends by jrcxz even if
+  no flags live across the back edge, and the order of products there (see "nmod
+  kernels in p-bench").
 - **large blocks as subroutines**: all lanes of a block of a fixed layout are done in
   one body, which for W = 64 may be larger than the instruction cache (see
   "Batch kernels in p-bench").  Find the subroutines that are of most use, such that the
-  code fits in the cache.
+  code fits in the cache: functions are only those that the user marks, and are put in place of
+  their calls in programs with values of several lanes.
 - **functions** (see "Functions" in slp.h), marked by the user for now, in steps: (1) the IR, and
   their code in place of each call: done; (2) calls, over the limb rings: done
   (SLP_CALLS_ALWAYS); (3, done: 9407 -> 5460 cycles) F_p^12 on limbs timed on Golden Cove;
   (4) programs over Z/nZ, with the ranges of arguments and results for each function; (5) the choice
   between calls and code in place, by the instructions executed and the code that misses the
-  caches (trace.c, SLP_CALLS_DEFAULT), and words for calls used as the slots of values (share.c): done; (6) for a function
-  called in a loop, versions of it that do several iterations: first of
-  scalars, interleaved, then of vectors, with the function itself for the rest; then other
-  representations of its arguments and results (digits of another radix), each
-  chosen once for all calls.  Floats, in FPRs, can come any time after (2).
+  caches (trace.c, SLP_CALLS_DEFAULT), and words for calls used as the slots of values (share.c): done; (6a) several
+  iterations of a loop without calls in turns, over Z/nZ with n of several limbs: done (see "Iterations in
+  turns" below); (6b), only if a kernel needs it, for a function called in a loop, versions of it
+  that do several iterations: first of scalars, interleaved, then of vectors, with the function
+  itself for the rest; then other representations of its arguments and results (digits of another
+  radix), each chosen once for all calls.  Floats, in FPRs, can come at any time.
   Of 168 products in towers over Z/nZ, with various functions marked (2027-01-01), the code chosen takes on average
   0.97 of the better of no calls and all calls on Golden Cove and 0.99 on the M4 (no calls: 1.12 and
   1.14; all calls: 1.06 and 1.14).  It is 1.3 on the M4 where both ways have about 500 KB of code: what a
@@ -287,6 +317,9 @@ Found by the kernels in p-bench, in code the compiler can already make
   Words as slots (share.c) then save 1.5 % of the time on Golden Cove where they change the code, 7 % at best (F_p^12 over
   n of 6 limbs with F_p^2 and F_p^6 products called: 7025 -> 6870 cycles), and 1 % on the M4.  Programs and functions
   with loops or ifs are left out.
+  To do: an argument in a register that the function does not write, or that it only moves, is
+  still saved by the caller, or loaded again, if it is needed after the call.  It could be one
+  more result of the call.
   To do: a sum that a loop carries, given to a function in the loop, bars that argument from
   being wide in all calls.
   To do, not urgent: calls with more than 254 arguments or results, counted in limbs over
@@ -368,8 +401,8 @@ throughput:
     times slower);
   - a limit on an op that is not its units' (vucomisd: any of two, but one
     a cycle);
-  - Intel models other than Sapphire and Emerald Rapids have no table, and
-    get Zen 4's.
+  - Intel models other than Sapphire and Emerald Rapids have no table of their own, and
+    get Golden Cove's without AVX-512, and Zen 4's with it.
 - **which x86 vectors to use by default**: 512 bits on Golden Cove, 256
   elsewhere, Zen 4 among them, which does 512 in two halves.  With 512, 54
   kernels in doubles and floats were 10% (arrays aligned to 64 bytes) and
@@ -544,14 +577,14 @@ model above:
   arithmetic on digits, and the choice between it and full limbs.
 - **vectorizing a program of one instance**: a loop of length n marked
   independent is cut into pieces of W and a rest (2026-12-24, see "Loops of one
-  instance" below).  The rest is done one by one.  Isomorphic straight-line ops are not packed either (left out on purpose for
+  instance" and "The rest of a loop" below).  Isomorphic straight-line ops are not packed either (left out on purpose for
   now): FFT codelets, dmat.
 - **sums across lanes** (done 2026-12-24, see below): not of Z64, nor through do
   loops or SELs, nor Horner's rule.
 - **the rest of a loop** cut into pieces: up to V - 1 iterations one by one,
   for V the lanes of a register (more are in vectors of V, see "The rest of a
-  loop" below).  With AVX-512 by masks: one piece of which only the first lanes
-  count takes 8 cycles for 15 floats, where scalars take 22 (by hand).
+  loop" below).  With AVX-512 these are one more piece under a mask, where the body has no
+  loops and accesses consecutive elements; NEON and AVX2 have no such masks.
 - **sums of two and three limbs on x86**: the moves that the code of a scalar dot
   product had are gone (2026-12-27: values carried by loops are updated in place), which
   made dot 4% and nm_dot2 7% slower on the Xeon for n = 256.  Nothing is wrong with
@@ -643,8 +676,8 @@ longer if need be.  Left:
   (perf, 2026-12-30) it takes 9500 to 10000 cycles, blst's 5900: all of its uops are decoded
   anew (none of blst's), and 59% of the issue slots are empty for want of uops (3% of
   blst's).  Copies of the F_p^2 product one after another take 343 cycles each up to 26 KB,
-  531 from 53 KB on.  So blocks that occur often should be subroutines there.  On Zen 4 this
-  is not measured: products alone take 53 cycles each up to 213 KB of code, but F_p^12 ran at
+  531 from 53 KB on.  So blocks that occur often should be subroutines there, as they now can be
+  (next item).  On Zen 4 this is not measured: products alone take 53 cycles each up to 213 KB of code, but F_p^12 ran at
   15.5 to 15.9 bytes a cycle in all four versions timed, whatever their arithmetic, so its
   sums and moves may be held up by it.  38% of the bytes are moves to and from the
   stack, 7.7 bytes each, and 9% are the limbs of p, 10 bytes each.
@@ -666,8 +699,8 @@ longer if need be.  Left:
 
   With all three, 7% more instructions are executed than with none.  The M4, whose cache holds
   all of them, gains 8% by M; R alone costs it 13%, W alone 8%, and W besides M and R 7%.
-  Not timed: Zen 4, and programs that fit the cache without functions, where calls should
-  only cost.
+  Not timed: Zen 4.  Which functions are called is since chosen by estimate (SLP_CALLS_DEFAULT, see
+  "functions" above).
 - The same product over gr_ctx_init_mpn_mod, with only M and W marked.  The compiler finds
   that their results are to stay unreduced (lower_mpn.c, one cut for all functions), makes
   12 reductions, by Barrett's, and where there are calls a function R of these.  Cycles and
@@ -719,21 +752,22 @@ On Zen 4 a reduction of 6 limbs alone takes 65 (blst's 68), and a product and th
 - the top limb of a product mod 2^(64 m) is added by ADC, as by ADD no network was found
   in all of the low product.
 
+The product in F_p^12 of BLS12-381 over mpn_mod by slp_plan, with functions called
+(SLP_CALLS_ALWAYS), in cycles (2027-01-01).  The form in bold is the one that slp_plan chose;
+with arrays in Montgomery's, they are those of blst, with the same results:
+
+| functions | Golden Cove plain | Montgomery | M4 plain | Montgomery |
+|---|---|---|---|---|
+| none (inlined) | 10104 | **9953** | **3922** | 3803 |
+| products in F_p^2 | 6795 | **6497** | **3408** | 3483 |
+| products in F_p^2 and F_p^6 | 6435 | **6121** | **3609** | 3746 |
+| blst | | 5924 | | 3926 |
+
+By hand on limbs, with reductions and sums as one likes, it is 5460 and 3304.  Which functions there
+are is up to the caller; which of them are called, the compiler now chooses if it is not told.
+
 Still to do, of these and of Montgomery's form:
 
-- the product in F_p^12 of BLS12-381 over mpn_mod by slp_plan, with functions called
-  (SLP_CALLS_ALWAYS), in cycles (2027-01-01).  The form in bold is the one that slp_plan chose;
-  with arrays in Montgomery's, they are those of blst, with the same results:
-
-  | functions | Golden Cove plain | Montgomery | M4 plain | Montgomery |
-  |---|---|---|---|---|
-  | none (inlined) | 10104 | **9953** | **3922** | 3803 |
-  | products in F_p^2 | 6795 | **6497** | **3408** | 3483 |
-  | products in F_p^2 and F_p^6 | 6435 | **6121** | **3609** | 3746 |
-  | blst | | 5924 | | 3926 |
-
-  By hand on limbs, with reductions and sums as one likes, it is 5460 and 3304.  Left: which
-  functions to have and whether to call them is up to the caller;
 - a word that is not 0 taken as a carry is cmp, setne, movzx, bt on x86 (in fe25519), where
   neg or add r, -1 does it;
 - to measure: copies of a block of code, up to more than 32 KB of them, on Zen 4 with sums
@@ -800,7 +834,8 @@ No one algorithm for quotients and remainders is the best for every
 divisor, and the compiler should choose by what is known of the divisor
 and by what is asked for.  Now it does so only for powers of 2 (shifts
 and masks); every other DIV, REM and DIVREM is the machine's division, a
-constant divisor's too, and UDIVREM_2BY1 is Moller and Granlund's.
+constant divisor's too, and UDIVREM_2BY1 is Moller and Granlund's.  (Programs over Z/nZ have
+their own choice of reductions, by the size of n: lower.c, lower_mpn.c.)
 Candidates, to be measured on each machine:
 
 | Divisor | Asked for | Algorithm |
@@ -869,12 +904,14 @@ What they showed first (2026-12-21; M4, cycles per element at n = 256):
   element is a chain of 75 to 90 cycles, and the copies of an unrolled
   body are scheduled one after the other, not interleaved, so the
   out-of-order window overlaps only a few elements.
-- **No SIMD** for a loop of one instance (batches have it since): clang and
+- **No SIMD** for a loop of one instance (since then batches have it, and loops marked
+  independent, which these are not): clang and
   gcc vectorize the elementwise loops (Horner, Estrin, ddmul, orient2d) 2
   doubles wide on M4 and 4 to 8 on Zen 4.
 - **Relaxed reductions keep one accumulator**: ddot_r takes 1.7
   (lat 3.3) against 0.37 (lat 0.6), since the JIT does not split a
-  loop-carried sum into several under SLP_FP_REASSOC.
+  loop-carried sum into several under SLP_FP_REASSOC (since done, for loops marked
+  independent: see "Sums across lanes").
 - Near parity: strict ddot and sdot (lat 2.5 against 2.3, bound 2),
   dot2 (3.1 against 3.0, bound 2.5), ddmul (2.3 against 2.0 to 2.2,
   bound 1.75), and the 16-point FFT (56 against 51 to 52; its radix-2
@@ -944,7 +981,7 @@ Measured (2026-12-22; M4 / Zen 4, cycles; n = 256):
 On M4 the JIT is at the bounds or close, ahead of clang on the Shoup
 product and the 2-limb dot.  Found:
 
-- **x86 loop ends**: the JIT ends its x86 loops by lea, jrcxz and jmp,
+- **x86 loop ends**: on Zen 4 the JIT ends loops with a mulx by lea, jrcxz and jmp,
   which leave the flags alone; where none are live across the back edge
   (all of these), dec and jnz would do.  In-process on Zen 4, the
   nm_shoup loop takes 3.98 cycles an element as the JIT makes it, 3.54
@@ -1045,7 +1082,8 @@ of the C compilers.)  Found:
   That is another algorithm, for the program to state.
 - **Zen 4, n of 62 bits or less**: FLINT is 2 to 6 times faster on every
   loop but zeval, which is below what one multiplier allows for most of
-  them: SIMD.
+  them: SIMD.  (Since then loops marked independent, as zdot50_v, get vectors too: see "Loops
+  of unknown length".)
 - **scalar loops on Zen 4**: clang's zmul32, zscal32, zscal62 and zaxpy
   take 0.65 to 0.85 of the JIT's time, as nm_shoup above.
 - gcc's zaxpy takes 14 to 19 cycles on both machines; not looked into.
@@ -1242,13 +1280,14 @@ Compiling fp12_mul (some 60000 instructions) takes the JIT 0.19 s on M4
 (0.44 s on Zen 4), the C compilers 6 to 8 s (21 s).  The fields'
 kernels are within 5 to 25% of the C compilers; blst is 1.5 to 2.3 times
 as fast at F_p^12, by lazy reduction (an algorithm the kernel could
-use), and 1.1 to 1.4 times elsewhere.  FLINT's fq_nmod_mul is 1.2 to 2.5
-times slower than any of the straight-line versions.  Found:
+use), and 1.1 to 1.4 times elsewhere.  (Over mpn_mod the compiler reduces late by
+itself, and with functions called F_p^12 takes 1.03 of blst's time on Golden Cove and 0.87 on
+the M4: see "Residues of several limbs".)  FLINT's fq_nmod_mul is 1.2 to 2.5 times slower than any of the straight-line versions.  Found:
 
 - **constants of straight-line code**: mat_nmod's code makes 64-bit
   constants (the inverse, p shifted) at each use, 176 movk for 16
   entries on M4; fq_mul likewise.  This, not the FFT codelets, makes the
-  item of making them once (above) matter.
+  item of making them once (above) matter.  (Done 2026-12-29.)
 - **reassociation against throughput**: under SLP_FP_REASSOC each 4-term
   sum of dmat_r becomes a tree (2 fmul, 2 fmadd, 1 fadd) where a chain of
   fmadd is 4 ops; with 16 independent sums there is no latency to win.
@@ -1319,7 +1358,7 @@ slp_plan chooses and by every other:
 | b_raytri: a ray against triangles (Moller-Trumbore), floats | ray tracing, collisions | nested ifs, a shared ray, a returned value |
 | b_bschol: Black-Scholes call and put, doubles | finance (PARSEC) | exp and log by the bits of doubles: Z64 ops between vector ops |
 | b_chacha: ChaCha20 blocks, 32-bit limbs | stream ciphers | integers only: vectors of 32-bit limbs |
-| b_zeval: a polynomial of 16 terms at many points, mod a 32-bit prime | multipoint evaluation, coding theory | Z/nZ: no SIMD yet |
+| b_zeval: a polynomial of 16 terms at many points, mod a 32-bit prime | multipoint evaluation, coding theory | Z/nZ (on vectors only since the tables below) |
 
 The programs new here are checked against independent C (doubles, libm),
 the others as elsewhere in p-bench.
@@ -1406,7 +1445,7 @@ b_chol by the W chosen (16, 1.8 times as slow as 8).
   vectors, for Z/nZ to come: two widening products and their halves put
   together.  Cycles a vector, as measured (MULHI / MULFULL): M4 0.75 / 1.0
   (4 lanes); Zen 4 1.5 / 2.0 (8 lanes) and 3.0 / 3.6 (16); the Xeon 1.9 / 2.6
-  and 3.1 / 4.2.  No kernel uses them yet.
+  and 3.1 / 4.2.  (Z/nZ uses them since.)
 - **sums and differences with carries of 32-bit limbs** (ADC, SBB) in vectors,
   for the same: the carries are masks, found by compares, or with AVX-512 by a
   vpternlogd and a shift.  Cycles a vector, as measured: M4 1.25; Zen 4 1.0 (8
@@ -2134,3 +2173,7 @@ to lose or where strict IEEE matters.
    32 bits, SipHash, xoshiro256**, PCG64, Keccak-f, a 16-element sorting
    network, division by a constant.
 7. (Done.) Batches: see "Batch kernels in p-bench".
+8. To do: programs over Z/nZ with n of several limbs, and with functions, which p-bench has none of:
+   the times above of F_p^12 over mpn_mod, of functions and of iterations in turns are from programs
+   outside of FLINT.  Chains of products (powers, inversions), F_p^2 and F_p^12 with functions, and point
+   doubling over mpn_mod, against blst and FLINT's mpn_mod, would be first.
