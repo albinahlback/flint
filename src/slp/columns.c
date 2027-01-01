@@ -110,7 +110,8 @@ typedef struct
     int ok;
     int ordered;                /* its new instructions are made in order */
     slong prod0, nr_prod;       /* the products it splits (in o->prods) */
-    slong wk;                   /* its place among the networks tried */
+    slong made;                 /* the instruction of the run after which all its new ones
+                                   are made, at the latest (when it is rewritten) */
 }
 slp_col_net;
 
@@ -146,6 +147,12 @@ typedef struct
     char * dig;                 /* ADC i of the network checked -> whether
                                    its sum is a digit (used outside only) */
     int64_t * dref;             /* value -> the term it is now, if a digit */
+
+    /* room used again for each network, as it is as long as the program */
+    slong * at;                 /* (see _plan_rows) */
+    slong * cnt;
+    slong * trial;              /* (see _trial: of 3 alloc_trial) */
+    slong alloc_trial;
 
     /* the new ADCs */
     slp_col_adc * nw;
@@ -1714,8 +1721,7 @@ _plan_rows(slp_col_struct * o, slp_col_net * N, uint32_t nt, int late)
     slong na_rows;
     slp_col_plan A;
     /* value -> its atom (words), and the products left it is an operand of */
-    slong * at = _slp_arena_alloc(o->a, p->nr_vals * sizeof(slong));
-    slong * cnt = _slp_arena_alloc(o->a, p->nr_vals * sizeof(slong));
+    slong * at = o->at, * cnt = o->cnt;
     char * done;
     slp_col_rows R;
 
@@ -2365,12 +2371,103 @@ _step(const slp_col_struct * o, slong k, slong r0, slong r1, slong len,
     return step[i] = s;
 }
 
+/* The instruction of the run [r0, r1) after which term r is made, at the latest, or -1 if before
+ * the run.  WORD_MAX if it is left out (or not known). */
+static slong
+_made(const slp_col_struct * o, int64_t r, slong r0, slong r1)
+{
+    uint32_t d = SLP_NONE;
+
+    while (r < REF_NEW)
+    {
+        d = o->def[r];
+        if (d == SLP_NONE || (slong) d < r0 || (slong) d >= r1)
+            return -1;
+        if (!o->drop[d])
+            return d;
+        if (o->dref[r] < 0 || o->net[d] == SLP_NONE)
+            return WORD_MAX;
+        r = o->dref[r];
+    }
+    /* (a digit, which its network makes) */
+    return (r >= REF_ZW || d == SLP_NONE) ? -1 : o->nets[o->net[d]].made;
+}
+
+/* Whether _trial holds for the last of nets, as it did for those before it, seen from that
+ * one alone: if all that it waits for is made before the first use of its digits, and no other network
+ * rewritten uses what it leaves out, so that nothing changes for these.  If 0, this is not known. */
+static int
+_trial_last(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr)
+{
+    slp_srcptr p = o->p;
+    uint32_t nt = nets[nr - 1];
+    slp_col_net * N = o->nets + nt;
+    slong made = -1, i, k, u;
+
+    N->made = -1;
+    for (i = nr - 2; N->ordered && i >= 0; i--)
+        if (o->nets[nets[i]].ordered && o->nets[nets[i]].nr_new > 0)
+        {
+            made = o->nets[nets[i]].made;
+            break;
+        }
+    for (i = N->new0; i < N->new0 + N->nr_new; i++)
+    {
+        const slp_col_adc * x = o->nw + i;
+
+        if (x->a < REF_NEW)
+            made = FLINT_MAX(made, _made(o, x->a, r0, r1));
+        if (x->b < REF_NEW)
+            made = FLINT_MAX(made, _made(o, x->b, r0, r1));
+        if (x->cin < REF_NEW)
+            made = FLINT_MAX(made, _made(o, x->cin, r0, r1));
+    }
+    for (i = 0; i < N->nr; i++)
+    {
+        slp_val v = p->ins[o->adcs[N->first + i]].out0;
+
+        if (o->dref[v] >= 0 && o->dref[v] < REF_NEW)
+            made = FLINT_MAX(made, _made(o, o->dref[v], r0, r1));
+    }
+    if (made == WORD_MAX)
+        return 0;
+
+    for (i = 0; i < N->nr; i++)
+    {
+        slp_val v = p->ins[o->adcs[N->first + i]].out0;
+
+        for (u = o->ustart[v]; u < o->ustart[v + 1]; u++)
+        {
+            slong y = o->ulist[u];
+
+            if (o->net[y] != nt && (o->drop[y] || o->dref[v] < 0 || y <= made))
+                return 0;
+        }
+        if (!_assumed_zero(o, v + 1))
+            for (u = o->ustart[v + 1]; u < o->ustart[v + 2]; u++)
+                if (o->net[o->ulist[u]] != nt)
+                    return 0;
+    }
+    for (i = 0; i < N->nr_prod; i++)
+    {
+        slp_ins_srcptr y = p->ins + o->prods[N->prod0 + i];
+
+        for (k = 0; k < y->nr_out; k++)
+            for (u = o->ustart[y->out0 + k]; u < o->ustart[y->out0 + k + 1]; u++)
+                if (o->net[o->ulist[u]] != nt)
+                    return 0;
+    }
+    N->made = made;
+    return 1;
+}
+
 /* Whether the walk of [r0, r1) with nets works, that is, whether each
  * instruction kept finds its operands made: as the walk makes a new ADC
  * as soon as what it waits for is, a digit used at step q is there if
- * its term is made at a step before q, and every new ADC is made. */
+ * its term is made at a step before q, and every new ADC is made.  If so, and
+ * not known, sets the made of each. */
 static int
-_trial(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr)
+_trial_all(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr, int known)
 {
     slp_srcptr p = o->p;
     slong len = r1 - r0, nn = 0, i, j, k, ix, last;
@@ -2378,62 +2475,15 @@ _trial(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr)
 
     for (j = 0; j < nr; j++)
         nn += o->nets[nets[j]].nr_new;
-    gl = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
-    prev = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
-    step = _slp_arena_alloc(o->a, FLINT_MAX(nn, 1) * sizeof(slong));
 
-    /* at once, if every use kept in the run of what the networks make
-       comes after all that their new instructions wait for (made by an
-       instruction kept, or a digit of a network before) */
+    if (nn > o->alloc_trial)
     {
-        slong late = -1, soon = WORD_MAX, u;
-        int quick = 1;
-
-        for (j = 0; j < nr; j++)
-            o->nets[nets[j]].wk = j;
-        for (j = 0; j < nr && quick; j++)
-        {
-            const slp_col_net * N = o->nets + nets[j];
-
-            for (i = N->new0; i < N->new0 + N->nr_new && quick; i++)
-            {
-                const slp_col_adc * x = o->nw + i;
-                int64_t t[3];
-
-                t[0] = x->a;
-                t[1] = x->b;
-                t[2] = x->cin;
-                for (k = 0; k < 3; k++)
-                {
-                    uint32_t d;
-
-                    if (t[k] >= REF_NEW || (d = o->def[t[k]]) == SLP_NONE
-                            || (slong) d < r0 || (slong) d >= r1)
-                        continue;
-                    if (!o->drop[d])
-                        late = FLINT_MAX(late, (slong) d);
-                    else if (o->net[d] == SLP_NONE || o->dref[t[k]] < 0
-                            || o->nets[o->net[d]].wk >= j || !o->nets[o->net[d]].ok)
-                        quick = 0;
-                }
-            }
-            for (i = 0; i < N->nr && quick; i++)
-            {
-                slp_val v = p->ins[o->adcs[N->first + i]].out0;
-
-                for (k = 0; k < 2; k++)
-                    for (u = o->ustart[v + k]; u < o->ustart[v + k + 1]; u++)
-                    {
-                        slong y = o->ulist[u];
-
-                        if (y >= r0 && y < r1 && !o->drop[y])
-                            soon = FLINT_MIN(soon, y);
-                    }
-            }
-        }
-        if (quick && soon > late)
-            return 1;
+        o->alloc_trial = FLINT_MAX(nn, 2 * o->alloc_trial);
+        o->trial = _slp_arena_alloc(o->a, 3 * o->alloc_trial * sizeof(slong));
     }
+    gl = o->trial;
+    prev = gl + o->alloc_trial;
+    step = prev + o->alloc_trial;
 
     /* (numbered as in _walk) */
     for (j = 0, i = 0, last = -1; j < nr; j++)
@@ -2478,7 +2528,32 @@ _trial(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr)
                 return 0;
         }
     }
+
+    for (j = 0, i = 0; j < nr; j++)
+    {
+        slp_col_net * N = o->nets + nets[j];
+        slong made = -1;
+
+        for (k = 0; k < N->nr_new; k++, i++)
+            if (step[i] >= 0)
+                made = FLINT_MAX(made, r0 + step[i]);
+        if (!known)
+            N->made = made;
+        FLINT_ASSERT(made <= N->made);
+    }
     return 1;
+}
+
+/* The same, by the last of nets alone if that is enough. */
+static int
+_trial(slp_col_struct * o, slong r0, slong r1, const uint32_t * nets, slong nr)
+{
+    if (_trial_last(o, r0, r1, nets, nr))
+    {
+        FLINT_ASSERT(_trial_all(o, r0, r1, nets, nr, 1));
+        return 1;
+    }
+    return _trial_all(o, r0, r1, nets, nr, 0);
 }
 
 /* The pass *******************************************************************/
@@ -2565,6 +2640,10 @@ _slp_columns(slp_t q, const slp_t p, int carries, slp_arena_ptr a)
     o.drop = _slp_arena_alloc(a, ni);
     memset(o.drop, 0, ni);
     o.dref = _slp_arena_alloc(a, nv * sizeof(int64_t));
+    o.at = _slp_arena_alloc(a, nv * sizeof(slong));
+    o.cnt = _slp_arena_alloc(a, nv * sizeof(slong));
+    o.trial = NULL;
+    o.alloc_trial = 0;
     for (k = 0; k < nv; k++)
         o.dref[k] = -1;
     nets = _slp_arena_alloc(a, FLINT_MAX(o.nr_nets, 1) * sizeof(uint32_t));

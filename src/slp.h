@@ -1221,6 +1221,18 @@ void _slp_arena_reset(slp_arena_ptr a);
 /* Returns n bytes aligned to 16, uninitialised. */
 void * _slp_arena_alloc(slp_arena_ptr a, size_t n);
 
+/* _slp_arena_release makes room again for what was allocated since _slp_arena_mark returned mark, which
+ * is then no longer there: for work done many times between two resets. */
+typedef struct
+{
+    slong nr_old;
+    size_t used;
+}
+slp_arena_mark_struct;
+
+slp_arena_mark_struct _slp_arena_mark(slp_arena_ptr a);
+void _slp_arena_release(slp_arena_ptr a, slp_arena_mark_struct mark);
+
 /* State reused from one compilation to the next. */
 typedef struct
 {

@@ -97,6 +97,24 @@ _slp_arena_alloc(slp_arena_ptr a, size_t n)
     return r;
 }
 
+slp_arena_mark_struct
+_slp_arena_mark(slp_arena_ptr a)
+{
+    slp_arena_mark_struct mark;
+
+    mark.nr_old = a->nr_old;
+    mark.used = a->used;
+    return mark;
+}
+
+void
+_slp_arena_release(slp_arena_ptr a, slp_arena_mark_struct mark)
+{
+    /* (a block added since has nothing from before.  Those filled in between stay until the
+       reset, but each block is twice as large as the last, so that all goes in one soon) */
+    a->used = (a->nr_old == mark.nr_old) ? mark.used : 0;
+}
+
 /* Compiler ******************************************************************/
 
 void

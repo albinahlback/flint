@@ -83,6 +83,123 @@ TEST_FUNCTION_START(slp_compiler, state)
         _slp_arena_clear(&a);
     }
 
+    /* what is allocated after a mark is reused, and what was before it stays */
+    for (iter = 0; iter < 100 * flint_test_multiplier(); iter++)
+    {
+        slp_arena_struct a;
+        slp_arena_mark_struct mark;
+        slong round, k, n0 = n_randint(state, 6000);
+        unsigned char * before, * ptr;
+
+        _slp_arena_init(&a);
+        /* (also where all fits in the block that there is) */
+        if (n_randint(state, 2))
+        {
+            _slp_arena_alloc(&a, 1);
+            _slp_arena_alloc(&a, 60000);
+            _slp_arena_reset(&a);
+        }
+        if (n_randint(state, 4) == 0)
+            n0 = 0;
+        before = (n0 != 0) ? _slp_arena_alloc(&a, n0) : NULL;
+        for (k = 0; k < n0; k++)
+            before[k] = (unsigned char) k;
+        for (round = 0; round < 50; round++)
+        {
+            mark = _slp_arena_mark(&a);
+            for (k = 0; k < 5; k++)
+            {
+                size_t len = n_randint(state, 10000);
+
+                ptr = _slp_arena_alloc(&a, len);
+                memset(ptr, 255, len);
+            }
+            _slp_arena_release(&a, mark);
+        }
+        for (k = 0; k < n0; k++)
+            if (before[k] != (unsigned char) k)
+                TEST_FUNCTION_FAIL("overwritten after a release\n");
+        if (a.used_old + a.alloc > 300000)
+            TEST_FUNCTION_FAIL("not released\n");
+        _slp_arena_clear(&a);
+    }
+
+    /* the memory for a straight program four times as long is not much more than four times as
+       large, for programs with many networks of carries and many runs of the scheduler */
+    {
+        gr_ctx_t ctx;
+        slp_compiler_t c;
+        slp_code_t f;
+        slp_target_struct t;
+        slp_opts_struct opts = { &t, 0 };
+        int arch, k;
+
+        memset(&t, 0, sizeof(t));
+        gr_ctx_init_limb(ctx);
+        for (arch = 0; arch < 2; arch++)
+        {
+            size_t used[2];
+
+            t.arch = arch ? SLP_ARCH_X86_64 : SLP_ARCH_ARM64;
+            t.features = arch ? SLP_X86_BMI2 | SLP_X86_ADX : 0;
+            for (k = 0; k < 2; k++)
+            {
+                slong n = k ? 1600 : 400, i, j;
+                slp_val x[6][4], y[6], lo, hi, cy, z;
+                slp_arr a;
+                slp_t p;
+
+                slp_compiler_init(c);
+                slp_code_init(f);
+                slp_init(p, ctx);
+                slp_fit_length(p, 40 * n + 20, 60 * n + 20, 20);
+                a = slp_inplace(p, SLP_MAIN);
+                slp_arr_len(p, a, slp_const_z64(p, 30));
+                z = slp_const_z64(p, 0);
+                for (i = 0; i < 6; i++)
+                {
+                    y[i] = slp_load(p, a, z, 24 + i);
+                    for (j = 0; j < 4; j++)
+                        x[i][j] = slp_load(p, a, z, 4 * i + j);
+                }
+                /* six chains in turns: x = high limbs of x y + x */
+                for (i = 0; i < n; i++)
+                {
+                    slp_val * u = x[i % 6], w[5], h = SLP_NONE;
+
+                    for (j = 0; j < 4; j++)
+                    {
+                        slp_val c1, c2, zero = slp_const_main(p, (ulong []) { 0 });
+
+                        slp_mulfull(p, &lo, &hi, u[j], y[i % 6]);
+                        slp_adc(p, &w[j], &c1, lo, u[(j + 1) % 4], slp_const_carry(p, 0));
+                        if (j > 0)
+                            slp_adc(p, &w[j], &c2, w[j], h, slp_const_carry(p, 0));
+                        else
+                            c2 = slp_const_carry(p, 0);
+                        slp_adc(p, &h, &cy, hi, zero, c1);
+                        slp_adc(p, &h, &cy, h, zero, c2);
+                    }
+                    w[4] = h;
+                    for (j = 0; j < 4; j++)
+                        u[j] = w[j + 1];
+                }
+                for (i = 0; i < 24; i++)
+                    slp_store(p, a, z, i, x[i / 4][i % 4]);
+                if (slp_compile(f, c, p, &opts) != SLP_SUCCESS)
+                    TEST_FUNCTION_FAIL("not compiled\n");
+                used[k] = c->arena.used_old + c->arena.alloc;
+                slp_code_clear(f);
+                slp_clear(p);
+                slp_compiler_clear(c);
+            }
+            if (used[1] > 6 * used[0])
+                TEST_FUNCTION_FAIL("arch %d: %wu bytes, %wu for a program four times as long\n", arch,
+                        (ulong) used[0], (ulong) used[1]);
+        }
+        gr_ctx_clear(ctx);
+    }
+
     /* resetting a program for a context with another element size */
     {
         gr_ctx_t qq, zz;

@@ -251,8 +251,13 @@ _slp_dag(slp_dag_struct * D, const slp_mir_struct * m, slong top, slong n, slp_a
     /* the last def of a register, and the uses since (a list through next) */
     def = _slp_arena_alloc(a, 2 * FLINT_MAX(nr_vreg, 1) * sizeof(slong));
     head = def + nr_vreg;
-    for (k = 0; k < nr_vreg; k++)
-        def[k] = head[k] = -1;
+    /* (of those of the run alone, which may be short) */
+    for (i = 0; i < n; i++)
+        for (j = 0; j < m->ins[top + i].nr_def + m->ins[top + i].nr_use; j++)
+        {
+            k = m->opnd[m->ins[top + i].opnd + j];
+            def[k] = head[k] = -1;
+        }
 
     /* edges: at most a def and the uses before it, and the last instruction
        with an operand fixed to the same register, per operand, and the
@@ -861,10 +866,11 @@ _peak(const slp_mir_struct * m, const slp_mins_struct * x, slong n, slong end,
  * _peak), with ldef and lmem scratch of the vregs and arrays (-1 on entry
  * and on return: the last def of each, and the latest place an access of
  * each goes to), anchor scratch of the run (where each store goes: after
- * the instruction anchor, -2 if it stays) and tmp of the run. */
+ * the instruction anchor, -2 if it stays) and tmp of the run, and then and next, both of the run and
+ * one more. */
 static void
 _hoist_run(slp_mir_ptr m, const slp_backend_struct * B, slong top, slong end,
-        slong * ldef, slong * lmem, slong * anchor, slp_mins_struct * tmp,
+        slong * ldef, slong * lmem, slong * anchor, slp_mins_struct * tmp, slong * then, slong * next,
         const slong * last, const char * gpr, char * live, uint32_t * vt)
 {
     slong ix, k, lunk = -1, lany = -1, nr = 0, nst = 0;
@@ -907,17 +913,22 @@ _hoist_run(slp_mir_ptr m, const slp_backend_struct * B, slong top, slong end,
     {
         /* the run again: the stores anchored before it first, then each
            instruction staying, each followed by those anchored at it */
-        for (k = top; k < end; k++)
-            if (anchor[k - top] == top - 1)
-                tmp[nr++] = m->ins[k];
-        for (ix = top; ix < end; ix++)
+        for (ix = top - 1; ix < end; ix++)
+            then[ix - top + 1] = -1;
+        for (k = end - 1; k >= top; k--)
+            if (anchor[k - top] != -2)
+            {
+                next[k - top] = then[anchor[k - top] - top + 1];
+                then[anchor[k - top] - top + 1] = k;
+            }
+        for (ix = top - 1; ix < end; ix++)
         {
-            if (anchor[ix - top] != -2)
+            if (ix >= top && anchor[ix - top] != -2)
                 continue;
-            tmp[nr++] = m->ins[ix];
-            for (k = ix + 1; k < end; k++)
-                if (anchor[k - top] == ix)
-                    tmp[nr++] = m->ins[k];
+            if (ix >= top)
+                tmp[nr++] = m->ins[ix];
+            for (k = then[ix - top + 1]; k >= 0; k = next[k - top])
+                tmp[nr++] = m->ins[k];
         }
         FLINT_ASSERT(nr == end - top);
         if (_peak(m, tmp, nr, end, last, gpr, live, vt)
@@ -997,7 +1008,7 @@ _slp_sched(slp_mir_ptr m, slp_arena_ptr a)
        across the instructions ending runs, so that brk and depth stay
        right) */
     {
-        slong nr_arr = 0, nr_opnd = 0, * ldef, * lmem, * anchor;
+        slong nr_arr = 0, nr_opnd = 0, * ldef, * lmem, * anchor, * then;
         slp_mins_struct * tmp;
         uint32_t * vt;
 
@@ -1011,9 +1022,10 @@ _slp_sched(slp_mir_ptr m, slp_arena_ptr a)
                 last[m->opnd[x->opnd + j]] = ix;
         }
         vt = _slp_arena_alloc(a, FLINT_MAX(nr_opnd, 1) * sizeof(uint32_t));
-        ldef = _slp_arena_alloc(a, (FLINT_MAX(nv, 1) + nr_arr + n + 1) * sizeof(slong));
+        ldef = _slp_arena_alloc(a, (FLINT_MAX(nv, 1) + nr_arr + 3 * (n + 1)) * sizeof(slong));
         lmem = ldef + FLINT_MAX(nv, 1);
         anchor = lmem + nr_arr;
+        then = anchor + n + 1;
         tmp = _slp_arena_alloc(a, FLINT_MAX(n, 1) * sizeof(slp_mins_struct));
         for (j = 0; j < nv; j++)
             ldef[j] = -1;
@@ -1024,7 +1036,7 @@ _slp_sched(slp_mir_ptr m, slp_arena_ptr a)
             for (ix = top; ix < n && depth[ix] == 0 && brk[ix] == 0; ix++)
                 ;
             if (ix - top >= 2)
-                _hoist_run(m, B, top, ix, ldef, lmem, anchor, tmp, last, gpr, seen, vt);
+                _hoist_run(m, B, top, ix, ldef, lmem, anchor, tmp, then, then + n + 1, last, gpr, seen, vt);
         }
     }
 
@@ -1044,7 +1056,12 @@ _slp_sched(slp_mir_ptr m, slp_arena_ptr a)
         for (ix = top; ix < n && depth[ix] == 0 && brk[ix] == 0; ix++)
             ;
         for (j = top; j < ix; j += SLP_SCHED_RUN)
+        {
+            slp_arena_mark_struct mark = _slp_arena_mark(a);
+
             _run(m, j, FLINT_MIN(ix - j, SLP_SCHED_RUN), last, B->nr_regs, gpr, curi, seen,
                     left, a);
+            _slp_arena_release(a, mark);
+        }
     }
 }

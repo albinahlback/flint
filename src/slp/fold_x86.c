@@ -352,7 +352,7 @@ _flags_barrier(const slp_mir_struct * m, slong ix)
 static int
 _zero(slp_mir_ptr m, const slong * nr_use, const slong * nr_def, const slong * def, char * dead)
 {
-    slong ix, j, k;
+    slong ix, j, k, left;
     int any = 0;
 
     for (ix = 0; ix < m->nr_ins; ix++)
@@ -383,13 +383,17 @@ _zero(slp_mir_ptr m, const slong * nr_use, const slong * nr_def, const slong * d
             continue;
         c = m->opnd[m->ins[j].opnd];
         dead[j] = 1;
-        for (ix = j + 1; ix < m->nr_ins; ix++)
+        /* (until all its uses are found) */
+        for (ix = j + 1, left = nr_use[c]; ix < m->nr_ins && left > 0; ix++)
         {
             x = m->ins + ix;
             op = m->opnd + x->opnd;
             for (k = x->nr_def; k < x->nr_def + x->nr_use; k++)
                 if (op[k] == c)
+                {
                     op[k] = f;
+                    left--;
+                }
         }
         ix = j;
     }
