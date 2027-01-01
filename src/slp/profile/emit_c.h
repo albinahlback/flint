@@ -132,11 +132,17 @@ slp_emit_c_prelude(FILE * out)
         "static inline int slp_c_2exp(int64_t k) { return (int) (k < 2200 ? k : 2200); }\n"
         "static inline int64_t slp_c_getd(double a)\n"
         "{ return (a >= -0x1p63 && a < 0x1p63) ? (int64_t) a : INT64_MIN; }\n");
-    /* rotations by k mod w */
+    /* rotations by k mod w: of 8 bits by one shift of the byte twice (by two shifts,
+       macOS's malware scanner takes the code of Apple's clang for malware) */
+    fprintf(out,
+        "static inline uint8_t slp_c_rotl8(uint8_t a, int64_t k)\n"
+        "{ return (uint8_t) (((a * 0x101u) << ((unsigned) k & 7)) >> 8); }\n"
+        "static inline uint8_t slp_c_rotr8(uint8_t a, int64_t k)\n"
+        "{ return (uint8_t) ((a * 0x101u) >> ((unsigned) k & 7)); }\n");
     {
         int w;
 
-        for (w = 8; w <= 64; w *= 2)
+        for (w = 16; w <= 64; w *= 2)
             fprintf(out,
                 "static inline uint%d_t slp_c_rotl%d(uint%d_t a, int64_t k)\n"
                 "{ unsigned s = (unsigned) k & %d; return (uint%d_t) ((a << s) | (a >> (-s & %d))); }\n"
