@@ -186,7 +186,7 @@ _val_width(slp_srcptr p)
     return width;
 }
 
-/* The word of an argument, if it is not as the ring has it. */
+/* The word and form of an argument, if it is not as the ring has it. */
 static int
 _write_word(gr_stream_t out, slp_arg_srcptr arg)
 {
@@ -197,6 +197,8 @@ _write_word(gr_stream_t out, slp_arg_srcptr arg)
         status |= gr_stream_write(out, " as u");
         status |= gr_stream_write_si(out, arg->word);
     }
+    if (arg->form == SLP_FORM_MONTGOMERY)
+        status |= gr_stream_write(out, " as montgomery");
     return status;
 }
 

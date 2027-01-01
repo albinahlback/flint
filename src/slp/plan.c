@@ -117,15 +117,19 @@ _slp_plan_words(slp_ptr r, const slp_t p, const slp_plan_struct * plan)
     {
         r->args[k] = p->args[k];
         if (p->args[k].is_array && _arg_type(p, k) == SLP_MAIN)
+        {
             r->args[k].word = _slp_layout_word(plan->args + k, p->ctx);
+            r->args[k].form = plan->args[k].form;
+        }
     }
 }
 
 /* Sets the layouts of the arguments that are not fixed, and those of the
  * values returned by ret (if any are), with plan->lanes.  Elements have the word
- * that was asked for, else that of p, else word (0: as the ring has them). */
+ * that was asked for, else that of p, else word (0: as the ring has them); and the form
+ * of p, or if that is plain, form. */
 static int
-_set_layouts(slp_plan_struct * plan, const slp_t p, slp_ins_srcptr ret, int word)
+_set_layouts(slp_plan_struct * plan, const slp_t p, slp_ins_srcptr ret, int word, int form)
 {
     slong k;
     int status;
@@ -141,12 +145,15 @@ _set_layouts(slp_plan_struct * plan, const slp_t p, slp_ins_srcptr ret, int word
             return status;
         if (p->args[k].word != 0)
             l->word = p->args[k].word;
+        l->form = p->args[k].form;
         if (plan->fixed[k] == PLAN_FREE && _arg_type(p, k) == SLP_MAIN && _in_memory(plan, p, k))
         {
             if (plan->word != 0)
                 l->word = plan->word;
             else if (word != 0 && p->args[k].word == 0)
                 l->word = word;
+            if (l->form == SLP_FORM_PLAIN)
+                l->form = form;
         }
     }
 
@@ -159,6 +166,8 @@ _set_layouts(slp_plan_struct * plan, const slp_t p, slp_ins_srcptr ret, int word
             return status;
         if ((plan->word != 0 || word != 0) && plan->batch && type == SLP_MAIN)
             plan->ret[k].word = (plan->word != 0) ? plan->word : word;
+        if (plan->batch && type == SLP_MAIN)
+            plan->ret[k].form = form;
     }
 
     return SLP_SUCCESS;
@@ -181,6 +190,10 @@ _check_fixed(const slp_plan_struct * plan, const slp_t p, slong k)
         return SLP_ERR_UNSUPPORTED;
     if (_arg_type(p, k) == SLP_MAIN && _in_memory(plan, p, k) && _slp_word_fits(p->ctx, l->word))
         e->word = l->word;
+    if (l->form != SLP_FORM_PLAIN && (l->form != SLP_FORM_MONTGOMERY || !_slp_form_fits(p->ctx)))
+        return SLP_ERR_UNSUPPORTED;
+    if (_arg_type(p, k) == SLP_MAIN && _in_memory(plan, p, k))
+        e->form = l->form;
     return slp_layout_equal(l, e) ? SLP_SUCCESS : SLP_ERR_ARG;
 }
 
@@ -470,7 +483,7 @@ _choose_word(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, slp_ins_sr
         word /= 2;
         plan->lanes = 1;
         plan->target.vector_bits = bits;
-        if (_set_layouts(plan, p, ret, word) != SLP_SUCCESS)
+        if (_set_layouts(plan, p, ret, word, SLP_FORM_PLAIN) != SLP_SUCCESS)
             break;
         _choose(plan, c, p, fixed);
         cost = _estimate(plan, c, p);
@@ -488,6 +501,32 @@ _choose_word(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, slp_ins_sr
     plan->lanes = best.lanes;
     plan->target = best.target;
     return res;
+}
+
+/* Chooses the form of the elements of the arrays that nothing was said of, for the plan with its
+ * layouts set: Montgomery's, if that is estimated to be faster. */
+static int
+_choose_form(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, slp_ins_srcptr ret)
+{
+    double cost, x = -1;
+    slong k;
+    int any = 0;
+
+    if (!_slp_form_fits(p->ctx)
+            || !(_slp_has_op(p, SLP_OP_MUL) || _slp_has_op(p, SLP_OP_SQR) || _slp_has_op(p, SLP_OP_FMA)))
+        return SLP_FORM_PLAIN;
+    for (k = 0; k < p->nr_args; k++)
+        any |= (plan->fixed[k] == PLAN_FREE && _arg_type(p, k) == SLP_MAIN && _in_memory(plan, p, k));
+    if (!any)
+        return SLP_FORM_PLAIN;
+
+    cost = _estimate(plan, c, p);
+    /* (if it is computed in that form already, the two are only to be compared as they are) */
+    if (!c->redc)
+        cost /= _slp_redc_margin(&plan->target, _slp_ctx_mpn_mod(p->ctx));
+    if (_set_layouts(plan, p, ret, 0, SLP_FORM_MONTGOMERY) == SLP_SUCCESS)
+        x = _estimate(plan, c, p);
+    return (x >= 0 && (cost < 0 || x < cost)) ? SLP_FORM_MONTGOMERY : SLP_FORM_PLAIN;
 }
 
 int
@@ -588,10 +627,10 @@ slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
     /* (the words, by which the lanes are chosen, and then the lanes) */
     plan->lanes = 1;
     bits = plan->target.vector_bits;
-    status = _set_layouts(plan, p, p->ins + ix, 0);
+    status = _set_layouts(plan, p, p->ins + ix, 0, SLP_FORM_PLAIN);
     if (status != SLP_SUCCESS)
         return status;
     _choose(plan, c, p, lanes);
     word = _choose_word(plan, c, p, p->ins + ix, lanes, bits);
-    return _set_layouts(plan, p, p->ins + ix, word);
+    return _set_layouts(plan, p, p->ins + ix, word, _choose_form(plan, c, p, p->ins + ix));
 }

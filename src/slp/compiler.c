@@ -116,6 +116,7 @@ slp_compiler_init(slp_compiler_t c)
     memset(&c->fcode, 0, sizeof(slp_buf_struct));
     _slp_arena_init(&c->farena);
     c->nr_func = 0;
+    c->redc = 0;
     slp_target_host(&c->host);
     c->costs = NULL;
     c->caches = 0;
@@ -575,21 +576,28 @@ _cost_all(slp_compiler_t c, const slp_t p, const slp_machine_struct * mach)
  * the other, which takes more than estimated, and the more the longer they are.  Of 220 programs with n of 2 to 8
  * limbs, the choice made with this takes less than 1 % longer than the best on average, on the M4 and on Golden Cove,
  * and never to take that form 4 and 9 %.  (x86-64 without ADX and n of more limbs were not measured.) */
-static double
-_redc_margin(const slp_target_struct * t, slong k)
+double
+_slp_redc_margin(const slp_target_struct * t, slong k)
 {
     return (t->arch == SLP_ARCH_X86_64 && (t->features & SLP_X86_ADX)) ? 1 : 1 + 0.025 * FLINT_MIN(k, 8);
 }
 
 /* c->work, over Z/nZ with n of several limbs, on limbs and optimised, and then split; with functions
- * for reductions if calls.  Residues are in Montgomery's form if that is estimated to take less time. */
+ * for reductions if calls.  Residues are in Montgomery's form if any array is, or if that is estimated to take less
+ * time. */
 static int
 _lower_words(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, int calls)
 {
     int flags = calls ? SLP_MPN_CALLS : 0, status;
 
+    c->redc = 0;
     FLINT_SWAP(slp_struct, c->zn, c->work);
-    if (_may_redc(c, &c->zn) && _lower_zn(c, B, t, flags | SLP_MPN_REDC) == SLP_SUCCESS)
+    if (_slp_has_form(&c->zn))
+    {
+        c->redc = 1;
+        status = _lower_zn(c, B, t, flags | SLP_MPN_REDC);
+    }
+    else if (_may_redc(c, &c->zn) && _lower_zn(c, B, t, flags | SLP_MPN_REDC) == SLP_SUCCESS)
     {
         const slp_machine_struct * mach = _slp_compiler_machine(c, t);
         double x;
@@ -597,8 +605,11 @@ _lower_words(slp_compiler_t c, const slp_backend_struct * B, const slp_target_st
         x = _cost_all(c, &c->work, mach);
         FLINT_SWAP(slp_struct, c->low, c->work);
         status = _lower_zn(c, B, t, flags);
-        if (status == SLP_SUCCESS && _redc_margin(t, _slp_ctx_mpn_mod(c->zn.ctx)) * x < _cost_all(c, &c->work, mach))
+        if (status == SLP_SUCCESS && _slp_redc_margin(t, _slp_ctx_mpn_mod(c->zn.ctx)) * x < _cost_all(c, &c->work, mach))
+        {
+            c->redc = 1;
             FLINT_SWAP(slp_struct, c->low, c->work);
+        }
     }
     else
         status = _lower_zn(c, B, t, flags);

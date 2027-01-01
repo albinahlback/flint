@@ -11,6 +11,7 @@
 
 #include "nmod.h"
 #include "gr.h"
+#include "mpn_mod.h"
 #include "slp.h"
 
 slp_val
@@ -31,6 +32,8 @@ slp_scalar(slp_t p, slp_type_t type)
     arg = p->args + p->nr_args;
     arg->is_array = 0;
     arg->word = 0;
+    arg->form = SLP_FORM_PLAIN;
+    arg->_unused = 0;
     arg->idx = r;
 
     p->nr_vals++;
@@ -58,6 +61,8 @@ _slp_array(slp_t p, slp_type_t type, slp_arr_kind_t kind)
     arg = p->args + p->nr_args;
     arg->is_array = 1;
     arg->word = 0;
+    arg->form = SLP_FORM_PLAIN;
+    arg->_unused = 0;
     arg->idx = r;
 
     p->nr_arrs++;
@@ -102,6 +107,22 @@ slp_arr_word(slp_t p, slp_arr arr, int word)
     return SLP_SUCCESS;
 }
 
+int
+_slp_form_fits(const gr_ctx_t ctx)
+{
+    return _slp_ctx_mpn_mod(ctx) != 0 && (MPN_MOD_CTX_MODULUS(ctx)[0] & 1);
+}
+
+void
+_slp_form_scale(gr_ptr c, gr_ctx_t ctx, int back)
+{
+    slong e = 64 * (slong) _slp_ctx_mpn_mod(ctx);
+
+    FLINT_ASSERT(_slp_form_fits(ctx));
+    GR_MUST_SUCCEED(gr_one(c, ctx));
+    GR_MUST_SUCCEED(gr_mul_2exp_si(c, c, back ? -e : e, ctx));
+}
+
 void
 _slp_copy_words(slp_t q, const slp_t p)
 {
@@ -109,5 +130,8 @@ _slp_copy_words(slp_t q, const slp_t p)
 
     FLINT_ASSERT(q->nr_args == p->nr_args);
     for (k = 0; k < p->nr_args; k++)
+    {
         q->args[k].word = p->args[k].word;
+        q->args[k].form = p->args[k].form;
+    }
 }

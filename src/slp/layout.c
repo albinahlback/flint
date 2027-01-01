@@ -11,6 +11,7 @@
 
 #include <string.h>
 #include "gr.h"
+#include "mpn_mod.h"
 #include "slp.h"
 
 int
@@ -52,7 +53,7 @@ slp_layout_equal(const slp_layout_t l1, const slp_layout_t l2)
 {
     return l1->kind == l2->kind && l1->word == l2->word && l1->radix == l2->radix
         && l1->digit == l2->digit && l1->lanes == l2->lanes
-        && l1->shared == l2->shared && l1->nr_words == l2->nr_words;
+        && l1->shared == l2->shared && l1->form == l2->form && l1->nr_words == l2->nr_words;
 }
 
 /* The blocks of an array for m instances. */
@@ -117,9 +118,30 @@ _check_layout(const slp_layout_t l, const gr_ctx_struct * ctx)
     if (l->radix != 0 || l->nr_words != nr)
         flint_throw(FLINT_ERROR, "slp_layout: elements of several digits are not supported\n");
 
+    if (l->form != SLP_FORM_PLAIN && (l->form != SLP_FORM_MONTGOMERY || ctx == NULL || !_slp_form_fits(ctx)))
+        flint_throw(FLINT_ERROR, "slp_layout: the ring does not have this form\n");
+
     FLINT_ASSERT(!l->shared || l->lanes == 1);
     FLINT_ASSERT(l->word / 8 == sz || (ctx != NULL && _slp_word_fits(ctx, l->word)));
     return sz;
+}
+
+/* Sets n elements of D words of r to those of x times c.  From an element of r to the next are rs words, and
+ * from a word of it to the next rw, and for x xs and xw. */
+static void
+_convert(ulong * r, slong rs, slong rw, const ulong * x, slong xs, slong xw, slong n, slong D, gr_srcptr c, gr_ctx_struct * ctx)
+{
+    ulong t[MPN_MOD_MAX_LIMBS];
+    slong i, d;
+
+    for (i = 0; i < n; i++)
+    {
+        for (d = 0; d < D; d++)
+            memcpy(t + d, x + i * xs + d * xw, sizeof(ulong));
+        GR_MUST_SUCCEED(gr_mul(t, t, c, ctx));
+        for (d = 0; d < D; d++)
+            memcpy(r + i * rs + d * rw, t + d, sizeof(ulong));
+    }
 }
 
 void
@@ -131,6 +153,17 @@ slp_pack(void * r, const slp_layout_t l, gr_srcptr x, slong stride, slong len, s
     if (l->shared)
         m = 1;
     nr = _nr_blocks(l, m) * w;
+
+    if (l->form != SLP_FORM_PLAIN)
+    {
+        ulong c[MPN_MOD_MAX_LIMBS];
+
+        _slp_form_scale(c, ctx, 0);
+        for (j = 0; j < nr; j++)
+            _convert((ulong *) r + (j / w) * len * D * w + j % w, D * w, w,
+                    (const ulong *) x + FLINT_MIN(j, m - 1) * stride * D, D, 1, len, D, c, ctx);
+        return;
+    }
 
     for (j = 0; j < nr; j++)
         for (d = 0; d < D; d++)
@@ -146,6 +179,17 @@ slp_unpack(gr_ptr x, slong stride, const void * r, const slp_layout_t l, slong l
 
     if (l->shared)
         m = 1;
+
+    if (l->form != SLP_FORM_PLAIN)
+    {
+        ulong c[MPN_MOD_MAX_LIMBS];
+
+        _slp_form_scale(c, ctx, 1);
+        for (j = 0; j < m; j++)
+            _convert((ulong *) x + j * stride * D, D, 1,
+                    (const ulong *) r + (j / w) * len * D * w + j % w, D * w, w, len, D, c, ctx);
+        return;
+    }
 
     for (j = 0; j < m; j++)
         for (d = 0; d < D; d++)

@@ -404,6 +404,14 @@ slp_arr_info_struct;
 typedef slp_arr_info_struct * slp_arr_info_ptr;
 typedef const slp_arr_info_struct * slp_arr_info_srcptr;
 
+/* How a residue a is held in memory: as it is, or as a 2^(64 k) mod n. */
+typedef enum
+{
+    SLP_FORM_PLAIN,
+    SLP_FORM_MONTGOMERY
+}
+slp_form_t;
+
 /* Arguments in ABI order.  idx is the value (scalar) or the array index.
  *
  * Over the limb ring of width w, MAIN arguments may be narrower in memory
@@ -416,12 +424,19 @@ typedef const slp_arr_info_struct * slp_arr_info_srcptr;
  * Over Z/nZ, arrays of MAIN elements may be so too, with word less than the
  * width of the elements of the ring, and n <= 2^word, so that all fit.
  * What the program does is the same.  The builders set word to 0; see
- * slp_arr_word. */
+ * slp_arr_word.
+ *
+ * Over Z/nZ with n of k > 1 limbs, n odd, arrays of MAIN elements may be in
+ * Montgomery's form, with form SLP_FORM_MONTGOMERY.  What the program does is
+ * the same, for the residues that the elements stand for.  The builders set
+ * form to SLP_FORM_PLAIN; slp_batch and slp_compile_plan set it as the layouts
+ * of the plan say. */
 typedef struct
 {
     uint8_t is_array;
     uint8_t word;
-    uint8_t _unused[2];
+    uint8_t form;       /* slp_form_t */
+    uint8_t _unused;
     uint32_t idx;
 }
 slp_arg_struct;
@@ -674,7 +689,11 @@ slp_word_t;
  * slp_plan only takes W = 1).  Or over Z/nZ it is one word that is an unsigned integer in [0, n) of
  * fewer bits than the ring has, 8, 16 or 32, if n is at most 2^word.  Otherwise it is the sum of its words, the digits, times 2^(radix
  * d), where the digits are below 2^digit, and need not be below 2^radix.
- * (Not supported yet.) */
+ * (Not supported yet.)
+ *
+ * With form SLP_FORM_MONTGOMERY, for Z/nZ with n of k > 1 limbs, n odd, what is
+ * in memory for the element a is a 2^(64 k) mod n: slp_pack and slp_unpack
+ * convert. */
 typedef struct
 {
     uint8_t kind;           /* slp_word_t */
@@ -683,7 +702,7 @@ typedef struct
     uint8_t digit;          /* bits a digit may take (>= radix), or 0 */
     uint16_t lanes;         /* W >= 1 */
     uint8_t shared;
-    uint8_t _unused;
+    uint8_t form;           /* slp_form_t */
     uint32_t nr_words;      /* D >= 1 */
 }
 slp_layout_struct;
@@ -709,7 +728,7 @@ size_t slp_layout_size(const slp_layout_t l, slong len, slong m);
  * element j * stride + i of x, for i < len and j < m, and its padding to
  * instance m - 1.  If l is shared, only instance 0 is read.  ctx is the ring
  * of the elements, or NULL for Z64.  The elements of x are as the ring has
- * them, whatever the word of l.  r and x must not overlap. */
+ * them, whatever the word and form of l.  r and x must not overlap. */
 void slp_pack(void * r, const slp_layout_t l, gr_srcptr x, slong stride, slong len, slong m,
         gr_ctx_struct * ctx);
 
@@ -751,7 +770,7 @@ int _slp_ctx_nmod(const gr_ctx_t ctx);
  * (gr_ctx_init_mpn_mod), in [0, n); else 0. */
 int _slp_ctx_mpn_mod(const gr_ctx_t ctx);
 
-/* Gives the arguments of q, declared as those of p are, their words. */
+/* Gives the arguments of q, declared as those of p are, their words and forms. */
 void _slp_copy_words(slp_t q, const slp_t p);
 
 /* The offset in p->perm of the nr bytes ix, put there if they are not. */
@@ -769,6 +788,13 @@ int _slp_perm_kind(int * k, const uint8_t * ix, int nr);
 /* Whether the elements of ctx, Z/nZ, can be in memory in word bits, 8, 16 or
  * 32, fewer than the ring has; 0 for other rings. */
 int _slp_word_fits(const gr_ctx_t ctx, int word);
+
+/* Whether elements of ctx can be in Montgomery's form. */
+int _slp_form_fits(const gr_ctx_t ctx);
+
+/* Sets c, of such a ring, to what an element is multiplied by to be in that
+ * form, or if back, to be plain again. */
+void _slp_form_scale(gr_ptr c, gr_ctx_t ctx, int back);
 
 /* The size in bytes of a MAIN argument k of p, or of its elements. */
 SLP_INLINE int _slp_arg_size(const slp_struct * p, slong k)
@@ -1210,6 +1236,8 @@ typedef struct
                                    that of the program */
     slp_arena_struct farena;    /* what is kept while functions are compiled */
     slong nr_func;              /* the functions in code that are called */
+    int redc;                   /* whether residues of several limbs were last put in
+                                   Montgomery's form */
     slp_target_struct host;     /* detected at init */
     struct slp_costs_struct * costs;    /* measured of it, or NULL */
     double cache[2];            /* the bytes of its caches of levels 2 and 3, */
@@ -1549,7 +1577,10 @@ void slp_plan_fix_native(slp_plan_t plan, slong k);
  * cost.c), from 1 and the first few powers of 2 times the lanes of a
  * register: more than those of one let several instances be done at once
  * where each waits for its own results.  They are 1 if the target has no
- * vectors for the ring, or the objective is latency.  If the vector_bits of
+ * vectors for the ring, or the objective is latency.  Over Z/nZ with n of
+ * several limbs, n odd, the arrays that nothing was said of are in Montgomery's
+ * form if that is estimated to be faster, not counting what slp_pack and
+ * slp_unpack take to convert.  If the vector_bits of
  * the target are 0, and which vectors are best on its model depends on the
  * program (Zen 4, or a host with AVX-512 that was measured), those of 512 bits are chosen unless they are estimated to be
  * slower by more than a little, and the choice is set in plan->target.
@@ -1561,7 +1592,8 @@ void slp_plan_fix_native(slp_plan_t plan, slong k);
  *     asked for;
  *   - SLP_ERR_UNSUPPORTED if there is no JIT for the target, the ring is
  *     not one of words, or of Z/nZ with n of several limbs, a length varies, layouts fixed
- *     have different lanes, or several where n has several limbs, or one has digits;
+ *     have different lanes, or several where n has several limbs, or one has digits, or a form
+ *     that is not for the ring;
  *
  * and then the layouts are unspecified, but what was asked for is kept. */
 int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts);
@@ -1572,7 +1604,7 @@ int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr o
  * are those of p, with input arrays for scalars that vary, then an output
  * array for each value that p returns, and then m, a Z64 >= 0 that the lanes
  * W of plan divide.  The words of the arrays are those of plan, whatever
- * those of p.  q is
+ * those of p, and so are their forms.  q is
  *
  *     for b in 0..m/W: for l in 0..W: p, with element i of an array that
  *         varies, of len elements, being element (b len + i) W + l
@@ -1586,7 +1618,7 @@ int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr o
 int slp_batch(slp_t q, const slp_t p, const slp_plan_t plan);
 
 /* Compiles p into f as slp_compile does, but as plan, from slp_plan, says:
- * for its target and options, with arrays of the words it says, and if it
+ * for its target and options, with arrays of the words and forms it says, and if it
  * is for a batch, the program of slp_batch. */
 int slp_compile_plan(slp_code_t f, slp_compiler_t c, const slp_t p, const slp_plan_t plan);
 

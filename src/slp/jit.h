@@ -548,6 +548,18 @@ _slp_layout_word(slp_layout_srcptr l, const gr_ctx_struct * ctx)
     return (l->word < 8 * ctx->sizeof_elem / l->nr_words) ? l->word : 0;
 }
 
+/* Whether any array of p is in Montgomery's form. */
+static inline int
+_slp_has_form(const slp_struct * p)
+{
+    slong k;
+
+    for (k = 0; k < p->nr_args; k++)
+        if (p->args[k].form != SLP_FORM_PLAIN)
+            return 1;
+    return 0;
+}
+
 /* The bits that a scalar argument k of p is passed in, if it is a limb of less
  * than 64, whose upper bits the caller may leave as they are; else 0. */
 static inline int
@@ -958,6 +970,10 @@ void _slp_say_trips(slp_t p);
  * for comparing programs.  p must have no SEAMs, and values of no more lanes
  * than a register has.  Scratch memory comes from a. */
 double _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a);
+
+/* What an estimate for Montgomery's form, with n of k limbs, is multiplied by before it is compared with one
+ * without. */
+double _slp_redc_margin(const slp_target_struct * t, slong k);
 
 /* An estimate of the cycles for getting the bytes of arrays that are read, and
  * those of arrays that are written, once, where all that is gone over again
@@ -1633,7 +1649,7 @@ slong _slp_flow_cut(uint8_t * side, slp_flow_struct * f, slong s, slong t);
  *   - SLP_MPN_CALLS: there may be functions for reductions, before those of p, which else keep their
  *     numbers;
  *   - SLP_MPN_REDC: residues are held in Montgomery's form, but not in memory or as arguments of p
- *     itself: only for odd n.
+ *     itself, unless these are so: only for odd n, and needed if any array is in that form.
  *
  * Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED for
  * what has no such form, with q then only good for being cleared or reset. */

@@ -593,9 +593,12 @@ others are to do.
 - **range**: in memory [0, n), *now*.  While computing, any range that is known,
   with a sign too, so that spare top bits of n are used where there are some, *now*.
   To do: values in memory below 2 n or 4 n, or in (-n, n), if the caller allows it.
-- **form**: x itself, or Montgomery's, x 2^(64 k) mod n, for odd n, only inside of programs,
-  where it is estimated to be faster, *now*.  To do: as a
-  layout of arrays.
+- **form**: x itself, or Montgomery's, x 2^(64 k) mod n, for odd n, inside of programs,
+  and as the layout of arrays (slp_plan, converted by slp_pack and slp_unpack), each
+  where it is estimated to be faster, *now*.  The choice of slp_plan, for 240 programs with
+  n of 2 to 8 limbs (chains of products, and products and sums in F_p^2), took 0.2% longer
+  than the better form on the M4 on average and under 0.1% on Golden Cove, where arrays that
+  are always plain take 13% and 25% longer.
 - **digits**: limbs of 64 bits, *now*.  To do: digits of 51 or 52 bits with room for
   carries, for products by IFMA and for vectors.
 - **reduction**, by the kind of n:
@@ -709,9 +712,9 @@ On Zen 4 a reduction of 6 limbs alone takes 65 (blst's 68), and a product and th
 
 Still to do, of these and of Montgomery's form:
 
-- how a program says that data is in Montgomery's form: proposed is by array and by scalar
-  argument, plain by default.  Then the pass can choose the reduction by its cost, and use
-  _slp_words_redc also for wide sums and for sums carried by loops;
+- the product in F_p^12 inlined, with arrays in Montgomery's form: 3800 cycles on the M4 and not
+  chosen, against 3940 plain; 9950 on Golden Cove and chosen, against 10100, where it is the code
+  size that costs, so that plans should call functions;
 - a word that is not 0 taken as a carry is cmp, setne, movzx, bt on x86 (in fe25519), where
   neg or add r, -1 does it;
 - to measure: copies of a block of code, up to more than 32 KB of them, on Zen 4 with sums

@@ -14,6 +14,7 @@
 #include "longlong.h"
 #include "ulong_extras.h"
 #include "gr.h"
+#include "mpn_mod.h"
 #include "slp.h"
 
 /* The interpreter first decodes p into one slp_dins_struct per instruction,
@@ -105,6 +106,8 @@ typedef struct slp_runner
     uint64_t * w;
     gr_ptr m;
     void ** base;           /* per array: its first entry */
+    ulong form[2][MPN_MOD_MAX_LIMBS];   /* see _slp_form_scale, if an array is in
+                                           Montgomery's form */
     int64_t * trip;         /* per LOOP_BEGIN: its trip count */
     slp_dins_struct * dins; /* per instruction */
     uint64_t * tw;          /* temporaries for parallel copies */
@@ -660,7 +663,7 @@ _op_carry(slp_runner * R, slp_op_t op, const uint32_t * s, slp_val r)
 
 /* a rotated left by k mod w, for a below 2^w */
 static ulong
-_rotl(ulong a, int64_t k, int w, ulong mask)
+_rotate(ulong a, int64_t k, int w, ulong mask)
 {
     int j = (int) ((uint64_t) k % (uint64_t) w);
 
@@ -713,8 +716,8 @@ _op_uint(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, i
             CHECK((int64_t) b >= 0, "negative shift count");
             W(r) = (b < (ulong) w) ? a >> b : 0;
             break;
-        case SLP_OP_ROTL: W(r) = _rotl(a, (int64_t) b, w, m); break;
-        case SLP_OP_ROTR: W(r) = _rotl(a, -(int64_t) ((uint64_t) b % (uint64_t) w), w, m); break;
+        case SLP_OP_ROTL: W(r) = _rotate(a, (int64_t) b, w, m); break;
+        case SLP_OP_ROTR: W(r) = _rotate(a, -(int64_t) ((uint64_t) b % (uint64_t) w), w, m); break;
         /* (a Z64, and a limb below 2^w) */
         case SLP_OP_SET_Z64: W(r) = a & m; break;
         case SLP_OP_GET_Z64: W(r) = a; break;
@@ -797,8 +800,8 @@ _op_limb(slp_runner * R, slong ix, slp_op_t op, const uint32_t * s, slp_val r, i
             CHECK((int64_t) W(s[1]) >= 0, "negative shift count");
             W(r) = (W(s[1]) < FLINT_BITS) ? a >> W(s[1]) : 0;
             break;
-        case SLP_OP_ROTL: W(r) = _rotl(a, (int64_t) b, FLINT_BITS, UWORD_MAX); break;
-        case SLP_OP_ROTR: W(r) = _rotl(a, -(int64_t) (b % FLINT_BITS), FLINT_BITS, UWORD_MAX); break;
+        case SLP_OP_ROTL: W(r) = _rotate(a, (int64_t) b, FLINT_BITS, UWORD_MAX); break;
+        case SLP_OP_ROTR: W(r) = _rotate(a, -(int64_t) (b % FLINT_BITS), FLINT_BITS, UWORD_MAX); break;
         case SLP_OP_SET_Z64:
         case SLP_OP_GET_Z64: W(r) = a; break;
         case SLP_OP_NOT: W(r) = ~a; break;
@@ -1210,8 +1213,10 @@ _entry(slp_runner * R, slong ix, slp_arr arr, slp_val i, int64_t off, int write,
 /* The MAIN element at x, of sz bytes, to and from the value v: elements of Z/nZ may
  * be of fewer bytes than the ring has. */
 static int
-_load_main(const slp_runner * R, gr_ptr v, gr_srcptr x, slong sz)
+_load_main(const slp_runner * R, gr_ptr v, gr_srcptr x, slong sz, slp_arr arr)
 {
+    if (R->p->args[R->p->arrs[arr].arg].form != SLP_FORM_PLAIN)
+        return gr_mul(v, x, R->form[1], R->ctx);
     if (sz == R->sz)
         return gr_set(v, x, R->ctx);
     _slp_word_set(v, _slp_word_get(x, sz), R->sz);
@@ -1219,8 +1224,10 @@ _load_main(const slp_runner * R, gr_ptr v, gr_srcptr x, slong sz)
 }
 
 static int
-_store_main(const slp_runner * R, gr_ptr x, gr_srcptr v, slong sz)
+_store_main(const slp_runner * R, gr_ptr x, gr_srcptr v, slong sz, slp_arr arr)
 {
+    if (R->p->args[R->p->arrs[arr].arg].form != SLP_FORM_PLAIN)
+        return gr_mul(x, v, R->form[0], R->ctx);
     if (sz == R->sz)
         return gr_set(x, v, R->ctx);
     _slp_word_set(x, _slp_word_get(v, R->sz), sz);
@@ -1302,8 +1309,8 @@ _run_lanes(slp_runner * R, slong ix, int debug)
                 CHECK(!word || !store || _fits(W(LANE(v, l)), sz), "stored value too wide");
                 if (word && store) _slp_word_set(x, W(LANE(v, l)), sz);
                 else if (word) W(LANE(v, l)) = _slp_word_get(x, sz);
-                else if (store) status |= _store_main(R, x, M(LANE(v, l)), sz);
-                else status |= _load_main(R, M(LANE(v, l)), x, sz);
+                else if (store) status |= _store_main(R, x, M(LANE(v, l)), sz, d->aux);
+                else status |= _load_main(R, M(LANE(v, l)), x, sz, d->aux);
             }
             break;
         }
@@ -1663,7 +1670,7 @@ _run(uint64_t * ret, slp_runner * R, int debug)
             case CODE(CLS_MAIN, SLP_OP_LOAD):
                 k = _entry(R, ix, d->aux, s[0], (int32_t) s[2], 0, debug);
                 sz = _slp_arg_size(R->p, R->p->arrs[d->aux].arg);
-                TRY(_load_main(R, M(r), GR_ENTRY(R->base[s[1]], k, sz), sz));
+                TRY(_load_main(R, M(r), GR_ENTRY(R->base[s[1]], k, sz), sz, d->aux));
                 ix++;
                 break;
 
@@ -1693,7 +1700,7 @@ _run(uint64_t * ret, slp_runner * R, int debug)
             case CODE(CLS_MAIN, SLP_OP_STORE):
                 k = _entry(R, ix, d->aux, s[1], (int32_t) s[3], 1, debug);
                 sz = _slp_arg_size(R->p, R->p->arrs[d->aux].arg);
-                TRY(_store_main(R, GR_ENTRY(R->base[s[2]], k, sz), M(s[0]), sz));
+                TRY(_store_main(R, GR_ENTRY(R->base[s[2]], k, sz), M(s[0]), sz, d->aux));
                 ix++;
                 break;
 
@@ -1807,6 +1814,14 @@ _setup(slp_runner * R, slp_srcptr p, slp_runner * main, uint64_t * stack, slong 
     R->mask = (R->limb == 64) ? UWORD_MAX : (UWORD(1) << R->limb) - 1;
     R->flt = _slp_ctx_float(p->ctx);
     R->ind = debug ? _indep_new(p) : NULL;
+
+    for (ix = 0; ix < p->nr_args; ix++)
+        if (p->args[ix].form != SLP_FORM_PLAIN)
+        {
+            _slp_form_scale(R->form[0], R->ctx, 0);
+            _slp_form_scale(R->form[1], R->ctx, 1);
+            break;
+        }
 
     for (ix = 0; ix < p->nr_ins; ix++)
         if (p->ins[ix].op == SLP_OP_LOOP_END || p->ins[ix].op == SLP_OP_DO_END)

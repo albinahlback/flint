@@ -56,8 +56,8 @@
  *     it is reduced by _slp_words_redc, and then as above, which mostly is one correction.
  *
  * What is loaded is multiplied by R^2 mod n and reduced, and what is stored is reduced once
- * more.  Arguments and results of functions are in that form.  What a loop carries, and a wide argument, has
- * the greatest weight of all that it is made of (see _weights).  (Without SLP_MPN_REDC all weights are 1,
+ * more, but for arrays that are in that form in memory too.  Arguments and results of functions are
+ * in that form.  What a loop carries, and a wide argument, has the greatest weight of all that it is made of (see _weights).  (Without SLP_MPN_REDC all weights are 1,
  * with R = 1.) */
 
 /* At most this many n are taken away by corrections alone. */
@@ -909,7 +909,8 @@ _memory(slp_lower_mpn_struct * o, slp_ins_srcptr ins)
     const uint32_t * s = _slots(o->p, ins);
     int store = (ins->op == SLP_OP_STORE || ins->op == SLP_OP_STORE_IF);
     int64_t off = (int64_t) (int32_t) s[ins->nr_in + 1] * o->k;
-    const slp_val * x = store ? _leave(o, s[0]) : NULL;
+    int form = o->p->args[o->p->arrs[s[ins->nr_in]].arg].form;
+    const slp_val * x = !store ? NULL : (form != SLP_FORM_PLAIN) ? _limbs(o, s[0]) : _leave(o, s[0]);
     slp_val * r = store ? NULL : _new(o);
     uint8_t type = SLP_MAIN;
     uint32_t t[5];
@@ -934,7 +935,9 @@ _memory(slp_lower_mpn_struct * o, slp_ins_srcptr ins)
         if (!store)
             r[j] = v;
     }
-    if (!store)
+    if (!store && form != SLP_FORM_PLAIN)
+        o->limb[ins->out0] = r;
+    else if (!store)
     {
         o->plain[ins->out0] = r;
         o->limb[ins->out0] = _enter(o, r);
@@ -2070,6 +2073,8 @@ _slp_lower_mpn_mod(slp_t q, const slp_t p, int flags, slp_arena_ptr a)
     FLINT_ASSERT(_slp_ctx_mpn_mod(p->ctx) != 0);
     FLINT_ASSERT(_slp_ctx_limb(q->ctx) == 64);
     if ((flags & SLP_MPN_REDC) && !(MPN_MOD_CTX_MODULUS(p->ctx)[0] & 1))
+        return SLP_ERR_UNSUPPORTED;
+    if (!(flags & SLP_MPN_REDC) && _slp_has_form(p))
         return SLP_ERR_UNSUPPORTED;
 
     o.a = a;

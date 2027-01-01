@@ -22,7 +22,7 @@
  * byte, with guards around what is written. */
 TEST_FUNCTION_START(slp_layout, state)
 {
-    slong iter, nr_narrow = 0;
+    slong iter, nr_narrow = 0, nr_form = 0;
 
     for (iter = 0; iter < 5000 * flint_test_multiplier(); iter++)
     {
@@ -33,7 +33,8 @@ TEST_FUNCTION_START(slp_layout, state)
         int kind = SLP_WORD_UINT, word = 64, lanes, shared;
         slong len, m, mm, stride, sz, rsz, w, nx, i, j, k, blocks, D = 1, d;
         ulong n = 0;
-        unsigned char * x, * y, * r, * e;
+        unsigned char * x, * y, * r, * e, * xf;
+        int form;
         size_t nr;
 
         switch (n_randint(state, 13))
@@ -81,6 +82,9 @@ TEST_FUNCTION_START(slp_layout, state)
         if (slp_layout_native(l, type, ctx, lanes) != SLP_SUCCESS)
             TEST_FUNCTION_FAIL("native layout refused\n");
         l->shared = shared;
+        form = (D != 1 && n_randint(state, 2)) ? SLP_FORM_MONTGOMERY : SLP_FORM_PLAIN;
+        l->form = form;
+        nr_form += (form != SLP_FORM_PLAIN);
         if (l->kind != kind || l->word != word || l->lanes != lanes || l->nr_words != D || l->radix != 0)
             TEST_FUNCTION_FAIL("native layout wrong (word %d)\n", word);
         if (n != 0)
@@ -101,6 +105,10 @@ TEST_FUNCTION_START(slp_layout, state)
         l2->lanes++;
         if (slp_layout_equal(l, l2))
             TEST_FUNCTION_FAIL("different layouts equal\n");
+        *l2 = *l;
+        l2->form ^= 1;
+        if (slp_layout_equal(l, l2))
+            TEST_FUNCTION_FAIL("layouts of different forms equal\n");
 
         blocks = (mm + w - 1) / w;
         nr = slp_layout_size(l, len, m);
@@ -109,6 +117,7 @@ TEST_FUNCTION_START(slp_layout, state)
 
         nx = (mm * stride + 1) * D * rsz;
         x = flint_malloc(nx);
+        xf = flint_malloc(nx);
         y = flint_malloc(nx);
         r = flint_malloc(nr + 2 * LAYOUT_GUARD);
         e = flint_malloc(nr + 2 * LAYOUT_GUARD);
@@ -116,6 +125,23 @@ TEST_FUNCTION_START(slp_layout, state)
             x[k] = n_randint(state, 256);
         for (k = 0; k < nx / rsz && n != 0; k++)
             _slp_word_set(x + k * rsz, n_randint(state, 4) ? n_randlimb(state) % n : n - 1, rsz);
+        /* (x in the form: a 2^(64 D), for elements that are reduced) */
+        for (k = 0; k < nx / (D * rsz) && form != SLP_FORM_PLAIN; k++)
+        {
+            ulong t[MPN_MOD_MAX_LIMBS];
+
+            GR_MUST_SUCCEED(gr_randtest(t, state, ring));
+            memcpy(x + k * D * rsz, t, D * rsz);
+        }
+        memcpy(xf, x, nx);
+        for (k = 0; k < nx / (D * rsz) && form != SLP_FORM_PLAIN; k++)
+        {
+            ulong t[MPN_MOD_MAX_LIMBS];
+
+            memcpy(t, x + k * D * rsz, D * rsz);
+            GR_MUST_SUCCEED(gr_mul_2exp_si(t, t, 64 * D, ring));
+            memcpy(xf + k * D * rsz, t, D * rsz);
+        }
         memset(r, 0xa5, nr + 2 * LAYOUT_GUARD);
         memset(e, 0xa5, nr + 2 * LAYOUT_GUARD);
 
@@ -125,7 +151,7 @@ TEST_FUNCTION_START(slp_layout, state)
             for (i = 0; i < len; i++)
                 for (d = 0; d < D; d++)
                     _slp_word_set(e + LAYOUT_GUARD + ((((j / w) * len + i) * D + d) * w + j % w) * sz,
-                            _slp_word_get(x + ((FLINT_MIN(j, mm - 1) * stride + i) * D + d) * rsz, rsz), sz);
+                            _slp_word_get(xf + ((FLINT_MIN(j, mm - 1) * stride + i) * D + d) * rsz, rsz), sz);
 
         slp_pack(r + LAYOUT_GUARD, l, x, stride, len, m, ctx);
         if (memcmp(r, e, nr + 2 * LAYOUT_GUARD) != 0)
@@ -150,6 +176,7 @@ TEST_FUNCTION_START(slp_layout, state)
         }
 
         flint_free(x);
+        flint_free(xf);
         flint_free(y);
         flint_free(r);
         flint_free(e);
@@ -158,6 +185,9 @@ TEST_FUNCTION_START(slp_layout, state)
 
     if (nr_narrow < iter / 20)
         TEST_FUNCTION_FAIL("%wd layouts of fewer bits\n", nr_narrow);
+
+    if (nr_form < iter / 20)
+        TEST_FUNCTION_FAIL("%wd layouts in Montgomery's form\n", nr_form);
 
     /* elements that are not words */
     {

@@ -262,6 +262,10 @@ _slp_randtest_words(slp_t p, flint_rand_t state)
         if (n_randint(state, 4) != 0)
             /* (or not, if it does not fit) */
             (void) slp_arr_word(p, (slp_arr) k, 8 << n_randint(state, 4));
+    if (_slp_form_fits(p->ctx))
+        for (k = 0; k < p->nr_arrs; k++)
+            if (p->arrs[k].type == SLP_MAIN)
+                p->args[p->arrs[k].arg].form = n_randint(state, 2) ? SLP_FORM_MONTGOMERY : SLP_FORM_PLAIN;
 }
 
 /* Draws one value of the given type, as described by a. */

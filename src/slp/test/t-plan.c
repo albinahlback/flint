@@ -15,6 +15,8 @@
 #include "mpn_mod.h"
 #include "slp.h"
 
+typedef void (* _plan_boxed_fn)(uint64_t *, void * const *);
+
 #define CHECK(c) do { if (!(c)) TEST_FUNCTION_FAIL("line %d: %s\n", __LINE__, #c); } while (0)
 
 /* Whether l is the layout as the ring has it, of these lanes. */
@@ -399,7 +401,12 @@ TEST_FUNCTION_START(slp_plan, state)
             slp_plan_expect(plan, 1e9);
             CHECK(slp_plan(plan, c, p, &opts) == SLP_SUCCESS && plan->lanes == 1);
             for (j = 0; j < 3; j++)
-                CHECK(_plan_is(plan->args + j, SLP_MAIN, ctx, 1, 0) && plan->args[j].nr_words == 3 && plan->args[j].word == 64);
+            {
+                /* (whatever the form, for which see below) */
+                *l = plan->args[j];
+                l->form = SLP_FORM_PLAIN;
+                CHECK(_plan_is(l, SLP_MAIN, ctx, 1, 0) && l->nr_words == 3 && l->word == 64);
+            }
             CHECK(slp_compile_plan(f, c, p, plan) == SLP_SUCCESS);
             slp_plan_word(plan, 64);
             CHECK(slp_plan(plan, c, p, &opts) == SLP_SUCCESS);
@@ -428,6 +435,133 @@ TEST_FUNCTION_START(slp_plan, state)
             }
             slp_plan_clear(plan);
         }
+        slp_code_clear(f);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
+    /* Montgomery's form: chosen for r = a^(2^16) s, not for r = a + s, and only for n odd */
+    for (int i = 0; i < 3 && FLINT_BITS == 64; i++)
+    {
+        static const ulong m[2][3] = { { UWORD(0x1eabfffeb153ffff), UWORD(0x6730d2a0f6b0f624), UWORD(0x1a0111ea397fe69a) },
+                                       { UWORD(0x1eabfffeb153fffe), UWORD(0x6730d2a0f6b0f624), UWORD(0x1a0111ea397fe69a) } };
+        int odd = (i != 1), sum = (i == 2), batch, j, k;
+        gr_ctx_t ctx;
+        slp_t p;
+        slp_plan_t plan;
+        slp_target_struct tx;
+        slp_opts_struct ox = { &tx, 0, SLP_OBJECTIVE_DEFAULT };
+        slp_layout_t l;
+        slp_code_t f;
+        slp_arr a, r;
+        slp_val s, z, x;
+
+        /* (where there are two chains of carries, by which it gains clearly) */
+        memset(&tx, 0, sizeof(tx));
+        tx.arch = SLP_ARCH_X86_64;
+        tx.features = SLP_X86_BMI2 | SLP_X86_ADX;
+        GR_MUST_SUCCEED(_gr_ctx_init_mpn_mod(ctx, m[!odd], 3));
+        CHECK(_slp_form_fits(ctx) == odd);
+        slp_init(p, ctx);
+        r = slp_output(p, SLP_MAIN);
+        a = slp_input(p, SLP_MAIN);
+        s = slp_scalar(p, SLP_MAIN);
+        z = slp_const_z64(p, 0);
+        slp_arr_len(p, r, slp_const_z64(p, 1));
+        slp_arr_len(p, a, slp_const_z64(p, 1));
+        slp_fit_length(p, 20, 20, 0);
+        x = slp_load(p, a, z, 0);
+        for (j = 0; j < 16 && !sum; j++)
+            x = slp_mul(p, x, x);
+        slp_store(p, r, z, 0, sum ? slp_add(p, x, s) : slp_mul(p, x, s));
+        slp_code_init(f);
+
+        for (batch = 0; batch < 2; batch++)
+        {
+            int form = (odd && !sum) ? SLP_FORM_MONTGOMERY : SLP_FORM_PLAIN;
+
+            slp_plan_init(plan, p, batch);
+            CHECK(slp_plan(plan, c, p, &ox) == SLP_SUCCESS);
+            /* (a scalar is as the ring has it, unless it varies) */
+            CHECK(plan->args[0].form == form && plan->args[1].form == form);
+            CHECK(plan->args[2].form == (batch ? form : SLP_FORM_PLAIN));
+            /* (chosen again, it is the same) */
+            CHECK(slp_plan(plan, c, p, &ox) == SLP_SUCCESS && plan->args[0].form == form);
+
+            /* as the code for it has it, for the host: on data that is packed and unpacked */
+            if (c->host.arch != SLP_ARCH_UNKNOWN)
+            {
+                ulong v[3][9], d[3][9], w[3], ww[3];
+                int64_t nr = batch ? 3 : 1;
+                void * args[6];
+
+                CHECK(slp_plan(plan, c, p, NULL) == SLP_SUCCESS);
+                CHECK(slp_compile_plan(f, c, p, plan) == SLP_SUCCESS);
+                for (j = 0; j < 9; j++)
+                    GR_MUST_SUCCEED(gr_randtest(v[j / 3] + 3 * (j % 3), state, ctx));
+                for (j = 0; j < 3; j++)
+                    slp_pack(d[j], plan->args + j, v[j], 1, 1, nr, ctx);
+                args[0] = d[0];
+                args[1] = d[1];
+                for (j = 0; j < 3; j++)
+                    args[2 + j] = batch ? (j == 0) ? (void *) d[2] : (void *) &nr : (void *) (d[2] + j);
+                ((_plan_boxed_fn) f->boxed)(NULL, args);
+                slp_unpack(v[0], 1, d[0], plan->args, 1, nr, ctx);
+                for (j = 0; j < nr; j++)
+                {
+                    GR_MUST_SUCCEED(gr_set(w, v[1] + 3 * j, ctx));
+                    for (k = 0; k < 16 && !sum; k++)
+                        GR_MUST_SUCCEED(gr_sqr(w, w, ctx));
+                    GR_MUST_SUCCEED(sum ? gr_add(ww, w, v[2] + 3 * j, ctx) : gr_mul(ww, w, v[2] + 3 * j, ctx));
+                    CHECK(memcmp(ww, v[0] + 3 * j, sizeof(ww)) == 0);
+                }
+            }
+
+            /* what the caller says is kept: all as in p, */
+            for (j = 0; j < 3; j++)
+                slp_plan_fix_native(plan, j);
+            CHECK(slp_plan(plan, c, p, &ox) == SLP_SUCCESS);
+            for (j = 0; j < 3; j++)
+                CHECK(plan->args[j].form == SLP_FORM_PLAIN);
+            /* or one array in the form, where the ring has it, */
+            slp_layout_native(l, SLP_MAIN, ctx, 1);
+            l->form = SLP_FORM_MONTGOMERY;
+            slp_plan_fix(plan, 1, l);
+            CHECK(slp_plan(plan, c, p, &ox) == (odd ? SLP_SUCCESS : SLP_ERR_UNSUPPORTED));
+            CHECK(plan->args[1].form == SLP_FORM_MONTGOMERY && (!odd || plan->args[0].form == SLP_FORM_PLAIN));
+            /* which a scalar that is passed is not, */
+            slp_plan_fix_native(plan, 1);
+            l->shared = batch;
+            slp_plan_fix(plan, 2, l);
+            CHECK(slp_plan(plan, c, p, &ox) == (odd ? SLP_ERR_ARG : SLP_ERR_UNSUPPORTED));
+            /* and there is no other */
+            l->shared = 0;
+            l->form = 2;
+            slp_plan_fix(plan, 1, l);
+            CHECK(slp_plan(plan, c, p, &ox) == SLP_ERR_UNSUPPORTED);
+            slp_plan_clear(plan);
+        }
+
+        /* the argument of a program */
+        p->args[1].form = SLP_FORM_MONTGOMERY;
+        CHECK(slp_verify(NULL, p) == (odd ? SLP_SUCCESS : SLP_ERR_ARG));
+        if (odd)
+        {
+            char * str;
+
+            GR_MUST_SUCCEED(slp_get_str(&str, p));
+            CHECK(strstr(str, " as montgomery") != NULL);
+            flint_free(str);
+            slp_plan_init(plan, p, 0);
+            slp_plan_fix_native(plan, 1);
+            CHECK(slp_plan(plan, c, p, &ox) == SLP_SUCCESS && plan->args[1].form == SLP_FORM_MONTGOMERY);
+            slp_plan_clear(plan);
+        }
+        p->args[1].form = 2;
+        CHECK(slp_verify(NULL, p) == SLP_ERR_ARG);
+        p->args[1].form = SLP_FORM_PLAIN;
+        p->args[2].form = SLP_FORM_MONTGOMERY;
+        CHECK(slp_verify(NULL, p) == SLP_ERR_ARG);
         slp_code_clear(f);
         slp_clear(p);
         gr_ctx_clear(ctx);

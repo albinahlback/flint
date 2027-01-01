@@ -60,7 +60,7 @@ _verify_body(slp_srcptr p)
 
     /* only scalars, as the ring has them */
     for (ix = 0; ix < p->nr_args; ix++)
-        if (p->args[ix].is_array || p->args[ix].word != 0)
+        if (p->args[ix].is_array || p->args[ix].word != 0 || p->args[ix].form != SLP_FORM_PLAIN)
             return SLP_ERR_ARG;
     return (p->nr_arrs == 0) ? SLP_SUCCESS : SLP_ERR_ARRAY;
 }
@@ -120,6 +120,9 @@ _verify_tables(slp_srcptr p)
             return SLP_ERR_ARG;
 
         type = a->is_array ? p->arrs[a->idx].type : p->vals[a->idx].type;
+        if (a->form != SLP_FORM_PLAIN && (a->form != SLP_FORM_MONTGOMERY || !a->is_array || type != SLP_MAIN
+                || !_slp_form_fits(p->ctx)))
+            return SLP_ERR_ARG;
         if (a->word != 0 && (type != SLP_MAIN || (a->word != 8 && a->word != 16 && a->word != 32)
                 || (a->word >= _slp_ctx_limb(p->ctx) && !(a->is_array && _slp_word_fits(p->ctx, a->word)))))
             return SLP_ERR_ARG;

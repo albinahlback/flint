@@ -109,12 +109,15 @@ _varies(const slp_batch_struct * o, slp_arr arr)
 }
 
 /* Gives the array of argument k of q, if it is of MAIN elements, the word
- * of l. */
+ * and form of l. */
 static void
 _set_word(slp_ptr q, slong k, slp_layout_srcptr l)
 {
     if (q->arrs[q->args[k].idx].type == SLP_MAIN)
+    {
         q->args[k].word = _slp_layout_word(l, q->ctx);
+        q->args[k].form = l->form;
+    }
 }
 
 /* Declares the arguments of q, and returns m. */
