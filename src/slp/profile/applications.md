@@ -183,8 +183,8 @@ and scheduling.
 
 | Kernel | Where it is used | Reference | Bound's dominant term | Status |
 |---|---|---|---|---|
-| F_p^2, F_p^6, F_p^12 mul/sqr, cyclotomic squaring, Frobenius over 4- and 6-limb Montgomery fields | BN254, BLS12-381 pairings | blst, mcl | base-field products (Karatsuba counts) x Montgomery bound | in p-bench (F_p^2 and F_p^12 mul of BLS12-381, against blst) |
-| elliptic-curve point add/double (Jacobian, projective; EFD formulas), Montgomery ladder | ECDSA, X25519, MSM in ZK, ECM factoring | blst, OpenSSL, FLINT ECM | field products per EFD counts | in p-bench (G1 doubling, against blst) |
+| F_p^2, F_p^6, F_p^12 mul/sqr, cyclotomic squaring, Frobenius over 4- and 6-limb Montgomery fields | BN254, BLS12-381 pairings | blst, mcl | base-field products (Karatsuba counts) x Montgomery bound | in p-bench (F_p^2 and F_p^12 mul of BLS12-381, on limbs and over mpn_mod, against blst) |
+| elliptic-curve point add/double (Jacobian, projective; EFD formulas), Montgomery ladder | ECDSA, X25519, MSM in ZK, ECM factoring | blst, OpenSSL, FLINT ECM | field products per EFD counts | in p-bench (G1 doubling, on limbs and over mpn_mod, against blst) |
 | fq_nmod multiply (polynomial mul + reduction mod the defining polynomial), degree 2..16 | finite fields of prime power order | FLINT fq_nmod | d^2 (or Karatsuba) word products + reduction | in p-bench (d = 4, 8, against FLINT) |
 | GF(2^8) arithmetic by tables (Reed–Solomon encoding) | storage, coding theory | ISA-L | table loads | now (limbs of 8 bits); needs table lookups in vectors (pshufb/tbl) to compete |
 | polynomial mul of fixed degree (schoolbook, Karatsuba d = 4..32) over Z/p, doubles, limbs; division by a monic polynomial; Taylor shift | nmod_poly, fmpz_poly, arb_poly basecases | FLINT | products | now |
@@ -1294,6 +1294,88 @@ the M4: see "Residues of several limbs".)  FLINT's fq_nmod_mul is 1.2 to 2.5 tim
 - **SIMD**: the C compilers' 4 x 4 products of doubles are vectorised
   (twice as fast); the JIT is at the scalar bound for dmat.
 
+## Kernels over n of several limbs, and with functions, in p-bench
+
+`p-bench mm`, or by name.  Each has a row for every version: the JIT's code for plain arrays and for those in
+Montgomery's form (* the one that slp_plan chooses), with no functions called and with all, the C compilers' for the
+program lowered to limbs (functions as static functions of C, which they inline or not), FLINT's functions, blst's
+where its fields are the same, and for F_p^12 a program written by hand on limbs.  All are checked against slp_run.
+
+The bound (_mm_bounds) is for the algorithm named: schoolbook products and squares, Montgomery's reduction, one for
+each sum of products; over the multipliers, the additions with carry (not on Zen 4) and the issue width.  Loads,
+stores, moves and corrections of sums are not counted.  The latency of a reduced product is at least three multiplications, a carry
+through its limbs and a select.
+
+| Kernel | Operations (products, squares, reductions) |
+|---|---|
+| mm_mul, mm_sqr | 1, 0, 1; 0, 1, 1 |
+| mm_vmul, mm_vpow (32 independent elements; x^65537) | for each 1, 0, 1; 1, 16, 17 |
+| mm_dot (32 terms) | 32, 0, 1 |
+| mm_inv (x^(n - 2) by digits of 4 bits; functions x^16 y and x^16) | by n: some bits / 4, bits, and their sum |
+| mm_fp2; mm_dbl (dbl-2009-l) | 3, 0, 2; 2, 5, 6 |
+| mm_fp12 (functions: products in F_p^2 and F_p^6) | 54, 0, 12 |
+
+Cycles by call, or by element for mm_v* and mm_dot (2027-01-01; Apple clang 21 and gcc 16 on the M4, clang 23 and gcc 16
+on Golden Cove).  In bold the form slp_plan chose, which the C has too:
+
+M4:
+
+| Kernel | bits | bound | JIT, plain | Montgomery | clang | gcc | FLINT | blst |
+|---|---|---|---|---|---|---|---|---|
+| mm_mul | 127 | 6.0 | 11.7 | **8.3** | 8.4 | 12.4 | 19.0 | |
+| | 255 | 22.7 | 42.6 | **34.8** | 38.5 | 61.5 | 114 | 32.2 |
+| | 381 | 50.0 | 69.4 | **73.9** | 85.0 | 124 | 138 | 59.3 |
+| mm_sqr | 381 | 40.7 | 61.3 | **61.3** | 68.4 | 131 | 131 | 62.4 |
+| mm_vmul | 381 | 50.0 | 68.0 | **71.3** | 84.7 | 122 | 190 | 65.2 |
+| mm_vpow | 127 | 91.3 | 137 | **125** | 372 | 484 | 1121 | |
+| | 255 | 326 | 514 | **494** | 728 | 1306 | 2144 | 914 |
+| | 381 | 700 | 1058 | **1064** | 1406 | 2264 | 3051 | 1347 |
+| mm_dot | 255 | 11.0 | **12.9** | 13.2 | 18.2 | 20.4 | 24.1 | |
+| | 381 | 24.8 | **28.0** | 28.0 | 41.7 | 51.8 | 39.7 | |
+| mm_inv | 255 | 6373 | 16298 | **16273** | 16767 | 25751 | 2398 | 3853 |
+| | 381 | 20540 | **38880** | 42235 | 49448 | 57168 | 3444 | 6864 |
+| mm_fp2 | 381 | 128 | **197** | 211 | 254 | 328 | 496 | 214 |
+| mm_dbl | 381 | 290 | 557 | **553** | 572 | 1001 | 1175 | 649 |
+| mm_fp12 | 63 | 100 | 318 | | 908 | 712 | 386 | |
+| | 381 | 1876 | **3348** | 3528 | 5395 | 6290 | 11178 | 3969 |
+
+Golden Cove:
+
+| Kernel | bits | bound | JIT, plain | Montgomery | clang | gcc | FLINT | blst |
+|---|---|---|---|---|---|---|---|---|
+| mm_mul | 127 | 10.0 | 17.8 | **12.5** | 13.7 | 19.1 | 26.9 | |
+| | 255 | 36.0 | 82.4 | **52.2** | 62.5 | 87.2 | 110 | 52.5 |
+| | 381 | 78.0 | 140 | **110** | 117 | 168 | 188 | 106 |
+| mm_sqr | 381 | 63.0 | 113 | **92.6** | 94.8 | 141 | 181 | 106 |
+| mm_vmul | 381 | 78.0 | 171 | **110** | 327 | 166 | 197 | 110 |
+| mm_vpow | 127 | 154 | 218 | **201** | 702 | 745 | 1034 | |
+| | 255 | 516 | 829 | **737** | 2042 | 1642 | 1829 | 1197 |
+| | 381 | 1086 | 2015 | **1816** | 4892 | 3368 | 2812 | 2108 |
+| mm_dot | 255 | 16.6 | 24.0 | **23.1** | 29.6 | 34.1 | 32.1 | |
+| | 381 | 37.3 | 56.1 | **54.8** | 71.6 | 73.9 | 60.9 | |
+| mm_inv | 255 | 10146 | 20246 | **20136** | 24572 | 33225 | 2691 | 5560 |
+| | 381 | 32025 | 54139 | **54184** | 56547 | 87639 | 3965 | 9308 |
+| mm_fp2 | 381 | 192 | 408 | **343** | 360 | 487 | 679 | 332 |
+| mm_dbl | 381 | 442 | 1044 | **803** | 818 | 1177 | 1633 | 983 |
+| mm_fp12 | 63 | 200 | 575 | | 668 | 607 | 699 | |
+| | 381 | 3180 | 6310 | **6014** | 6909 | 8198 | 16204 | 5917 |
+
+- **functions**: for 381 bits, with none called, mm_fp12 takes 3868 (M4) and 9993 (Golden Cove), in 94 and 128 KB of
+  code, and mm_inv 73488 and 70926, in 690 and 900 KB: 1.9 and 1.3 times as long as with the calls that the compiler chose.
+  What it chose is within 2% of the better of none and all, or faster than both (mm_fp12 on the M4, two of three called).
+- **by hand** F_p^12 takes 3230 and 5318, 4% and 12% less than what the compiler makes of the program over Z/nZ.
+- **inverses** are much faster by a gcd, as FLINT and blst do: mm_inv is there as a long chain with calls, not as a way to
+  invert.
+- **mm_vpow** is where iterations in turns show: blst and the C compilers do one element after the other.
+- **slp_plan** takes Montgomery's form for mm_mul and mm_vmul of 381 bits on the M4, 5 to 6% slower than plain.
+- clang takes three times as long for an element of mm_vmul on Golden Cove as for a product alone (not looked into).
+- What is left above the bound is least for mm_dot on the M4 (1.1 to 1.2 for 255 and 381 bits), and most where products wait
+  for each other (mm_inv) and in F_p^12 (1.8 and 1.9).
+
+The M4 changes its clock between 3.3 and 4.5 GHz at any time, which moved all figures by up to 30% from one run to the next
+while it was measured once at the start; p-bench now does so before and after each timing of a kernel (not yet of a batch), and runs
+agree to about 3% for the larger ones.  Not timed: Zen 4.
+
 ## Integer kernels in p-bench
 
 Per call, or per word for siphash, xoshiro, pcg64 and udiv7.  ChaCha20
@@ -2173,7 +2255,5 @@ to lose or where strict IEEE matters.
    32 bits, SipHash, xoshiro256**, PCG64, Keccak-f, a 16-element sorting
    network, division by a constant.
 7. (Done.) Batches: see "Batch kernels in p-bench".
-8. To do: programs over Z/nZ with n of several limbs, and with functions, which p-bench has none of:
-   the times above of F_p^12 over mpn_mod, of functions and of iterations in turns are from programs
-   outside of FLINT.  Chains of products (powers, inversions), F_p^2 and F_p^12 with functions, and point
-   doubling over mpn_mod, against blst and FLINT's mpn_mod, would be first.
+8. (Done, against blst, FLINT and a program by hand.) Programs over Z/nZ with n of several limbs, and with functions: see
+   "Kernels over n of several limbs, and with functions, in p-bench".

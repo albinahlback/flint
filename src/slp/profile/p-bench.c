@@ -19,8 +19,8 @@
  * (GMP, or FLINT's hand-written assembly) where there is one.  All are
  * first checked against slp_run, then timed in cycles per limb (loops) or
  * per call (fixed sizes): after spinning a while (the system may have
- * moved this thread to a slow core while it waited for a compiler), the
- * best of several runs of many calls, the versions taking turns; the calls
+ * moved this thread to a slow core while it waited for a compiler), a low
+ * quartile of several runs of many calls, the versions taking turns; the calls
  * are independent but for what they store and load, so that this is their
  * throughput.  Each function is called with its own arguments alone (a
  * reference with n after them), all in registers: called with more, as
@@ -31,7 +31,7 @@
  * before, its first input limb made to depend (with its value unchanged)
  * on the last word of its output, so that it includes forwarding that
  * word from the store to the load, a few cycles (for kernels without
- * these, the first scalar limb, on the word returned).  Cycles are calibrated by
+ * these, the first scalar limb, on the word returned).  Cycles are calibrated, before and after each run, by
  * a chain of dependent adds of a register to itself (adds of an immediate
  * may be folded, as Intel's Golden Cove does, and seem faster than a
  * cycle).  Then the time to compile: the JIT's in microseconds, each C
@@ -56,10 +56,13 @@
  * References outside FLINT are loaded where given: blst's field
  * multiplications from the shared library at SLP_BENCH_BLST (see _blst).
  *
- * After these, kernels done for batches of instances (see _bench_batches).
+ * After these, kernels over Z/nZ with n of several limbs, and with functions
+ * (see _bench_mm), and kernels done for batches of instances (see
+ * _bench_batches).
  *
- *     p-bench            the kernels, and the batches
+ *     p-bench            all kernels, and the batches
  *     p-bench NAME...    the kernels and batches named
+ *     p-bench mm         the kernels over n of several limbs, and with functions
  *     p-bench batch      the batches
  *     p-bench lanes [NAME...]
  *                        batches, for each number of lanes: the estimate of
@@ -90,6 +93,7 @@
 #include "profiler.h"
 #include "ulong_extras.h"
 #include "mpn_extras.h"
+#include "mpn_mod.h"
 #include "nmod_vec.h"
 #include "nmod_poly.h"
 #include "nmod_mat.h"
@@ -173,43 +177,48 @@ _now(void)
 
 static void _warm_up(double ms);
 
-/* Cycles per nanosecond, by a chain of dependent adds of a register to
- * itself (one cycle each), or 0 off arm64 and x86-64. */
+/* Cycles per nanosecond, by a chain of 8 n dependent adds of a register to
+ * itself (see above), or 0 if not known. */
+static double
+_ghz_now(uint64_t n)
+{
+#if defined(__aarch64__) || defined(__x86_64__)
+    uint64_t x = 1, m = n;
+    double t0 = _now();
+
+#if defined(__aarch64__)
+    __asm__ volatile(
+        "1:\n"
+        "add %0, %0, %0\n add %0, %0, %0\n add %0, %0, %0\n add %0, %0, %0\n"
+        "add %0, %0, %0\n add %0, %0, %0\n add %0, %0, %0\n add %0, %0, %0\n"
+        "subs %1, %1, #1\n"
+        "b.ne 1b\n" : "+r" (x), "+r" (m) : : "cc");
+#else
+    __asm__ volatile(
+        "1:\n"
+        "add %0, %0\n add %0, %0\n add %0, %0\n add %0, %0\n"
+        "add %0, %0\n add %0, %0\n add %0, %0\n add %0, %0\n"
+        "sub $1, %1\n"
+        "jnz 1b\n" : "+r" (x), "+r" (m) : : "cc");
+#endif
+    return 8 * (double) n / (_now() - t0);
+#else
+    (void) n;
+    return 0;
+#endif
+}
+
+/* The same, the best of some after warming up. */
 static double
 _ghz(void)
 {
-#if defined(__aarch64__) || defined(__x86_64__)
     double best = 0;
     int r;
 
     _warm_up(200);
     for (r = 0; r < 5; r++)
-    {
-        uint64_t x = 1, n = 10000000;
-        double t0 = _now(), t;
-
-#if defined(__aarch64__)
-        __asm__ volatile(
-            "1:\n"
-            "add %0, %0, %0\n add %0, %0, %0\n add %0, %0, %0\n add %0, %0, %0\n"
-            "add %0, %0, %0\n add %0, %0, %0\n add %0, %0, %0\n add %0, %0, %0\n"
-            "subs %1, %1, #1\n"
-            "b.ne 1b\n" : "+r" (x), "+r" (n) : : "cc");
-#else
-        __asm__ volatile(
-            "1:\n"
-            "add %0, %0\n add %0, %0\n add %0, %0\n add %0, %0\n"
-            "add %0, %0\n add %0, %0\n add %0, %0\n add %0, %0\n"
-            "sub $1, %1\n"
-            "jnz 1b\n" : "+r" (x), "+r" (n) : : "cc");
-#endif
-        t = _now() - t0;
-        best = FLINT_MAX(best, 8e7 / t);
-    }
+        best = FLINT_MAX(best, _ghz_now(10000000));
     return best;
-#else
-    return 0;
-#endif
 }
 
 /* Kernels *******************************************************************/
@@ -4675,19 +4684,67 @@ _warm_up(double ms)
     }
 }
 
-/* t[i] = the nanoseconds a call to f[i] takes, and, if lat is not NULL
- * (and A has words to chain them by), lat[i] = those of a call waiting for
- * the one before (else -1): after warming up, the best of 9 runs of reps
- * calls (about 2 ms a run), the functions taking turns so that changes of
- * clock hit all alike. */
-static void
-_time_all(double * t, double * lat, const bench_fn * f, int nf, bench_args * A)
+/* The functions that _time_all takes, at most, and how often each is run. */
+#define MAX_TIMED 16
+#define TIMED_RUNS 9
+
+/* The cycles that reps calls of F take each, chained or not (see _run_chained), or the nanoseconds if the
+ * clock is not known: by the clock just before and after, as it may change at any time (the M4's does,
+ * between 3.3 and 4.5 GHz).  Sets steady to whether those agree. */
+static double
+_time_one(int * steady, const bench_fn * F, const uint64_t * w, slong reps, int chained, uint64_t * dst,
+        slong dk, const uint64_t * src)
 {
-    const uint64_t * w = A->word;
-    const uint64_t * src;
-    uint64_t * dst;
-    slong reps[8], r, dk;
-    int j, chain = (lat != NULL) && _chain_words(&dst, &dk, &src, A);
+    double g0 = _ghz_now(100000), g1, t0 = _now(), t;
+
+    if (chained)
+        _run_chained(F, w, reps, dst, dk, src);
+    else
+        _run(F, w, reps);
+    t = (_now() - t0) / (double) reps;
+    g1 = _ghz_now(100000);
+    *steady = (fabs(g0 - g1) <= 0.02 * g0);
+    return (g0 > 0) ? t * (g0 + g1) / 2 : t;
+}
+
+/* The lower quartile of the nr times x (sorted here) of which steady is 1, or of all if none is. */
+static double
+_time_of(double * x, const int * steady, int nr)
+{
+    int i, k, n = 0;
+
+    for (i = 0; i < nr; i++)
+        n += steady[i];
+    for (i = k = 0; i < nr; i++)
+        if (n == 0 || steady[i])
+        {
+            double v = x[i];
+            int l;
+
+            for (l = k++; l > 0 && x[l - 1] > v; l--)
+                x[l] = x[l - 1];
+            x[l] = v;
+        }
+    return x[k / 4];
+}
+
+/* t[i] = the cycles (or nanoseconds, see _time_one) a call to f[i] takes, and, if lat is not NULL
+ * (and A[i], its arguments, has words to chain them by), lat[i] = those of a
+ * call waiting for the one before (else -1): after warming up, of some runs of reps
+ * calls (about 2 ms a run), the functions taking turns so that changes of
+ * the machine's state hit all alike. */
+static void
+_time_all(double * t, double * lat, const bench_fn * f, int nf, bench_args * const * A)
+{
+    const uint64_t * src[MAX_TIMED];
+    uint64_t * dst[MAX_TIMED];
+    slong reps[MAX_TIMED], dk[MAX_TIMED];
+    double x[2][MAX_TIMED][TIMED_RUNS];
+    int j, r, c, chain[MAX_TIMED], steady[2][MAX_TIMED][TIMED_RUNS];
+
+    FLINT_ASSERT(nf <= MAX_TIMED);
+    for (j = 0; j < nf; j++)
+        chain[j] = (lat != NULL) && _chain_words(dst + j, dk + j, src + j, A[j]);
 
     _warm_up(200);
 
@@ -4698,30 +4755,25 @@ _time_all(double * t, double * lat, const bench_fn * f, int nf, bench_args * A)
         {
             double t0 = _now();
 
-            _run(f + j, w, reps[j]);
+            _run(f + j, A[j]->word, reps[j]);
             if (_now() - t0 > 2e6 || reps[j] > (WORD(1) << 30))
                 break;
             reps[j] *= 2;
         }
-        t[j] = 1e300;
-        if (lat != NULL)
-            lat[j] = chain ? 1e300 : -1;
     }
 
-    for (r = 0; r < 9; r++)
+    for (r = 0; r < TIMED_RUNS; r++)
         for (j = 0; j < nf; j++)
-        {
-            double t0 = _now();
+            for (c = 0; c <= chain[j]; c++)
+                x[c][j][r] = _time_one(&steady[c][j][r], f + j, A[j]->word, reps[j], c,
+                                       c ? dst[j] : NULL, c ? dk[j] : 0, c ? src[j] : NULL);
 
-            _run(f + j, w, reps[j]);
-            t[j] = FLINT_MIN(t[j], (_now() - t0) / (double) reps[j]);
-            if (chain)
-            {
-                t0 = _now();
-                _run_chained(f + j, w, reps[j], dst, dk, src);
-                lat[j] = FLINT_MIN(lat[j], (_now() - t0) / (double) reps[j]);
-            }
-        }
+    for (j = 0; j < nf; j++)
+    {
+        t[j] = _time_of(x[0][j], steady[0][j], TIMED_RUNS);
+        if (lat != NULL)
+            lat[j] = chain[j] ? _time_of(x[1][j], steady[1][j], TIMED_RUNS) : -1;
+    }
 }
 
 /* The kernels ***************************************************************/
@@ -4765,7 +4817,7 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
     static const slong fixed_sizes[] = { 2, 4, 8 };
     compiler cc[MAX_CC];
     int nr_cc = _compilers(cc, MAX_CC), j;
-    double ghz = _ghz(), unit = (ghz > 0) ? ghz : 1;
+    double ghz = _ghz();
     gr_ctx_t limb, dbl, flt, uint[3], zn;
     slp_compiler_t comp;
     slong ki, si;
@@ -4942,6 +4994,7 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
             /* the times: the JIT, the compilers', the reference */
             {
                 bench_fn all[2 + MAX_CC];
+                bench_args * As[2 + MAX_CC];
                 double t[2 + MAX_CC], lat[2 + MAX_CC];
                 int nf = 0, at[MAX_CC];
 
@@ -4956,33 +5009,35 @@ _bench(const char * dir, flint_rand_t state, int nr_only, char * const * only)
                     all[nf++] = ref;
 
                 _args_reset(&A);
-                _time_all(t, lat, all, nf, &A);
+                for (j = 0; j < nf; j++)
+                    As[j] = &A;
+                _time_all(t, lat, all, nf, As);
 
-                flint_printf("%-9s %5wd %9.2f", K->name, n, t[0] * unit / scale);
+                flint_printf("%-9s %5wd %9.2f", K->name, n, t[0] / scale);
                 for (j = 0; j < nr_cc; j++)
                 {
                     if (fn[j].f != NULL)
-                        flint_printf(" %9.2f", t[at[j]] * unit / scale);
+                        flint_printf(" %9.2f", t[at[j]] / scale);
                     else
                         flint_printf(" %9s", "-");
                 }
                 if (ref.f != NULL)
-                    flint_printf(" %9.2f  %-19s", t[nf - 1] * unit / scale, K->ref_name);
+                    flint_printf(" %9.2f  %-19s", t[nf - 1] / scale, K->ref_name);
                 else
                     flint_printf(" %9s  %-19s", "-", "");
                 if (lat[0] >= 0)
-                    flint_printf(" %9.2f", lat[0] * unit / scale);
+                    flint_printf(" %9.2f", lat[0] / scale);
                 else
                     flint_printf(" %9s", "-");
                 for (j = 0; j < nr_cc; j++)
                 {
                     if (fn[j].f != NULL && lat[at[j]] >= 0)
-                        flint_printf(" %9.2f", lat[at[j]] * unit / scale);
+                        flint_printf(" %9.2f", lat[at[j]] / scale);
                     else
                         flint_printf(" %9s", "-");
                 }
                 if (ref.f != NULL && lat[nf - 1] >= 0)
-                    flint_printf(" %9.2f", lat[nf - 1] * unit / scale);
+                    flint_printf(" %9.2f", lat[nf - 1] / scale);
                 else
                     flint_printf(" %9s", "-");
             }
@@ -5999,6 +6054,1329 @@ _bench_batches(const char * dir, flint_rand_t state, int by_lanes, int nr_only, 
     slp_compiler_clear(comp);
 }
 
+/* Residues of several limbs, and functions **********************************/
+
+/* Programs over gr_ctx_init_mpn_mod, and programs with functions (see
+ * "Functions" in slp.h), each timed in several versions, a row each:
+ *
+ *   - the JIT's code for arrays of plain residues and for arrays in Montgomery's
+ *     form, with * after the one that slp_plan chooses;
+ *   - of a program with functions, for that form, with none of them called, and
+ *     with all (the rows before: those that the compiler chose);
+ *   - the C compilers' code for the program lowered to limbs, for that form and
+ *     with the reductions that the JIT took, its functions as functions of C;
+ *   - a program written by hand on limbs, if there is one (only the
+ *     lowering is then by hand: the JIT compiles it);
+ *   - the same by FLINT's functions, and by blst's, which take Montgomery's form
+ *     (and only for the moduli of BLS12-381).
+ *
+ * All must give what slp_run does, the data converted to the form.  Before them
+ * the bounds: see _mm_bounds. */
+
+/* floor(2^125 pi) + 3, a prime: of no special form */
+static const ulong _mm_p127[2] = { UWORD(0x62633145c06e0eb9), UWORD(0x6487ed5110b4611a) };
+
+/* What a kernel has to do, of residues of k limbs: products, squares,
+ * reductions (of 2 k limbs to k, sums of products being reduced once),
+ * additions of limbs besides those, and the most products that wait for each
+ * other, each reduced. */
+typedef struct
+{
+    double mul, sqr, red, add, seq;
+}
+mm_ops;
+
+typedef struct
+{
+    const char * name;
+    void (* build)(slp_t p, gr_ctx_t ctx, slong n, mm_ops * o);
+    slong k;                    /* limbs of the modulus (1: gr_ctx_init_nmod) */
+    const ulong * mod;
+    slong n;                    /* the elements of a loop, reported by element, or
+                                   0: by call */
+    int len[3];                 /* the elements of rp, ap and bp (0: no bp) */
+    void * (* ref)(void);       /* by FLINT, or NULL, */
+    const char * ref_name;
+    void * (* blst)(slong k);   /* and by blst */
+    const char * blst_name;
+    void (* hand)(slp_t p, gr_ctx_t limb);  /* on limbs, in Montgomery's form, or NULL */
+}
+mm_kernel;
+
+/* rp, ap (, bp) of nr[] elements, and the index 0 */
+static slp_val
+_mm_arrays(slp_t p, slp_arr * arr, const slong * nr)
+{
+    slong k;
+
+    arr[0] = slp_output(p, SLP_MAIN);
+    arr[1] = slp_input(p, SLP_MAIN);
+    if (nr[2] != 0)
+        arr[2] = slp_input(p, SLP_MAIN);
+    for (k = 0; k < 3; k++)
+        if (nr[k] != 0)
+            slp_arr_len(p, arr[k], slp_const_z64(p, nr[k]));
+    return slp_const_z64(p, 0);
+}
+
+/* rp, ap, bp -> rp = ap bp, one element */
+static void
+_build_mm_mul(slp_t p, gr_ctx_t ctx, slong n, mm_ops * o)
+{
+    slp_arr a[3];
+    slp_val i0;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 8, 16, 8);
+    i0 = _mm_arrays(p, a, (slong []) { 1, 1, 1 });
+    slp_store(p, a[0], i0, 0, slp_mul(p, slp_load(p, a[1], i0, 0), slp_load(p, a[2], i0, 0)));
+    *o = (mm_ops) { 1, 0, 1, 0, 1 };
+}
+
+/* rp, ap -> rp = ap^2 */
+static void
+_build_mm_sqr(slp_t p, gr_ctx_t ctx, slong n, mm_ops * o)
+{
+    slp_arr a[3];
+    slp_val i0;
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 8, 16, 8);
+    i0 = _mm_arrays(p, a, (slong []) { 1, 1, 0 });
+    slp_store(p, a[0], i0, 0, slp_sqr(p, slp_load(p, a[1], i0, 0)));
+    *o = (mm_ops) { 0, 1, 1, 0, 1 };
+}
+
+/* rp, ap, bp -> rp[i] = ap[i] bp[i] for i < n, independent */
+static void
+_build_mm_vmul(slp_t p, gr_ctx_t ctx, slong n, mm_ops * o)
+{
+    slp_arr a[3];
+    slp_loop l;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 8);
+    _mm_arrays(p, a, (slong []) { n, n, n });
+    l = slp_loop_begin(p, slp_const_z64(p, n), 1, 1, 0, NULL);
+    slp_loop_independent(p, l);
+    slp_store(p, a[0], l.index, 0, slp_mul(p, slp_load(p, a[1], l.index, 0), slp_load(p, a[2], l.index, 0)));
+    slp_loop_end(p, l, NULL, NULL);
+    *o = (mm_ops) { n, 0, n, 0, 1 };
+}
+
+/* rp, ap -> rp[i] = ap[i]^65537 for i < n, independent: 16 squares and a
+ * product, one after the other */
+static void
+_build_mm_vpow(slp_t p, gr_ctx_t ctx, slong n, mm_ops * o)
+{
+    slp_arr a[3];
+    slp_val x, y;
+    slp_loop l;
+    slong k;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 40, 60, 8);
+    _mm_arrays(p, a, (slong []) { n, n, 0 });
+    l = slp_loop_begin(p, slp_const_z64(p, n), 1, 1, 0, NULL);
+    slp_loop_independent(p, l);
+    x = y = slp_load(p, a[1], l.index, 0);
+    for (k = 0; k < 16; k++)
+        y = slp_sqr(p, y);
+    slp_store(p, a[0], l.index, 0, slp_mul(p, y, x));
+    slp_loop_end(p, l, NULL, NULL);
+    *o = (mm_ops) { n, 16 * n, 17 * n, 0, 17 };
+}
+
+/* rp, ap, bp -> rp[0] = the sum of ap[i] bp[i] for i < n, reduced once */
+static void
+_build_mm_dot(slp_t p, gr_ctx_t ctx, slong n, mm_ops * o)
+{
+    static const ulong zero[MPN_MOD_MAX_LIMBS] = { 0 };
+    slp_arr a[3];
+    slp_val i0, s;
+    slp_loop l;
+
+    slp_init(p, ctx);
+    slp_fit_length(p, 16, 32, 8);
+    i0 = _mm_arrays(p, a, (slong []) { 1, n, n });
+    s = slp_const_main(p, zero);
+    l = slp_loop_begin(p, slp_const_z64(p, n), 1, 1, 1, &s);
+    s = slp_mul(p, slp_load(p, a[1], l.index, 0), slp_load(p, a[2], l.index, 0));
+    s = slp_add(p, slp_loop_carried(l, 0), s);
+    slp_loop_end(p, l, &s, &s);
+    slp_store(p, a[0], i0, 0, s);
+    *o = (mm_ops) { n, 0, 1, 2.0 * _slp_ctx_mpn_mod(ctx) * (n - 1), 1 };
+}
+
+/* A call of f, for na values of a and as many of b (or NULL), with nr results. */
+static void
+_mm_call(slp_t p, slp_func f, slp_val * r, slong nr, const slp_val * a, const slp_val * b, slong na)
+{
+    slp_val v[24];
+
+    memcpy(v, a, na * sizeof(slp_val));
+    if (b != NULL)
+        memcpy(v + na, b, na * sizeof(slp_val));
+    slp_fit_length(p, 1, nr, 1 + 2 * na);
+    slp_call(p, r, f, v);
+}
+
+/* The body of a new function, with nr scalars x as its arguments. */
+static slp_ptr
+_mm_body(slp_t p, slp_func * f, slp_val * x, slong nr)
+{
+    slp_ptr g;
+    slong k;
+
+    *f = slp_func_new(p);
+    g = slp_func_body(p, *f);
+    slp_fit_length(g, 200, 300, 200);
+    for (k = 0; k < nr; k++)
+        x[k] = slp_scalar(g, SLP_MAIN);
+    return g;
+}
+
+/* rp, ap -> rp = 1 / ap, as ap^(n - 2) for the prime n: its digits of 4 bits from the top, with a function
+ * for x^16 y (and one for x^16), and ap^j for j < 16 first */
+static void
+_build_mm_inv(slp_t p, gr_ctx_t ctx, slong n, mm_ops * o)
+{
+    slong nl = _slp_ctx_mpn_mod(ctx), i, k;
+    slp_func f[2];
+    slp_val i0, t[16], x[2];
+    slp_arr a[3];
+    ulong e[MPN_MOD_MAX_LIMBS];
+    unsigned used = 0;
+    slp_ptr g;
+
+    (void) n;
+    mpn_sub_1(e, MPN_MOD_CTX_MODULUS(ctx), nl, 2);
+
+    slp_init(p, ctx);
+    for (k = 0; k < 2; k++)
+    {
+        g = _mm_body(p, f + k, x, 2 - k);
+        for (i = 0; i < 4; i++)
+            x[0] = slp_sqr(g, x[0]);
+        if (k == 0)
+            x[0] = slp_mul(g, x[0], x[1]);
+        slp_return_n(g, x, 1);
+    }
+
+    slp_fit_length(p, 30, 60, 8);
+    i0 = _mm_arrays(p, a, (slong []) { 1, 1, 0 });
+    *o = (mm_ops) { 0, 0, 0, 0, 0 };
+    t[1] = slp_load(p, a[1], i0, 0);
+    for (k = 2; k < 16; k++)
+        t[k] = (k % 2 == 0) ? slp_sqr(p, t[k / 2]) : slp_mul(p, t[k - 1], t[1]);
+
+    i = 16 * nl - 1;
+#define DIGIT(i) ((e[(i) / 16] >> (4 * ((i) % 16))) & 15)
+    while (DIGIT(i) == 0)
+        i--;
+    x[0] = t[DIGIT(i)];
+    used |= 1 << DIGIT(i);
+    for (i--; i >= 0; i--)
+    {
+        int zero = (DIGIT(i) == 0);
+
+        used |= 1 << DIGIT(i);
+        x[1] = zero ? x[0] : t[DIGIT(i)];
+        slp_fit_length(p, 1, 1, 3);
+        slp_call(p, x, f[zero], x);
+        o->sqr += 4;
+        o->mul += !zero;
+        o->red += 5 - zero;
+        o->seq += 5 - zero;
+    }
+#undef DIGIT
+    /* the powers that are used, or that one used is made of */
+    for (k = 15; k > 1; k--)
+        if ((used >> k) & 1)
+        {
+            used |= 1 << ((k % 2 == 0) ? k / 2 : k - 1);
+            o->sqr += (k % 2 == 0);
+            o->mul += (k % 2 != 0);
+            o->red++;
+        }
+    slp_fit_length(p, 2, 2, 4);
+    slp_store(p, a[0], i0, 0, x[0]);
+}
+
+/* The tower of _build_fpk_mul over any ring, elements of it as one value each, with functions for
+ * the products in F_p^2 (M) and F_p^6 (W).  When to reduce is the compiler's choice. */
+
+/* r = a b in F_p^2 */
+static void
+_mm_fp2(slp_t p, slp_val * r, const slp_val * a, const slp_val * b)
+{
+    slp_val t0 = slp_mul(p, a[0], b[0]), t1 = slp_mul(p, a[1], b[1]), t2;
+
+    t2 = slp_mul(p, slp_add(p, a[0], a[1]), slp_add(p, b[0], b[1]));
+    r[0] = slp_sub(p, t0, t1);
+    r[1] = slp_sub(p, slp_sub(p, t2, t0), t1);
+}
+
+static void
+_mm_add(slp_t p, slp_val * r, const slp_val * a, const slp_val * b, slong nr)
+{
+    slong k;
+
+    for (k = 0; k < nr; k++)
+        r[k] = slp_add(p, a[k], b[k]);
+}
+
+static void
+_mm_sub(slp_t p, slp_val * r, const slp_val * a, const slp_val * b, slong nr)
+{
+    slong k;
+
+    for (k = 0; k < nr; k++)
+        r[k] = slp_sub(p, a[k], b[k]);
+}
+
+/* r = (u + 1) a */
+static void
+_mm_xi(slp_t p, slp_val * r, const slp_val * a)
+{
+    slp_val t = slp_sub(p, a[0], a[1]);
+
+    r[1] = slp_add(p, a[0], a[1]);
+    r[0] = t;
+}
+
+/* r = a b in F_p^6, by M */
+static void
+_mm_fp6(slp_t p, slp_func M, slp_val * r, const slp_val * a, const slp_val * b)
+{
+    slp_val t[6], x[2], y[2], z[2];
+    slong k;
+
+    for (k = 0; k < 6; k += 2)
+        _mm_call(p, M, t + k, 2, a + k, b + k, 2);
+
+    _mm_add(p, x, a + 2, a + 4, 2);
+    _mm_add(p, y, b + 2, b + 4, 2);
+    _mm_call(p, M, z, 2, x, y, 2);
+    _mm_sub(p, z, z, t + 2, 2);
+    _mm_sub(p, z, z, t + 4, 2);
+    _mm_xi(p, z, z);
+    _mm_add(p, r, t, z, 2);
+
+    _mm_add(p, x, a, a + 2, 2);
+    _mm_add(p, y, b, b + 2, 2);
+    _mm_call(p, M, z, 2, x, y, 2);
+    _mm_sub(p, z, z, t, 2);
+    _mm_sub(p, z, z, t + 2, 2);
+    _mm_xi(p, x, t + 4);
+    _mm_add(p, r + 2, z, x, 2);
+
+    _mm_add(p, x, a, a + 4, 2);
+    _mm_add(p, y, b, b + 4, 2);
+    _mm_call(p, M, z, 2, x, y, 2);
+    _mm_sub(p, z, z, t, 2);
+    _mm_sub(p, z, z, t + 4, 2);
+    _mm_add(p, r + 4, z, t + 2, 2);
+}
+
+/* rp, ap, bp -> rp = ap bp in F_p^2 */
+static void
+_build_mm_fp2(slp_t p, gr_ctx_t ctx, slong n, mm_ops * o)
+{
+    slong k = FLINT_MAX(_slp_ctx_mpn_mod(ctx), 1), i;
+    slp_val i0, a[2], b[2], r[2];
+    slp_arr arr[3];
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 20, 40, 20);
+    i0 = _mm_arrays(p, arr, (slong []) { 2, 2, 2 });
+    for (i = 0; i < 2; i++)
+    {
+        a[i] = slp_load(p, arr[1], i0, (int32_t) i);
+        b[i] = slp_load(p, arr[2], i0, (int32_t) i);
+    }
+    _mm_fp2(p, r, a, b);
+    for (i = 0; i < 2; i++)
+        slp_store(p, arr[0], i0, (int32_t) i, r[i]);
+    /* (2 sums of factors, 3 of products) */
+    *o = (mm_ops) { 3, 0, 2, 8 * k, 1 };
+}
+
+/* rp, ap, bp -> rp = ap bp in F_p^12 */
+static void
+_build_mm_fp12(slp_t p, gr_ctx_t ctx, slong n, mm_ops * o)
+{
+    slong k = FLINT_MAX(_slp_ctx_mpn_mod(ctx), 1), i;
+    slp_val i0, a[12], b[12], r[12], t0[6], t1[6], x[6], y[6], z[6];
+    slp_arr arr[3];
+    slp_func M, W;
+    slp_ptr g;
+
+    (void) n;
+    slp_init(p, ctx);
+    g = _mm_body(p, &M, x, 4);
+    _mm_fp2(g, r, x, x + 2);
+    slp_return_n(g, r, 2);
+    g = _mm_body(p, &W, a, 12);
+    _mm_fp6(g, M, r, a, a + 6);
+    slp_return_n(g, r, 6);
+
+    slp_fit_length(p, 150, 200, 60);
+    i0 = _mm_arrays(p, arr, (slong []) { 12, 12, 12 });
+    for (i = 0; i < 12; i++)
+    {
+        a[i] = slp_load(p, arr[1], i0, (int32_t) i);
+        b[i] = slp_load(p, arr[2], i0, (int32_t) i);
+    }
+
+    _mm_call(p, W, t0, 6, a, b, 6);
+    _mm_call(p, W, t1, 6, a + 6, b + 6, 6);
+    _mm_add(p, x, a, a + 6, 6);
+    _mm_add(p, y, b, b + 6, 6);
+    _mm_call(p, W, z, 6, x, y, 6);
+    _mm_sub(p, z, z, t0, 6);
+    _mm_sub(p, r + 6, z, t1, 6);
+    _mm_xi(p, x, t1 + 4);
+    memcpy(x + 2, t1, 4 * sizeof(slp_val));
+    _mm_add(p, r, t0, x, 6);
+
+    slp_fit_length(p, 12, 0, 48);
+    for (i = 0; i < 12; i++)
+        slp_store(p, arr[0], i0, (int32_t) i, r[i]);
+    /* F_p^6: 6 M, 12 sums of factors and 22 of products; here 3 of those, 12 and 20 */
+    *o = (mm_ops) { 54, 0, 12, (3 * (6 * 8 + 12 + 44) + 12 + 40) * k, 1 };
+}
+
+/* rp, ap -> rp = 2 ap in G1, as _build_g1_dbl */
+static void
+_build_mm_dbl(slp_t p, gr_ctx_t ctx, slong n, mm_ops * o)
+{
+    slong nl = _slp_ctx_mpn_mod(ctx), k;
+    slp_val i0, x, y, z, A, B, C, D, E, X3, Y3, Z3;
+    slp_arr a[3];
+
+    (void) n;
+    slp_init(p, ctx);
+    slp_fit_length(p, 60, 80, 20);
+    i0 = _mm_arrays(p, a, (slong []) { 3, 3, 0 });
+    x = slp_load(p, a[1], i0, 0);
+    y = slp_load(p, a[1], i0, 1);
+    z = slp_load(p, a[1], i0, 2);
+
+    A = slp_sqr(p, x);
+    B = slp_sqr(p, y);
+    C = slp_sqr(p, B);
+    D = slp_sub(p, slp_sub(p, slp_sqr(p, slp_add(p, x, B)), A), C);
+    D = slp_add(p, D, D);
+    E = slp_add(p, slp_add(p, A, A), A);
+    X3 = slp_sub(p, slp_sub(p, slp_sqr(p, E), D), D);
+    Z3 = slp_mul(p, slp_add(p, z, z), y);
+    for (k = 0; k < 3; k++)
+        C = slp_add(p, C, C);
+    Y3 = slp_sub(p, slp_mul(p, E, slp_sub(p, D, X3)), C);
+
+    slp_store(p, a[0], i0, 0, X3);
+    slp_store(p, a[0], i0, 1, Y3);
+    slp_store(p, a[0], i0, 2, Z3);
+    /* C only goes into sums: 6 reductions.  One after the other: B, D, X3 and Y3.  The sums: of k limbs x + B,
+       3 A (2), 2 D, 2 z, D - X3; of 2 k limbs 2 in D, 1 in X3, 8 C by a shift and 1 in Y3 */
+    *o = (mm_ops) { 2, 5, 6, (6 + 2 * 5) * nl, 4 };
+}
+
+/* The product in F_p^12 on limbs, by hand ***/
+
+/* With what the compiler has for itself to work on integers of several limbs (words.c): all products unreduced,
+ * their sums too, and 12 reductions of Montgomery's, with functions for the unreduced products in
+ * F_p^2 (M) and F_p^6 (W) and for the reduction (R).  Values are in [-neg, pos] times p or p^2. */
+
+typedef struct
+{
+    slp_words_ctx_struct o[1];
+    slp_func M, R, W;
+}
+hand_ctx;
+
+static ulong _hand_p2[2 * FP];
+
+/* r = c p, or c p^2 if sq; returns its limbs */
+static slong
+_hand_mulp(ulong * r, ulong c, int sq)
+{
+    slong n = sq ? 2 * FP : FP;
+
+    r[n] = mpn_mul_1(r, sq ? _hand_p2 : _bls381_p, n, c);
+    for (n++; n > 0 && r[n - 1] == 0; n--)
+        ;
+    return n;
+}
+
+/* x = the integer of n limbs, 12 or 6, in [-neg, pos] times p^2 or p */
+static void
+_hand_set(hand_ctx * H, slp_words_struct * x, const slp_val * limb, slong n, ulong neg, ulong pos)
+{
+    ulong s[2 * FP + 1], t[2 * FP + 1];
+    slong sn = _hand_mulp(s, neg, n == 2 * FP), tn = _hand_mulp(t, pos, n == 2 * FP);
+
+    _slp_words_set(x, H->o, limb, n, s, sn, t, tn);
+}
+
+/* r = x + y and x - y, unreduced, and x + y mod p */
+#define HADD(r, x, y) _slp_words_add(r, H->o, x, y, 2 * FP)
+#define HSUB(r, x, y) _slp_words_sub(r, H->o, x, y, 2 * FP)
+
+static void
+_hand_addp(hand_ctx * H, slp_words_struct * r, const slp_words_struct * x, const slp_words_struct * y)
+{
+    _slp_words_add(r, H->o, x, y, FP);
+    _slp_words_correct(r, H->o, r, _bls381_p, FP, FP);
+}
+
+/* The limbs of the n integers x in v, nl each. */
+static void
+_hand_limbs(slp_val * v, const slp_words_struct * x, slong n, slong nl)
+{
+    slong k;
+
+    for (k = 0; k < n; k++)
+        memcpy(v + k * nl, x[k].limb, nl * sizeof(slp_val));
+}
+
+/* The ranges of the results of M and W, and of what R takes (all ways). */
+static const ulong _hand_m_neg[2] = { 1, 0 }, _hand_m_pos[2] = { 1, 2 };
+static const ulong _hand_w_neg[6] = { 6, 7, 8, 8, 4, 4 }, _hand_w_pos[6] = { 8, 7, 8, 8, 4, 4 };
+#define HAND_BIAS 26
+
+/* r = f(a, b) for a and b of n elements, in the ranges neg and pos times p^2 */
+static void
+_hand_call(hand_ctx * H, slp_func f, slp_words_struct * r, const slp_words_struct * a,
+        const slp_words_struct * b, slong n, const ulong * neg, const ulong * pos)
+{
+    slp_val v[12 * FP], u[12 * FP];
+    slong k;
+
+    _hand_limbs(v, a, n, FP);
+    _hand_limbs(v + n * FP, b, n, FP);
+    slp_fit_length(H->o->q, 1, 2 * n * FP, 2 * n * FP + 1);
+    slp_call(H->o->q, u, f, v);
+    for (k = 0; k < n; k++)
+        _hand_set(H, r + k, u + 2 * FP * k, 2 * FP, neg[k], pos[k]);
+}
+
+static void
+_hand_m(hand_ctx * H, slp_words_struct * r, const slp_words_struct * a, const slp_words_struct * b)
+{
+    slp_words_struct t0, t1, x, y;
+
+    _slp_words_mul(&t0, H->o, a, b, 2 * FP);
+    _slp_words_mul(&t1, H->o, a + 1, b + 1, 2 * FP);
+    _slp_words_add(&x, H->o, a, a + 1, FP);
+    _slp_words_add(&y, H->o, b, b + 1, FP);
+    _slp_words_mul(r + 1, H->o, &x, &y, 2 * FP);
+    HSUB(r, &t0, &t1);
+    HSUB(r + 1, r + 1, &t0);
+    HSUB(r + 1, r + 1, &t1);
+}
+
+static void
+_hand_w(hand_ctx * H, slp_words_struct * r, const slp_words_struct * a, const slp_words_struct * b)
+{
+    static const int ii[3] = { 2, 0, 0 }, jj[3] = { 4, 2, 4 };
+    slp_words_struct t[6], x[2], y[2], z[2], h;
+    slong k, i;
+
+    for (k = 0; k < 6; k += 2)
+        _hand_call(H, H->M, t + k, a + k, b + k, 2, _hand_m_neg, _hand_m_pos);
+    for (k = 0; k < 3; k++)
+    {
+        for (i = 0; i < 2; i++)
+        {
+            _hand_addp(H, x + i, a + ii[k] + i, a + jj[k] + i);
+            _hand_addp(H, y + i, b + ii[k] + i, b + jj[k] + i);
+        }
+        _hand_call(H, H->M, z, x, y, 2, _hand_m_neg, _hand_m_pos);
+        for (i = 0; i < 2; i++)
+        {
+            HSUB(z + i, z + i, t + ii[k] + i);
+            HSUB(z + i, z + i, t + jj[k] + i);
+        }
+        if (k == 0)
+        {
+            HSUB(&h, z, z + 1);
+            HADD(r + 1, z, z + 1);
+            HADD(r, &h, t);
+            HADD(r + 1, r + 1, t + 1);
+        }
+        else if (k == 1)
+        {
+            HADD(r + 2, z, t + 4);
+            HSUB(r + 2, r + 2, t + 5);
+            HADD(r + 3, z + 1, t + 4);
+            HADD(r + 3, r + 3, t + 5);
+        }
+        else
+        {
+            HADD(r + 4, z, t + 2);
+            HADD(r + 5, z + 1, t + 3);
+        }
+    }
+}
+
+/* r = x / 2^384 mod p for x in [-HAND_BIAS, HAND_BIAS] p^2 */
+static void
+_hand_r(hand_ctx * H, slp_words_struct * r, const slp_words_struct * x)
+{
+    slp_words_struct c;
+    ulong t[2 * FP + 1];
+    slong n = _hand_mulp(t, HAND_BIAS, 1), k;
+
+    _slp_words_const(&c, H->o, t, n);
+    _slp_words_add(r, H->o, x, &c, 2 * FP);
+    _hand_set(H, r, r->limb, 2 * FP, 0, 2 * HAND_BIAS);
+    /* (p / 2^384 is below 0.102: now below 6.4 p) */
+    _slp_words_redc(r, H->o, r, _bls381_p, FP, FP);
+    for (k = 4; k > 0; k /= 2)
+    {
+        n = _hand_mulp(t, k, 0);
+        _slp_words_correct(r, H->o, r, t, n, FP);
+    }
+}
+
+static void
+_build_hand_fp12(slp_t p, gr_ctx_t limb)
+{
+    slp_arena_struct ar;
+    hand_ctx H[1];
+    slp_words_struct a[12], b[12], r[12], t0[6], t1[6], x[6], y[6];
+    slp_val v[24 * FP], i0;
+    slp_arr arr[3];
+    slong k, i, f;
+
+    _slp_arena_init(&ar);
+    mpn_sqr(_hand_p2, _bls381_p, FP);
+    slp_init(p, limb);
+
+    for (f = 0; f < 3; f++)
+    {
+        static const slong nr_in[3] = { 4 * FP, 2 * FP, 12 * FP }, nr_out[3] = { 4 * FP, FP, 12 * FP };
+        slp_ptr g;
+
+        slp_func * func = (f == 0) ? &H->M : (f == 1) ? &H->R : &H->W;
+
+        *func = slp_func_new(p);
+        g = slp_func_body(p, *func);
+        slp_fit_length(g, 0, nr_in[f], 0);
+        for (k = 0; k < nr_in[f]; k++)
+            v[k] = slp_scalar(g, SLP_MAIN);
+        _slp_words_init(H->o, g, &ar);
+        if (f == 1)
+        {
+            _hand_set(H, a, v, 2 * FP, HAND_BIAS, HAND_BIAS);
+            _hand_r(H, r, a);
+            _hand_limbs(v, r, 1, FP);
+        }
+        else
+        {
+            for (k = 0; k < nr_in[f] / FP; k++)
+                _hand_set(H, a + k, v + k * FP, FP, 0, 1);
+            if (f == 0)
+                _hand_m(H, r, a, a + 2);
+            else
+                _hand_w(H, r, a, a + 6);
+            _hand_limbs(v, r, nr_out[f] / (2 * FP), 2 * FP);
+        }
+        slp_fit_length(g, 1, 0, nr_out[f]);
+        slp_return_n(g, v, nr_out[f]);
+    }
+
+    slp_fit_length(p, 24 * FP, 24 * FP + 20, 0);
+    i0 = _mm_arrays(p, arr, (slong []) { 12 * FP, 12 * FP, 12 * FP });
+    _slp_words_init(H->o, p, &ar);
+    for (k = 0; k < 24; k++)
+    {
+        for (i = 0; i < FP; i++)
+            v[i] = slp_load(p, arr[1 + k / 12], i0, (int32_t) (FP * (k % 12) + i));
+        _hand_set(H, (k < 12) ? a + k : b + (k - 12), v, FP, 0, 1);
+    }
+
+    _hand_call(H, H->W, t0, a, b, 6, _hand_w_neg, _hand_w_pos);
+    _hand_call(H, H->W, t1, a + 6, b + 6, 6, _hand_w_neg, _hand_w_pos);
+    for (k = 0; k < 6; k++)
+    {
+        _hand_addp(H, x + k, a + k, a + 6 + k);
+        _hand_addp(H, y + k, b + k, b + 6 + k);
+    }
+    _hand_call(H, H->W, r + 6, x, y, 6, _hand_w_neg, _hand_w_pos);
+    for (k = 0; k < 6; k++)
+    {
+        HSUB(r + 6 + k, r + 6 + k, t0 + k);
+        HSUB(r + 6 + k, r + 6 + k, t1 + k);
+    }
+    HADD(r, t0, t1 + 4);
+    HSUB(r, r, t1 + 5);
+    HADD(r + 1, t0 + 1, t1 + 4);
+    HADD(r + 1, r + 1, t1 + 5);
+    for (k = 2; k < 6; k++)
+        HADD(r + k, t0 + k, t1 + k - 2);
+
+    for (k = 0; k < 12; k++)
+    {
+        slp_fit_length(p, 1 + FP, FP, 2 * FP + 1 + 4 * FP);
+        slp_call(p, v, H->R, r[k].limb);
+        for (i = 0; i < FP; i++)
+            slp_store(p, arr[0], i0, (int32_t) (FP * k + i), v[i]);
+    }
+    _slp_arena_clear(&ar);
+}
+
+#undef HADD
+#undef HSUB
+
+/* References ***/
+
+/* for FLINT's functions: the ring, its limbs, and the elements of the kernel */
+static gr_ctx_struct * _mm_ctx;
+static slong _mm_k, _mm_n;
+
+static void _mmf_mul(nn_ptr r, nn_srcptr a, nn_srcptr b) { mpn_mod_mul(r, a, b, _mm_ctx); }
+static void _mmf_sqr(nn_ptr r, nn_srcptr a) { mpn_mod_sqr(r, a, _mm_ctx); }
+static void _mmf_inv(nn_ptr r, nn_srcptr a) { GR_MUST_SUCCEED(mpn_mod_inv(r, a, _mm_ctx)); }
+static void _mmf_dot(nn_ptr r, nn_srcptr a, nn_srcptr b) { _mpn_mod_vec_dot(r, NULL, 0, a, b, _mm_n, _mm_ctx); }
+
+static void
+_mmf_vmul(nn_ptr r, nn_srcptr a, nn_srcptr b)
+{
+    slong i;
+
+    for (i = 0; i < _mm_n; i++)
+        mpn_mod_mul(r + i * _mm_k, a + i * _mm_k, b + i * _mm_k, _mm_ctx);
+}
+
+static void
+_mmf_vpow(nn_ptr r, nn_srcptr a)
+{
+    slong i;
+
+    for (i = 0; i < _mm_n; i++)
+        GR_MUST_SUCCEED(mpn_mod_pow_ui(r + i * _mm_k, a + i * _mm_k, 65537, _mm_ctx));
+}
+
+/* The tower and the doubling by FLINT's functions of one residue, each sum reduced, as one writes
+ * them in C: of k limbs, or nmod's for k = 1. */
+
+FLINT_FORCE_INLINE void
+_el_mul(nn_ptr r, nn_srcptr a, nn_srcptr b, slong k)
+{
+    if (k == 1) r[0] = nmod_mul(a[0], b[0], NMOD_CTX(_mm_ctx));
+    else mpn_mod_mul(r, a, b, _mm_ctx);
+}
+
+FLINT_FORCE_INLINE void
+_el_add(nn_ptr r, nn_srcptr a, nn_srcptr b, slong n, slong k)
+{
+    slong i;
+
+    for (i = 0; i < n; i++)
+        if (k == 1) r[i] = nmod_add(a[i], b[i], NMOD_CTX(_mm_ctx));
+        else mpn_mod_add(r + i * k, a + i * k, b + i * k, _mm_ctx);
+}
+
+FLINT_FORCE_INLINE void
+_el_sub(nn_ptr r, nn_srcptr a, nn_srcptr b, slong n, slong k)
+{
+    slong i;
+
+    for (i = 0; i < n; i++)
+        if (k == 1) r[i] = nmod_sub(a[i], b[i], NMOD_CTX(_mm_ctx));
+        else mpn_mod_sub(r + i * k, a + i * k, b + i * k, _mm_ctx);
+}
+
+FLINT_FORCE_INLINE void
+_el_fp2(nn_ptr r, nn_srcptr a, nn_srcptr b, slong k)
+{
+    ulong t0[FP], t1[FP], x[FP], y[FP];
+
+    _el_mul(t0, a, b, k);
+    _el_mul(t1, a + k, b + k, k);
+    _el_add(x, a, a + k, 1, k);
+    _el_add(y, b, b + k, 1, k);
+    _el_mul(r + k, x, y, k);
+    _el_sub(r, t0, t1, 1, k);
+    _el_sub(r + k, r + k, t0, 1, k);
+    _el_sub(r + k, r + k, t1, 1, k);
+}
+
+FLINT_FORCE_INLINE void
+_el_xi(nn_ptr r, nn_srcptr a, slong k)
+{
+    ulong t[FP];
+
+    _el_sub(t, a, a + k, 1, k);
+    _el_add(r + k, a, a + k, 1, k);
+    flint_mpn_copyi(r, t, k);
+}
+
+FLINT_FORCE_INLINE void
+_el_fp6(nn_ptr r, nn_srcptr a, nn_srcptr b, slong k)
+{
+    static const int ii[3] = { 2, 0, 0 }, jj[3] = { 4, 2, 4 };
+    ulong t[6 * FP], x[2 * FP], y[2 * FP], z[3][2 * FP];
+    slong i;
+
+    for (i = 0; i < 6; i += 2)
+        _el_fp2(t + i * k, a + i * k, b + i * k, k);
+    for (i = 0; i < 3; i++)
+    {
+        _el_add(x, a + ii[i] * k, a + jj[i] * k, 2, k);
+        _el_add(y, b + ii[i] * k, b + jj[i] * k, 2, k);
+        _el_fp2(z[i], x, y, k);
+        _el_sub(z[i], z[i], t + ii[i] * k, 2, k);
+        _el_sub(z[i], z[i], t + jj[i] * k, 2, k);
+    }
+    _el_xi(z[0], z[0], k);
+    _el_add(r, t, z[0], 2, k);
+    _el_xi(x, t + 4 * k, k);
+    _el_add(r + 2 * k, z[1], x, 2, k);
+    _el_add(r + 4 * k, z[2], t + 2 * k, 2, k);
+}
+
+FLINT_FORCE_INLINE void
+_el_fp12(nn_ptr r, nn_srcptr a, nn_srcptr b, slong k)
+{
+    ulong t0[6 * FP], t1[6 * FP], x[6 * FP], y[6 * FP], z[6 * FP];
+
+    _el_fp6(t0, a, b, k);
+    _el_fp6(t1, a + 6 * k, b + 6 * k, k);
+    _el_add(x, a, a + 6 * k, 6, k);
+    _el_add(y, b, b + 6 * k, 6, k);
+    _el_fp6(z, x, y, k);
+    _el_sub(z, z, t0, 6, k);
+    _el_sub(r + 6 * k, z, t1, 6, k);
+    _el_xi(x, t1 + 4 * k, k);
+    flint_mpn_copyi(x + 2 * k, t1, 4 * k);
+    _el_add(r, t0, x, 6, k);
+}
+
+static void _mmf_fp2(nn_ptr r, nn_srcptr a, nn_srcptr b) { _el_fp2(r, a, b, FP); }
+static void _mmf_fp12(nn_ptr r, nn_srcptr a, nn_srcptr b) { _el_fp12(r, a, b, FP); }
+static void _mmf_fp12_1(nn_ptr r, nn_srcptr a, nn_srcptr b) { _el_fp12(r, a, b, 1); }
+
+static void
+_mmf_dbl(nn_ptr r, nn_srcptr a)
+{
+    ulong A[FP], B[FP], C[FP], D[FP], E[FP], X3[FP], Z3[FP], t[FP];
+    nn_srcptr x = a, y = a + FP, z = a + 2 * FP;
+    slong i;
+
+    _el_mul(A, x, x, FP);
+    _el_mul(B, y, y, FP);
+    _el_mul(C, B, B, FP);
+    _el_add(t, x, B, 1, FP);
+    _el_mul(D, t, t, FP);
+    _el_sub(D, D, A, 1, FP);
+    _el_sub(D, D, C, 1, FP);
+    _el_add(D, D, D, 1, FP);
+    _el_add(E, A, A, 1, FP);
+    _el_add(E, E, A, 1, FP);
+    _el_mul(X3, E, E, FP);
+    _el_sub(X3, X3, D, 1, FP);
+    _el_sub(X3, X3, D, 1, FP);
+    _el_add(t, z, z, 1, FP);
+    _el_mul(Z3, t, y, FP);
+    for (i = 0; i < 3; i++)
+        _el_add(C, C, C, 1, FP);
+    _el_sub(t, D, X3, 1, FP);
+    _el_mul(r + FP, E, t, FP);
+    _el_sub(r + FP, r + FP, C, 1, FP);
+    flint_mpn_copyi(r, X3, FP);
+    flint_mpn_copyi(r + 2 * FP, Z3, FP);
+}
+
+#define MMF_REF(name) static void * _ref_mmf_##name(void) { return (void *) _mmf_##name; }
+MMF_REF(mul) MMF_REF(sqr) MMF_REF(inv) MMF_REF(dot) MMF_REF(vmul) MMF_REF(vpow)
+MMF_REF(fp2) MMF_REF(fp12) MMF_REF(fp12_1) MMF_REF(dbl)
+#undef MMF_REF
+
+/* blst's, for k = 4 those modulo r, for 6 modulo p */
+static void (* _blst_mul)(ulong *, const ulong *, const ulong *);
+static void (* _blst_sqr)(ulong *, const ulong *);
+
+static void
+_blst_vmul(nn_ptr r, nn_srcptr a, nn_srcptr b)
+{
+    slong i;
+
+    for (i = 0; i < _mm_n; i++)
+        _blst_mul(r + i * _mm_k, a + i * _mm_k, b + i * _mm_k);
+}
+
+static void
+_blst_vpow(nn_ptr r, nn_srcptr a)
+{
+    slong i, j;
+
+    for (i = 0; i < _mm_n; i++)
+    {
+        ulong x[FP];
+
+        _blst_sqr(x, a + i * _mm_k);
+        for (j = 1; j < 16; j++)
+            _blst_sqr(x, x);
+        _blst_mul(r + i * _mm_k, x, a + i * _mm_k);
+    }
+}
+
+/* The function of the field of k limbs, or NULL. */
+static void *
+_blst_field(slong k, const char * fr, const char * fp)
+{
+    return (k == 4) ? _blst(fr) : (k == FP) ? _blst(fp) : NULL;
+}
+
+static void * _ref_blstk_mul(slong k) { return _blst_field(k, "blst_fr_mul", "blst_fp_mul"); }
+static void * _ref_blstk_sqr(slong k) { return _blst_field(k, "blst_fr_sqr", "blst_fp_sqr"); }
+static void * _ref_blstk_inv(slong k) { return _blst_field(k, "blst_fr_inverse", "blst_fp_inverse"); }
+
+static void *
+_ref_blstk_loop(slong k, void * f)
+{
+    _blst_mul = (void (*)(ulong *, const ulong *, const ulong *)) _ref_blstk_mul(k);
+    _blst_sqr = (void (*)(ulong *, const ulong *)) _ref_blstk_sqr(k);
+    return (_blst_mul != NULL && _blst_sqr != NULL) ? f : NULL;
+}
+
+static void * _ref_blstk_vmul(slong k) { return _ref_blstk_loop(k, (void *) _blst_vmul); }
+static void * _ref_blstk_vpow(slong k) { return _ref_blstk_loop(k, (void *) _blst_vpow); }
+
+/* the elements of the loops */
+#define MM_N 32
+#define MM_MUL(k, mod) { "mm_mul", _build_mm_mul, k, mod, 0, { 1, 1, 1 }, \
+        _ref_mmf_mul, "mpn_mod_mul", _ref_blstk_mul, "blst" }
+#define MM_SQR(k, mod) { "mm_sqr", _build_mm_sqr, k, mod, 0, { 1, 1, 0 }, \
+        _ref_mmf_sqr, "mpn_mod_sqr", _ref_blstk_sqr, "blst" }
+#define MM_VMUL(k, mod) { "mm_vmul", _build_mm_vmul, k, mod, MM_N, { MM_N, MM_N, MM_N }, \
+        _ref_mmf_vmul, "mpn_mod_mul", _ref_blstk_vmul, "blst, one by one" }
+#define MM_VPOW(k, mod) { "mm_vpow", _build_mm_vpow, k, mod, MM_N, { MM_N, MM_N, 0 }, \
+        _ref_mmf_vpow, "mpn_mod_pow_ui", _ref_blstk_vpow, "blst, one by one" }
+#define MM_DOT(k, mod) { "mm_dot", _build_mm_dot, k, mod, MM_N, { 1, MM_N, MM_N }, \
+        _ref_mmf_dot, "_mpn_mod_vec_dot" }
+#define MM_INV(k, mod) { "mm_inv", _build_mm_inv, k, mod, 0, { 1, 1, 0 }, \
+        _ref_mmf_inv, "mpn_mod_inv (gcd)", _ref_blstk_inv, "blst (gcd)" }
+static const mm_kernel mm_kernels[] = {
+    MM_MUL(2, _mm_p127), MM_MUL(4, _bls381_r), MM_MUL(6, _bls381_p),
+    MM_SQR(2, _mm_p127), MM_SQR(4, _bls381_r), MM_SQR(6, _bls381_p),
+    MM_VMUL(2, _mm_p127), MM_VMUL(4, _bls381_r), MM_VMUL(6, _bls381_p),
+    MM_VPOW(2, _mm_p127), MM_VPOW(4, _bls381_r), MM_VPOW(6, _bls381_p),
+    MM_DOT(2, _mm_p127), MM_DOT(4, _bls381_r), MM_DOT(6, _bls381_p),
+    MM_INV(2, _mm_p127), MM_INV(4, _bls381_r), MM_INV(6, _bls381_p),
+    { "mm_fp2", _build_mm_fp2, 6, _bls381_p, 0, { 2, 2, 2 },
+        _ref_mmf_fp2, "by mpn_mod_mul", _ref_blst_fp2, "blst" },
+    { "mm_dbl", _build_mm_dbl, 6, _bls381_p, 0, { 3, 3, 0 },
+        _ref_mmf_dbl, "by mpn_mod_mul", _ref_blst_dbl, "blst" },
+    { "mm_fp12", _build_mm_fp12, 1, _nm63, 0, { 12, 12, 12 }, _ref_mmf_fp12_1, "by nmod_mul" },
+    { "mm_fp12", _build_mm_fp12, 6, _bls381_p, 0, { 12, 12, 12 },
+        _ref_mmf_fp12, "by mpn_mod_mul", _ref_blst_fp12, "blst", _build_hand_fp12 },
+};
+#undef MM_MUL
+#undef MM_SQR
+#undef MM_VMUL
+#undef MM_VPOW
+#undef MM_DOT
+#undef MM_INV
+
+#define NR_MM_KERNELS ((slong) (sizeof(mm_kernels) / sizeof(mm_kernels[0])))
+
+/* The least cycles that o takes on the host by the algorithms named here, for residues of k limbs, if calls
+ * overlap (thr) and if each waits for the one before (lat), or 0 where the machine is not known:
+ *
+ *   - a product has k^2 products of limbs, a square k (k + 1) / 2, and Montgomery's reduction
+ *     k^2 and k low ones;
+ *   - adding the 2 k^2 words of a product into 2 k takes 2 k^2 - 2 k additions, for a square k^2 + k - 2
+ *     with the doubling, and for a reduction 2 k^2, and k more and k selects for its correction;
+ *   - all of these take their turn at the multipliers, at the units for carries, and to be issued;
+ *   - a product that is reduced is three multiplications one after the other (its own, that for the quotient, and that
+ *     by n), a carry through k limbs, and a select.
+ *
+ * Loads, stores, moves and corrections of sums are not counted, nor what lat has besides: a word of the
+ * result going through memory to the next call.  Other algorithms may take less, as a gcd does for an
+ * inverse.  (Barrett's reduction takes about as many
+ * products.) */
+static void
+_mm_bounds(double * thr, double * lat, const mm_ops * o, slong k, const slp_target_struct * t)
+{
+    double full = o->mul * k * k + o->sqr * (k * (k + 1) / 2) + o->red * k * k, low = o->red * k, sel = o->red * k;
+    double add = o->mul * (2 * k * k - 2 * k) + o->sqr * (k * k + k - 2) + o->red * (2 * k * k + k) + o->add;
+    double three;
+
+    *thr = *lat = 0;
+    if (t->arch == SLP_ARCH_ARM64)
+    {
+#if defined(__APPLE__)
+        /* M4: 3 multiplications, 4 additions with flags and 6 instructions a cycle */
+        *thr = FLINT_MAX((2 * full + low) / 3, add / 4);
+        *thr = FLINT_MAX(*thr, (2 * full + low + add + sel) / 6);
+        three = 9;
+#else
+        return;
+#endif
+    }
+    else if (t->model == SLP_MODEL_GOLDEN_COVE || t->model == SLP_MODEL_ZEN4)
+    {
+        /* one multiplication and 6 instructions a cycle, and on Golden Cove 2 additions with carry */
+        *thr = FLINT_MAX(full + low, (full + low + add + sel) / 6);
+        if (t->model == SLP_MODEL_GOLDEN_COVE)
+            *thr = FLINT_MAX(*thr, add / 2);
+        three = 10;
+    }
+    else
+        return;
+    *lat = FLINT_MAX(*thr, o->seq * (three + k + 1));
+}
+
+/* A version of a kernel. */
+typedef struct
+{
+    char label[40];
+    bench_fn fn;
+    int form;
+    slong nr_func;          /* functions called, or -1 if not known */
+    slong size;             /* bytes of code, or 0 */
+    double comp;            /* the time to compile, in ms, or -1 */
+    slp_code_t code;
+    void * lib;
+}
+mm_version;
+
+static void
+_mm_args_init(bench_args * A, const mm_kernel * K, int form, flint_rand_t state)
+{
+    slong j, i;
+
+    memset(A, 0, sizeof(*A));
+    A->n = K->k;
+    for (j = 0; j < 3 && K->len[j] != 0; j++)
+    {
+        slp_layout_t l;
+        ulong * x;
+
+        A->nr = j + 1;
+        A->spec[j].kind = (j == 0) ? ARG_OUT : ARG_FIELD;
+        A->len[j] = K->len[j] * K->k;
+        A->bytes[j] = A->len[j] * sizeof(uint64_t);
+        A->arr[j] = flint_calloc(A->len[j], sizeof(uint64_t));
+        A->init[j] = flint_calloc(A->len[j], sizeof(uint64_t));
+        A->word[j] = (uint64_t) (uintptr_t) A->arr[j];
+        A->ptr[j] = A->arr[j];
+        if (j == 0)
+            continue;
+
+        /* (not 0, and below the modulus by the top limb) */
+        x = flint_malloc(A->bytes[j]);
+        for (i = 0; i < A->len[j]; i++)
+            x[i] = (i % K->k == K->k - 1) ? 1 + n_randint(state, K->mod[K->k - 1] - 1) : n_randtest(state);
+        if (slp_layout_native(l, SLP_MAIN, _mm_ctx, 1) != SLP_SUCCESS)
+            flint_abort();
+        l->form = form;
+        slp_pack(A->init[j], l, x, K->len[j], K->len[j], 1, _mm_ctx);
+        flint_free(x);
+    }
+}
+
+/* Compiles p by the JIT into V: what slp_compile does with calls. */
+static void
+_mm_jit(mm_version * V, const char * label, const mm_kernel * K, slp_compiler_t comp, const slp_t p,
+        slp_opts_struct * opts, slp_calls_t calls)
+{
+    double t0;
+    slong r;
+
+    snprintf(V->label, sizeof(V->label), "%s", label);
+    opts->calls = calls;
+    for (r = 0, t0 = _now(); r == 0 || (r < 100 && _now() - t0 < 5e7); r++)
+        if (slp_compile(V->code, comp, p, opts) != SLP_SUCCESS)
+        {
+            flint_printf("%s: not compiled\n", K->name);
+            flint_abort();
+        }
+    V->comp = (_now() - t0) / (double) r / 1e6;
+    V->nr_func = comp->nr_func;
+    V->size = comp->code.len;
+    V->fn.f = V->code->entry;
+}
+
+/* Writes p, over Z/nZ, as C to src: lowered to limbs, in Montgomery's form if redc. */
+static void
+_mm_emit(const char * src, const slp_t p, int redc)
+{
+    slp_arena_struct ar;
+    gr_ctx_t limb;
+    slp_t q;
+    FILE * out = fopen(src, "w");
+    int status, flags = redc ? SLP_MPN_REDC : 0;
+
+    if (p->funcs != NULL && p->funcs->nr != 0)
+        flags |= SLP_MPN_CALLS;
+    if (out == NULL)
+        flint_abort();
+    gr_ctx_init_limb(limb);
+    _slp_arena_init(&ar);
+    slp_init(q, limb);
+    status = _slp_ctx_mpn_mod(p->ctx) ? _slp_lower_mpn_mod(q, p, flags, &ar) : _slp_lower_nmod(q, p, 0, &ar);
+    fprintf(out, "#define SLP_C_RESTRICT restrict\n");
+    slp_emit_c_prelude(out);
+    if (status != SLP_SUCCESS || slp_emit_c(out, q, "kernel") != 0)
+        flint_abort();
+    fclose(out);
+    slp_clear(q);
+    _slp_arena_clear(&ar);
+    gr_ctx_clear(limb);
+}
+
+#define MM_VERSIONS (7 + MAX_CC)
+
+static void
+_bench_mm(const char * dir, const mm_kernel * K, const compiler * cc, int nr_cc, slp_compiler_t comp)
+{
+    gr_ctx_t ctx, limb;
+    slp_t p, h;
+    slp_opts_struct opts[1];
+    slp_target_struct target;
+    slp_plan_t plan;
+    bench_args A[2], * As[MM_VERSIONS];
+    bench_result want[2];
+    bench_fn fn[MM_VERSIONS];
+    mm_version V[MM_VERSIONS];
+    mm_ops ops;
+    double t[MM_VERSIONS], lat[MM_VERSIONS], thr, least, scale = (K->n != 0) ? (double) K->n : 1;
+    int forms = (K->k > 1) ? 2 : 1, form, best, redc = 0, j, nr_args = (K->len[2] != 0) ? 3 : 2;
+    slong nr = 0, k, bits = K->k * FLINT_BITS - flint_clz(K->mod[K->k - 1]);
+    uint64_t ret[2] = { 0, 0 };
+    char src[512];
+
+    gr_ctx_init_limb(limb);
+    if (K->k > 1)
+        GR_MUST_SUCCEED(_gr_ctx_init_mpn_mod(ctx, K->mod, K->k));
+    else
+        gr_ctx_init_nmod(ctx, K->mod[0]);
+    _mm_ctx = ctx;
+    _mm_k = K->k;
+    _mm_n = K->n;
+    for (k = 0; k < MM_VERSIONS; k++)
+    {
+        memset(V + k, 0, sizeof(V[k]));
+        slp_code_init(V[k].code);
+        V[k].nr_func = -1;
+        V[k].comp = -1;
+        V[k].fn.k = nr_args;
+    }
+
+    K->build(p, ctx, K->n, &ops);
+    _bench_target(&target, comp);
+    memset(opts, 0, sizeof(opts));
+    opts->target = &target;
+
+    /* the data, and what is to come of it, in each form */
+    for (form = 0; form < forms; form++)
+    {
+        flint_rand_t state;
+
+        /* (the same residues in each) */
+        flint_rand_init(state);
+        _mm_args_init(A + form, K, form, state);
+        flint_rand_clear(state);
+        _args_reset(A + form);
+        if (form == SLP_FORM_PLAIN)
+        {
+            if (slp_run(ret, p, A->ptr, SLP_RUN_DEBUG) != GR_SUCCESS)
+                flint_abort();
+        }
+        else
+        {
+            slp_layout_t l;
+
+            if (slp_layout_native(l, SLP_MAIN, ctx, 1) != SLP_SUCCESS)
+                flint_abort();
+            l->form = form;
+            slp_pack(A[form].arr[0], l, want[0].w, K->len[0], K->len[0], 1, ctx);
+        }
+        _result(want + form, A + form, ret, 0);
+    }
+    /* the form that slp_plan chooses */
+    slp_plan_init(plan, p, 0);
+    if (slp_plan(plan, comp, p, opts) != SLP_SUCCESS)
+        flint_abort();
+    best = plan->args[1].form;
+    slp_plan_clear(plan);
+
+    for (form = 0; form < forms; form++)
+    {
+        char label[40];
+
+        for (k = 0; k < p->nr_args; k++)
+            p->args[k].form = form;
+        snprintf(label, sizeof(label), "jit%s%s", (forms == 1) ? "" : (form == 0) ? ", plain" : ", Montgomery",
+                (forms == 2 && form == best) ? " *" : "");
+        V[nr].form = form;
+        _mm_jit(V + nr++, label, K, comp, p, opts, SLP_CALLS_DEFAULT);
+        if (form == best)
+            redc = (form == SLP_FORM_MONTGOMERY) || (K->k > 1 && comp->redc);
+    }
+    for (k = 0; k < p->nr_args; k++)
+        p->args[k].form = best;
+    if (p->funcs != NULL && p->funcs->nr != 0)
+    {
+        V[nr].form = V[nr + 1].form = best;
+        _mm_jit(V + nr++, "jit, none called", K, comp, p, opts, SLP_CALLS_NEVER);
+        _mm_jit(V + nr++, "jit, all called", K, comp, p, opts, SLP_CALLS_ALWAYS);
+    }
+    if (K->hand != NULL)
+    {
+        K->hand(h, limb);
+        V[nr].form = SLP_FORM_MONTGOMERY;
+        _mm_jit(V + nr++, "by hand on limbs, jit", K, comp, h, opts, SLP_CALLS_DEFAULT);
+        slp_clear(h);
+    }
+
+    /* the C compilers */
+    snprintf(src, sizeof(src), "%s/%s_%ld.c", dir, K->name, (long) K->k);
+    _mm_emit(src, p, redc);
+    for (j = 0; j < nr_cc; j++)
+    {
+        char so[1024];
+
+        snprintf(so, sizeof(so), "%s/%s_%ld_%.31s.so", dir, K->name, (long) K->k, cc[j].label);
+        if ((V[nr].comp = _cc(cc + j, src, so, 0)) < 0)
+            continue;
+        if ((V[nr].lib = dlopen(so, RTLD_NOW | RTLD_LOCAL)) == NULL
+                || (V[nr].fn.f = dlsym(V[nr].lib, "kernel")) == NULL)
+        {
+            flint_printf("%s: %s\n", K->name, dlerror());
+            flint_abort();
+        }
+        snprintf(V[nr].label, sizeof(V[nr].label), "%.31s", cc[j].label);
+        V[nr++].form = best;
+    }
+
+    /* the references */
+    if (K->ref != NULL)
+    {
+        snprintf(V[nr].label, sizeof(V[nr].label), "%s", K->ref_name);
+        V[nr++].fn.f = K->ref();
+    }
+    if (K->blst != NULL && (V[nr].fn.f = K->blst(K->k)) != NULL)
+    {
+        snprintf(V[nr].label, sizeof(V[nr].label), "%s", K->blst_name);
+        V[nr++].form = SLP_FORM_MONTGOMERY;
+    }
+
+    for (k = 0; k < nr; k++)
+    {
+        bench_result got;
+
+        As[k] = A + V[k].form;
+        fn[k] = V[k].fn;
+        _args_reset(As[k]);
+        _call(fn + k, As[k], ret);
+        _result(&got, As[k], ret, 0);
+        if (!_result_equal(&got, want + V[k].form))
+        {
+            flint_printf("%s, %wd limbs: %s disagrees\n", K->name, K->k, V[k].label);
+            flint_abort();
+        }
+        flint_free(got.w);
+    }
+
+    _time_all(t, lat, fn, (int) nr, As);
+
+    _mm_bounds(&thr, &least, &ops, K->k, &comp->host);
+    flint_printf("%-8s %5wd  %-22s", K->name, bits, "bound");
+    if (thr > 0)
+    {
+        flint_printf(" %9.1f %6s", thr / scale, "");
+        if (K->n == 0)
+            flint_printf(" %9.1f", least);
+    }
+    else
+        flint_printf(" %9s", "-");
+    flint_printf("\n");
+    for (k = 0; k < nr; k++)
+    {
+        flint_printf("%-8s %5s  %-22s %9.1f", "", "", V[k].label, t[k] / scale);
+        if (thr > 0)
+            flint_printf(" %6.2f", t[k] / thr);
+        else
+            flint_printf(" %6s", "-");
+        /* (of a loop over independent elements it says nothing more) */
+        if (K->n == 0 && lat[k] >= 0)
+        {
+            flint_printf(" %9.1f", lat[k]);
+            if (thr > 0)
+                flint_printf(" %6.2f", lat[k] / least);
+            else
+                flint_printf(" %6s", "-");
+        }
+        else
+            flint_printf(" %9s %6s", "", "");
+        if (V[k].nr_func >= 0)
+            flint_printf(" %5wd %7wd", V[k].nr_func, V[k].size);
+        else
+            flint_printf(" %5s %7s", "", "");
+        if (V[k].comp >= 0)
+            flint_printf(" %9.2f", V[k].comp);
+        flint_printf("\n");
+    }
+    fflush(stdout);
+
+    for (k = 0; k < MM_VERSIONS; k++)
+    {
+        slp_code_clear(V[k].code);
+        if (V[k].lib != NULL)
+            dlclose(V[k].lib);
+    }
+    for (form = 0; form < forms; form++)
+    {
+        _args_clear(A + form);
+        flint_free(want[form].w);
+    }
+    slp_clear(p);
+    /* (comp outlives ctx) */
+    _slp_reset(&comp->work, comp->limb);
+    _slp_reset(&comp->tmp, comp->limb);
+    _slp_reset(&comp->zn, comp->limb);
+    gr_ctx_clear(ctx);
+    gr_ctx_clear(limb);
+}
+
+/* Those named in only, or all if nr_only is 0. */
+static void
+_bench_mms(const char * dir, int nr_only, char * const * only)
+{
+    compiler cc[MAX_CC];
+    int nr_cc = _compilers(cc, MAX_CC), j;
+    slp_compiler_t comp;
+    slong k;
+
+    slp_compiler_init(comp);
+    _read_costs(comp);
+    flint_printf("residues of several limbs, and functions: %s per call, or per element (mm_v*, mm_dot:\n"
+            "%d of them), and by the bound for the multipliers, carries and issue width; lat: of calls waiting\n"
+            "for each other; functions called, bytes of code, and ms to compile (C: the whole process).\n"
+            "*: the form of the arrays that slp_plan chooses, which the C and the rows on calls have too\n\n",
+            (_ghz_now(1000) > 0) ? "cycles" : "nanoseconds", MM_N);
+    flint_printf("%-8s %5s  %-22s %9s %6s %9s %6s %5s %7s %9s\n", "kernel", "bits", "", "time", "/bound", "lat", "/bound",
+            "funcs", "bytes", "ms");
+    for (k = 0; k < NR_MM_KERNELS; k++)
+    {
+        for (j = 0; j < nr_only && strcmp(only[j], mm_kernels[k].name) != 0; j++)
+            ;
+        if (nr_only == 0 || j < nr_only)
+            _bench_mm(dir, mm_kernels + k, cc, nr_cc, comp);
+    }
+    slp_compiler_clear(comp);
+}
+
 /* Checking the C emitter ****************************************************/
 
 typedef void (* boxed_fn)(uint64_t *, void * const *);
@@ -6074,6 +7452,7 @@ _check(const char * dir, slong nr, flint_rand_t state)
                 slp_randtest_opts_init(&o, ctx, (int) preset);
                 o.nr_ins = 10 + n_randint(state, 300);
                 o.nr_ret = (int) n_randint(state, 3);
+                o.nr_funcs = n_randint(state, 2) ? 0 : 1 + n_randint(state, 3);
                 slp_init(p[b], ctx);
                 slp_randtest_spec_init(spec[b]);
                 slp_randtest(p[b], spec[b], state, &o);
@@ -6179,18 +7558,30 @@ main(int argc, char ** argv)
         _check(dir, (argc > 2) ? strtol(argv[2], NULL, 10) : 100, state);
     else if (argc == 2 && strcmp(argv[1], "batch") == 0)
         _bench_batches(dir, state, 0, 0, NULL);
+    else if (argc == 2 && strcmp(argv[1], "mm") == 0)
+        _bench_mms(dir, 0, NULL);
     else if (argc > 1 && strcmp(argv[1], "lanes") == 0)
         _bench_batches(dir, state, 1, argc - 2, argv + 2);
     else
     {
-        int j, nr_batch = 0;
+        int j, nr_batch = 0, nr_mm = 0;
         slong k;
 
         for (j = 1; j < argc; j++)
             for (k = 0; k < NR_BATCH_KERNELS; k++)
                 nr_batch += (strcmp(argv[j], batch_kernels[k].name) == 0);
-        if (argc == 1 || nr_batch < argc - 1)
+        for (j = 1; j < argc; j++)
+        {
+            for (k = 0; k < NR_MM_KERNELS && strcmp(argv[j], mm_kernels[k].name) != 0; k++)
+                ;
+            nr_mm += (k < NR_MM_KERNELS);
+        }
+        if (argc == 1 || nr_batch + nr_mm < argc - 1)
             _bench(dir, state, argc - 1, argv + 1);
+        if (argc == 1)
+            flint_printf("\n");
+        if (argc == 1 || nr_mm > 0)
+            _bench_mms(dir, argc - 1, argv + 1);
         if (argc == 1)
             flint_printf("\n");
         if (argc == 1 || nr_batch > 0)

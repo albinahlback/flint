@@ -41,7 +41,14 @@
  * their bits.  Programs over the limb rings (gr_ctx_init_uint), doubles
  * (dfloat of one double) or floats (ffloat) are supported, or without MAIN values.  The
  * relaxations of instructions (SLP_FP_*) are not printed: those are for
- * the C compiler's options to allow. */
+ * the C compiler's options to allow.
+ *
+ * The functions of the program are printed before it, as
+ *
+ *     static void NAME_fK(uint64_t * res, arguments in order);
+ *
+ * with their results in res, floats as their bits.  Which of them to inline is
+ * the C compiler's choice. */
 
 #ifndef SLP_PROFILE_EMIT_C_H
 #define SLP_PROFILE_EMIT_C_H
@@ -229,6 +236,8 @@ _c_expr_flt(char * s, size_t n, slp_op_t op, int flt, const char * a, const char
         case SLP_OP_CEIL: snprintf(s, n, "ceil%s(%s)", f, a); break;
         case SLP_OP_GET_BITS: snprintf(s, n, "(int64_t) slp_c_b%s(%s)", (flt == 64) ? "d" : "f", a); break;
         case SLP_OP_SET_BITS: snprintf(s, n, "slp_c_%s((uint64_t) %s)", (flt == 64) ? "d" : "f", a); break;
+        case SLP_OP_FROM_WORD: snprintf(s, n, "(double) slp_c_bd(%s)", a); break;
+        case SLP_OP_TO_WORD: snprintf(s, n, "slp_c_d((uint64_t) %s)", a); break;
         case SLP_OP_MIN: snprintf(s, n, "slp_c_min%s(%s, %s)", (flt == 64) ? "d" : "f", a, b); break;
         case SLP_OP_MAX: snprintf(s, n, "slp_c_max%s(%s, %s)", (flt == 64) ? "d" : "f", a, b); break;
         case SLP_OP_MUL_2EXP: snprintf(s, n, "ldexp%s(%s, slp_c_2exp(%s))", f, a, b); break;
@@ -312,6 +321,12 @@ _c_expr(char * s, size_t n, slp_op_t op, int type, int w, const char * a, const 
         case SLP_OP_DIV: snprintf(s, n, "%s / %s", a, b); break;
         case SLP_OP_REM: snprintf(s, n, "%s %% %s", a, b); break;
         case SLP_OP_INV: snprintf(s, n, "slp_c_inv(%s)", a); break;
+        case SLP_OP_MADD52LO:
+            snprintf(s, n, "%s + ((%s * %s) & UINT64_C(0xfffffffffffff))", c, a, b);
+            break;
+        case SLP_OP_MADD52HI:
+            snprintf(s, n, "%s + (uint64_t) (((unsigned __int128) (%s << 12) * (%s << 12)) >> 76)", c, a, b);
+            break;
         /* (of limbs: the result cast to its type) */
         case SLP_OP_SET_Z64: snprintf(s, n, "(uint64_t) %s", a); break;
         case SLP_OP_GET_Z64: snprintf(s, n, "(int64_t) %s", a); break;
@@ -323,14 +338,24 @@ _c_expr(char * s, size_t n, slp_op_t op, int type, int w, const char * a, const 
     return 1;
 }
 
-/* Prints p as the C function name (and name_boxed).  Returns 0, or -1 if p
- * has MAIN values over another ring than the limbs, doubles or floats. */
+/* Prints the value v of p as a uint64_t, a float as its bits. */
+static void
+_c_word(FILE * out, const slp_struct * p, slp_val v)
+{
+    if (p->vals[v].type == SLP_MAIN && _c_flt(p) != 0)
+        fprintf(out, "slp_c_b%s(v%u)", (_c_flt(p) == 64) ? "d" : "f", (unsigned) v);
+    else
+        fprintf(out, "(uint64_t) v%u", (unsigned) v);
+}
+
+/* Prints p, the program name or the body of one of its functions, as a C function.
+ * Returns as slp_emit_c. */
 static int
-slp_emit_c(FILE * out, const slp_struct * p, const char * name)
+_c_function(FILE * out, const slp_struct * p, const char * name)
 {
     slong ix, k, depth = 1;
     slong * fi;
-    int has_main = 0, ended = 0;
+    int has_main = 0, ended = 0, body = (p->func != SLP_NONE);
 
     for (k = 0; k < p->nr_vals; k++)
         has_main |= (p->vals[k].type == SLP_MAIN);
@@ -344,7 +369,10 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
             fi[_c_slots(p, p->ins + ix)[p->ins[ix].nr_in]] = ix;
 
     /* the signature */
-    fprintf(out, "\nslp_c_ret %s(", name);
+    if (body)
+        fprintf(out, "\nstatic void %s_f%u(uint64_t * res%s", name, (unsigned) p->func, (p->nr_args != 0) ? ", " : "");
+    else
+        fprintf(out, "\nslp_c_ret %s(", name);
     for (k = 0; k < p->nr_args; k++)
     {
         const slp_arg_struct * a = p->args + k;
@@ -356,7 +384,7 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
         else
             fprintf(out, "%s v%u", _c_type(p, p->vals[a->idx].type), (unsigned) a->idx);
     }
-    if (p->nr_args == 0)
+    if (p->nr_args == 0 && !body)
         fputs("void", out);
     fputs(")\n{\n", out);
 
@@ -400,19 +428,49 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
         switch (op)
         {
             case SLP_OP_RETURN:
+                for (k = 0; k < nin && body; k++)
+                {
+                    if (s[k] == SLP_NONE)
+                        continue;
+                    _c_indent(out, depth);
+                    fprintf(out, "res[%ld] = ", (long) k);
+                    _c_word(out, p, s[k]);
+                    fputs(";\n", out);
+                }
                 _c_indent(out, depth);
+                ended = 1;
+                if (body)
+                {
+                    fputs("return;\n", out);
+                    break;
+                }
                 fprintf(out, "return (slp_c_ret) { ");
                 for (k = 0; k < 2; k++)
                 {
                     if (s[k] == SLP_NONE)
                         fputs("0", out);
-                    else if (p->vals[s[k]].type == SLP_MAIN && _c_flt(p) != 0)
-                        fprintf(out, "slp_c_b%s(v%u)", (_c_flt(p) == 64) ? "d" : "f", (unsigned) s[k]);
                     else
-                        fprintf(out, "(uint64_t) v%u", (unsigned) s[k]);
+                        _c_word(out, p, s[k]);
                     fputs(k == 0 ? ", " : " };\n", out);
                 }
-                ended = 1;
+                break;
+
+            case SLP_OP_CALL:
+                _c_indent(out, depth);
+                fprintf(out, "{ uint64_t t[%d]; %s_f%u(t", FLINT_MAX(ins->nr_out, 1), name, (unsigned) s[nin]);
+                for (k = 0; k < nin; k++)
+                    fprintf(out, ", v%u", (unsigned) s[k]);
+                fputs(");", out);
+                for (k = 0; k < ins->nr_out; k++)
+                {
+                    slp_val v = r + k;
+
+                    if (p->vals[v].type == SLP_MAIN && _c_flt(p) != 0)
+                        fprintf(out, " v%u = slp_c_%s(t[%ld]);", (unsigned) v, (_c_flt(p) == 64) ? "d" : "f", (long) k);
+                    else
+                        fprintf(out, " v%u = (%s) t[%ld];", (unsigned) v, _c_type(p, p->vals[v].type), (long) k);
+                }
+                fputs(" }\n", out);
                 break;
 
             case SLP_OP_LOOP_BEGIN:
@@ -634,9 +692,27 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
         }
     }
 
-    if (!ended)
+    if (!ended && !body)
         fputs("    return (slp_c_ret) { 0, 0 };\n", out);
     fputs("}\n", out);
+
+    flint_free(fi);
+    return 0;
+}
+
+/* Prints p as the C function name (and name_boxed), after its functions.
+ * Returns 0, or -1 if p has MAIN values over another ring than the limbs,
+ * doubles or floats. */
+static int
+slp_emit_c(FILE * out, const slp_struct * p, const char * name)
+{
+    slong k;
+
+    for (k = 0; p->funcs != NULL && k < p->funcs->nr; k++)
+        if (_c_function(out, p->funcs->body[k], name) != 0)
+            return -1;
+    if (_c_function(out, p, name) != 0)
+        return -1;
 
     /* the boxed entry */
     fprintf(out, "\nvoid %s_boxed(uint64_t * ret, void * const * args)\n{\n", name);
@@ -657,7 +733,6 @@ slp_emit_c(FILE * out, const slp_struct * p, const char * name)
     fputs(");\n", out);
     fputs("    if (ret != 0) { ret[0] = r.r0; ret[1] = r.r1; }\n}\n", out);
 
-    flint_free(fi);
     return 0;
 }
 
