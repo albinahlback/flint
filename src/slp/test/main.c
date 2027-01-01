@@ -48,6 +48,7 @@
 #include "t-simplify.c"
 #include "t-simplify_lanes.c"
 #include "t-target.c"
+#include "t-trace.c"
 #include "t-verify.c"
 #include "t-unroll.c"
 #include "t-widen.c"
@@ -96,6 +97,7 @@ test_struct tests[] =
     TEST_FUNCTION(slp_simplify),
     TEST_FUNCTION(slp_simplify_lanes),
     TEST_FUNCTION(slp_target),
+    TEST_FUNCTION(slp_trace),
     TEST_FUNCTION(slp_unroll),
     TEST_FUNCTION(slp_verify),
     TEST_FUNCTION(slp_widen),

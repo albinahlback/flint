@@ -1371,6 +1371,8 @@ _unrolled(slp_unroll_struct * o, slong ix, slong end, slong u)
             for (k = 0; k < nc; k++)
                 c[k] = slp_loop_carried(l, k);
             o->k = slp_loop_index(l);
+            /* (on average, unless it is a constant) */
+            slp_loop_expect(q, l, (u - 1) / 2.0);
             _copies(o, ix, end, c, o->k, 1, next);
             slp_fit_length(q, 1, nc, 1 + nc);
             slp_loop_end(q, l, next, c);
@@ -1391,6 +1393,7 @@ _unrolled(slp_unroll_struct * o, slong ix, slong end, slong u)
                     (mult % u == 0) ? mult / (int32_t) u : 1, nc, c);
             for (k = 0; k < nc; k++)
                 c[k] = slp_loop_carried(l, k);
+            slp_loop_expect(q, l, _slp_loop_trips(o->p, ix) / u);
             kw = slp_mul_2exp(q, slp_loop_index(l), shift);
             o->k = kw;
             i = rest ? slp_add(q, rem, kw) : kw;

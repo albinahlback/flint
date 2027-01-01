@@ -582,6 +582,7 @@ _test_batch(void)
     gr_ctx_t ctx;
     slp_t p, q;
     slp_ptr g;
+    slp_opts_struct o = { NULL, 0 };
     slp_plan_t plan;
     slp_compiler_t c;
     slp_val x, y, r;
@@ -636,8 +637,9 @@ _test_batch(void)
         }
     }
 
+    o.calls = SLP_CALLS_NEVER;
     slp_plan_init(plan, p, 1);
-    if (slp_plan(plan, c, p, NULL) != SLP_SUCCESS || slp_batch(q, p, plan) != SLP_SUCCESS
+    if (slp_plan(plan, c, p, &o) != SLP_SUCCESS || slp_batch(q, p, plan) != SLP_SUCCESS
             || slp_verify(NULL, q) != SLP_SUCCESS || _slp_has_op(q, SLP_OP_CALL))
     {
         flint_printf("batch of calls\n");

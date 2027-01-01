@@ -368,6 +368,41 @@ slp_iface_struct;
  * those used as soon, the ones that the function makes last.  With memory from a. */
 slp_iface_struct * _slp_ifaces(const slp_t p, slong nr_reg, slp_arena_ptr a);
 
+/* What is executed of machine code (trace.c): its loops and calls, in order, where they are in
+ * its bytes, and how many instructions it executes itself, loops as often as they run. */
+typedef struct
+{
+    int kind;
+    uint32_t f;                 /* the function called */
+    slong at;
+    double trips;               /* at the end of a loop: how often it runs */
+}
+slp_trace_event_struct;
+
+typedef struct
+{
+    slp_trace_event_struct * ev;
+    slong nr;
+    double nr_ins;
+    slong len;
+}
+slp_trace_struct;
+
+/* Sets T to that of m, with registers, made of p, of len bytes, with memory from a.  Returns 0 if its
+ * loops are not those of p. */
+int _slp_trace(slp_trace_struct * T, const slp_mir_struct * m, const slp_t p, size_t len, slp_arena_ptr a);
+
+/* An estimate of the time of a program T for t, in instructions, for comparing ways to compile one
+ * program, with its functions func, of the interfaces I, in the code after it; or -1 if it is too long to
+ * go through. */
+double _slp_trace_time(const slp_trace_struct * T, const slp_trace_struct * func, const slp_iface_struct * I,
+        const slp_target_struct * t, slp_arena_ptr a);
+
+/* Sets size to the bytes of code that the caches nearest to the instruction units of t hold, the
+ * smaller first, or 0 if there is none that is known to matter, and miss to what a byte of code takes that is not
+ * there, in instructions. */
+void _slp_code_caches(double size[2], double miss[2], const slp_target_struct * t);
+
 /* Instruction selection of these.  _slp_isel_params, for the top of a function of n arguments,
  * sets v[k] to the register of argument k, and returns that of the return address, or
  * SLP_NONE.  _slp_isel_return ends it, with lr that, and v[k] the register of result k, which is not
@@ -957,6 +992,20 @@ int _slp_unroll_copies(const slp_t p, slong ix);
 /* How often a loop is taken to run if nothing is known of it. */
 #define SLP_TRIPS 64
 
+/* How often the loop that instruction ix of p begins is taken to run. */
+static inline double
+_slp_loop_trips(const slp_struct * p, slong ix)
+{
+    slp_ins_srcptr ins = p->ins + ix;
+    const uint32_t * s = (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
+
+    if (ins->op == SLP_OP_LOOP_BEGIN && p->vals[s[0]].kind == SLP_VAL_CONST)
+        return (double) (int64_t) p->cst64[p->vals[s[0]].aux];
+    if (ins->op == SLP_OP_LOOP_BEGIN && _slp_loop_expected(ins) != 0)
+        return _slp_loop_expected(ins);
+    return SLP_TRIPS;
+}
+
 /* Says of the loops of p of which it is not known how often they run that this is
  * SLP_TRIPS times, as is assumed, for comparing what programs made of p take: a loop
  * that is cut into vectors is else taken to run SLP_TRIPS_FAR times. */
@@ -976,17 +1025,18 @@ double _slp_cost_all(slp_compiler_t c, const slp_t p, const slp_machine_struct *
 
 /* Sets c->work to p, which has calls, optimised and on limbs, as it is before machine code is
  * made with its functions called; or returns SLP_ERR_UNSUPPORTED if p must have their bodies in place
- * of the calls.  If trips, loops are said to run as often as _slp_say_trips does. */
-int _slp_compiler_lower_calls(slp_compiler_t c, const slp_target_struct * t, const slp_t p, uint32_t fp, int trips);
+ * of the calls.  Only those functions stay of which keep is not 0, or all if it is NULL.  If trips, loops are said to run as often as _slp_say_trips does. */
+int _slp_compiler_lower_calls(slp_compiler_t c, const slp_target_struct * t, const slp_t p, const uint8_t * keep,
+        uint32_t fp, int trips);
 
 /* Gives q, which has none, the functions of p, at the same indices. */
 int _slp_copy_funcs(slp_t q, const slp_t p, slp_arena_ptr a);
 
-/* Whether code by the plan calls the functions of a program, where that is supported. */
+/* Whether code by the plan may call the functions of a program. */
 static inline int
 _slp_plan_calls(const slp_plan_struct * plan)
 {
-    return plan->calls == SLP_CALLS_ALWAYS && plan->lanes == 1;
+    return plan->calls != SLP_CALLS_NEVER && plan->lanes == 1;
 }
 
 /* What an estimate for Montgomery's form, with n of k limbs, is multiplied by before it is compared with one

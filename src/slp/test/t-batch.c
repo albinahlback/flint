@@ -67,7 +67,7 @@ _batch_one(slp_compiler_t c, slp_t p, flint_rand_t state)
     slong k, len = 0;
     int status;
 
-    calls.calls = n_randint(state, 2) ? SLP_CALLS_ALWAYS : SLP_CALLS_DEFAULT;
+    calls.calls = (slp_calls_t) n_randint(state, 3);
     slp_code_init(f);
     slp_plan_init(plan, p, 0);
     slp_plan_word(plan, 8 << n_randint(state, 4));
@@ -374,7 +374,7 @@ TEST_FUNCTION_START(slp_batch, state)
             if (n_randint(state, 4) != 0)
                 slp_plan_fix(plan, k, l);
         }
-        opts.calls = n_randint(state, 2) ? SLP_CALLS_ALWAYS : SLP_CALLS_DEFAULT;
+        opts.calls = (slp_calls_t) n_randint(state, 3);
         if (slp_plan(plan, c, p, &opts) != SLP_SUCCESS)
             TEST_FUNCTION_FAIL("no plan\n");
         w = plan->lanes;
@@ -393,9 +393,9 @@ TEST_FUNCTION_START(slp_batch, state)
         if (status != (r ? SLP_ERR_UNSUPPORTED : SLP_SUCCESS))
             TEST_FUNCTION_FAIL("slp_batch: %d\n", status);
 
-        /* (its functions are called if that was asked for, one instance at a time) */
+        /* (it has the functions of p unless it was asked not to, one instance at a time) */
         kept = (status == SLP_SUCCESS && _slp_has_op(q, SLP_OP_CALL));
-        if (status == SLP_SUCCESS && kept != (opts.calls == SLP_CALLS_ALWAYS && w == 1 && _slp_has_op(p, SLP_OP_CALL)))
+        if (status == SLP_SUCCESS && kept != (opts.calls != SLP_CALLS_NEVER && w == 1 && _slp_has_op(p, SLP_OP_CALL)))
             TEST_FUNCTION_FAIL("calls in the batch: %d\n", kept);
 
         if (status == SLP_SUCCESS)

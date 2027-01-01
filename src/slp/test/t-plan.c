@@ -628,7 +628,7 @@ TEST_FUNCTION_START(slp_plan, state)
                 int64_t nr = batch ? 3 : 1;
                 void * args[6];
 
-                o.calls = calls ? SLP_CALLS_ALWAYS : SLP_CALLS_DEFAULT;
+                o.calls = calls ? SLP_CALLS_ALWAYS : SLP_CALLS_NEVER;
                 slp_plan_init(plan, p, batch);
                 CHECK(slp_plan(plan, c, p, &o) == SLP_SUCCESS && plan->calls == o.calls);
                 CHECK(i == 2 || plan->args[0].form == SLP_FORM_MONTGOMERY);

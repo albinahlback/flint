@@ -1391,16 +1391,9 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     slong nr = top->nr_in - !is_do, k;
     slp_val c = top->out0 + !is_do;
     slp_cost_sum_struct x[2];
-    double trips = SLP_TRIPS, start = s->front, step = 1, body, prev, end, miss = 0, share;
+    double trips = FLINT_MAX(_slp_loop_trips(p, ix), 0), start = s->front, step = 1, body, prev, end, miss = 0, share;
     int pass, nr_pass = (depth < MAX_TWICE && nr != 0) ? 2 : 1;
     slong around = o->loop;
-
-    if (!is_do && p->vals[in[0]].kind == SLP_VAL_CONST)
-        trips = (double) (int64_t) p->cst64[p->vals[in[0]].aux];
-    else if (!is_do && _slp_loop_expected(top) != 0)
-        trips = _slp_loop_expected(top);
-    if (trips <= 0)
-        trips = 0;
 
     /* (all that is carried is taken to be there at once) */
     for (k = 0; k < top->nr_in; k++)

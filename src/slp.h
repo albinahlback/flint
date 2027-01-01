@@ -643,7 +643,9 @@ slp_objective_t;
 /* What becomes of the functions of a program (see "Functions" below). */
 typedef enum
 {
-    SLP_CALLS_DEFAULT,          /* for now, as SLP_CALLS_NEVER */
+    SLP_CALLS_DEFAULT,          /* those are called for which that is estimated to be
+                                   faster, where it is supported (see below): the program
+                                   is compiled in several ways */
     SLP_CALLS_NEVER,            /* their code is put in place of each call */
     SLP_CALLS_ALWAYS            /* they are called, where that is supported: over
                                    the limb rings and Z/nZ, in programs with no
@@ -1235,6 +1237,7 @@ typedef struct
     slp_buf_struct code;        /* the machine code of the last compilation */
     slp_buf_struct fcode;       /* that of its functions, before it is put after
                                    that of the program */
+    slp_buf_struct bcode;       /* the best of several ways to compile a program */
     slp_arena_struct farena;    /* what is kept while functions are compiled */
     slong nr_func;              /* the functions in code that are called */
     int redc;                   /* whether residues of several limbs were last put in
@@ -1582,9 +1585,9 @@ void slp_plan_fix_native(slp_plan_t plan, slong k);
  * vectors for the ring, or the objective is latency.  Over Z/nZ with n of
  * several limbs, n odd, the arrays that nothing was said of are in Montgomery's
  * form if that is estimated to be faster, not counting what slp_pack and
- * slp_unpack take to convert.  With SLP_CALLS_ALWAYS, the lanes are chosen as if
+ * slp_unpack take to convert.  The lanes are chosen as if
  * functions were in place of their calls, and if there is one, the form with
- * them called.  If the vector_bits of
+ * them called, but with SLP_CALLS_NEVER.  If the vector_bits of
  * the target are 0, and which vectors are best on its model depends on the
  * program (Zen 4, or a host with AVX-512 that was measured), those of 512 bits are chosen unless they are estimated to be
  * slower by more than a little, and the choice is set in plan->target.
@@ -1618,8 +1621,8 @@ int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr o
  * plan is not one for a batch of p, or SLP_ERR_UNSUPPORTED if p has a RETURN
  * other than as its last instruction, or SEAMs; q is then only good for
  * being cleared or reset.  The functions of p are put in place of their calls
- * first (see slp_inline), unless the options of the plan had SLP_CALLS_ALWAYS
- * and W = 1: then q has them too. */
+ * first (see slp_inline) if W > 1 or the options of the plan had
+ * SLP_CALLS_NEVER, and else q has them too. */
 int slp_batch(slp_t q, const slp_t p, const slp_plan_t plan);
 
 /* Compiles p into f as slp_compile does, but as plan, from slp_plan, says:

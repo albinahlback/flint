@@ -257,7 +257,7 @@ _time(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
     int status;
 
     if (_slp_has_op(p, SLP_OP_CALL))
-        status = _slp_compiler_lower_calls(c, t, p, plan->fp, 1);
+        status = _slp_compiler_lower_calls(c, t, p, NULL, plan->fp, 1);
     else
     {
         _slp_compiler_optimize(c, p, plan->fp);

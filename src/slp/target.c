@@ -384,6 +384,19 @@ _slp_host_caches(double size[2])
     return size[0] != 0;
 }
 
+void
+_slp_code_caches(double size[2], double miss[2], const slp_target_struct * t)
+{
+    int arm = (t->arch == SLP_ARCH_ARM64);
+
+    /* (fitted to times on the M4, as all costs for ARM64 are, and on Golden Cove, where the first is
+       the cache of decoded instructions, which holds less than it might of code with many constants) */
+    size[0] = (t->model == SLP_MODEL_GOLDEN_COVE) ? 8192 : 0;
+    miss[0] = 0.04;
+    size[1] = arm ? 196608 : 32768;
+    miss[1] = arm ? 0.4 : 0.15;
+}
+
 /* (where nothing is known of the model, a wait is taken to be there: not to
    wait costs an instruction at most) */
 unsigned

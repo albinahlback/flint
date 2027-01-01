@@ -273,11 +273,17 @@ Found by the kernels in p-bench, in code the compiler can already make
   their code in place of each call: done; (2) calls, over the limb rings: done
   (SLP_CALLS_ALWAYS); (3, done: 9407 -> 5460 cycles) F_p^12 on limbs timed on Golden Cove;
   (4) programs over Z/nZ, with the ranges of arguments and results for each function; (5) the choice
-  between calls and code in place, by an estimate of what a call takes; (6) for a function
+  between calls and code in place, by the instructions executed and the code that misses the
+  caches (trace.c, SLP_CALLS_DEFAULT): done; stack slots shared by a program and its functions: to do; (6) for a function
   called in a loop, versions of it that do several iterations: first of
   scalars, interleaved, then of vectors, with the function itself for the rest; then other
   representations of its arguments and results (digits of another radix), each
   chosen once for all calls.  Floats, in FPRs, can come any time after (2).
+  Of 168 products in towers over Z/nZ, with various functions marked (2027-01-01), the code chosen takes on average
+  0.97 of the better of no calls and all calls on Golden Cove and 0.99 on the M4 (no calls: 1.12 and
+  1.14; all calls: 1.06 and 1.14).  It is 1.3 on the M4 where both ways have about 500 KB of code: what a
+  miss takes there is not a constant.  Zen 4 is not timed.  Compiling takes 1.3 to 1.4 times as long as without
+  calls on average, and up to 4 times.
   To do: a sum that a loop carries, given to a function in the loop, bars that argument from
   being wide in all calls.
   To do, not urgent: calls with more than 254 arguments or results, counted in limbs over

@@ -467,7 +467,7 @@ slp_compile_plan(slp_code_t f, slp_compiler_t c, const slp_t p, const slp_plan_t
     opts.target = &plan->target;
     opts.fp = plan->fp;
     opts.objective = plan->objective;
-    opts.calls = _slp_plan_calls(plan) ? SLP_CALLS_ALWAYS : SLP_CALLS_NEVER;
+    opts.calls = _slp_plan_calls(plan) ? plan->calls : SLP_CALLS_NEVER;
 
     if (!plan->batch)
     {

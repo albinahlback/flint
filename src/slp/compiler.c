@@ -114,6 +114,7 @@ slp_compiler_init(slp_compiler_t c)
     _slp_mir_init(&c->mir);
     memset(&c->code, 0, sizeof(slp_buf_struct));
     memset(&c->fcode, 0, sizeof(slp_buf_struct));
+    memset(&c->bcode, 0, sizeof(slp_buf_struct));
     _slp_arena_init(&c->farena);
     c->nr_func = 0;
     c->redc = 0;
@@ -140,6 +141,7 @@ slp_compiler_clear(slp_compiler_t c)
     _slp_mir_clear(&c->mir);
     flint_free(c->code.data);
     flint_free(c->fcode.data);
+    flint_free(c->bcode.data);
     _slp_arena_clear(&c->farena);
     flint_free(c->costs);
     gr_ctx_clear(c->limb);
@@ -487,11 +489,7 @@ _gain(double * runs, slp_srcptr p, double times, slp_arena_ptr a)
         {
             case SLP_OP_LOOP_BEGIN:
             case SLP_OP_DO_BEGIN:
-                x = SLP_TRIPS;
-                if (ins->op == SLP_OP_LOOP_BEGIN && p->vals[s[0]].kind == SLP_VAL_CONST)
-                    x = (double) FLINT_MAX((int64_t) p->cst64[p->vals[s[0]].aux], 0);
-                else if (ins->op == SLP_OP_LOOP_BEGIN && _slp_loop_expected(ins) != 0)
-                    x = _slp_loop_expected(ins);
+                x = FLINT_MAX(_slp_loop_trips(p, ix), 0);
                 stack[depth + 1] = stack[depth] * x;
                 depth++;
                 break;
@@ -1070,19 +1068,21 @@ _may_call(const slp_t p)
 }
 
 int
-_slp_compiler_lower_calls(slp_compiler_t c, const slp_target_struct * t, const slp_t p, uint32_t fp, int trips)
+_slp_compiler_lower_calls(slp_compiler_t c, const slp_target_struct * t, const slp_t p, const uint8_t * keep,
+        uint32_t fp, int trips)
 {
     const slp_backend_struct * B = _slp_backend(t->arch);
     slong nr = p->funcs->nr, f;
-    uint8_t * keep;
+    uint8_t * stay;
     int status;
 
     _slp_arena_reset(&c->farena);
-    keep = _slp_arena_alloc(&c->farena, nr);
+    stay = _slp_arena_alloc(&c->farena, nr);
     for (f = 0; f < nr; f++)
-        keep[f] = !_slp_ctx_mpn_mod(p->ctx) || _slp_lower_mpn_fits(p->funcs->body[f]);
+        stay[f] = (keep == NULL || keep[f])
+            && (!_slp_ctx_mpn_mod(p->ctx) || _slp_lower_mpn_fits(p->funcs->body[f]));
     _slp_reset(&c->alt, p->ctx);
-    status = _slp_inline(&c->alt, p, keep, &c->farena);
+    status = _slp_inline(&c->alt, p, stay, &c->farena);
     if (status == SLP_SUCCESS)
     {
         _check(&c->alt, "_slp_inline");
@@ -1107,42 +1107,55 @@ _slp_compiler_lower_calls(slp_compiler_t c, const slp_target_struct * t, const s
 }
 
 /* Sets c->code to the machine code of p for t, with those of its functions that are called
- * after it, and c->work to p as it is compiled.  Returns SLP_ERR_UNSUPPORTED if p must have
+ * after it, and c->work to p as it is compiled.  Only those stay of which keep is not 0, or all if
+ * it is NULL.  Returns SLP_ERR_UNSUPPORTED if p must have
  * its functions put in place of the calls.  (Loops are not widened, and those of
- * a program or function that calls others are not unrolled.) */
+ * a program or function that calls others are not unrolled.)  If time is not NULL, sets it to that estimated, or
+ * to -1 if it is not known. */
 static int
-_compile_calls(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, const slp_t p, uint32_t fp)
+_compile_calls(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, const slp_t p,
+        const uint8_t * keep, uint32_t fp, double * time)
 {
     slong nr, f, nr_reg;
     const uint8_t * order;
     slp_iface_struct * I;
-    int status = _slp_compiler_lower_calls(c, t, p, fp, 0);
+    slp_trace_struct * T, main;
+    int status = _slp_compiler_lower_calls(c, t, p, keep, fp, 0), ok = 1;
 
-    if (status == SLP_SUCCESS)
+    c->nr_func = 0;
+    if (status != SLP_SUCCESS)
+        return status;
+
+    /* (of those that are kept) */
+    nr = c->work.funcs->nr;
+    /* (some registers are left, for what is live besides the results) */
+    nr_reg = _slp_regs(&order, t->arch, t->features, SLP_RC_GPR) - 4;
+    I = _slp_ifaces(&c->work, nr_reg, &c->farena);
+    T = _slp_arena_alloc(&c->farena, (nr + 1) * sizeof(slp_trace_struct));
+    c->fcode.len = 0;
+    for (f = 0; f < nr && status == SLP_SUCCESS; f++)
     {
-        /* (of those that are kept) */
-        nr = c->work.funcs->nr;
-        /* (some registers are left, for what is live besides the results) */
-        nr_reg = _slp_regs(&order, t->arch, t->features, SLP_RC_GPR) - 4;
-        I = _slp_ifaces(&c->work, nr_reg, &c->farena);
-        c->fcode.len = 0;
-        for (f = 0; f < nr && status == SLP_SUCCESS; f++)
-        {
-            slp_srcptr g = c->work.funcs->body[f];
+        slp_srcptr g = c->work.funcs->body[f];
 
-            if (I[f].calls == 0)
-                continue;
-            if (!_slp_has_op(g, SLP_OP_CALL))
-                _shape(&g, c, B, t, &c->tmp, &c->alt);
-            I[f].at = c->fcode.len;
-            status = _machine_code(&c->fcode, c, B, t, g, I, I + f);
-            c->nr_func++;
-        }
+        if (I[f].calls == 0)
+            continue;
+        if (!_slp_has_op(g, SLP_OP_CALL))
+            _shape(&g, c, B, t, &c->tmp, &c->alt);
+        I[f].at = c->fcode.len;
+        status = _machine_code(&c->fcode, c, B, t, g, I, I + f);
+        if (time != NULL && status == SLP_SUCCESS)
+            ok = ok && _slp_trace(T + f, &c->mir, g, c->fcode.len - I[f].at, &c->farena);
+        c->nr_func++;
     }
     if (status == SLP_SUCCESS)
     {
         c->code.len = 0;
         status = _machine_code(&c->code, c, B, t, &c->work, I, NULL);
+    }
+    if (time != NULL && status == SLP_SUCCESS)
+    {
+        ok = ok && _slp_trace(&main, &c->mir, &c->work, c->code.len, &c->farena);
+        *time = ok ? _slp_trace_time(&main, T, I, t, &c->farena) : -1;
     }
     if (status == SLP_SUCCESS && c->fcode.len != 0)
     {
@@ -1158,44 +1171,33 @@ _compile_calls(slp_compiler_t c, const slp_backend_struct * B, const slp_target_
     return status;
 }
 
-int
-slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
+/* The same with the functions of p, if it has any, put in place of their calls. */
+static int
+_compile_inline(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, const slp_t p,
+        uint32_t fp, double * time)
 {
-    const slp_target_struct * t = (opts != NULL && opts->target != NULL) ? opts->target : &c->host;
-    const slp_backend_struct * B = _slp_backend(t->arch);
     slp_srcptr q = &c->work;
-    size_t boxed;
     int status;
 
     c->nr_func = 0;
-    if (B == NULL || B->isel == NULL)
-        return SLP_ERR_UNSUPPORTED;
-    /* (SEAMs are made by unrolling, which the passes before it do not
-       expect) */
-    if (_slp_has_op(p, SLP_OP_SEAM))
-        return SLP_ERR_UNSUPPORTED;
     /* (functions that are not called are left out by this too) */
     if (p->funcs != NULL && p->funcs->nr != 0)
     {
-        _check(p, NULL);
-        if (opts != NULL && opts->calls == SLP_CALLS_ALWAYS
-                && _compile_calls(c, B, t, p, opts->fp) == SLP_SUCCESS)
-            goto done;
         _slp_reset(&c->alt, p->ctx);
         status = slp_inline(&c->alt, p);
         if (status == SLP_SUCCESS)
-            _slp_compiler_optimize(c, &c->alt, (opts != NULL) ? opts->fp : 0);
+            _slp_compiler_optimize(c, &c->alt, fp);
         /* (the ring may be gone when this is used next) */
         _slp_reset(&c->alt, c->limb);
         if (status != SLP_SUCCESS)
             return status;
     }
     else
-        _slp_compiler_optimize(c, p, (opts != NULL) ? opts->fp : 0);
+        _slp_compiler_optimize(c, p, fp);
 
     /* limbs, not elements of Z/nZ, and values of the lanes that registers
        have */
-    status = _slp_compiler_widen(c, t, (opts != NULL) ? opts->fp : 0);
+    status = _slp_compiler_widen(c, t, fp);
     if (status != SLP_SUCCESS)
         return status;
 
@@ -1209,11 +1211,123 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
 
     c->code.len = 0;
     status = _machine_code(&c->code, c, B, t, &c->work, NULL, NULL);
+    if (time != NULL && status == SLP_SUCCESS)
+    {
+        slp_trace_struct T;
+
+        _slp_arena_reset(&c->farena);
+        *time = _slp_trace(&T, &c->mir, &c->work, c->code.len, &c->farena)
+            ? _slp_trace_time(&T, NULL, NULL, t, &c->farena) : -1;
+    }
+    return status;
+}
+
+/* Functions are not called in a program that executes fewer instructions than this without calls. */
+#define MIN_CALLS 1000
+
+/* The functions tried one by one, at most. */
+#define MAX_TRY 8
+
+/* Puts the code in c->code, with its boxed entry, in c->bcode, as the best so far. */
+static void
+_keep_code(size_t * boxed, slong * nr_func, slp_compiler_t c, const slp_backend_struct * B)
+{
+    *boxed = B->boxed(&c->code, &c->work, 0);
+    *nr_func = c->nr_func;
+    FLINT_SWAP(slp_buf_struct, c->code, c->bcode);
+}
+
+/* The same with those functions called for which the time estimated is the least of those tried: without
+ * calls, with all called, and from the better of these, with each called that was not and the other way,
+ * the last first, where a change stays if it is for the better.  Sets boxed to the boxed entry.
+ * (c->work and c->mir are then those of the last one tried.) */
+static int
+_compile_best(size_t * boxed, slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t,
+        const slp_t p, uint32_t fp)
+{
+    slong nr = p->funcs->nr, f, k, n, nr_func = 0, nr_try = 0;
+    uint8_t * keep;
+    double best = -1, time;
+    int status = _compile_inline(c, B, t, p, fp, &best), calls;
+
+    if (status == SLP_SUCCESS)
+        _keep_code(boxed, &nr_func, c, B);
+
+    /* (-1 if the time is not known) */
+    if (status != SLP_SUCCESS || (best >= MIN_CALLS && _slp_has_op(p, SLP_OP_CALL)))
+    {
+        calls = (_compile_calls(c, B, t, p, NULL, fp, &time) == SLP_SUCCESS);
+        if (calls && (status != SLP_SUCCESS || (time >= 0 && time < best)))
+        {
+            _keep_code(boxed, &nr_func, c, B);
+            best = time;
+        }
+        else if (calls)
+            calls = (time >= 0) ? 0 : -1;
+        else
+            calls = -1;
+
+        /* (calls: whether the best has any, or -1 if there is nothing else to try) */
+        keep = flint_malloc(nr);
+        memset(keep, calls == 1, nr);
+        for (f = nr - 1; f >= 0 && nr > 1 && calls >= 0 && best >= 0 && nr_try < MAX_TRY; f--, nr_try++)
+        {
+            keep[f] ^= 1;
+            for (k = n = 0; k < nr; k++)
+                n += keep[k];
+            if (n != 0 && _compile_calls(c, B, t, p, keep, fp, &time) == SLP_SUCCESS && time >= 0 && time < best)
+            {
+                _keep_code(boxed, &nr_func, c, B);
+                best = time;
+            }
+            else
+                keep[f] ^= 1;
+        }
+        flint_free(keep);
+        if (calls == 1)
+            status = SLP_SUCCESS;
+    }
+
+    if (status == SLP_SUCCESS)
+        FLINT_SWAP(slp_buf_struct, c->code, c->bcode);
+    c->nr_func = nr_func;
+    return status;
+}
+
+int
+slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
+{
+    const slp_target_struct * t = (opts != NULL && opts->target != NULL) ? opts->target : &c->host;
+    const slp_backend_struct * B = _slp_backend(t->arch);
+    slp_calls_t calls = (opts != NULL) ? opts->calls : SLP_CALLS_DEFAULT;
+    uint32_t fp = (opts != NULL) ? opts->fp : 0;
+    size_t boxed = 0;
+    int status;
+
+    c->nr_func = 0;
+    if (B == NULL || B->isel == NULL)
+        return SLP_ERR_UNSUPPORTED;
+    /* (SEAMs are made by unrolling, which the passes before it do not
+       expect) */
+    if (_slp_has_op(p, SLP_OP_SEAM))
+        return SLP_ERR_UNSUPPORTED;
+
+    if (p->funcs != NULL && p->funcs->nr != 0)
+        _check(p, NULL);
+    if (calls == SLP_CALLS_DEFAULT && p->funcs != NULL && p->funcs->nr != 0)
+        status = _compile_best(&boxed, c, B, t, p, fp);
+    else
+    {
+        status = SLP_ERR_UNSUPPORTED;
+        if (calls == SLP_CALLS_ALWAYS && p->funcs != NULL && p->funcs->nr != 0)
+            status = _compile_calls(c, B, t, p, NULL, fp, NULL);
+        if (status != SLP_SUCCESS)
+            status = _compile_inline(c, B, t, p, fp, NULL);
+        if (status == SLP_SUCCESS)
+            boxed = B->boxed(&c->code, &c->work, 0);
+    }
     if (status != SLP_SUCCESS)
         return status;
-
-done:
-    boxed = B->boxed(&c->code, &c->work, 0);
 
     if (t->arch != c->host.arch)
         return SLP_SUCCESS;
