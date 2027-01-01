@@ -593,15 +593,16 @@ others are to do.
 - **range**: in memory [0, n), *now*.  While computing, any range that is known,
   with a sign too, so that spare top bits of n are used where there are some, *now*.
   To do: values in memory below 2 n or 4 n, or in (-n, n), if the caller allows it.
-- **form**: x itself, *now*.  To do: Montgomery's, x 2^(64 k) mod n, for odd n, as a
-  layout of arrays, or only inside, where it is estimated to be faster.
+- **form**: x itself, or Montgomery's, x 2^(64 k) mod n, for odd n, only inside of programs without
+  loops and functions, where it is estimated to be faster, *now*.  To do: with loops and functions; as a
+  layout of arrays.
 - **digits**: limbs of 64 bits, *now*.  To do: digits of 51 or 52 bits with room for
   carries, for products by IFMA and for vectors.
 - **reduction**, by the kind of n:
   - any n: Barrett's, *now*;
   - n = 2^b: the low bits, *now*;
-  - odd n: Montgomery's, after a product or a sum of them: _slp_words_redc, not yet used
-    by the pass (see below); interleaved with a single product, to do;
+  - odd n: Montgomery's, after a product or a sum of them, *now* (_slp_words_redc);
+    interleaved with a single product, to do;
   - n = 2^b - c, c small (2^255 - 19, 2^130 - 5): the high part times c is added to the
     low one, twice; b need not be a multiple of 64;
   - sparse n (the primes of NIST, secp256k1, Goldilocks' likes 2^448 - 2^224 - 1): the

@@ -1628,10 +1628,18 @@ slong _slp_flow_cut(uint8_t * side, slp_flow_struct * f, slong s, slong t);
  * Z/nZ with n of k > 1 limbs (see _slp_ctx_mpn_mod), with scratch memory from a (see
  * lower_mpn.c).  An array of len elements is one of k len limbs, and a scalar
  * argument is k of them, the lowest first.  So are the arguments and results of functions,
- * which must all fit (see below).  If calls, there may be functions for reductions, before those of p,
- * and else they keep their numbers.  Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED for
+ * which must all fit (see below).  flags is a sum of
+ *
+ *   - SLP_MPN_CALLS: there may be functions for reductions, before those of p, which else keep their
+ *     numbers;
+ *   - SLP_MPN_REDC: residues are held in Montgomery's form, but not in memory or as arguments: only
+ *     for odd n, and p without loops and functions.
+ *
+ * Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED for
  * what has no such form, with q then only good for being cleared or reset. */
-int _slp_lower_mpn_mod(slp_t q, const slp_t p, int calls, slp_arena_ptr a);
+#define SLP_MPN_CALLS 1
+#define SLP_MPN_REDC 2
+int _slp_lower_mpn_mod(slp_t q, const slp_t p, int flags, slp_arena_ptr a);
 
 /* Whether the arguments of the function g over such a ring, as limbs, and its results, are no more
  * than a CALL may have. */

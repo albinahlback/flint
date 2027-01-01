@@ -447,23 +447,88 @@ _lower_split(slp_compiler_t c, const slp_backend_struct * B, const slp_target_st
     return status;
 }
 
-/* c->work, over Z/nZ with n of several limbs, on limbs and optimised, and then split; with functions
- * for reductions if calls. */
+/* c->work set to c->zn, over Z/nZ with n of several limbs, on limbs and optimised, and then split;
+ * flags as _slp_lower_mpn_mod has them. */
 static int
-_lower_words(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, int calls)
+_lower_zn(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, int flags)
 {
     int status;
 
-    FLINT_SWAP(slp_struct, c->zn, c->work);
     _slp_arena_reset(&c->arena);
     _slp_reset(&c->work, c->limb);
-    status = _slp_lower_mpn_mod(&c->work, &c->zn, calls, &c->arena);
+    status = _slp_lower_mpn_mod(&c->work, &c->zn, flags, &c->arena);
     if (status == SLP_SUCCESS)
     {
         _check(&c->work, "_slp_lower_mpn_mod");
         _optimize_again(c, 0);
         status = _split(c, B, t);
     }
+    return status;
+}
+
+/* Whether Montgomery's form may make p faster: what is loaded costs a product and a reduction, and
+ * what is stored a reduction, while a product is not made faster by more than it takes. */
+static int
+_may_redc(const slp_t p)
+{
+    slong gain = 0, ix, k;
+
+    for (k = 0; k < p->nr_args; k++)
+        gain -= (!p->args[k].is_array && p->vals[p->args[k].idx].type == SLP_MAIN) ? 2 : 0;
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        slp_ins_srcptr ins = p->ins + ix;
+        const uint32_t * s = (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
+
+        if (ins->op == SLP_OP_STORE || ins->op == SLP_OP_STORE_IF)
+            gain -= (p->vals[s[0]].type == SLP_MAIN);
+        else if (ins->nr_out != 1 || p->vals[ins->out0].type != SLP_MAIN)
+            continue;
+        else if (ins->op == SLP_OP_LOAD || ins->op == SLP_OP_LOAD_IF)
+            gain -= 2;
+        else if (ins->op == SLP_OP_MUL || ins->op == SLP_OP_SQR || ins->op == SLP_OP_FMA)
+            gain += 2;
+    }
+    return gain > 0;
+}
+
+/* Montgomery's form is taken if this times the time estimated for it is less, with n of k limbs.  The rows
+ * of its reductions depend on each other, which takes more than estimated where they are long: of 100
+ * programs on the M4 and on Golden Cove, with n of 2 to 8 limbs, the choice made with this takes 1 % longer
+ * than the best on average, and never to take that form 7 to 8 %. */
+#define REDC(k) ((k) <= 4 ? 1.0 : 1.1)
+
+/* c->work, over Z/nZ with n of several limbs, on limbs and optimised, and then split; with functions
+ * for reductions if calls.  Residues are in Montgomery's form if that is estimated to take less time,
+ * without such functions. */
+static int
+_lower_words(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, int calls)
+{
+    int flags = calls ? SLP_MPN_CALLS : 0, status;
+
+    FLINT_SWAP(slp_struct, c->zn, c->work);
+    if (_may_redc(&c->zn) && _lower_zn(c, B, t, SLP_MPN_REDC) == SLP_SUCCESS)
+    {
+        const slp_machine_struct * mach = _slp_compiler_machine(c, t);
+        double x;
+        int redc;
+
+        _slp_arena_reset(&c->arena);
+        x = _slp_cost(&c->work, mach, &c->arena);
+        FLINT_SWAP(slp_struct, c->low, c->work);
+        status = _lower_zn(c, B, t, 0);
+        if (status == SLP_SUCCESS)
+        {
+            _slp_arena_reset(&c->arena);
+            redc = (REDC(_slp_ctx_mpn_mod(c->zn.ctx)) * x < _slp_cost(&c->work, mach, &c->arena));
+            if (calls)
+                status = _lower_zn(c, B, t, flags | (redc ? SLP_MPN_REDC : 0));
+            else if (redc)
+                FLINT_SWAP(slp_struct, c->low, c->work);
+        }
+    }
+    else
+        status = _lower_zn(c, B, t, flags);
     /* (the ring may be gone when this is used next) */
     _slp_reset(&c->zn, c->limb);
     return status;

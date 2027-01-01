@@ -106,16 +106,37 @@ _mpn_fail(const slp_t p, const slp_t q, gr_ctx_t ctx, const char * what)
     flint_throw(FLINT_ERROR, "slp_lower_mpn: %s\n", what);
 }
 
-/* q and, where there is a JIT, f set to p lowered and compiled; whether there is a f */
+/* Whether p may be lowered with SLP_MPN_REDC. */
 static int
-_mpn_lower(slp_t q, slp_code_t f, slp_compiler_t c, const slp_t p, slp_calls_t calls, slp_arena_ptr a)
+_mpn_has_redc(const slp_t p)
+{
+    slong ix;
+
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN || p->ins[ix].op == SLP_OP_DO_BEGIN)
+            return 0;
+    return (p->funcs == NULL || p->funcs->nr == 0) && (MPN_MOD_CTX_MODULUS(p->ctx)[0] & 1);
+}
+
+/* q and, where there is a JIT, f set to p lowered and compiled; whether there is a f.  *redc says whether
+ * to do so in Montgomery's form, and is set to 0 if p has none. */
+static int
+_mpn_lower(slp_t q, slp_code_t f, slp_compiler_t c, const slp_t p, slp_calls_t calls, int * redc, slp_arena_ptr a)
 {
     slp_opts_struct o = { NULL, 0 };
     slong where;
-    int status;
+    int status, flags = (calls == SLP_CALLS_ALWAYS) ? SLP_MPN_CALLS : 0;
 
+    if (*redc && !_mpn_has_redc(p))
+    {
+        _slp_arena_reset(a);
+        if (_slp_lower_mpn_mod(q, p, flags | SLP_MPN_REDC, a) != SLP_ERR_UNSUPPORTED)
+            _mpn_fail(p, q, p->ctx, "Montgomery's form");
+        _slp_reset(q, q->ctx);
+        *redc = 0;
+    }
     _slp_arena_reset(a);
-    if (_slp_lower_mpn_mod(q, p, calls == SLP_CALLS_ALWAYS, a) != SLP_SUCCESS)
+    if (_slp_lower_mpn_mod(q, p, flags | (*redc ? SLP_MPN_REDC : 0), a) != SLP_SUCCESS)
         _mpn_fail(p, NULL, p->ctx, "not lowered");
     status = slp_verify(&where, q);
     if (status != SLP_SUCCESS)
@@ -125,7 +146,8 @@ _mpn_lower(slp_t q, slp_code_t f, slp_compiler_t c, const slp_t p, slp_calls_t c
     }
     memset(&o, 0, sizeof(o));
     o.calls = calls;
-    status = slp_compile(f, c, p, &o);
+    /* (q, as slp_compile may choose the other) */
+    status = slp_compile(f, c, *redc ? q : p, &o);
     if (status != SLP_SUCCESS && c->host.arch != SLP_ARCH_UNKNOWN)
         _mpn_fail(p, q, p->ctx, "not compiled");
     return status == SLP_SUCCESS;
@@ -401,7 +423,7 @@ _mpn_test_results(gr_ctx_t ctx, slp_t q, slp_arena_ptr a, int factors, int calls
  * four products, which should be reduced as two sums; else a product that is a term of so many
  * sums, which should be reduced itself, once. */
 static slong
-_mpn_count_fp2(gr_ctx_t ctx, slp_t q, slp_arena_ptr a, int uses)
+_mpn_count_fp2(gr_ctx_t ctx, slp_t q, slp_arena_ptr a, int uses, int flags)
 {
     slp_t p;
     slp_arr rp, ap;
@@ -433,7 +455,7 @@ _mpn_count_fp2(gr_ctx_t ctx, slp_t q, slp_arena_ptr a, int uses)
         }
     }
     _slp_arena_reset(a);
-    if (_slp_lower_mpn_mod(q, p, 0, a) != SLP_SUCCESS)
+    if (_slp_lower_mpn_mod(q, p, flags, a) != SLP_SUCCESS)
         _mpn_fail(p, NULL, ctx, "not lowered");
     nr = _mpn_count(q);
     slp_clear(p);
@@ -554,7 +576,7 @@ _mpn_test_ranges(flint_rand_t state, slp_compiler_t comp, slp_arena_ptr arena)
         slp_val z, a, b, u, v, w[3], c[2], t;
         slp_func f, g[2];
         slp_loop l;
-        int jit, calls, y;
+        int jit, calls, y, redc = 0;
 
         fmpz_init(n);
         _mpn_modulus(n, state, k);
@@ -626,7 +648,7 @@ _mpn_test_ranges(flint_rand_t state, slp_compiler_t comp, slp_arena_ptr arena)
         slp_init(q, limb);
         slp_code_init(code);
         calls = n_randint(state, 2);
-        jit = _mpn_lower(q, code, comp, p, calls ? SLP_CALLS_ALWAYS : SLP_CALLS_NEVER, arena);
+        jit = _mpn_lower(q, code, comp, p, calls ? SLP_CALLS_ALWAYS : SLP_CALLS_NEVER, &redc, arena);
         /* (else this tests nothing; of 2^b, none is wide) */
         fmpz_sub_ui(n, n, 1);
         if (!calls && fmpz_bits(n) != fmpz_popcnt(n) && slp_func_body(q, f)->nr_args <= 3 * k)
@@ -779,10 +801,70 @@ _mpn_test_calls(flint_rand_t state, slp_compiler_t c)
     slp_code_clear(code);
 }
 
+/* x^len y for n of four limbs, for which Montgomery's form is to have one function for the reductions of all
+ * products, and, where there are many, to be taken by slp_compile. */
+static void
+_mpn_test_powers(slp_t q, slp_compiler_t comp, slp_arena_ptr a)
+{
+    /* (nothing special, as Barrett's reduction gains from that) */
+    static const ulong n[4] = { UWORD(0x8d1f3b5792c4e6a1), UWORD(0x3c6ef372fe94f82b), UWORD(0xa54ff53a5f1d36f1), UWORD(0x510e527fade682d1) };
+    gr_ctx_t ctx;
+    slp_t p;
+    slp_arr rp, ap;
+    slp_val z, x, y;
+    slp_code_t f;
+    slp_opts_struct o;
+    slp_target_struct t;
+    size_t size;
+    slong i, j;
+
+    GR_MUST_SUCCEED(_gr_ctx_init_mpn_mod(ctx, n, 4));
+    for (j = 0; j < 2; j++)
+    {
+        slp_init(p, ctx);
+        slp_fit_length(p, 80, 80, 0);
+        rp = slp_output(p, SLP_MAIN);
+        ap = slp_input(p, SLP_MAIN);
+        slp_arr_len(p, rp, slp_const_z64(p, 1));
+        slp_arr_len(p, ap, slp_const_z64(p, 2));
+        z = slp_const_z64(p, 0);
+        x = slp_load(p, ap, z, 0);
+        y = slp_load(p, ap, z, 1);
+        for (i = 0; i < 8 + 32 * j; i++)
+            y = slp_mul(p, y, x);
+        slp_store(p, rp, z, 0, y);
+
+        _slp_reset(q, q->ctx);
+        _slp_arena_reset(a);
+        if (_slp_lower_mpn_mod(q, p, (j == 0) ? SLP_MPN_REDC | SLP_MPN_CALLS : 0, a) != SLP_SUCCESS)
+            _mpn_fail(p, NULL, ctx, "not lowered");
+        /* (the two loads are products too; that for the store is the only one of four limbs) */
+        if (j == 0 && (q->funcs->nr != 1 || _mpn_count(slp_func_body(q, 0)) != 20 || _mpn_count(q) != (8 + 2) * 16 + 20))
+            _mpn_fail(p, q, ctx, "functions for Montgomery's reductions");
+        if (j == 1)
+        {
+            /* it takes less code, for arm64 */
+            slp_code_init(f);
+            memset(&o, 0, sizeof(o));
+            memset(&t, 0, sizeof(t));
+            t.arch = SLP_ARCH_ARM64;
+            o.target = &t;
+            if (slp_compile(f, comp, q, &o) != SLP_SUCCESS)
+                _mpn_fail(p, q, ctx, "not compiled");
+            size = comp->code.len;
+            if (slp_compile(f, comp, p, &o) != SLP_SUCCESS || comp->code.len > 0.8 * size)
+                _mpn_fail(p, q, ctx, "Montgomery's form is not taken");
+            slp_code_clear(f);
+        }
+        slp_clear(p);
+    }
+    gr_ctx_clear(ctx);
+}
+
 /* _slp_lower_mpn_mod, and slp_compile over this ring. */
 TEST_FUNCTION_START(slp_lower_mpn, state)
 {
-    slong iter;
+    slong iter, nr_redc = 0;
     gr_ctx_t limb;
     slp_arena_struct arena;
     slp_compiler_t comp;
@@ -804,7 +886,7 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         ulong w[MPN_MOD_MAX_LIMBS], x[3 * MPN_MOD_MAX_LIMBS], r[3][MPN_OPS * MPN_MOD_MAX_LIMBS];
         slong k = (n_randint(state, 10) == 0) ? 2 + n_randint(state, MPN_MOD_MAX_LIMBS - 1) : 2 + n_randint(state, 4);
         slong i, j, run;
-        int scalars = n_randint(state, 2), jit, z;
+        int scalars = n_randint(state, 2), jit, redc, z;
 
         fmpz_init(n);
         _mpn_modulus(n, state, k);
@@ -821,7 +903,9 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         _mpn_every_op(p, ctx, w, n_randint(state, n_randint(state, 2) ? 5 : 1000), scalars);
         slp_init(q, limb);
         slp_code_init(f);
-        jit = _mpn_lower(q, f, comp, p, SLP_CALLS_DEFAULT, &arena);
+        redc = n_randint(state, 2);
+        jit = _mpn_lower(q, f, comp, p, SLP_CALLS_DEFAULT, &redc, &arena);
+        nr_redc += redc;
 
         for (run = 0; run < 40; run++)
         {
@@ -878,7 +962,7 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         slp_code_t f;
         ulong x[3 * MPN_MOD_MAX_LIMBS], r[3][MPN_SUMS * MPN_MOD_MAX_LIMBS];
         slong k = 2 + n_randint(state, 5), i, nr, run;
-        int jit, z;
+        int jit, redc, z;
 
         fmpz_init(n);
         _mpn_modulus(n, state, k);
@@ -886,7 +970,9 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         nr = _mpn_sums(p, ctx, state);
         slp_init(q, limb);
         slp_code_init(f);
-        jit = _mpn_lower(q, f, comp, p, SLP_CALLS_DEFAULT, &arena);
+        redc = n_randint(state, 2);
+        jit = _mpn_lower(q, f, comp, p, SLP_CALLS_DEFAULT, &redc, &arena);
+        nr_redc += redc;
 
         for (run = 0; run < 40; run++)
         {
@@ -929,7 +1015,7 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         slp_code_t f;
         ulong x[2 * 16 * MPN_MOD_MAX_LIMBS], r[3][2 * MPN_MOD_MAX_LIMBS];
         slong k = 2 + n_randint(state, 5), len = n_randint(state, 2) ? (slong) n_randint(state, 9) : -1, i, run;
-        int kind = iter % MPN_LOOPS, jit, late, z;
+        int kind = iter % MPN_LOOPS, jit, redc, late, z;
 
         fmpz_init(n);
         _mpn_modulus(n, state, k);
@@ -937,7 +1023,9 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         late = _mpn_loop(p, ctx, kind, len);
         slp_init(q, limb);
         slp_code_init(f);
-        jit = _mpn_lower(q, f, comp, p, SLP_CALLS_DEFAULT, &arena);
+        redc = n_randint(state, 2);
+        jit = _mpn_lower(q, f, comp, p, SLP_CALLS_DEFAULT, &redc, &arena);
+        nr_redc += redc;
         /* (of 2^b, there is nothing to it; and a loop of one iteration may as well) */
         fmpz_sub_ui(n, n, 1);
         if (late && fmpz_bits(n) == fmpz_popcnt(n))
@@ -990,7 +1078,7 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         gr_ctx_t ctx;
         fmpz_t n;
         slp_t q;
-        slong c[2], i;
+        slong c[2], d[2], i;
 
         fmpz_init(n);
         fmpz_one(n);
@@ -1000,7 +1088,10 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         for (i = 0; i < 2; i++)
         {
             slp_init(q, limb);
-            c[i] = _mpn_count_fp2(ctx, q, &arena, (i == 0) ? 0 : 8);
+            c[i] = _mpn_count_fp2(ctx, q, &arena, (i == 0) ? 0 : 8, 0);
+            slp_clear(q);
+            slp_init(q, limb);
+            d[i] = _mpn_count_fp2(ctx, q, &arena, (i == 0) ? 0 : 8, SLP_MPN_REDC);
             slp_clear(q);
             slp_init(q, limb);
             _mpn_test_results(ctx, q, &arena, (int) i, 0);
@@ -1015,8 +1106,15 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         slp_init(q, limb);
         _mpn_test_arguments(ctx, q, &arena);
         slp_clear(q);
+        slp_init(q, limb);
+        _mpn_test_powers(q, comp, &arena);
+        slp_clear(q);
         if (c[0] > 4 * 16 + 2 * 30 || c[1] > 16 + 30)
             TEST_FUNCTION_FAIL("%wd and %wd products of limbs\n", c[0], c[1]);
+        /* Montgomery's takes 16 + 4, also for each of the two or eight stores, and for the four loads, which
+           also take a product by R^2 mod n, here one limb */
+        if (d[0] != 4 * 24 + 4 * 16 + 2 * 20 + 2 * 20 || d[1] != 4 * 24 + 36 + 8 * 20)
+            TEST_FUNCTION_FAIL("%wd and %wd products of limbs, Montgomery\n", d[0], d[1]);
         gr_ctx_clear(ctx);
         fmpz_clear(n);
     }
@@ -1033,7 +1131,7 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         slp_randtest_args_t a[3];
         void ** args;
         slong k = 2 + n_randint(state, 3), run;
-        int jit, z;
+        int jit, redc, z;
 
         fmpz_init(n);
         _mpn_modulus(n, state, k);
@@ -1047,7 +1145,9 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         slp_code_init(f);
         slp_randtest_spec_init(spec);
         slp_randtest(p, spec, state, &o);
-        jit = _mpn_lower(q, f, comp, p, n_randint(state, 4) ? SLP_CALLS_ALWAYS : SLP_CALLS_NEVER, &arena);
+        redc = n_randint(state, 2);
+        jit = _mpn_lower(q, f, comp, p, n_randint(state, 4) ? SLP_CALLS_ALWAYS : SLP_CALLS_NEVER, &redc, &arena);
+        nr_redc += redc;
 
         for (z = 0; z < 3; z++)
             slp_randtest_args_init(a[z], p);
@@ -1082,6 +1182,65 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         gr_ctx_clear(ctx);
         fmpz_clear(n);
     }
+
+    /* x^e and the like, for which slp_compile may well choose Montgomery's form itself */
+    for (iter = 0; iter < 60 * flint_test_multiplier(); iter++)
+    {
+        gr_ctx_t ctx;
+        fmpz_t n;
+        slp_t p;
+        slp_code_t f;
+        slp_opts_struct o;
+        slp_arr rp, ap;
+        slp_val x, y, z;
+        slong k = 2 + n_randint(state, 5), len = n_randint(state, 50), i, run;
+
+        fmpz_init(n);
+        _mpn_modulus(n, state, k);
+        GR_MUST_SUCCEED(gr_ctx_init_mpn_mod(ctx, n));
+        slp_init(p, ctx);
+        rp = slp_output(p, SLP_MAIN);
+        ap = slp_input(p, SLP_MAIN);
+        slp_fit_length(p, 2 * len + 10, 2 * len + 10, 0);
+        slp_arr_len(p, rp, slp_const_z64(p, 1));
+        slp_arr_len(p, ap, slp_const_z64(p, 1));
+        z = slp_const_z64(p, 0);
+        x = y = slp_load(p, ap, z, 0);
+        for (i = 0; i < len; i++)
+            switch (n_randint(state, 8))
+            {
+                case 0: y = slp_add(p, y, x); break;
+                case 1: case 2: y = slp_mul(p, y, x); break;
+                case 3: y = slp_fma(p, y, y, x); break;
+                default: y = slp_sqr(p, y);
+            }
+        slp_store(p, rp, z, 0, y);
+        slp_code_init(f);
+        memset(&o, 0, sizeof(o));
+        o.calls = n_randint(state, 2) ? SLP_CALLS_ALWAYS : SLP_CALLS_DEFAULT;
+        if (slp_compile(f, comp, p, &o) == SLP_SUCCESS)
+            for (run = 0; run < 10; run++)
+            {
+                ulong u[MPN_MOD_MAX_LIMBS], r[2][MPN_MOD_MAX_LIMBS];
+                void * args[2] = { r[0], u };
+
+                _mpn_elem(u, state, ctx);
+                GR_MUST_SUCCEED(slp_run(NULL, p, args, SLP_RUN_DEBUG));
+                args[0] = r[1];
+                ((_mpn_boxed_fn) f->boxed)(NULL, args);
+                if (mpn_cmp(r[0], r[1], k) != 0)
+                    _mpn_fail(p, NULL, ctx, "a power");
+            }
+        else if (comp->host.arch != SLP_ARCH_UNKNOWN)
+            _mpn_fail(p, NULL, ctx, "a power is not compiled");
+        slp_code_clear(f);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+        fmpz_clear(n);
+    }
+
+    if (nr_redc < 100 * flint_test_multiplier())
+        TEST_FUNCTION_FAIL("%wd programs in Montgomery's form\n", nr_redc);
 
     slp_compiler_clear(comp);
     _slp_arena_clear(&arena);
