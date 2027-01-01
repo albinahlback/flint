@@ -311,6 +311,10 @@ typedef struct
                                            twice of one that is unrolled in a call: to set
                                            up its pointers, enter it, and leave it, in
                                            which units for words are busy */
+    double queue;                       /* if not 0: a loop body takes (x^q + y^q)^(1/q) cycles,
+                                           for this q, x for its units and y for its longest chain,
+                                           and not the greater of them: where they are about
+                                           the same, what is in the chain waits for units too */
 }
 slp_machine_struct;
 

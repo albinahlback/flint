@@ -67,7 +67,10 @@
  *    as others are done lane by lane;
  *  - of nested loops, the innermost that can be is cut, and none that is
  *    around, or in, a loop that _slp_widen takes as it is (as those over the
- *    lanes that slp_batch makes). */
+ *    lanes that slp_batch makes).
+ *
+ * If the lanes are to become scalars again (SLP_REST_SCALARS), then constants above W are
+ * cut too, and it does not matter which elements are loaded. */
 
 /* What a value is in iteration i: the same in all, x + i for an x that is, or
  * anything else. */
@@ -232,9 +235,10 @@ _masked(const slp_cut_struct * o, slong ix)
 
 /* Sets o->end, and returns how many loops are to be cut. */
 static slong
-_find(slp_cut_struct * o, slp_arena_ptr a)
+_find(slp_cut_struct * o, int w, slp_arena_ptr a)
 {
     slp_srcptr p = o->p;
+    int scalars = (o->masks == SLP_REST_SCALARS), most = scalars ? w : MAX_WIDTH;
     slong * stack = _slp_arena_alloc(a, 2 * p->nr_ins * sizeof(slong));
     slong * inner = stack + p->nr_ins;  /* whether a loop in it is widened */
     slong ix, k, depth = 0, nr = 0;
@@ -261,15 +265,15 @@ _find(slp_cut_struct * o, slp_arena_ptr a)
         if ((ins->flags & SLP_INS_INDEPENDENT) && _slp_sums(o->op, p, begin, ix, a))
         {
             if (!_const(p, _slots(p, ins)[0], &n))
-                n = MAX_WIDTH + 1;
+                n = most + 1;
 
-            if (n >= 2 && n <= MAX_WIDTH)
+            if (n >= 2 && n <= most)
             {
                 for (k = begin; k < ix; k++)
                     o->end[k] = 0;
                 inner[depth] = 1;
             }
-            else if (n > MAX_WIDTH && !inner[depth] && _consecutive(o, begin, ix))
+            else if (n > most && !inner[depth] && (scalars || _consecutive(o, begin, ix)))
             {
                 o->end[begin] = ix;
                 inner[depth] = 1;
@@ -530,7 +534,7 @@ _cut(slp_cut_struct * o, slong ix, int w, int v)
     slong nr = p->ins[ix].nr_in - 1, j;
     int32_t min = (int32_t) s[1 + nr], mult = (int32_t) s[2 + nr];
     int last = v ? v : w, sh = FLINT_BIT_COUNT((ulong) w) - 1, lsh = FLINT_BIT_COUNT((ulong) last) - 1;
-    int cn, check, check_w = 0, masked = (o->masks != SLP_REST_SINGLE && mult % last != 0 && _masked(o, ix)), few;
+    int cn, check, check_w = 0, masked = ((o->masks == SLP_REST_MASKED || o->masks == SLP_REST_AFTER) && mult % last != 0 && _masked(o, ix)), few;
     int least = 1, wide = 0;
     slp_val n = _map(o, s[0]), m, m2 = SLP_NONE, b2 = SLP_NONE, all = SLP_NONE, vsh, vlsh, mask;
     slp_cond h = { 0 }, h_w = { 0 };
@@ -718,7 +722,7 @@ _slp_cut(slp_t q, const slp_t p, int w, int v, int masks, int few, slp_arena_ptr
     for (ix = 0; ix < p->nr_ins; ix++)
         width = FLINT_MAX(width, p->ins[ix].nr_in);
     o.op = _slp_arena_alloc(a, width);
-    nr = _find(&o, a);
+    nr = _find(&o, w, a);
     if (nr == 0)
         return 0;
 

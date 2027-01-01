@@ -1254,6 +1254,9 @@ typedef struct
     slong nr_func;              /* the functions in code that are called */
     int redc;                   /* whether residues of several limbs were last put in
                                    Montgomery's form */
+    double turns;               /* the time estimated for the last program with iterations
+                                   in turns (see _slp_compiler_widen), by that
+                                   without, or 1 if they are not */
     slp_target_struct host;     /* detected at init */
     struct slp_costs_struct * costs;    /* measured of it, or NULL */
     double cache[2];            /* the bytes of its caches of levels 2 and 3, */
@@ -1424,13 +1427,15 @@ int _slp_sums(uint8_t * op, const slp_t p, slong begin, slong end, slp_arena_ptr
  * empty.  The last rest is a loop that runs as often as there are iterations left
  * (SLP_REST_SINGLE), or, where it can be, one of as many as before for _slp_widen, of
  * which only those do anything (SLP_REST_MASKED), or this but if there were fewer
- * from the start and there are sums (SLP_REST_AFTER).  A loop of which it is not
+ * from the start and there are sums (SLP_REST_AFTER).  With SLP_REST_SCALARS, for lanes that are
+ * made scalars after, the last rest is as the first of these, loops of a constant count above w are cut too, and
+ * the loads and stores may be of any elements.  A loop of which it is not
  * known how often it runs (see slp_loop_expect) is taken to run SLP_TRIPS times if
  * few = 0; else it is done as it was if it turns out to run fewer than few times,
  * and sums in pieces of v < w, if not 0, unless it runs many times.  Of nested loops only the innermost that can be is, and only if it loads or
  * stores consecutive elements.  Scratch memory comes from a.  q must be empty and
  * not p. */
-enum { SLP_REST_SINGLE, SLP_REST_MASKED, SLP_REST_AFTER };
+enum { SLP_REST_SINGLE, SLP_REST_MASKED, SLP_REST_AFTER, SLP_REST_SCALARS };
 
 slong _slp_cut(slp_t q, const slp_t p, int w, int v, int masks, int few, slp_arena_ptr a);
 
@@ -1470,8 +1475,16 @@ int _slp_split(slp_t q, const slp_t p, const uint8_t * lanes, slp_arena_ptr a);
  * estimated to take less time than scalars, for Z/nZ those of 64 bits,
  * and if t has registers of several lanes of its ring, then lowers it if it is
  * over Z/nZ (see _slp_lower_nmod and _slp_compiler_limb), and splits the
- * values of several lanes.  Returns SLP_SUCCESS, or as those do. */
+ * values of several lanes.  Returns SLP_SUCCESS, or as those do.
+ *
+ * Over Z/nZ with n of several limbs nothing has vectors, but iterations may be done
+ * W = 2 or 4 in turns (see _slp_compiler_turns), if that is estimated to take less time. */
 int _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp);
+
+/* Sets c->work to p, optimised (and not c->work), with the iterations of its loops that are independent done
+ * w = 2, 4, ... at once, by an op of each in turns, on scalars, and those left one by one (or as many at once
+ * if their count is known).  Returns 0 if there is no such loop, and c->work is then undefined. */
+int _slp_compiler_turns(slp_compiler_t c, const slp_t p, int w, uint32_t fp);
 
 /* Compiled code *************************************************************/
 

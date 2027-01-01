@@ -72,6 +72,7 @@
  * Of a loop the pointers to its arrays that it moves on are seen, those that there are no
  * registers for too, and whether the instruction cache holds it (Zen 4). */
 
+#include <math.h>
 #include <string.h>
 #include "gr.h"
 #include "jit.h"
@@ -1479,7 +1480,10 @@ _loop(slp_cost_struct * o, slong ix, int depth, slp_cost_sum_struct * s)
     _moves(o, s, ix);
     body = x[0].end - start;
     step = FLINT_MAX(step, _cycles(o, x));
-    step = FLINT_MAX(step, body * _share(o->mach, x));
+    if (o->mach->queue != 0)
+        step = pow(pow(step, o->mach->queue) + pow(body * _share(o->mach, x), o->mach->queue), 1 / o->mach->queue);
+    else
+        step = FLINT_MAX(step, body * _share(o->mach, x));
     /* (x counts those of a loop in it as often as they run) */
     if (o->mach->body != 0 && x[0].nr > o->mach->body && !_has_loop(o, ix))
         step = FLINT_MAX(step, x[0].nr * o->mach->fetch);

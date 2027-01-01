@@ -756,6 +756,44 @@ and REDC 90, 183; product and Barrett 90, 165; F_p^2 with every sum reduced 293,
 2 reductions 207, 392; F_p^12 7100, 15900, with 12 Montgomery reductions 3830, 10240, with
 12 of Barrett's 3940, 10280.
 
+### Iterations in turns
+
+A loop over Z/nZ with n of several limbs has no vectors, but where its iterations are independent, two or four
+of them may be done in turns (_slp_compiler_turns): a product in each, then the next in each.  A chain of products
+leaves most of the machine idle, as each waits for the one before.  A batch is such a loop, so slp_plan gains
+without a change of layout.  Cycles an instance of a batch of 64 (2027-01-01), and the time of W = 2 and 4 by that of
+W = 1; in bold what slp_compile chooses:
+
+| n | instance | M4, W = 1 | 2 | 4 | Golden Cove, W = 1 | 2 | 4 |
+|---|---|---|---|---|---|---|---|
+| 2 limbs | 1 product | **7** | 1.20 | 1.06 | **11** | 1.11 | 1.08 |
+| | 4, one after the other | 57 | 0.77 | **0.53** | 68 | 0.88 | **0.70** |
+| | 16 | 350 | 0.57 | **0.34** | 394 | 0.63 | **0.49** |
+| | 64 | 1591 | 0.53 | **0.30** | 1694 | **0.59** | 0.62 |
+| 3 limbs | 4 | 110 | 0.72 | **0.59** | 149 | 0.73 | **0.66** |
+| | 16 | 562 | 0.58 | **0.45** | 662 | **0.67** | 0.61 |
+| | 64 | 2341 | 0.56 | **0.42** | **2708** | 0.87 | 0.85 |
+| 4 limbs | 4 | 174 | 0.73 | **0.70** | 232 | 0.77 | **0.75** |
+| | 16 | 781 | 0.64 | **0.58** | 957 | **0.75** | 1.15 |
+| | 64 | 3303 | 0.62 | **0.54** | **3863** | 1.21 | 1.13 |
+| | product in F_p^12 | **2073** | 1.10 | 3.11 | **5312** | 1.11 | 1.18 |
+| 6 limbs | 4 | 302 | **0.89** | 0.93 | 438 | **0.92** | 0.92 |
+| | 16 | 1278 | **0.80** | 0.83 | **1780** | 1.42 | 1.41 |
+| | 64 | 5232 | **0.77** | 1.79 | **9217** | 1.10 | 1.09 |
+
+It gains where products wait for each other, and not where there is enough to do in one iteration already, as in
+extensions, nor where the code of W iterations is not in the first cache any more (32 KB, 192 KB on the M4).  The
+choice (_turns_cost) is by the estimate of cost.c with three changes, found here: about 100 instructions wait at a
+time; a chain that takes about as long as the units need waits for these too, which adds up to 30 %; and outside
+the first cache instructions come at 12 (Golden Cove) and 8.5 (M4) bytes a cycle.  Over 208 loops on Golden
+Cove what it chooses takes 4 % longer than the best, where W = 1 takes 23 %, and over 115 on the M4 0.3 % and
+57 %.  At worst it took 1.2 times as long as W = 1: 5 iterations of 8 products of 6 limbs on Golden Cove, where the
+code for W = 2 and that for the one left over are just too large together.
+
+Left: W = 3; Zen 4, which was not measured; whether the three changes make the other estimates better too; and loops
+that call functions, whose iterations are done one by one.  (Versions of functions for several iterations would do
+for these, if a kernel needs it.)
+
 ## Division by divisor
 
 No one algorithm for quotients and remainders is the best for every

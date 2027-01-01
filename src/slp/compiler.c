@@ -924,6 +924,152 @@ _rests(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct *
 }
 
 int
+_slp_compiler_turns(slp_compiler_t c, const slp_t p0, int w, uint32_t fp)
+{
+    gr_ctx_struct * ctx = p0->ctx;
+    slp_ptr p = &c->work;
+    uint8_t lanes[SLP_OP_COUNT], * guard;
+    slong ix;
+
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->work, ctx);
+    if (_slp_cut(&c->work, p0, w, 0, SLP_REST_SCALARS, 0, &c->arena) != 0)
+        _check(&c->work, "_slp_cut");
+    else
+    {
+        _slp_reset(&c->work, ctx);
+        _slp_dce(&c->work, p0, &c->arena);
+    }
+
+    /* (_slp_widen would take all the iterations of these at once) */
+    for (ix = 0; ix < p->nr_ins; ix++)
+        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN)
+        {
+            slp_val_info_srcptr n = p->vals + ((slp_ins_nr_slots(p->ins + ix) <= 4) ? p->ins[ix].in
+                    : p->ext + p->ins[ix].in[0])[0];
+
+            if (n->kind == SLP_VAL_CONST && (int64_t) p->cst64[n->aux] > w)
+                p->ins[ix].flags &= ~SLP_INS_INDEPENDENT;
+        }
+
+    _slp_arena_reset(&c->arena);
+    guard = _slp_arena_alloc(&c->arena, FLINT_MAX(p->nr_ins, 1));
+    memset(guard, 0, p->nr_ins);
+    _slp_reset(&c->tmp, ctx);
+    if (_slp_widen(&c->tmp, p, guard, 1, 0, &c->arena) == 0)
+        return 0;
+    _check(&c->tmp, "_slp_widen");
+    FLINT_SWAP(slp_struct, c->work, c->tmp);
+    _optimize_again(c, fp);
+
+    /* (each lane a scalar) */
+    memset(lanes, 1, sizeof(lanes));
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->tmp, ctx);
+    if (_slp_split(&c->tmp, &c->work, lanes, &c->arena) != SLP_SUCCESS)
+        return 0;
+    _check(&c->tmp, "_slp_split");
+    slp_dce(&c->tmp, &c->tmp);
+    FLINT_SWAP(slp_struct, c->work, c->tmp);
+    return 1;
+}
+
+/* Iterations are only done in turns if the first of these times the time estimated is less, and 4 and not 2 if the
+ * second is.  (The first is so large for loops of one product, whose iterations overlap anyway: the estimate has them
+ * gain up to a tenth by turns on Golden Cove, and a fifth on the M4, and they lose some 5 %.) */
+#define TURNS(t) ((t)->arch == SLP_ARCH_ARM64 ? 1.18 : 1.1)
+#define MORE_TURNS 1.05
+
+/* The time estimated for p, on limbs, for t, for comparing ways to do iterations in turns.  This is of chains of
+ * products of words and carries, for which three things matter that do not elsewhere:
+ *
+ *  - of instructions that wait for others, there are about 100 at a time, as the schedulers for words
+ *    have room for, and not as many as may be in flight;
+ *  - a chain that takes about as long as the units need for all there is waits for these too (see queue in
+ *    slp_machine_struct): one of products mod n of 3 or 4 limbs takes 1.3 times as long as either on Golden Cove;
+ *  - where the code of a loop is not in the first cache, each instruction takes some time to come: 12 bytes of them
+ *    a cycle on Golden Cove, and 8.5 on the M4.
+ *
+ * Of 208 loops over Z/nZ with n of 2 to 6 limbs, of 5 and 64 iterations (chains of 1 to 128 products, squares and
+ * additions, and products in extensions of degree 2 to 12), what is chosen with this takes 4 % longer on average
+ * than the best of W = 1, 2 and 4 on Golden Cove, and W = 1 23 %; and of 115 on the M4, 0.3 % and 57 %.  (The
+ * numbers were chosen for these.  Zen 4 was not measured.) */
+static double
+_turns_cost(slp_compiler_t c, slp_ptr p, const slp_target_struct * t)
+{
+    slp_machine_struct m = *_slp_compiler_machine(c, t);
+    double fetch = 0.64, x, y = 0;
+    slong size = 4200, ix, begin = 0, depth = 0;
+
+    m.words = 100;
+    m.queue = 2.6;
+    if (t->arch == SLP_ARCH_ARM64)
+    {
+        size = 40000;
+        fetch = 0.57;
+        m.queue = 6;
+    }
+
+    x = _cost_at(c, p, &m, 0, 1);
+    for (ix = 0; ix < p->nr_ins; ix++)
+    {
+        unsigned op = p->ins[ix].op;
+
+        if (op == SLP_OP_LOOP_BEGIN || op == SLP_OP_DO_BEGIN)
+        {
+            if (depth++ == 0)
+                begin = ix;
+        }
+        else if ((op == SLP_OP_LOOP_END || op == SLP_OP_DO_END) && --depth == 0 && ix - begin > size)
+            y += FLINT_MAX(_slp_loop_trips(p, begin), 0) * fetch * (ix - begin);
+    }
+    return FLINT_MAX(x, y);
+}
+
+/* c->work, over Z/nZ with n of several limbs, on limbs, with the iterations of its independent loops done
+ * W = 2 or 4 in turns, if that is estimated to take less time: a product waits for the one before it in
+ * its iteration, and most of what the machine could do meanwhile is left undone. */
+static int
+_in_turns(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, uint32_t fp)
+{
+    gr_ctx_struct * ctx = c->work.ctx;
+    double one, best, x;
+    int status, w, redc;
+
+    FLINT_SWAP(slp_struct, c->base, c->work);
+    _slp_arena_reset(&c->arena);
+    _slp_reset(&c->work, ctx);
+    _slp_dce(&c->work, &c->base, &c->arena);
+    status = _lower_words(c, B, t, 0);
+    if (status == SLP_SUCCESS)
+    {
+        one = best = _turns_cost(c, &c->work, t);
+        redc = c->redc;
+        FLINT_SWAP(slp_struct, c->best, c->work);
+        for (w = 2; w <= 4; w *= 2)
+        {
+            if (!_slp_compiler_turns(c, &c->base, w, fp) || _lower_words(c, B, t, 0) != SLP_SUCCESS)
+                break;
+            x = _turns_cost(c, &c->work, t);
+            if ((w == 2 ? TURNS(t) : MORE_TURNS) * x >= best)
+                break;
+            best = x;
+            redc = c->redc;
+            FLINT_SWAP(slp_struct, c->best, c->work);
+        }
+        FLINT_SWAP(slp_struct, c->best, c->work);
+        c->redc = redc;
+        c->turns = (one > 0) ? best / one : 1;
+    }
+
+    /* (the ring may be gone when these are used next) */
+    _slp_reset(&c->base, c->limb);
+    _slp_reset(&c->best, c->limb);
+    _slp_reset(&c->tmp, c->limb);
+    return status;
+}
+
+int
 _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
 {
     const slp_backend_struct * B = _slp_backend(t->arch);
@@ -933,8 +1079,9 @@ _slp_compiler_widen(slp_compiler_t c, const slp_target_struct * t, uint32_t fp)
     int status, any = 0, v, w, rest, few = 0, at_v = 0, far;
     slong ix;
 
+    c->turns = 1;
     if (_slp_ctx_mpn_mod(ctx))
-        return _lower_words(c, B, t, 0);
+        return _has_independent(&c->work) ? _in_turns(c, B, t, fp) : _lower_words(c, B, t, 0);
 
     /* Z/nZ is lowered after widening, as what it is lowered to for sums is no
        longer seen to be one.  Elements of 32 bits or fewer are computed with in
@@ -1238,6 +1385,9 @@ _compile_inline(slp_compiler_t c, const slp_backend_struct * B, const slp_target
         _slp_arena_reset(&c->farena);
         *time = _slp_trace(&T, &c->mir, &c->work, c->code.len, &c->farena)
             ? _slp_trace_time(&T, NULL, NULL, t, &c->farena) : -1;
+        /* (which counts instructions, not what they wait for) */
+        if (*time > 0)
+            *time *= c->turns;
     }
     return status;
 }
