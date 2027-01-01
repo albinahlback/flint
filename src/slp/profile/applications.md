@@ -676,6 +676,17 @@ longer if need be.  Left:
   reduced and so all are, and 7385, 3817 with those apart, which is slower than in place
   (6793, 3415): too little work for a call.
 
+  Over Z/nZ with n of one limb, what functions are given and return is always reduced.  The
+  same program there, in cycles (Golden Cove, M4), for n of 41, 63 and 64 bits:
+
+      in place     367, 172    565, 249    607, 303
+      M            397, 220    472, 262    525, 315
+      W            399, 210    478, 250    547, 318
+      M and W      440, 255    501, 270    553, 330
+
+  The code in place is 4 to 11 KB, so it fits the instruction caches.  Why calls gain on
+  Golden Cove for the two larger n is not known; they run more instructions there.
+
 Montgomery's (2026-12-29), all residues taken to be in that form, against Barrett's, for
 BLS12-381's p, cycles:
 

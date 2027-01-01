@@ -911,7 +911,7 @@ _may_call(const slp_t p)
 {
     slong f;
 
-    if ((!_slp_ctx_limb(p->ctx) && !_slp_ctx_mpn_mod(p->ctx)) || !_slp_has_op(p, SLP_OP_CALL)
+    if ((!_slp_ctx_limb(p->ctx) && !_slp_ctx_nmod(p->ctx) && !_slp_ctx_mpn_mod(p->ctx)) || !_slp_has_op(p, SLP_OP_CALL)
             || _has_lanes(p) || _has_split_ops(p))
         return 0;
     for (f = 0; f < p->funcs->nr; f++)
@@ -947,6 +947,8 @@ _compile_calls(slp_compiler_t c, const slp_backend_struct * B, const slp_target_
             status = SLP_ERR_UNSUPPORTED;
         else if (_slp_ctx_mpn_mod(p->ctx))
             status = _lower_words(c, B, t, 1);
+        else if (_slp_ctx_nmod(p->ctx))
+            status = _lower_split(c, B, t, c->limb);
     }
 
     if (status == SLP_SUCCESS)

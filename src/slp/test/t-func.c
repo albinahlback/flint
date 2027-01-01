@@ -16,6 +16,7 @@
 #include "test_helpers.h"
 #include "fmpz.h"
 #include "gr.h"
+#include "nmod.h"
 #include "fmpq.h"
 #include "gr_vec.h"
 #include "dfloat.h"
@@ -360,7 +361,7 @@ _func_pick(flint_rand_t state, const slp_val * v, slong nr)
     return v[n_randint(state, 2) ? nr - 1 - (slong) n_randint(state, FLINT_MIN(nr, 4)) : (slong) n_randint(state, nr)];
 }
 
-/* Appends nr random instructions to p, on the limbs v, of which there are *nv, and more after
+/* Appends nr random instructions to p, on the limbs v, or elements of Z/nZ, of which there are *nv, and more after
  * that.  Functions f < nf, of na[f] arguments and nr_ret[f] results, are called, at most calls
  * times.  If loops, there may be one, with more in it. */
 static void
@@ -368,6 +369,7 @@ _func_rand(slp_t p, flint_rand_t state, slp_val * v, slong * nv, slong nr, const
         const slong * nr_ret, slong nf, slong calls, int loops)
 {
     slp_val a[64], c = SLP_NONE;
+    ulong n = _slp_ctx_nmod(p->ctx) ? NMOD_CTX(p->ctx).n : 0;
     slong k, j, f;
 
     for (k = 0; k < nr; k++)
@@ -398,14 +400,17 @@ _func_rand(slp_t p, flint_rand_t state, slp_val * v, slong * nv, slong nr, const
         }
         switch (n_randint(state, 8))
         {
-            case 0: v[(*nv)++] = slp_mullo(p, x, y); break;
-            case 1: v[(*nv)++] = slp_mulhi(p, x, y); break;
+            case 0: v[(*nv)++] = (n != 0) ? slp_mul(p, x, y) : slp_mullo(p, x, y); break;
+            case 1:
+                v[(*nv)++] = (n != 0) ? slp_fma(p, x, y, _func_pick(state, v, *nv)) : slp_mulhi(p, x, y);
+                break;
             case 2:
-                w = n_randtest(state);
-                v[(*nv)++] = slp_xor(p, x, slp_const_main(p, &w));
+                w = (n != 0) ? n_randtest(state) % n : n_randtest(state);
+                v[(*nv)++] = (n == 0) ? slp_xor(p, x, slp_const_main(p, &w))
+                    : (w % 2) ? slp_sub(p, x, y) : slp_mul(p, x, slp_const_main(p, &w));
                 break;
             /* (a carry is often used after a call) */
-            case 3: c = slp_lt(p, x, y); break;
+            case 3: c = (n != 0) ? slp_eq(p, x, y) : slp_lt(p, x, y); break;
             case 4: if (c != SLP_NONE) v[(*nv)++] = slp_sel(p, c, x, y); break;
             case 5:
                 if (nf > 0 && calls > 0)
@@ -428,10 +433,10 @@ _func_rand(slp_t p, flint_rand_t state, slp_val * v, slong * nv, slong nr, const
 static int
 _test_calls(flint_rand_t state)
 {
-    gr_ctx_t ctx[2];
+    gr_ctx_t ctx[2], zn;
     slp_compiler_t c;
     slp_code_t code;
-    slong iter, nr_calls = 0, nr_run = 0;
+    slong iter, nr_calls[2] = { 0 }, nr_run[2] = { 0 }, k;
 
     gr_ctx_init_limb(ctx[0]);
     gr_ctx_init_uint(ctx[1], 32);
@@ -440,8 +445,11 @@ _test_calls(flint_rand_t state)
 
     for (iter = 0; iter < 1000 * flint_test_multiplier(); iter++)
     {
-        gr_ctx_struct * R = ctx[iter % 4 == 3];
-        slong nf = 1 + n_randint(state, 4), most = 1 + n_randint(state, 60), na[4], nr_ret[4], f, k, nv;
+        /* (with elements of 32 bits, over Z/2^32 Z or Z/nZ, or of 64) */
+        int half = (iter % 4 == 3), mod = (iter % 8 == 1 || iter % 8 == 3 || iter % 8 == 5);
+        gr_ctx_struct * R = mod ? zn : ctx[half];
+        ulong n = 0;
+        slong nf = 1 + n_randint(state, 4), most = 1 + n_randint(state, 60), na[4], nr_ret[4], f, nv;
         slong nr_in = 1 + n_randint(state, 40);
         slp_val v[4000], ret[64], zero;
         slp_arr in, out;
@@ -451,11 +459,18 @@ _test_calls(flint_rand_t state)
         void * args[2];
         int bad = 0, ok;
 
+        if (mod)
+        {
+            n = _slp_randtest_modulus(state);
+            if (half)
+                n = FLINT_MAX(n >> 32, 1);
+            GR_MUST_SUCCEED(half ? gr_ctx_init_nmod32(zn, n) : gr_ctx_init_nmod(zn, n));
+        }
         slp_init(p, R);
         for (f = 0; f < nf; f++)
         {
             slp_ptr g = slp_func_body(p, slp_func_new(p));
-            ulong w = n_randint(state, 2) ? 5 : 0;
+            ulong w = n_randint(state, 2) ? (mod ? 5 % n : 5) : 0;
 
             na[f] = n_randint(state, most + 1);
             nr_ret[f] = n_randint(state, most + 1);
@@ -472,9 +487,13 @@ _test_calls(flint_rand_t state)
 
                 slp_fit_length(g, 2100, 2100, 0);
                 for (k = 0; k < 700; k++, nv++)
-                    v[nv] = slp_mulhi(g, v[nv - 1], v[k % top]);
+                    v[nv] = mod ? slp_add(g, v[nv - 1], v[k % top]) : slp_mulhi(g, v[nv - 1], v[k % top]);
                 for (k = 0; k < 700; k++, nv++)
-                    v[nv] = slp_mullo(g, slp_add(g, v[nv - 1], v[top + k]), v[k % top]);
+                {
+                    slp_val x = slp_add(g, v[nv - 1], v[top + k]);
+
+                    v[nv] = mod ? slp_mul(g, x, v[k % top]) : slp_mullo(g, x, v[k % top]);
+                }
             }
             for (k = 0; k < nr_ret[f]; k++)
                 ret[k] = _func_pick(state, v, nv);
@@ -509,20 +528,20 @@ _test_calls(flint_rand_t state)
         if (!bad)
         {
             ok = _func_compile(code, c, p, SLP_CALLS_ALWAYS);
-            nr_run += ok;
-            nr_calls += ok && (c->nr_func > 0);
+            nr_run[mod] += ok;
+            nr_calls[mod] += ok && (c->nr_func > 0);
             for (k = 0; k < 40; k++)
-                u32[k] = (uint32_t) (u[k] = n_randtest(state));
-            args[0] = (iter % 4 == 3) ? (void *) u32 : (void *) u;
-            args[1] = (iter % 4 == 3) ? (void *) s1 : (void *) r1;
+                u32[k] = (uint32_t) (u[k] = mod ? n_randtest(state) % n : n_randtest(state));
+            args[0] = half ? (void *) u32 : (void *) u;
+            args[1] = half ? (void *) s1 : (void *) r1;
             bad = (slp_run(NULL, p, args, SLP_RUN_DEBUG) != GR_SUCCESS);
-            args[1] = (iter % 4 == 3) ? (void *) s2 : (void *) r2;
+            args[1] = half ? (void *) s2 : (void *) r2;
             if (ok)
             {
                 uint64_t none[2];
 
                 ((_func_boxed_fn) code->boxed)(none, args);
-                bad |= (iter % 4 == 3) ? memcmp(s1, s2, sizeof(s1)) != 0 : memcmp(r1, r2, sizeof(r1)) != 0;
+                bad |= half ? memcmp(s1, s2, sizeof(s1)) != 0 : memcmp(r1, r2, sizeof(r1)) != 0;
             }
         }
         if (bad)
@@ -532,16 +551,21 @@ _test_calls(flint_rand_t state)
             return 1;
         }
         slp_clear(p);
+        if (mod)
+            gr_ctx_clear(zn);
     }
 
     /* (most have a call that stays) */
-    if (2 * nr_calls < nr_run)
+    for (k = 0; k < 2; k++)
     {
-        flint_printf("only %wd of %wd programs with calls\n", nr_calls, nr_run);
-        return 1;
+        if (2 * nr_calls[k] < nr_run[k])
+        {
+            flint_printf("only %wd of %wd programs with calls\n", nr_calls[k], nr_run[k]);
+            return 1;
+        }
+        if (flint_test_multiplier() > 20)
+            flint_printf("(%wd of %wd with calls) ", nr_calls[k], nr_run[k]);
     }
-    if (flint_test_multiplier() > 20)
-        flint_printf("(%wd of %wd with calls) ", nr_calls, nr_run);
 
     slp_code_clear(code);
     slp_compiler_clear(c);

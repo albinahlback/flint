@@ -268,7 +268,7 @@ _lower_loop(slp_t p, gr_ctx_t ctx, ulong w)
  * operands for the program of every op. */
 static void
 _lower_compile(slp_compiler_t c, const slp_t p, slp_arch_t arch, uint64_t f,
-        const slp_randtest_spec_struct * spec, flint_rand_t state, slong nr)
+        const slp_randtest_spec_struct * spec, flint_rand_t state, slong nr, slp_calls_t calls)
 {
     slp_target_struct t, host;
     slp_opts_struct opts = { NULL, 0 };
@@ -283,6 +283,7 @@ _lower_compile(slp_compiler_t c, const slp_t p, slp_arch_t arch, uint64_t f,
     t.model = SLP_MODEL_GENERIC;
     t.vector_bits = 0;
     opts.target = &t;
+    opts.calls = calls;
 
     slp_code_init(code);
     if (slp_compile(code, c, p, &opts) != SLP_SUCCESS)
@@ -328,8 +329,11 @@ static void
 _lower_compile_all(slp_compiler_t c, const slp_t p,
         const slp_randtest_spec_struct * spec, flint_rand_t state, slong nr)
 {
-    _lower_compile(c, p, SLP_ARCH_ARM64, 0, spec, state, nr);
-    _lower_compile(c, p, SLP_ARCH_X86_64, n_randint(state, 2) ? _LOWER_X86 : 0, spec, state, nr);
+    /* (with calls for most that have functions) */
+    slp_calls_t calls = (p->funcs != NULL && n_randint(state, 4)) ? SLP_CALLS_ALWAYS : SLP_CALLS_NEVER;
+
+    _lower_compile(c, p, SLP_ARCH_ARM64, 0, spec, state, nr, calls);
+    _lower_compile(c, p, SLP_ARCH_X86_64, n_randint(state, 2) ? _LOWER_X86 : 0, spec, state, nr, calls);
 }
 
 /* Assumes that the Z64 v is at most c, said in one of _LOWER_FORMS ways. */
@@ -2046,7 +2050,7 @@ TEST_FUNCTION_START(slp_lower, state)
                 for (i = 0; i < 4; i++)
                     _lower_check_sums(c, p, q, state, i == 0, 0);
                 if (iter % 8 == 0)
-                    _lower_compile(c, p, SLP_ARCH_X86_64, 0, NULL, state, 0);
+                    _lower_compile(c, p, SLP_ARCH_X86_64, 0, NULL, state, 0, SLP_CALLS_NEVER);
 
                 for (k = 0; k < 2; k++)
                     for (i = 0; i < (k ? q : p)->nr_ins; i++)
@@ -2389,6 +2393,7 @@ TEST_FUNCTION_START(slp_lower, state)
             o.nr_ins = 1 + n_randint(state, 100);
             o.edge = n_randint(state, 1001);
             o.w_op[SLP_OP_INV] = 0;
+            o.nr_funcs = n_randint(state, 2) ? 0 : 1 + n_randint(state, 3);
             slp_randtest_spec_init(spec);
             slp_init(p, ctx);
             slp_randtest(p, spec, state, &o);

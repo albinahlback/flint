@@ -511,7 +511,7 @@ typedef struct slp_struct
     slong alloc_cst;
     slong sz_cst;               /* the element size cst was allocated for */
 
-    slp_funcs_ptr funcs;        /* functions, or NULL if there are none; those
+    slp_funcs_ptr funcs;        /* functions, maybe NULL if there are none; those
                                    of a body are those of its program */
     slp_func func;              /* which of them this is the body of, or
                                    SLP_NONE for a program, which owns them */
@@ -631,9 +631,8 @@ typedef enum
     SLP_CALLS_DEFAULT,          /* for now, as SLP_CALLS_NEVER */
     SLP_CALLS_NEVER,            /* their code is put in place of each call */
     SLP_CALLS_ALWAYS            /* they are called, where that is supported: over
-                                   the limb rings and Z/nZ with n of several limbs,
-                                   in programs with no values of several lanes (else
-                                   as above) */
+                                   the limb rings and Z/nZ, in programs with no
+                                   values of several lanes (else as above) */
 }
 slp_calls_t;
 

@@ -174,6 +174,9 @@
  * (see _sum_end of widen.c), they are so before it is reduced, if that fits: then one register
  * is, and not one for each of the loop.  A loop of blocks carries only that register.
  *
+ * Functions are lowered as programs are, and what they are given and return is reduced.  (Not over
+ * doubles, which are for vectors.)
+ *
  * Values of several lanes are lowered as scalars are, with the constants
  * broadcast.  (A loop over instances is widened before it is lowered.) */
 
@@ -1156,7 +1159,8 @@ _signature(slp_lower_struct * o)
         else
             o->map[g->idx] = slp_scalar(q, (o->dbl && p->vals[g->idx].type == SLP_MAIN) ? SLP_Z64
                     : (slp_type_t) p->vals[g->idx].type);
-        if (o->dbl)
+        /* (what a function is given is reduced, in a whole limb) */
+        if (o->dbl || p->func != SLP_NONE)
             continue;
 
         /* (in memory as they were, which may be narrower than the limbs; scalars
@@ -4566,7 +4570,7 @@ _lower_doubles(slp_t q, const slp_t p, slp_arena_ptr ar)
     uint32_t * t, * u;
 
     FLINT_ASSERT(_slp_ctx_nmod(p->ctx) == 64);
-    if (!_slp_lower_has_doubles(NMOD_CTX(p->ctx).n))
+    if (!_slp_lower_has_doubles(NMOD_CTX(p->ctx).n) || (p->funcs != NULL && p->funcs->nr != 0))
         return SLP_ERR_UNSUPPORTED;
 
     memset(&o, 0, sizeof(o));
@@ -4662,15 +4666,13 @@ _lower_doubles(slp_t q, const slp_t p, slp_arena_ptr ar)
     return SLP_SUCCESS;
 }
 
-int
-_slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
+/* _slp_lower_nmod for q on limbs and p alone, a program or the body of a function */
+static int
+_lower_limbs(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
 {
     slp_lower_struct o;
     slong ix, k, nr_slots = 4, nr_vals = p->nr_vals;
     uint32_t * t, * u;
-
-    if (_slp_ctx_float(q->ctx) == 64)
-        return _lower_doubles(q, p, ar);
 
     /* (the arguments of q are those of p) */
     FLINT_ASSERT(_slp_ctx_nmod(p->ctx) != 0);
@@ -4895,4 +4897,23 @@ _slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
     }
 
     return SLP_SUCCESS;
+}
+
+int
+_slp_lower_nmod(slp_t q, const slp_t p, int how, slp_arena_ptr ar)
+{
+    slong nr = (p->funcs == NULL) ? 0 : p->funcs->nr, f;
+    int status;
+
+    if (_slp_ctx_float(q->ctx) == 64)
+        return _lower_doubles(q, p, ar);
+
+    /* (functions keep their numbers) */
+    for (f = 0; f < nr; f++)
+    {
+        status = _lower_limbs(slp_func_body(q, slp_func_new(q)), p->funcs->body[f], how, ar);
+        if (status != SLP_SUCCESS)
+            return status;
+    }
+    return _lower_limbs(q, p, how, ar);
 }
