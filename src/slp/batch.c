@@ -283,6 +283,17 @@ _copy(slp_batch_struct * o, slong ix)
     o->ins[ix] = q->nr_ins++;
 }
 
+static int
+_has_lanes(slp_srcptr p)
+{
+    slong k;
+
+    for (k = 0; k < p->nr_vals; k++)
+        if (p->vals[k].lanes > 1)
+            return 1;
+    return 0;
+}
+
 int
 slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
 {
@@ -292,7 +303,7 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
     slong k, ix, nr_slots = 4, nr_ins = p->nr_ins;
     slp_ins_srcptr ret = NULL;
     slp_arena_struct a;
-    int w = plan->lanes, status;
+    int w = plan->lanes, status, calls;
 
     if (!plan->batch || w < 1 || plan->nr_args != p->nr_args)
         return SLP_ERR_ARG;
@@ -300,8 +311,10 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
     if (w > 1 && _slp_ctx_mpn_mod(p->ctx))
         return SLP_ERR_UNSUPPORTED;
 
+    calls = _slp_has_op(p, SLP_OP_CALL);
+
     /* (the bodies of functions in place of their calls) */
-    if (_slp_has_op(p, SLP_OP_CALL))
+    if (calls && !_slp_plan_calls(plan))
     {
         slp_t t;
 
@@ -320,11 +333,22 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
         nr_slots = FLINT_MAX(nr_slots, slp_ins_nr_slots(p->ins + ix));
     }
     /* (the elements of an instance are not consecutive) */
-    for (k = 0; k < p->nr_vals; k++)
-        if (p->vals[k].lanes > 1)
+    if (_has_lanes(p))
+        return SLP_ERR_UNSUPPORTED;
+    for (k = 0; calls && k < p->funcs->nr; k++)
+        if (_has_lanes(p->funcs->body[k]))
             return SLP_ERR_UNSUPPORTED;
     if (nr_ins != 0 && p->ins[nr_ins - 1].op == SLP_OP_RETURN)
         ret = p->ins + --nr_ins;
+
+    _slp_arena_init(&a);
+    /* (at the same indices, so that the calls stay as they are) */
+    status = calls ? _slp_copy_funcs(q, p, &a) : SLP_SUCCESS;
+    if (status != SLP_SUCCESS)
+    {
+        _slp_arena_clear(&a);
+        return status;
+    }
 
     o.p = p;
     o.q = q;
@@ -336,7 +360,6 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
     for (k = 0; k < p->nr_vals; k++)
         o.map[k] = o.base[k] = SLP_NONE;
 
-    _slp_arena_init(&a);
     o.exists = _slp_arena_alloc(&a, FLINT_MAX(p->nr_ins, 1));
     (void) _slp_exists(o.exists, p, &a);
 
@@ -444,6 +467,7 @@ slp_compile_plan(slp_code_t f, slp_compiler_t c, const slp_t p, const slp_plan_t
     opts.target = &plan->target;
     opts.fp = plan->fp;
     opts.objective = plan->objective;
+    opts.calls = _slp_plan_calls(plan) ? SLP_CALLS_ALWAYS : SLP_CALLS_NEVER;
 
     if (!plan->batch)
     {

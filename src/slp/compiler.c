@@ -554,8 +554,8 @@ _may_redc(slp_compiler_t c, const slp_t p)
 }
 
 /* The estimated time of p with its functions, each as often as it runs. */
-static double
-_cost_all(slp_compiler_t c, const slp_t p, const slp_machine_struct * mach)
+double
+_slp_cost_all(slp_compiler_t c, const slp_t p, const slp_machine_struct * mach)
 {
     slong nr = (p->funcs == NULL) ? 0 : p->funcs->nr, f;
     double x;
@@ -602,10 +602,10 @@ _lower_words(slp_compiler_t c, const slp_backend_struct * B, const slp_target_st
         const slp_machine_struct * mach = _slp_compiler_machine(c, t);
         double x;
 
-        x = _cost_all(c, &c->work, mach);
+        x = _slp_cost_all(c, &c->work, mach);
         FLINT_SWAP(slp_struct, c->low, c->work);
         status = _lower_zn(c, B, t, flags);
-        if (status == SLP_SUCCESS && _slp_redc_margin(t, _slp_ctx_mpn_mod(c->zn.ctx)) * x < _cost_all(c, &c->work, mach))
+        if (status == SLP_SUCCESS && _slp_redc_margin(t, _slp_ctx_mpn_mod(c->zn.ctx)) * x < _slp_cost_all(c, &c->work, mach))
         {
             c->redc = 1;
             FLINT_SWAP(slp_struct, c->low, c->work);
@@ -1069,17 +1069,12 @@ _may_call(const slp_t p)
     return 1;
 }
 
-/* Sets c->code to the machine code of p for t, with those of its functions that are called
- * after it, and c->work to p as it is compiled.  Returns SLP_ERR_UNSUPPORTED if p must have
- * its functions put in place of the calls.  (Loops are not widened, and those of
- * a program or function that calls others are not unrolled.) */
-static int
-_compile_calls(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, const slp_t p, uint32_t fp)
+int
+_slp_compiler_lower_calls(slp_compiler_t c, const slp_target_struct * t, const slp_t p, uint32_t fp, int trips)
 {
-    slong nr = p->funcs->nr, f, nr_reg;
+    const slp_backend_struct * B = _slp_backend(t->arch);
+    slong nr = p->funcs->nr, f;
     uint8_t * keep;
-    const uint8_t * order;
-    slp_iface_struct * I;
     int status;
 
     _slp_arena_reset(&c->farena);
@@ -1094,11 +1089,34 @@ _compile_calls(slp_compiler_t c, const slp_backend_struct * B, const slp_target_
         _slp_compiler_optimize(c, &c->alt, fp);
         if (!_may_call(&c->work))
             status = SLP_ERR_UNSUPPORTED;
-        else if (_slp_ctx_mpn_mod(p->ctx))
-            status = _lower_words(c, B, t, 1);
-        else if (_slp_ctx_nmod(p->ctx))
-            status = _lower_split(c, B, t, c->limb);
     }
+    if (status == SLP_SUCCESS && trips)
+    {
+        _slp_say_trips(&c->work);
+        for (f = 0; f < c->work.funcs->nr; f++)
+            _slp_say_trips(c->work.funcs->body[f]);
+    }
+    if (status == SLP_SUCCESS && _slp_ctx_mpn_mod(p->ctx))
+        status = _lower_words(c, B, t, 1);
+    else if (status == SLP_SUCCESS && _slp_ctx_nmod(p->ctx))
+        status = _lower_split(c, B, t, c->limb);
+
+    /* (the ring may be gone when this is used next) */
+    _slp_reset(&c->alt, c->limb);
+    return status;
+}
+
+/* Sets c->code to the machine code of p for t, with those of its functions that are called
+ * after it, and c->work to p as it is compiled.  Returns SLP_ERR_UNSUPPORTED if p must have
+ * its functions put in place of the calls.  (Loops are not widened, and those of
+ * a program or function that calls others are not unrolled.) */
+static int
+_compile_calls(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, const slp_t p, uint32_t fp)
+{
+    slong nr, f, nr_reg;
+    const uint8_t * order;
+    slp_iface_struct * I;
+    int status = _slp_compiler_lower_calls(c, t, p, fp, 0);
 
     if (status == SLP_SUCCESS)
     {

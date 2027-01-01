@@ -647,7 +647,8 @@ typedef enum
     SLP_CALLS_NEVER,            /* their code is put in place of each call */
     SLP_CALLS_ALWAYS            /* they are called, where that is supported: over
                                    the limb rings and Z/nZ, in programs with no
-                                   values of several lanes (else as above) */
+                                   values of several lanes, and by a plan that has
+                                   one lane (else as above) */
 }
 slp_calls_t;
 
@@ -1522,6 +1523,7 @@ typedef struct
                                    number of a batch must be a multiple */
     uint32_t fp;                /* as in the options, */
     slp_objective_t objective;  /* but never DEFAULT, */
+    slp_calls_t calls;          /* as in the options, */
     slp_target_struct target;   /* and never NULL */
 }
 slp_plan_struct;
@@ -1580,7 +1582,9 @@ void slp_plan_fix_native(slp_plan_t plan, slong k);
  * vectors for the ring, or the objective is latency.  Over Z/nZ with n of
  * several limbs, n odd, the arrays that nothing was said of are in Montgomery's
  * form if that is estimated to be faster, not counting what slp_pack and
- * slp_unpack take to convert.  If the vector_bits of
+ * slp_unpack take to convert.  With SLP_CALLS_ALWAYS, the lanes are chosen as if
+ * functions were in place of their calls, and if there is one, the form with
+ * them called.  If the vector_bits of
  * the target are 0, and which vectors are best on its model depends on the
  * program (Zen 4, or a host with AVX-512 that was measured), those of 512 bits are chosen unless they are estimated to be
  * slower by more than a little, and the choice is set in plan->target.
@@ -1613,8 +1617,9 @@ int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr o
  * independent iterations.  Returns SLP_SUCCESS, SLP_ERR_ARG if
  * plan is not one for a batch of p, or SLP_ERR_UNSUPPORTED if p has a RETURN
  * other than as its last instruction, or SEAMs; q is then only good for
- * being cleared or reset.  Functions of p are put in place of their calls
- * first, here and in slp_plan (see slp_inline). */
+ * being cleared or reset.  The functions of p are put in place of their calls
+ * first (see slp_inline), unless the options of the plan had SLP_CALLS_ALWAYS
+ * and W = 1: then q has them too. */
 int slp_batch(slp_t q, const slp_t p, const slp_plan_t plan);
 
 /* Compiles p into f as slp_compile does, but as plan, from slp_plan, says:

@@ -712,9 +712,19 @@ On Zen 4 a reduction of 6 limbs alone takes 65 (blst's 68), and a product and th
 
 Still to do, of these and of Montgomery's form:
 
-- the product in F_p^12 inlined, with arrays in Montgomery's form: 3800 cycles on the M4 and not
-  chosen, against 3940 plain; 9950 on Golden Cove and chosen, against 10100, where it is the code
-  size that costs, so that plans should call functions;
+- the product in F_p^12 of BLS12-381 over mpn_mod by slp_plan, with functions called
+  (SLP_CALLS_ALWAYS), in cycles (2027-01-01).  The form in bold is the one that slp_plan chose;
+  with arrays in Montgomery's, they are those of blst, with the same results:
+
+  | functions | Golden Cove plain | Montgomery | M4 plain | Montgomery |
+  |---|---|---|---|---|
+  | none (inlined) | 10104 | **9953** | **3922** | 3803 |
+  | products in F_p^2 | 6795 | **6497** | **3408** | 3483 |
+  | products in F_p^2 and F_p^6 | 6435 | **6121** | **3609** | 3746 |
+  | blst | | 5924 | | 3926 |
+
+  By hand on limbs, with reductions and sums as one likes, it is 5460 and 3304.  Left: which
+  functions to have and whether to call them is up to the caller;
 - a word that is not 0 taken as a carry is cmp, setne, movzx, bt on x86 (in fe25519), where
   neg or add r, -1 does it;
 - to measure: copies of a block of code, up to more than 32 KB of them, on Zen 4 with sums

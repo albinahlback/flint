@@ -540,6 +540,21 @@ _slp_inline(slp_t q, const slp_t p, const uint8_t * keep, slp_arena_ptr a)
 }
 
 int
+_slp_copy_funcs(slp_t q, const slp_t p, slp_arena_ptr a)
+{
+    slong nr = (p->funcs == NULL) ? 0 : p->funcs->nr, k;
+    slp_func * call = _slp_arena_alloc(a, (nr + 1) * sizeof(slp_func));
+    int status = SLP_SUCCESS;
+
+    for (k = 0; k < nr && status == SLP_SUCCESS; k++)
+    {
+        call[k] = slp_func_new(q);
+        status = _append(slp_func_body(q, call[k]), p->funcs->body[k], call, a);
+    }
+    return status;
+}
+
+int
 slp_inline(slp_t q, const slp_t p)
 {
     slp_arena_struct a;

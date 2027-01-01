@@ -247,6 +247,31 @@ _slp_say_trips(slp_t p)
         }
 }
 
+/* The time estimated for p, one instance or a batch of them, as compiled by the plan, or -1
+ * if it is not. */
+static double
+_time(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
+{
+    const slp_target_struct * t = &plan->target;
+    double cost = -1;
+    int status;
+
+    if (_slp_has_op(p, SLP_OP_CALL))
+        status = _slp_compiler_lower_calls(c, t, p, plan->fp, 1);
+    else
+    {
+        _slp_compiler_optimize(c, p, plan->fp);
+        _slp_say_trips(&c->work);
+        status = _slp_compiler_widen(c, t, plan->fp);
+    }
+    if (status == SLP_SUCCESS)
+        cost = _slp_cost_all(c, &c->work, _slp_compiler_machine(c, t));
+    /* (the ring may be gone when c is used next) */
+    _slp_reset(&c->work, c->limb);
+    _slp_reset(&c->tmp, c->limb);
+    return cost;
+}
+
 /* The time estimated for an instance by the plan, whose lanes and layouts are set, or -1
  * if it is not compiled so: that of a block, of many, by its lanes, or if
  * plan->expect is said, that of the blocks these instances take, by how many
@@ -254,7 +279,6 @@ _slp_say_trips(slp_t p)
 static double
 _estimate(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
 {
-    const slp_target_struct * t = &plan->target;
     double cost = -1;
     slong ix;
     slp_t q;
@@ -264,45 +288,28 @@ _estimate(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
         slp_struct r;
 
         _slp_plan_words(&r, p, plan);
-        _slp_compiler_optimize(c, &r, plan->fp);
-        _slp_say_trips(&c->work);
-        if (_slp_compiler_widen(c, t, plan->fp) == SLP_SUCCESS)
-        {
-            _slp_arena_reset(&c->arena);
-            cost = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena);
-        }
+        cost = _time(plan, c, &r);
         flint_free(r.args);
-        _slp_reset(&c->work, c->limb);
-        _slp_reset(&c->tmp, c->limb);
         return cost;
     }
 
     slp_init(q, p->ctx);
     if (slp_batch(q, p, plan) == SLP_SUCCESS)
     {
-        _slp_compiler_optimize(c, q, plan->fp);
-        _slp_say_trips(&c->work);
-        if (_slp_compiler_widen(c, t, plan->fp) == SLP_SUCCESS)
+        cost = _time(plan, c, q);
+        if (cost >= 0 && plan->expect == 0)
+            cost /= plan->lanes;
+        else if (cost >= 0)
         {
-            _slp_arena_reset(&c->arena);
-            cost = _slp_cost(&c->work, _slp_compiler_machine(c, t), &c->arena);
-            if (plan->expect == 0)
-                cost /= plan->lanes;
-            else
-            {
-                /* (of as many blocks as the flags of the loop say, which is not
-                   just how many there are) */
-                double nr = ceil(plan->expect / plan->lanes);
+            /* (of as many blocks as the flags of the loop say, which is not
+               just how many there are) */
+            double nr = ceil(plan->expect / plan->lanes);
 
-                for (ix = 0; q->ins[ix].op != SLP_OP_LOOP_BEGIN; ix++) ;
-                cost = cost / _slp_loop_expected(q->ins + ix) * nr / plan->expect;
-            }
+            for (ix = 0; q->ins[ix].op != SLP_OP_LOOP_BEGIN; ix++) ;
+            cost = cost / _slp_loop_expected(q->ins + ix) * nr / plan->expect;
         }
     }
     slp_clear(q);
-    /* (the ring may be gone when c is used next) */
-    _slp_reset(&c->work, c->limb);
-    _slp_reset(&c->tmp, c->limb);
     return cost;
 }
 
@@ -504,9 +511,10 @@ _choose_word(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, slp_ins_sr
 }
 
 /* Chooses the form of the elements of the arrays that nothing was said of, for the plan with its
- * layouts set: Montgomery's, if that is estimated to be faster. */
+ * layouts set: Montgomery's, if that is estimated to be faster.  g is p, or p with the
+ * functions that the code calls. */
 static int
-_choose_form(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, slp_ins_srcptr ret)
+_choose_form(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, const slp_t g, slp_ins_srcptr ret)
 {
     double cost, x = -1;
     slong k;
@@ -520,41 +528,33 @@ _choose_form(slp_plan_struct * plan, slp_compiler_t c, const slp_t p, slp_ins_sr
     if (!any)
         return SLP_FORM_PLAIN;
 
-    cost = _estimate(plan, c, p);
+    cost = _estimate(plan, c, g);
+    /* (where its functions cannot be called, as it is compiled then) */
+    if (cost < 0 && g != p)
+    {
+        g = p;
+        cost = _estimate(plan, c, g);
+    }
     /* (if it is computed in that form already, the two are only to be compared as they are) */
     if (!c->redc)
         cost /= _slp_redc_margin(&plan->target, _slp_ctx_mpn_mod(p->ctx));
     if (_set_layouts(plan, p, ret, 0, SLP_FORM_MONTGOMERY) == SLP_SUCCESS)
-        x = _estimate(plan, c, p);
+        x = _estimate(plan, c, g);
     return (x >= 0 && (cost < 0 || x < cost)) ? SLP_FORM_MONTGOMERY : SLP_FORM_PLAIN;
 }
 
-int
-slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
+/* slp_plan for p, which has no calls: g, or g with the bodies of functions in their place. */
+static int
+_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, const slp_t g, slp_opts_srcptr opts)
 {
     const slp_backend_struct * B;
     slong k, ix;
     int lanes = 0, status, word, bits;
 
-    if (plan->nr_args != p->nr_args)
-        return SLP_ERR_ARG;
-
-    /* (the bodies of functions in place of their calls) */
-    if (_slp_has_op(p, SLP_OP_CALL))
-    {
-        slp_t t;
-
-        slp_init(t, p->ctx);
-        status = slp_inline(t, p);
-        if (status == SLP_SUCCESS)
-            status = slp_plan(plan, c, t, opts);
-        slp_clear(t);
-        return status;
-    }
-
     plan->target = (opts != NULL && opts->target != NULL) ? *opts->target : c->host;
     plan->fp = (opts != NULL) ? opts->fp : 0;
     plan->objective = (opts != NULL) ? opts->objective : SLP_OBJECTIVE_DEFAULT;
+    plan->calls = (opts != NULL) ? opts->calls : SLP_CALLS_DEFAULT;
     if (plan->objective == SLP_OBJECTIVE_DEFAULT)
         plan->objective = plan->batch ? SLP_OBJECTIVE_THROUGHPUT : SLP_OBJECTIVE_LATENCY;
 
@@ -632,5 +632,24 @@ slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
         return status;
     _choose(plan, c, p, lanes);
     word = _choose_word(plan, c, p, p->ins + ix, lanes, bits);
-    return _set_layouts(plan, p, p->ins + ix, word, _choose_form(plan, c, p, p->ins + ix));
+    return _set_layouts(plan, p, p->ins + ix, word, _choose_form(plan, c, p, _slp_plan_calls(plan) ? g : p, p->ins + ix));
+}
+
+int
+slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
+{
+    slp_t t;
+    int status;
+
+    if (plan->nr_args != p->nr_args)
+        return SLP_ERR_ARG;
+    if (!_slp_has_op(p, SLP_OP_CALL))
+        return _plan(plan, c, p, p, opts);
+
+    slp_init(t, p->ctx);
+    status = slp_inline(t, p);
+    if (status == SLP_SUCCESS)
+        status = _plan(plan, c, t, p, opts);
+    slp_clear(t);
+    return status;
 }

@@ -971,6 +971,24 @@ void _slp_say_trips(slp_t p);
  * than a register has.  Scratch memory comes from a. */
 double _slp_cost(const slp_t p, const slp_machine_struct * mach, slp_arena_ptr a);
 
+/* As this, with the functions of p as often as they are called. */
+double _slp_cost_all(slp_compiler_t c, const slp_t p, const slp_machine_struct * mach);
+
+/* Sets c->work to p, which has calls, optimised and on limbs, as it is before machine code is
+ * made with its functions called; or returns SLP_ERR_UNSUPPORTED if p must have their bodies in place
+ * of the calls.  If trips, loops are said to run as often as _slp_say_trips does. */
+int _slp_compiler_lower_calls(slp_compiler_t c, const slp_target_struct * t, const slp_t p, uint32_t fp, int trips);
+
+/* Gives q, which has none, the functions of p, at the same indices. */
+int _slp_copy_funcs(slp_t q, const slp_t p, slp_arena_ptr a);
+
+/* Whether code by the plan calls the functions of a program, where that is supported. */
+static inline int
+_slp_plan_calls(const slp_plan_struct * plan)
+{
+    return plan->calls == SLP_CALLS_ALWAYS && plan->lanes == 1;
+}
+
 /* What an estimate for Montgomery's form, with n of k limbs, is multiplied by before it is compared with one
  * without. */
 double _slp_redc_margin(const slp_target_struct * t, slong k);

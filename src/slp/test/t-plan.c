@@ -567,6 +567,123 @@ TEST_FUNCTION_START(slp_plan, state)
         gr_ctx_clear(ctx);
     }
 
+    /* functions that are called: r = f(f(f(f(a, s), s), s), s) with f(x, y) = x^(2^8) y, which has, if i = 1,
+       more arguments (of limbs) than calls may, and if i = 2, values of several lanes */
+    for (int i = 0; i < 3 && FLINT_BITS == 64; i++)
+    {
+        static const ulong m[3] = { UWORD(0x1eabfffeb153ffff), UWORD(0x6730d2a0f6b0f624), UWORD(0x1a0111ea397fe69a) };
+        slong nr_args = (i == 1) ? 90 : 2, j, k;
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_ptr g;
+        slp_plan_t plan;
+        slp_target_struct tx;
+        slp_opts_struct o = { &tx, 0, SLP_OBJECTIVE_DEFAULT };
+        slp_code_t f;
+        slp_arr a, r;
+        slp_val v[90], z, x;
+        slp_func fn;
+        int batch, calls;
+
+        /* (as above) */
+        memset(&tx, 0, sizeof(tx));
+        tx.arch = SLP_ARCH_X86_64;
+        tx.features = SLP_X86_BMI2 | SLP_X86_ADX;
+        GR_MUST_SUCCEED(_gr_ctx_init_mpn_mod(ctx, m, 3));
+        slp_init(p, ctx);
+        fn = slp_func_new(p);
+        g = slp_func_body(p, fn);
+        for (j = 0; j < nr_args; j++)
+            v[j] = slp_scalar(g, SLP_MAIN);
+        slp_fit_length(g, 110, 110, 1);
+        x = v[0];
+        for (j = 0; j < 8; j++)
+            x = slp_mul(g, x, x);
+        x = slp_mul(g, x, v[1]);
+        for (j = 2; j < nr_args; j++)
+            x = slp_add(g, x, v[j]);
+        if (i == 2)
+            x = slp_extract(g, slp_broadcast(g, x, 2), 1);
+        slp_return_n(g, &x, 1);
+
+        r = slp_output(p, SLP_MAIN);
+        a = slp_input(p, SLP_MAIN);
+        v[1] = slp_scalar(p, SLP_MAIN);
+        z = slp_const_z64(p, 0);
+        slp_arr_len(p, r, slp_const_z64(p, 1));
+        slp_arr_len(p, a, slp_const_z64(p, 1));
+        for (j = 2; j < nr_args; j++)
+            v[j] = v[1];
+        slp_fit_length(p, 6, 6, 4 * 91);
+        v[0] = slp_load(p, a, z, 0);
+        for (j = 0; j < 4; j++)
+            slp_call(p, v, fn, v);
+        slp_store(p, r, z, 0, v[0]);
+        slp_code_init(f);
+
+        for (batch = 0; batch < 2; batch++)
+            for (calls = 0; calls < 2; calls++)
+            {
+                ulong x1[3][9], d[3][9], w[3];
+                int64_t nr = batch ? 3 : 1;
+                void * args[6];
+
+                o.calls = calls ? SLP_CALLS_ALWAYS : SLP_CALLS_DEFAULT;
+                slp_plan_init(plan, p, batch);
+                CHECK(slp_plan(plan, c, p, &o) == SLP_SUCCESS && plan->calls == o.calls);
+                CHECK(i == 2 || plan->args[0].form == SLP_FORM_MONTGOMERY);
+                if (batch)
+                {
+                    slp_init(q, ctx);
+                    CHECK(slp_batch(q, p, plan) == (i == 2 ? SLP_ERR_UNSUPPORTED : SLP_SUCCESS));
+                    CHECK(i == 2 || _slp_has_op(q, SLP_OP_CALL) == calls);
+                    slp_clear(q);
+                }
+
+                /* (for the host, and then what it gives) */
+                o.target = NULL;
+                if (i != 2 && c->host.arch != SLP_ARCH_UNKNOWN)
+                {
+                    CHECK(slp_plan(plan, c, p, &o) == SLP_SUCCESS);
+                    CHECK(slp_compile_plan(f, c, p, plan) == SLP_SUCCESS);
+                    CHECK((c->nr_func != 0) == (calls && i == 0));
+                    for (j = 0; j < 9; j++)
+                        GR_MUST_SUCCEED(gr_randtest(x1[j / 3] + 3 * (j % 3), state, ctx));
+                    for (j = 0; j < 3; j++)
+                        slp_pack(d[j], plan->args + j, x1[j], 1, 1, nr, ctx);
+                    args[0] = d[0];
+                    args[1] = d[1];
+                    for (j = 0; j < 3; j++)
+                        args[2 + j] = batch ? (j == 0) ? (void *) d[2] : (void *) &nr : (void *) (d[2] + j);
+                    ((_plan_boxed_fn) f->boxed)(NULL, args);
+                    slp_unpack(x1[0], 1, d[0], plan->args, 1, nr, ctx);
+                    for (j = 0; j < nr; j++)
+                    {
+                        const ulong * y = x1[2] + 3 * j;
+                        ulong t[3];
+
+                        GR_MUST_SUCCEED(gr_set(w, x1[1] + 3 * j, ctx));
+                        for (k = 0; k < 32; k++)
+                        {
+                            GR_MUST_SUCCEED(gr_sqr(w, w, ctx));
+                            if (k % 8 == 7)
+                            {
+                                GR_MUST_SUCCEED(gr_mul(w, w, y, ctx));
+                                GR_MUST_SUCCEED(gr_mul_si(t, y, nr_args - 2, ctx));
+                                GR_MUST_SUCCEED(gr_add(w, w, t, ctx));
+                            }
+                        }
+                        CHECK(memcmp(w, x1[0] + 3 * j, sizeof(w)) == 0);
+                    }
+                }
+                o.target = &tx;
+                slp_plan_clear(plan);
+            }
+        slp_code_clear(f);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
+    }
+
     /* a ring that is not of words */
     {
         gr_ctx_t ctx;

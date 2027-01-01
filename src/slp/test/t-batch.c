@@ -62,17 +62,18 @@ _batch_one(slp_compiler_t c, slp_t p, flint_rand_t state)
 {
     slp_plan_t plan;
     slp_code_t f;
-    slp_opts_struct opts = { NULL, 0 };
+    slp_opts_struct opts = { NULL, 0 }, calls = { NULL, 0 };
     uint8_t * code = NULL, * word = flint_malloc(2 * p->nr_args + 1);
     slong k, len = 0;
     int status;
 
+    calls.calls = n_randint(state, 2) ? SLP_CALLS_ALWAYS : SLP_CALLS_DEFAULT;
     slp_code_init(f);
     slp_plan_init(plan, p, 0);
     slp_plan_word(plan, 8 << n_randint(state, 4));
-    if (slp_plan(plan, c, p, NULL) != SLP_SUCCESS)
+    if (slp_plan(plan, c, p, &calls) != SLP_SUCCESS)
         slp_plan_word(plan, 0);
-    if (slp_plan(plan, c, p, NULL) != SLP_SUCCESS)
+    if (slp_plan(plan, c, p, &calls) != SLP_SUCCESS)
         flint_throw(FLINT_ERROR, "no plan for one instance\n");
     status = slp_compile_plan(f, c, p, plan);
     if (status == SLP_SUCCESS)
@@ -92,6 +93,7 @@ _batch_one(slp_compiler_t c, slp_t p, flint_rand_t state)
     opts.target = &plan->target;
     opts.fp = plan->fp;
     opts.objective = plan->objective;
+    opts.calls = calls.calls;
     if (slp_compile(f, c, p, &opts) != status
             || (status == SLP_SUCCESS && ((slong) c->code.len != len || memcmp(code, c->code.data, len) != 0)))
         flint_throw(FLINT_ERROR, "the plan for one instance gives other code\n");
@@ -283,7 +285,7 @@ TEST_FUNCTION_START(slp_batch, state)
 {
     static const int lanes[] = { 1, 1, 2, 3, 4, 8, 16 };
     slp_compiler_t c, c2;
-    slong iter, nr_ok = 0, nr_run = 0, nr_lanes = 0, nr_wide = 0, nr_wide_run = 0, nr_chosen = 0, nr_narrow = 0, nr_limbs = 0, nr_form = 0;
+    slong iter, nr_ok = 0, nr_run = 0, nr_lanes = 0, nr_wide = 0, nr_wide_run = 0, nr_chosen = 0, nr_narrow = 0, nr_limbs = 0, nr_form = 0, nr_calls = 0;
 
     slp_compiler_init(c);
     slp_compiler_init(c2);
@@ -298,7 +300,8 @@ TEST_FUNCTION_START(slp_batch, state)
         slp_code_t f;
         slp_val r;
         slong k, where;
-        int status, w = lanes[n_randint(state, 7)], compiled, chosen, word;
+        int status, w = lanes[n_randint(state, 7)], compiled, chosen, word, kept;
+        slp_opts_struct opts = { NULL, 0 };
 
         switch (n_randint(state, 7))
         {
@@ -371,7 +374,8 @@ TEST_FUNCTION_START(slp_batch, state)
             if (n_randint(state, 4) != 0)
                 slp_plan_fix(plan, k, l);
         }
-        if (slp_plan(plan, c, p, NULL) != SLP_SUCCESS)
+        opts.calls = n_randint(state, 2) ? SLP_CALLS_ALWAYS : SLP_CALLS_DEFAULT;
+        if (slp_plan(plan, c, p, &opts) != SLP_SUCCESS)
             TEST_FUNCTION_FAIL("no plan\n");
         w = plan->lanes;
         nr_chosen += (chosen && w > 1);
@@ -389,6 +393,11 @@ TEST_FUNCTION_START(slp_batch, state)
         if (status != (r ? SLP_ERR_UNSUPPORTED : SLP_SUCCESS))
             TEST_FUNCTION_FAIL("slp_batch: %d\n", status);
 
+        /* (its functions are called if that was asked for, one instance at a time) */
+        kept = (status == SLP_SUCCESS && _slp_has_op(q, SLP_OP_CALL));
+        if (status == SLP_SUCCESS && kept != (opts.calls == SLP_CALLS_ALWAYS && w == 1 && _slp_has_op(p, SLP_OP_CALL)))
+            TEST_FUNCTION_FAIL("calls in the batch: %d\n", kept);
+
         if (status == SLP_SUCCESS)
         {
             nr_ok++;
@@ -400,6 +409,9 @@ TEST_FUNCTION_START(slp_batch, state)
 
             compiled = (slp_compile_plan(f, c, p, plan) == SLP_SUCCESS);
             nr_run += compiled;
+            nr_calls += (compiled && c->nr_func != 0);
+            if (!kept && c->nr_func != 0)
+                TEST_FUNCTION_FAIL("functions called by code of a plan without\n");
             nr_limbs += compiled && _slp_ctx_mpn_mod(ctx);
             for (k = 0; k < 3; k++)
                 _batch_check(p, q, compiled ? f : NULL, spec, plan, n_randint(state, 2 * w + 2), state);
@@ -490,6 +502,8 @@ TEST_FUNCTION_START(slp_batch, state)
     if (FLINT_BITS == 64 && c->host.arch != SLP_ARCH_UNKNOWN && nr_limbs < iter / 40)
         TEST_FUNCTION_FAIL("%wd batches over Z/nZ with n of several limbs\n", nr_limbs);
 
+    if (FLINT_BITS == 64 && c->host.arch != SLP_ARCH_UNKNOWN && nr_calls < iter / 200)
+        TEST_FUNCTION_FAIL("%wd batches with calls\n", nr_calls);
     if (FLINT_BITS == 64 && nr_form < iter / 200)
         TEST_FUNCTION_FAIL("%wd plans that change the form\n", nr_form);
 
