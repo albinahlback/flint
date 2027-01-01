@@ -669,9 +669,10 @@ slp_word_t;
  * outputs.
  * If shared, there is one copy, which all instances read, and W = 1.
  *
- * If radix is 0, an element is one word, as the ring has it (an int64_t for
- * Z64), or over Z/nZ, an unsigned integer in [0, n) of fewer bits, 8, 16 or
- * 32, if n is at most 2^word.  Otherwise it is the sum of its words, the digits, times 2^(radix
+ * If radix is 0, an element is as the ring has it: one word (an int64_t for
+ * Z64), or over Z/nZ with n of k > 1 limbs, these, the lowest first, with D = k (and then
+ * slp_plan only takes W = 1).  Or over Z/nZ it is one word that is an unsigned integer in [0, n) of
+ * fewer bits than the ring has, 8, 16 or 32, if n is at most 2^word.  Otherwise it is the sum of its words, the digits, times 2^(radix
  * d), where the digits are below 2^digit, and need not be below 2^radix.
  * (Not supported yet.) */
 typedef struct
@@ -694,7 +695,7 @@ typedef const slp_layout_struct * slp_layout_srcptr;
 /* Sets l to the layout with the given lanes, not shared, whose elements are
  * as the ring has them (type MAIN), or int64_t (type Z64; ctx may then be
  * NULL).  With 1 lane, the instances are consecutive.  Returns SLP_SUCCESS,
- * or SLP_ERR_UNSUPPORTED if the elements are not single words. */
+ * or SLP_ERR_UNSUPPORTED if the elements are no words (see slp_layout_struct). */
 int slp_layout_native(slp_layout_t l, slp_type_t type, gr_ctx_struct * ctx, int lanes);
 
 int slp_layout_equal(const slp_layout_t l1, const slp_layout_t l2);
@@ -1559,8 +1560,8 @@ void slp_plan_fix_native(slp_plan_t plan, slong k);
  *     lane, or shared though written), or the elements cannot have the word
  *     asked for;
  *   - SLP_ERR_UNSUPPORTED if there is no JIT for the target, the ring is
- *     not one of words, a length varies, layouts fixed have different
- *     lanes, or one has digits;
+ *     not one of words, or of Z/nZ with n of several limbs, a length varies, layouts fixed
+ *     have different lanes, or several where n has several limbs, or one has digits;
  *
  * and then the layouts are unspecified, but what was asked for is kept. */
 int slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts);

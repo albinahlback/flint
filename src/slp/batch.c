@@ -10,6 +10,7 @@
 */
 
 #include <math.h>
+#include <string.h>
 #include "ulong_extras.h"
 #include "gr.h"
 #include "slp.h"
@@ -112,8 +113,8 @@ _varies(const slp_batch_struct * o, slp_arr arr)
 static void
 _set_word(slp_ptr q, slong k, slp_layout_srcptr l)
 {
-    if (q->arrs[q->args[k].idx].type == SLP_MAIN && l->word != 8 * q->ctx->sizeof_elem)
-        q->args[k].word = l->word;
+    if (q->arrs[q->args[k].idx].type == SLP_MAIN)
+        q->args[k].word = _slp_layout_word(l, q->ctx);
 }
 
 /* Declares the arguments of q, and returns m. */
@@ -292,6 +293,9 @@ slp_batch(slp_t q, const slp_t p, const slp_plan_t plan)
 
     if (!plan->batch || w < 1 || plan->nr_args != p->nr_args)
         return SLP_ERR_ARG;
+    /* (the limbs of an element are consecutive in the programs over that ring) */
+    if (w > 1 && _slp_ctx_mpn_mod(p->ctx))
+        return SLP_ERR_UNSUPPORTED;
 
     /* (the bodies of functions in place of their calls) */
     if (_slp_has_op(p, SLP_OP_CALL))
@@ -433,6 +437,7 @@ slp_compile_plan(slp_code_t f, slp_compiler_t c, const slp_t p, const slp_plan_t
     slp_t q;
     int status;
 
+    memset(&opts, 0, sizeof(opts));
     opts.target = &plan->target;
     opts.fp = plan->fp;
     opts.objective = plan->objective;

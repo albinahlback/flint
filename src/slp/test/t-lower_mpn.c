@@ -110,7 +110,7 @@ _mpn_fail(const slp_t p, const slp_t q, gr_ctx_t ctx, const char * what)
 static int
 _mpn_lower(slp_t q, slp_code_t f, slp_compiler_t c, const slp_t p, slp_calls_t calls, slp_arena_ptr a)
 {
-    slp_opts_struct o;
+    slp_opts_struct o = { NULL, 0 };
     slong where;
     int status;
 
@@ -674,7 +674,7 @@ _mpn_test_calls(flint_rand_t state, slp_compiler_t c)
         slong most = n_randint(state, 3) ? 8 : 280 / k, na[3], nr_ret[3], f, nv, j, run;
         slp_val v[1200], ret[140], zero, car[3];
         slp_arr in, out;
-        slp_opts_struct o;
+        slp_opts_struct o = { NULL, 0 };
         slp_loop l;
         gr_ctx_t ctx;
         fmpz_t n;

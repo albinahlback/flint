@@ -12,6 +12,7 @@
 #include "test_helpers.h"
 #include "dfloat.h"
 #include "gr.h"
+#include "mpn_mod.h"
 #include "slp.h"
 
 #define CHECK(c) do { if (!(c)) TEST_FUNCTION_FAIL("line %d: %s\n", __LINE__, #c); } while (0)
@@ -363,6 +364,73 @@ TEST_FUNCTION_START(slp_plan, state)
 #undef WORDS
         }
         flint_free(code);
+    }
+
+    /* n of several limbs: elements of as many words, one instance at a time: r[i] = a[i] s */
+    if (FLINT_BITS == 64)
+    {
+        static const ulong m[3] = { 5, 0, 7 };
+        gr_ctx_t ctx;
+        slp_t p, q;
+        slp_plan_t plan;
+        slp_layout_t l;
+        slp_code_t f;
+        slp_arr a, r;
+        slp_val s, z;
+        int batch, j;
+
+        GR_MUST_SUCCEED(_gr_ctx_init_mpn_mod(ctx, m, 3));
+        slp_init(p, ctx);
+        r = slp_output(p, SLP_MAIN);
+        a = slp_input(p, SLP_MAIN);
+        s = slp_scalar(p, SLP_MAIN);
+        z = slp_const_z64(p, 0);
+        slp_arr_len(p, r, slp_const_z64(p, 2));
+        slp_arr_len(p, a, slp_const_z64(p, 2));
+        for (j = 0; j < 2; j++)
+        {
+            slp_fit_length(p, 3, 3, 0);
+            slp_store(p, r, z, j, slp_mul(p, slp_load(p, a, z, j), s));
+        }
+        slp_code_init(f);
+        for (batch = 0; batch < 2; batch++)
+        {
+            slp_plan_init(plan, p, batch);
+            slp_plan_expect(plan, 1e9);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_SUCCESS && plan->lanes == 1);
+            for (j = 0; j < 3; j++)
+                CHECK(_plan_is(plan->args + j, SLP_MAIN, ctx, 1, 0) && plan->args[j].nr_words == 3 && plan->args[j].word == 64);
+            CHECK(slp_compile_plan(f, c, p, plan) == SLP_SUCCESS);
+            slp_plan_word(plan, 64);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_SUCCESS);
+            slp_plan_word(plan, 32);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_ARG);
+            slp_plan_word(plan, 0);
+
+            /* (not of other words, nor interleaved) */
+            slp_layout_native(l, SLP_MAIN, ctx, 1);
+            slp_plan_fix(plan, 1, l);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_SUCCESS);
+            l->nr_words = 2;
+            slp_plan_fix(plan, 1, l);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_ERR_UNSUPPORTED);
+            slp_layout_native(l, SLP_MAIN, ctx, 4);
+            slp_plan_fix(plan, 1, l);
+            CHECK(slp_plan(plan, c, p, &opts) == (batch ? SLP_ERR_UNSUPPORTED : SLP_ERR_ARG));
+            slp_plan_share(plan, 1, 0);
+            CHECK(slp_plan(plan, c, p, &opts) == SLP_SUCCESS);
+            if (batch)
+            {
+                slp_init(q, ctx);
+                plan->lanes = 2;
+                CHECK(slp_batch(q, p, plan) == SLP_ERR_UNSUPPORTED);
+                slp_clear(q);
+            }
+            slp_plan_clear(plan);
+        }
+        slp_code_clear(f);
+        slp_clear(p);
+        gr_ctx_clear(ctx);
     }
 
     /* a ring that is not of words */

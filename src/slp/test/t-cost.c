@@ -519,7 +519,7 @@ _cost_dots(slp_compiler_t c, int w, double expect)
 {
     static const ulong mod[2] = { 998244353, 65521 };
     slp_target_struct t;
-    slp_opts_struct opts;
+    slp_opts_struct opts = { NULL, 0 };
     int i;
 
     slp_target_host(&t);
@@ -1476,7 +1476,7 @@ _cost_pairs(slp_compiler_t c, uint64_t features, int bits)
     for (kind = 0; kind < 12; kind++)
     {
         slp_target_struct t;
-        slp_opts_struct opts;
+        slp_opts_struct opts = { NULL, 0 };
         slp_machine_struct mach;
         slp_code_t f;
         gr_ctx_t ctx;

@@ -12,6 +12,7 @@
 #include "test_helpers.h"
 #include "dfloat.h"
 #include "gr.h"
+#include "mpn_mod.h"
 #include "slp.h"
 
 typedef void (* _batch_boxed_fn)(uint64_t * ret, void * const * args);
@@ -59,7 +60,7 @@ _batch_one(slp_compiler_t c, slp_t p, flint_rand_t state)
 {
     slp_plan_t plan;
     slp_code_t f;
-    slp_opts_struct opts;
+    slp_opts_struct opts = { NULL, 0 };
     uint8_t * code = NULL, * word = flint_malloc(FLINT_MAX(p->nr_args, 1));
     slong k, len = 0;
     int status;
@@ -82,7 +83,7 @@ _batch_one(slp_compiler_t c, slp_t p, flint_rand_t state)
     {
         word[k] = p->args[k].word;
         if (p->args[k].is_array && p->arrs[p->args[k].idx].type == SLP_MAIN)
-            p->args[k].word = (plan->args[k].word == 8 * p->ctx->sizeof_elem) ? 0 : plan->args[k].word;
+            p->args[k].word = (_slp_ctx_mpn_mod(p->ctx) || plan->args[k].word == 8 * p->ctx->sizeof_elem) ? 0 : plan->args[k].word;
     }
     opts.target = &plan->target;
     opts.fp = plan->fp;
@@ -185,7 +186,18 @@ _batch_check(const slp_t p, const slp_t q, const slp_code_struct * f, const slp_
         if (which == 1)
         {
             uint64_t no[2];
-            ((_batch_boxed_fn) f->boxed)(no, args);
+            slong D = FLINT_MAX(_slp_ctx_mpn_mod(p->ctx), 1), d;
+            void ** limbs = flint_malloc(nq * D * sizeof(void *)), ** r = limbs;
+
+            /* (the code takes the limbs of a scalar one by one) */
+            for (k = 0; k < nq; k++)
+                if (k < n && in[k] == NULL && a[0].type[k] == SLP_MAIN)
+                    for (d = 0; d < D; d++)
+                        *r++ = (char *) args[k] + 8 * d;
+                else
+                    *r++ = args[k];
+            ((_batch_boxed_fn) f->boxed)(no, limbs);
+            flint_free(limbs);
         }
 
         for (k = 0; k < nq - 1; k++)
@@ -264,7 +276,7 @@ TEST_FUNCTION_START(slp_batch, state)
 {
     static const int lanes[] = { 1, 1, 2, 3, 4, 8, 16 };
     slp_compiler_t c, c2;
-    slong iter, nr_ok = 0, nr_run = 0, nr_lanes = 0, nr_wide = 0, nr_wide_run = 0, nr_chosen = 0, nr_narrow = 0;
+    slong iter, nr_ok = 0, nr_run = 0, nr_lanes = 0, nr_wide = 0, nr_wide_run = 0, nr_chosen = 0, nr_narrow = 0, nr_limbs = 0;
 
     slp_compiler_init(c);
     slp_compiler_init(c2);
@@ -281,12 +293,24 @@ TEST_FUNCTION_START(slp_batch, state)
         slong k, where;
         int status, w = lanes[n_randint(state, 7)], compiled, chosen, word;
 
-        switch (n_randint(state, 6))
+        switch (n_randint(state, 7))
         {
             case 0: gr_ctx_init_limb(ctx); break;
             case 1: gr_ctx_init_uint(ctx, 8 << n_randint(state, 3)); break;
             case 2: GR_MUST_SUCCEED(gr_ctx_init_dfloat(ctx, 1, 0)); break;
             case 3: gr_ctx_init_ffloat(ctx); break;
+            case 4:
+                if (FLINT_BITS == 64)
+                {
+                    ulong v[4];
+
+                    for (k = 0; k < 4; k++)
+                        v[k] = n_randtest_not_zero(state);
+                    GR_MUST_SUCCEED(_gr_ctx_init_mpn_mod(ctx, v, 2 + n_randint(state, 3)));
+                    w = 1;
+                    break;
+                }
+                /* fall through */
             default: _slp_randtest_nmod(ctx, state);
         }
 
@@ -364,6 +388,7 @@ TEST_FUNCTION_START(slp_batch, state)
 
             compiled = (slp_compile_plan(f, c, p, plan) == SLP_SUCCESS);
             nr_run += compiled;
+            nr_limbs += compiled && _slp_ctx_mpn_mod(ctx);
             for (k = 0; k < 3; k++)
                 _batch_check(p, q, compiled ? f : NULL, spec, plan, n_randint(state, 2 * w + 2), state);
 
@@ -449,6 +474,9 @@ TEST_FUNCTION_START(slp_batch, state)
         TEST_FUNCTION_FAIL("%wd plans choosing several lanes\n", nr_chosen);
     if (nr_ok < iter / 2 || (c->host.arch != SLP_ARCH_UNKNOWN && nr_run < nr_ok / 4))
         TEST_FUNCTION_FAIL("%wd programs, %wd batches, %wd compiled\n", iter, nr_ok, nr_run);
+
+    if (FLINT_BITS == 64 && c->host.arch != SLP_ARCH_UNKNOWN && nr_limbs < iter / 40)
+        TEST_FUNCTION_FAIL("%wd batches over Z/nZ with n of several limbs\n", nr_limbs);
 
     /* not a batch; a length that is not known at entry */
     {

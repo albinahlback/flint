@@ -540,6 +540,14 @@ _slp_elem_size(const slp_t p, slong arr)
          : (_slp_ctx_nmod(p->ctx) != 0) ? _slp_ctx_nmod(p->ctx) / 8 : 8;
 }
 
+/* The word of an argument (see slp_arg_struct) whose MAIN elements are laid out as l: 0 if they are as
+ * the ring has them. */
+static inline uint8_t
+_slp_layout_word(slp_layout_srcptr l, const gr_ctx_struct * ctx)
+{
+    return (l->word < 8 * ctx->sizeof_elem / l->nr_words) ? l->word : 0;
+}
+
 /* The bits that a scalar argument k of p is passed in, if it is a limb of less
  * than 64, whose upper bits the caller may leave as they are; else 0. */
 static inline int

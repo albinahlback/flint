@@ -166,7 +166,7 @@ _cx_check(slp_compiler_t c, const slp_t p, const slp_randtest_spec_t spec, uint6
         flint_rand_t state, slong nr)
 {
     slp_target_struct t;
-    slp_opts_struct opts;
+    slp_opts_struct opts = { NULL, 0 };
     slp_code_t code;
     int status, ok = 1;
 
@@ -222,7 +222,7 @@ static int
 _cx_same(slp_compiler_t c, const slp_t p, void * const * args, uint64_t f)
 {
     slp_target_struct t;
-    slp_opts_struct opts;
+    slp_opts_struct opts = { NULL, 0 };
     slp_code_t code;
     uint64_t ra[2] = { 0, 0 }, rb[2] = { 0, 0 };
     int status, ok = 1;
@@ -390,7 +390,7 @@ _cx_accumulate3(slp_compiler_t c, gr_ctx_t ctx, int swap, flint_rand_t state)
     if (ok)
     {
         slp_target_struct t;
-        slp_opts_struct opts;
+        slp_opts_struct opts = { NULL, 0 };
         slp_code_t code;
         slong x = 0, i = 0;
 
@@ -425,7 +425,7 @@ _cx_turns(slp_compiler_t c, gr_ctx_t ctx, const slp_target_struct * host, flint_
     void * args[2] = { z, &n };
     slp_val nv, s[2], lo, hi, cy;
     slp_target_struct t;
-    slp_opts_struct opts;
+    slp_opts_struct opts = { NULL, 0 };
     slp_code_t code;
     slp_arr a;
     slp_loop l;
@@ -499,7 +499,7 @@ _cx_small(slp_compiler_t c, gr_ctx_t ctx, const slp_target_struct * host, flint_
     void * args[2] = { u, z };
     slp_val i0, d, w[5], lo, hi[4], b;
     slp_target_struct t;
-    slp_opts_struct opts;
+    slp_opts_struct opts = { NULL, 0 };
     slp_code_t code;
     slp_arr r, a;
     slp_t p;
@@ -647,7 +647,7 @@ TEST_FUNCTION_START(slp_compile_x86, state)
         slp_randtest_opts_struct o;
         slp_randtest_spec_t spec;
         slp_target_struct t;
-        slp_opts_struct opts;
+        slp_opts_struct opts = { NULL, 0 };
         slp_code_t f;
         slp_t p;
         int status;
@@ -707,7 +707,7 @@ TEST_FUNCTION_START(slp_compile_x86, state)
             slp_randtest_opts_struct o;
             slp_randtest_spec_t spec;
             slp_target_struct t;
-            slp_opts_struct opts;
+            slp_opts_struct opts = { NULL, 0 };
             slp_code_t f;
             slp_t p;
             int status;

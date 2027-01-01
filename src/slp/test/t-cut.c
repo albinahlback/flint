@@ -885,7 +885,7 @@ _cut_sums(slp_compiler_t c, gr_ctx_t ctx, slong size, int word, int kind, uint32
 {
     unsigned char a[2][8 * LEN], r[2][8 * 4];
     int flt = _slp_ctx_float(ctx), nr = (kind < 3) ? 1 : (kind == 3) ? 3 - (flt && !fp) : 2, k, wide = 0;
-    slp_opts_struct opts;
+    slp_opts_struct opts = { NULL, 0 };
     ulong m = (_slp_ctx_nmod(ctx) != 0) ? NMOD_CTX(ctx).n : 0;
     slp_t p;
     slp_code_t f;

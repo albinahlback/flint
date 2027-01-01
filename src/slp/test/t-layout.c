@@ -13,6 +13,7 @@
 #include "test_helpers.h"
 #include "dfloat.h"
 #include "gr.h"
+#include "mpn_mod.h"
 #include "slp.h"
 
 #define LAYOUT_GUARD 16
@@ -30,12 +31,12 @@ TEST_FUNCTION_START(slp_layout, state)
         slp_layout_t l, l2;
         slp_type_t type = SLP_MAIN;
         int kind = SLP_WORD_UINT, word = 64, lanes, shared;
-        slong len, m, mm, stride, sz, rsz, w, nx, i, j, k, blocks;
+        slong len, m, mm, stride, sz, rsz, w, nx, i, j, k, blocks, D = 1, d;
         ulong n = 0;
         unsigned char * x, * y, * r, * e;
         size_t nr;
 
-        switch (n_randint(state, 11))
+        switch (n_randint(state, 13))
         {
             case 0: gr_ctx_init_limb(ring); break;
             case 1: word = 8;  gr_ctx_init_uint(ring, 8);  break;
@@ -44,6 +45,18 @@ TEST_FUNCTION_START(slp_layout, state)
             case 4: kind = SLP_WORD_FLOAT; GR_MUST_SUCCEED(gr_ctx_init_dfloat(ring, 1, 0)); break;
             case 5: kind = SLP_WORD_FLOAT; word = 32; gr_ctx_init_ffloat(ring); break;
             case 6: gr_ctx_init_limb(ring); type = SLP_Z64; ctx = NULL; break;
+            /* n of D limbs, the elements (any words, as they are only copied) */
+            case 7:
+            case 8:
+            {
+                ulong v[MPN_MOD_MAX_LIMBS];
+
+                D = 2 + n_randint(state, MPN_MOD_MAX_LIMBS - 1);
+                for (i = 0; i < D; i++)
+                    v[i] = n_randlimb(state) | 1;
+                GR_MUST_SUCCEED(_gr_ctx_init_mpn_mod(ring, v, D));
+                break;
+            }
             /* Z/nZ, whose elements may have fewer bits if n fits */
             default: n = (UWORD(1) << (8 << n_randint(state, 3)));
                      n = n_randint(state, 2) ? n : 1 + n_randint(state, n);
@@ -68,7 +81,7 @@ TEST_FUNCTION_START(slp_layout, state)
         if (slp_layout_native(l, type, ctx, lanes) != SLP_SUCCESS)
             TEST_FUNCTION_FAIL("native layout refused\n");
         l->shared = shared;
-        if (l->kind != kind || l->word != word || l->lanes != lanes || l->nr_words != 1 || l->radix != 0)
+        if (l->kind != kind || l->word != word || l->lanes != lanes || l->nr_words != D || l->radix != 0)
             TEST_FUNCTION_FAIL("native layout wrong (word %d)\n", word);
         if (n != 0)
         {
@@ -91,10 +104,10 @@ TEST_FUNCTION_START(slp_layout, state)
 
         blocks = (mm + w - 1) / w;
         nr = slp_layout_size(l, len, m);
-        if (nr != (size_t) (blocks * w * len * sz))
+        if (nr != (size_t) (blocks * w * len * D * sz))
             TEST_FUNCTION_FAIL("size %wu (len %wd, m %wd, lanes %d)\n", (ulong) nr, len, m, lanes);
 
-        nx = (mm * stride + 1) * rsz;
+        nx = (mm * stride + 1) * D * rsz;
         x = flint_malloc(nx);
         y = flint_malloc(nx);
         r = flint_malloc(nr + 2 * LAYOUT_GUARD);
@@ -110,8 +123,9 @@ TEST_FUNCTION_START(slp_layout, state)
            padding */
         for (j = 0; j < blocks * w; j++)
             for (i = 0; i < len; i++)
-                _slp_word_set(e + LAYOUT_GUARD + (((j / w) * len + i) * w + j % w) * sz,
-                        _slp_word_get(x + (FLINT_MIN(j, mm - 1) * stride + i) * rsz, rsz), sz);
+                for (d = 0; d < D; d++)
+                    _slp_word_set(e + LAYOUT_GUARD + ((((j / w) * len + i) * D + d) * w + j % w) * sz,
+                            _slp_word_get(x + ((FLINT_MIN(j, mm - 1) * stride + i) * D + d) * rsz, rsz), sz);
 
         slp_pack(r + LAYOUT_GUARD, l, x, stride, len, m, ctx);
         if (memcmp(r, e, nr + 2 * LAYOUT_GUARD) != 0)
@@ -121,13 +135,14 @@ TEST_FUNCTION_START(slp_layout, state)
         /* back, over a y that must stay between the instances; what is in
            the padding must not matter */
         for (j = mm; j < blocks * w; j++)
-            for (i = 0; i < len; i++)
-                memset(r + LAYOUT_GUARD + (((j / w) * len + i) * w + j % w) * sz, 0x77, sz);
+            for (i = 0; i < len * D; i++)
+                memset(r + LAYOUT_GUARD + (((j / w) * len * D + i) * w + j % w) * sz, 0x77, sz);
         memset(y, 0x3c, nx);
         slp_unpack(y, stride, r + LAYOUT_GUARD, l, len, m, ctx);
         for (k = 0; k < nx; k++)
         {
-            int in = (k / rsz < mm * stride && (k / rsz) % stride < len);
+            slong at = k / (rsz * D);
+            int in = (at < mm * stride && at % stride < len);
 
             if (y[k] != (in ? x[k] : 0x3c))
                 TEST_FUNCTION_FAIL("unpack (word %d, lanes %d, shared %d, len %wd, m %wd, stride %wd)\n",

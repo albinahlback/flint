@@ -117,7 +117,7 @@ _slp_plan_words(slp_ptr r, const slp_t p, const slp_plan_struct * plan)
     {
         r->args[k] = p->args[k];
         if (p->args[k].is_array && _arg_type(p, k) == SLP_MAIN)
-            r->args[k].word = (plan->args[k].word == 8 * p->ctx->sizeof_elem) ? 0 : plan->args[k].word;
+            r->args[k].word = _slp_layout_word(plan->args + k, p->ctx);
     }
 }
 
@@ -174,12 +174,11 @@ _check_fixed(const slp_plan_struct * plan, const slp_t p, slong k)
 
     if (l->lanes == 0 || l->nr_words == 0 || (l->shared && l->lanes != 1))
         return SLP_ERR_ARG;
-    if (l->radix != 0 || l->nr_words != 1)
-        return SLP_ERR_UNSUPPORTED;
-
     status = _native(e, _arg_type(p, k), p, l->lanes, l->shared);
     if (status != SLP_SUCCESS)
         return status;
+    if (l->radix != 0 || l->nr_words != e->nr_words)
+        return SLP_ERR_UNSUPPORTED;
     if (_arg_type(p, k) == SLP_MAIN && _in_memory(plan, p, k) && _slp_word_fits(p->ctx, l->word))
         e->word = l->word;
     return slp_layout_equal(l, e) ? SLP_SUCCESS : SLP_ERR_ARG;
@@ -203,6 +202,9 @@ _vector_lanes(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
     gr_ctx_struct * ctx = p->ctx;
     slong ix, k;
 
+    /* (those of several limbs are only computed with one by one) */
+    if (_slp_ctx_mpn_mod(ctx))
+        return 1;
     if (_slp_ctx_nmod(ctx))
     {
         ctx = (NMOD_CTX(ctx).n <= UINT32_MAX) ? c->limb32 : c->limb;
@@ -400,7 +402,7 @@ _memory(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
     for (k = 0; k < p->nr_args; k++)
     {
         slp_layout_srcptr l = plan->args + k;
-        double x = l->word / 8;
+        double x = l->nr_words * (l->word / 8);
         slp_arr_info_srcptr arr = NULL;
 
         if (p->args[k].is_array)
@@ -425,8 +427,10 @@ _memory(const slp_plan_struct * plan, slp_compiler_t c, const slp_t p)
     }
     for (k = 0; k < plan->nr_ret && plan->batch; k++)
     {
-        size += m * (plan->ret[k].word / 8);
-        write += plan->ret[k].word / 8;
+        double x = plan->ret[k].nr_words * (plan->ret[k].word / 8);
+
+        size += m * x;
+        write += x;
     }
 
     _slp_compiler_memory(memory, c, &plan->target);
@@ -560,6 +564,8 @@ slp_plan(slp_plan_t plan, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
 
     if (!plan->batch && lanes > 1)
         return SLP_ERR_ARG;
+    if (lanes > 1 && _slp_ctx_mpn_mod(p->ctx))
+        return SLP_ERR_UNSUPPORTED;
 
     /* the lengths (arguments or constants), the same for all instances */
     if (plan->batch)

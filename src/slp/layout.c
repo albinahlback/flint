@@ -16,7 +16,7 @@
 int
 slp_layout_native(slp_layout_t l, slp_type_t type, gr_ctx_struct * ctx, int lanes)
 {
-    int kind = SLP_WORD_UINT, word = 64;
+    int kind = SLP_WORD_UINT, word = 64, nr = 1;
 
     FLINT_ASSERT(lanes >= 1 && lanes <= UINT16_MAX);
 
@@ -31,6 +31,8 @@ slp_layout_native(slp_layout_t l, slp_type_t type, gr_ctx_struct * ctx, int lane
             word = _slp_ctx_limb(ctx);
         else if (_slp_ctx_nmod(ctx))
             word = _slp_ctx_nmod(ctx);
+        else if (_slp_ctx_mpn_mod(ctx))
+            nr = _slp_ctx_mpn_mod(ctx);
         else
             return SLP_ERR_UNSUPPORTED;
     }
@@ -41,7 +43,7 @@ slp_layout_native(slp_layout_t l, slp_type_t type, gr_ctx_struct * ctx, int lane
     l->kind = kind;
     l->word = word;
     l->lanes = lanes;
-    l->nr_words = 1;
+    l->nr_words = nr;
     return SLP_SUCCESS;
 }
 
@@ -106,13 +108,13 @@ _copy_words(char * r, slong rs, slong rsz, const char * x, slong xs, slong xsz, 
     }
 }
 
-/* Checks l, and returns the bytes of an element in the ring. */
+/* Checks l, and returns the bytes of an element in the ring, or of each of the limbs that it is. */
 static slong
 _check_layout(const slp_layout_t l, const gr_ctx_struct * ctx)
 {
-    slong sz = (ctx == NULL) ? 8 : (slong) ctx->sizeof_elem;
+    slong nr = (ctx == NULL) ? 1 : FLINT_MAX(_slp_ctx_mpn_mod(ctx), 1), sz = (ctx == NULL) ? 8 : (slong) ctx->sizeof_elem / nr;
 
-    if (l->radix != 0 || l->nr_words != 1)
+    if (l->radix != 0 || l->nr_words != nr)
         flint_throw(FLINT_ERROR, "slp_layout: elements of several digits are not supported\n");
 
     FLINT_ASSERT(!l->shared || l->lanes == 1);
@@ -124,27 +126,29 @@ void
 slp_pack(void * r, const slp_layout_t l, gr_srcptr x, slong stride, slong len, slong m,
         gr_ctx_struct * ctx)
 {
-    slong sz = l->word / 8, xsz = _check_layout(l, ctx), w = l->lanes, nr, j;
+    slong sz = l->word / 8, xsz = _check_layout(l, ctx), w = l->lanes, D = l->nr_words, nr, j, d;
 
     if (l->shared)
         m = 1;
     nr = _nr_blocks(l, m) * w;
 
     for (j = 0; j < nr; j++)
-        _copy_words((char *) r + ((j / w) * len * w + j % w) * sz, w, sz,
-                (const char *) x + FLINT_MIN(j, m - 1) * stride * xsz, 1, xsz, len);
+        for (d = 0; d < D; d++)
+            _copy_words((char *) r + (((j / w) * len * D + d) * w + j % w) * sz, D * w, sz,
+                    (const char *) x + (FLINT_MIN(j, m - 1) * stride * D + d) * xsz, D, xsz, len);
 }
 
 void
 slp_unpack(gr_ptr x, slong stride, const void * r, const slp_layout_t l, slong len, slong m,
         gr_ctx_struct * ctx)
 {
-    slong sz = l->word / 8, xsz = _check_layout(l, ctx), w = l->lanes, j;
+    slong sz = l->word / 8, xsz = _check_layout(l, ctx), w = l->lanes, D = l->nr_words, j, d;
 
     if (l->shared)
         m = 1;
 
     for (j = 0; j < m; j++)
-        _copy_words((char *) x + j * stride * xsz, 1, xsz,
-                (const char *) r + ((j / w) * len * w + j % w) * sz, w, sz, len);
+        for (d = 0; d < D; d++)
+            _copy_words((char *) x + (j * stride * D + d) * xsz, D, xsz,
+                    (const char *) r + (((j / w) * len * D + d) * w + j % w) * sz, D * w, sz, len);
 }
