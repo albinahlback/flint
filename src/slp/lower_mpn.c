@@ -56,7 +56,9 @@
  *     it is reduced by _slp_words_redc, and then as above, which mostly is one correction.
  *
  * What is loaded is multiplied by R^2 mod n and reduced, and what is stored is reduced once
- * more.  (Without SLP_MPN_REDC all weights are 1, with R = 1.) */
+ * more.  Arguments and results of functions are in that form.  What a loop carries, and a wide argument, has
+ * the greatest weight of all that it is made of (see _weights).  (Without SLP_MPN_REDC all weights are 1,
+ * with R = 1.) */
 
 /* At most this many n are taken away by corrections alone. */
 #define MAX_CORRECT 4
@@ -77,11 +79,12 @@ typedef struct
 {
     slp_srcptr p;
     uint8_t * late;             /* by value of p: it is wide */
+    uint8_t * weight;           /* and then its weight */
     uint8_t * barred;           /* it may not be: one that a loop carries, or an argument */
     slp_words_struct ** step;   /* of one that a loop carries: the range of what an iteration
                                    adds to it (no limbs) */
     slong * node;               /* that of _cut, or -1 */
-    double weight;              /* how often it is expected to run */
+    double times;               /* how often it is expected to run */
     slp_words_struct * got;     /* of one that a call returns wide: what that may return */
     /* of a function, by argument: the range of a wide one over all calls, and as many limbs (but
        none here), and that of the last call that _steps saw */
@@ -117,7 +120,7 @@ typedef struct
     int mask;                   /* n = 2^bits */
     int redc;                   /* Montgomery's form */
     nn_srcptr rr;               /* and then R^2 mod n */
-    uint8_t * weight;           /* by value of p: its weight, if wide */
+    const uint8_t * weight;     /* and then its weight */
     const uint8_t * late;       /* by value of p: it is wide */
     slp_words_struct ** wide;   /* and then what it is */
     slp_words_struct ** step;   /* as above */
@@ -138,10 +141,8 @@ _new(slp_lower_mpn_struct * o)
 
 /* The constant v of p, of type MAIN, not in Montgomery's form. */
 static nn_srcptr
-_plain_const(const slp_lower_mpn_struct * o, slp_val v)
+_plain_const(slp_srcptr p, slp_val v)
 {
-    slp_srcptr p = o->p;
-
     FLINT_ASSERT(p->vals[v].kind == SLP_VAL_CONST);
     return GR_ENTRY(p->cst, p->vals[v].aux, p->ctx->sizeof_elem);
 }
@@ -158,9 +159,9 @@ _to_form(slp_lower_mpn_struct * o, nn_srcptr x, int w)
 
 /* and as it is held */
 static nn_srcptr
-_const(slp_lower_mpn_struct * o, slp_val v)
+_const(slp_lower_mpn_struct * o, slp_srcptr p, slp_val v)
 {
-    return o->redc ? _to_form(o, _plain_const(o, v), 1) : _plain_const(o, v);
+    return o->redc ? _to_form(o, _plain_const(p, v), 1) : _plain_const(p, v);
 }
 
 static slp_val *
@@ -182,7 +183,7 @@ _limbs(slp_lower_mpn_struct * o, slp_val v)
 {
     FLINT_ASSERT(!o->late[v]);
     if (o->limb[v] == NULL)
-        o->limb[v] = _const_limbs(o, _const(o, v));
+        o->limb[v] = _const_limbs(o, _const(o, o->p, v));
     return o->limb[v];
 }
 
@@ -202,7 +203,7 @@ _get(slp_words_struct * x, slp_lower_mpn_struct * o, slp_val v)
     if (o->late[v])
         *x = *o->wide[v];
     else if (p->vals[v].kind == SLP_VAL_CONST)
-        _slp_words_set(x, &o->w, _limbs(o, v), o->k, NULL, 0, _const(o, v), o->k);
+        _slp_words_set(x, &o->w, _limbs(o, v), o->k, NULL, 0, _const(o, p, v), o->k);
     else
         _slp_words_set(x, &o->w, _limbs(o, v), o->k, NULL, 0, o->top, o->k);
 }
@@ -634,29 +635,38 @@ _leave(slp_lower_mpn_struct * o, slp_val v)
     if (o->plain[v] != NULL)
         return o->plain[v];
     if (o->p->vals[v].kind == SLP_VAL_CONST)
-        return o->plain[v] = _const_limbs(o, _plain_const(o, v));
+        return o->plain[v] = _const_limbs(o, _plain_const(o->p, v));
     _get(&x, o, v);
     return _reduce(o, &x, 2);
+}
+
+/* x of weight v made to have weight w, which is no less */
+static void
+_raise(slp_lower_mpn_struct * o, slp_words_struct * x, int v, int w)
+{
+    FLINT_ASSERT(v <= w);
+    if (v < w)
+        _slp_words_shl(x, &o->w, x, 64 * o->k, _slp_words_size(x) + o->k);
 }
 
 /* x of weight *v and y of weight w made to have the same, the greater, which *v is set to */
 static void
 _align(slp_lower_mpn_struct * o, slp_words_struct * x, int * v, slp_words_struct * y, int w)
 {
-    slp_words_struct * z = (*v < w) ? x : y;
+    int u = FLINT_MAX(*v, w);
 
-    if (*v != w)
-        _slp_words_shl(z, &o->w, z, 64 * o->k, _slp_words_size(z) + o->k);
-    *v = FLINT_MAX(*v, w);
+    _raise(o, x, *v, u);
+    _raise(o, y, w, u);
+    *v = u;
 }
 
 /* The result x, of weight w, of the op that makes r, in range: as it is if r is wide, or reduced. */
 static void
 _done(slp_lower_mpn_struct * o, slp_val r, const slp_words_struct * x, int w)
 {
-    o->weight[r] = w;
     if (o->late[r])
     {
+        FLINT_ASSERT(o->weight[r] == w);
         o->wide[r] = _slp_arena_alloc(o->a, sizeof(slp_words_struct));
         *o->wide[r] = *x;
     }
@@ -747,6 +757,15 @@ _passed(const slp_lower_mpn_struct * o, slp_ins_srcptr ins, slong k)
     return (k < g->nr_out && g->out_late[k]) ? g->range + k : NULL;
 }
 
+/* The weight of what _given or _passed gives. */
+static int
+_call_weight(const slp_lower_mpn_struct * o, slp_ins_srcptr ins, slong k, int result)
+{
+    const _prog_struct * g = (ins->op == SLP_OP_RETURN) ? o->cur : o->prog + _slots(o->p, ins)[ins->nr_in];
+
+    return g->weight[(result || ins->op == SLP_OP_RETURN) ? g->out[k] : g->p->args[k].idx];
+}
+
 /* The slot k of ins, where a wide value goes on as one that is carried: that, or SLP_NONE. */
 static slp_val
 _carried(const slp_lower_mpn_struct * o, slp_ins_srcptr ins, slong k)
@@ -791,6 +810,7 @@ _copy(slp_lower_mpn_struct * o, slong ix)
             slong m;
 
             _get(&x, o, s[k]);
+            _raise(o, &x, _weight(o, s[k]), o->weight[c]);
             if (ins->op == SLP_OP_LOOP_BEGIN)
                 _carry(o, ins, c, &x);
             m = o->wide[c]->nr;
@@ -806,6 +826,7 @@ _copy(slp_lower_mpn_struct * o, slong ix)
             /* (as what it was made of is known over all calls of this function, it may seem to be
                more than it is) */
             _get(&x, o, s[k]);
+            _raise(o, &x, _weight(o, s[k]), _call_weight(o, ins, k, 0));
             _extend(&x, o, _given(o, ins, k)->nr);
             for (j = 0; j < x.nr; j++)
                 t[nr++] = x.limb[j];
@@ -875,8 +896,7 @@ _copy(slp_lower_mpn_struct * o, slong ix)
             x.limb = _slp_arena_alloc(o->a, x.nr * sizeof(slp_val));
             for (j = 0; j < x.nr; j++)
                 x.limb[j] = r++;
-            /* (not with SLP_MPN_REDC) */
-            _done(o, v, &x, 1);
+            _done(o, v, &x, (w != NULL) ? _call_weight(o, ins, k, 1) : o->weight[c]);
         }
     }
     return SLP_SUCCESS;
@@ -973,9 +993,29 @@ _sum(slp_lower_mpn_struct * o, slp_val r, slp_val x, slp_val y, int sub)
 
 /* Whether v is a constant that multiplies as it is, also with SLP_MPN_REDC. */
 static int
-_short(const slp_lower_mpn_struct * o, slp_val v)
+_short(const slp_lower_mpn_struct * o, slp_srcptr p, slp_val v)
 {
-    return o->redc && o->p->vals[v].kind == SLP_VAL_CONST && flint_mpn_zero_p(_plain_const(o, v) + 1, o->k - 1);
+    return o->redc && p->vals[v].kind == SLP_VAL_CONST && flint_mpn_zero_p(_plain_const(p, v) + 1, o->k - 1);
+}
+
+/* The weight of x y. */
+static int
+_product_weight(const slp_lower_mpn_struct * o, slp_srcptr p, slp_val x, slp_val y)
+{
+    return (o->redc && (x == y || !(_short(o, p, x) || _short(o, p, y)))) ? 2 : 1;
+}
+
+/* w = 2^e mod n, or 2^-e if inv, for a constant e; 0 if there is none */
+static int
+_power_of_2(ulong * w, slp_srcptr p, slp_val e, int inv)
+{
+    int64_t k;
+
+    if (p->vals[e].kind != SLP_VAL_CONST)
+        return 0;
+    k = (int64_t) p->cst64[p->vals[e].aux];
+    return k >= 0 && gr_one(w, p->ctx) == GR_SUCCESS
+        && gr_mul_2exp_si(w, w, inv ? -(slong) k : (slong) k, p->ctx) == GR_SUCCESS;
 }
 
 /* r = x y + z (without z if that is SLP_NONE); x x if y is x */
@@ -984,17 +1024,14 @@ _muladd(slp_lower_mpn_struct * o, slp_val r, slp_val x, slp_val y, slp_val z)
 {
     slp_words_struct a, b, c;
     slong m = o->mask ? o->k : 0;
-    int w = o->redc ? 2 : 1;
+    int w = _product_weight(o, o->p, x, y);
 
-    if (_short(o, x))
+    if (_short(o, o->p, x))
         FLINT_SWAP(slp_val, x, y);
     _get(&a, o, x);
     _get(&b, o, y);
-    if (x != y && _short(o, y))
-    {
-        _slp_words_const(&b, &o->w, _plain_const(o, y), 1);
-        w = 1;
-    }
+    if (x != y && _short(o, o->p, y))
+        _slp_words_const(&b, &o->w, _plain_const(o->p, y), 1);
     if (x == y)
         _slp_words_sqr(&a, &o->w, &a, m);
     else
@@ -1012,18 +1049,12 @@ _muladd(slp_lower_mpn_struct * o, slp_val r, slp_val x, slp_val y, slp_val z)
 static int
 _mul_2exp(slp_lower_mpn_struct * o, slp_val r, slp_val x, slp_val e, int inv)
 {
-    slp_srcptr p = o->p;
-    gr_ctx_struct * ctx = p->ctx;
     ulong w[MPN_MOD_MAX_LIMBS];
     slp_words_struct a, b;
     nn_srcptr c = w;
-    int64_t k;
     int long_c;
 
-    if (p->vals[e].kind != SLP_VAL_CONST)
-        return 0;
-    k = (int64_t) p->cst64[p->vals[e].aux];
-    if (k < 0 || gr_one(w, ctx) != GR_SUCCESS || gr_mul_2exp_si(w, w, inv ? -(slong) k : (slong) k, ctx) != GR_SUCCESS)
+    if (!_power_of_2(w, o->p, e, inv))
         return 0;
 
     /* (as _muladd) */
@@ -1127,7 +1158,7 @@ _edges(slp_flow_struct * F, slp_lower_mpn_struct * o, const _prog_struct * g, sl
     for (j = 0; j < p->nr_vals; j++)
         block[j] = 0;
     stack[0] = 0;
-    weight[0] = FLINT_MIN(g->weight, WEIGHT_MOST);
+    weight[0] = FLINT_MIN(g->times, WEIGHT_MOST);
     for (ix = 0; ix < p->nr_ins; ix++)
     {
         slp_ins_srcptr ins = p->ins + ix;
@@ -1176,7 +1207,7 @@ _edges(slp_flow_struct * F, slp_lower_mpn_struct * o, const _prog_struct * g, sl
         {
             _prog_struct * h = o->prog + u[ins->nr_in];
 
-            h->weight = FLINT_MIN(h->weight + weight[b], WEIGHT_MOST);
+            h->times = FLINT_MIN(h->times + weight[b], WEIGHT_MOST);
             for (j = 0; j < ins->nr_in; j++)
                 if (_arg_node(h, j) != -1)
                     _slp_flow_edge(F, _arg_node(h, j), t, k * w);
@@ -1309,14 +1340,14 @@ _cut(slp_lower_mpn_struct * o)
             g->out_late[j] = 0;
             g->out_node[j] = (g->out_barred[j] || g->node[g->out[j]] == -1) ? -1 : 2 + 2 * nr++;
         }
-        g->weight = 0;
+        g->times = 0;
     }
     if (nr == 0)
         return;
 
     _slp_flow_init(&F, 2 + 2 * nr, max, o->a);
     /* (from the program down, so that it is known how often each is called) */
-    o->prog[o->nr_prog - 1].weight = 1;
+    o->prog[o->nr_prog - 1].times = 1;
     for (f = o->nr_prog - 1; f >= 0; f--)
         _edges(&F, o, o->prog + f, cost, any);
 
@@ -1331,6 +1362,105 @@ _cut(slp_lower_mpn_struct * o)
         for (j = 0; j < g->nr_out; j++)
             g->out_late[j] = (g->out_node[j] != -1 && side[g->out_node[j]]);
     }
+}
+
+/* The weight of v, a value of g. */
+static int
+_term(const _prog_struct * g, slp_val v)
+{
+    return g->late[v] ? g->weight[v] : 1;
+}
+
+/* Raises the weight of v, a value of g, to w; returns whether it was less. */
+static int
+_at_least(_prog_struct * g, slp_val v, int w)
+{
+    if (g->weight[v] >= w)
+        return 0;
+    g->weight[v] = w;
+    return 1;
+}
+
+/* Sets weight for the wide values: the least for which that of a sum is the greatest of its terms', of what a
+ * loop carries no less than that of what it begins as and is next, and of an argument no less than that of what any call
+ * gives. */
+static void
+_weights(slp_lower_mpn_struct * o)
+{
+    slong f, ix, j;
+    int any;
+
+    for (f = 0; f < o->nr_prog; f++)
+        memset(o->prog[f].weight, 1, o->prog[f].p->nr_vals);
+
+    do
+    {
+        any = 0;
+        for (f = 0; f < o->nr_prog && o->redc; f++)
+        {
+            _prog_struct * g = o->prog + f;
+            slp_srcptr p = g->p;
+
+            for (ix = 0; ix < p->nr_ins; ix++)
+            {
+                slp_ins_srcptr ins = p->ins + ix;
+                const uint32_t * u = _slots(p, ins);
+                slp_val r = ins->out0;
+                ulong c[MPN_MOD_MAX_LIMBS];
+
+                if (ins->op == SLP_OP_LOOP_END)
+                {
+                    slp_val to = u[ins->nr_in] + 1;
+                    const uint32_t * init = _slots(p, p->ins + p->vals[to - 1].aux) + 1;
+
+                    for (j = 0; j < ins->nr_in; j++)
+                        if (g->late[to + j])
+                        {
+                            any |= _at_least(g, to + j, FLINT_MAX(_term(g, init[j]), _term(g, u[j])));
+                            any |= _at_least(g, r + j, g->weight[to + j]);
+                        }
+                }
+                else if (ins->op == SLP_OP_CALL)
+                {
+                    _prog_struct * h = o->prog + u[ins->nr_in];
+
+                    for (j = 0; j < ins->nr_in; j++)
+                        if (_wide_arg(h, j) != SLP_NONE)
+                            any |= _at_least(h, _wide_arg(h, j), _term(g, u[j]));
+                    for (j = 0; j < ins->nr_out; j++)
+                        if (h->out_late[j])
+                            any |= _at_least(g, r + j, h->weight[h->out[j]]);
+                }
+                else if (_makes_wide(p, ins) && g->late[r])
+                    switch (ins->op)
+                    {
+                        case SLP_OP_ADD: case SLP_OP_SUB:
+                            any |= _at_least(g, r, FLINT_MAX(_term(g, u[0]), _term(g, u[1])));
+                            break;
+                        case SLP_OP_NEG: any |= _at_least(g, r, _term(g, u[0])); break;
+                        case SLP_OP_MUL: any |= _at_least(g, r, _product_weight(o, p, u[0], u[1])); break;
+                        case SLP_OP_SQR: any |= _at_least(g, r, 2); break;
+                        case SLP_OP_FMA:
+                            any |= _at_least(g, r, FLINT_MAX(_product_weight(o, p, u[0], u[1]), _term(g, u[2])));
+                            break;
+                        default:
+                            /* (if there is none, this is not lowered) */
+                            if (_power_of_2(c, p, u[1], ins->op == SLP_OP_DIV_2EXP) && !flint_mpn_zero_p(c + 1, o->k - 1))
+                                any |= _at_least(g, r, 2);
+                    }
+            }
+        }
+    }
+    while (any);
+}
+
+/* [-neg, pos], in which a number of weight v is, made that of weight w */
+static void
+_scale(slp_lower_mpn_struct * o, fmpz_t neg, fmpz_t pos, int v, int w)
+{
+    FLINT_ASSERT(v <= w);
+    fmpz_mul_2exp(neg, neg, 64 * o->k * (w - v));
+    fmpz_mul_2exp(pos, pos, 64 * o->k * (w - v));
 }
 
 /* What _steps knows of a value: it is in [-neg, pos], or if base is not SLP_NONE, it is the
@@ -1408,16 +1538,18 @@ _steps(slp_lower_mpn_struct * o, _prog_struct * g, const slp_words_struct * in)
     slong nr_vals = p->nr_vals, ix, j;
     slp_val * base = _slp_arena_alloc(o->a, FLINT_MAX(nr_vals, 1) * sizeof(slp_val));
     fmpz * neg = _fmpz_vec_init(nr_vals), * pos = _fmpz_vec_init(nr_vals);
-    fmpz_t n;
+    fmpz_t n, a, b;
     int any = 0;
 
     fmpz_init(n);
+    fmpz_init(a);
+    fmpz_init(b);
     fmpz_set_ui_array(n, o->top, o->k);
     for (j = 0; j < nr_vals; j++)
     {
         base[j] = SLP_NONE;
         if (p->vals[j].type == SLP_MAIN && p->vals[j].kind == SLP_VAL_CONST)
-            fmpz_set_ui_array(pos + j, GR_ENTRY(p->cst, p->vals[j].aux, p->ctx->sizeof_elem), o->k);
+            fmpz_set_ui_array(pos + j, _const(o, p, j), o->k);
         else if (p->vals[j].type == SLP_MAIN)
             fmpz_set(pos + j, n);
     }
@@ -1479,8 +1611,11 @@ _steps(slp_lower_mpn_struct * o, _prog_struct * g, const slp_words_struct * in)
                 _trips(n, p, begin);
                 base[r + j] = base[init[j]];
                 fmpz_set(neg + r + j, neg + init[j]);
-                fmpz_addmul(neg + r + j, n, neg + u[j]);
                 fmpz_set(pos + r + j, pos + init[j]);
+                /* (what is next is made of c, and so has its weight) */
+                FLINT_ASSERT(_term(g, u[j]) == g->weight[c + j]);
+                _scale(o, neg + r + j, pos + r + j, _term(g, init[j]), g->weight[c + j]);
+                fmpz_addmul(neg + r + j, n, neg + u[j]);
                 fmpz_addmul(pos + r + j, n, pos + u[j]);
                 /* (a sum of loops in loops may be of any size) */
                 if (fmpz_size(neg + r + j) > 2 * o->k + 2 || fmpz_size(pos + r + j) > 2 * o->k + 2)
@@ -1507,7 +1642,10 @@ _steps(slp_lower_mpn_struct * o, _prog_struct * g, const slp_words_struct * in)
             {
                 if (_wide_arg(h, j) == SLP_NONE)
                     continue;
-                _range(w + j, o, neg + u[j], pos + u[j]);
+                fmpz_set(a, neg + u[j]);
+                fmpz_set(b, pos + u[j]);
+                _scale(o, a, b, _term(g, u[j]), h->weight[h->p->args[j].idx]);
+                _range(w + j, o, a, b);
                 /* (of what a loop carries, only what is added to it is known here) */
                 if (base[u[j]] != SLP_NONE)
                 {
@@ -1537,34 +1675,52 @@ _steps(slp_lower_mpn_struct * o, _prog_struct * g, const slp_words_struct * in)
         }
         else if (_makes_wide(p, ins) && late[r])
         {
-            slp_val a = SLP_NONE, b = SLP_NONE;
+            slp_val t = SLP_NONE, v = SLP_NONE;
+            int w = g->weight[r];
 
+            /* (where what a loop carries is shifted here, this is not part of what is next for it, which
+               would have its weight, and so base is not used) */
             switch (ins->op)
             {
                 case SLP_OP_ADD:
-                    fmpz_add(neg + r, neg + x, neg + y);
-                    fmpz_add(pos + r, pos + x, pos + y);
-                    a = base[x];
-                    b = base[y];
-                    break;
                 case SLP_OP_SUB:
-                    fmpz_add(neg + r, neg + x, pos + y);
-                    fmpz_add(pos + r, pos + x, neg + y);
-                    a = base[x];
-                    b = (base[y] == SLP_NONE) ? SLP_NONE : BASE_BAD;
+                    fmpz_set(neg + r, neg + x);
+                    fmpz_set(pos + r, pos + x);
+                    _scale(o, neg + r, pos + r, _term(g, x), w);
+                    fmpz_set(a, neg + y);
+                    fmpz_set(b, pos + y);
+                    _scale(o, a, b, _term(g, y), w);
+                    if (ins->op == SLP_OP_SUB)
+                        fmpz_swap(a, b);
+                    fmpz_add(neg + r, neg + r, a);
+                    fmpz_add(pos + r, pos + r, b);
+                    t = base[x];
+                    v = (base[y] == SLP_NONE || ins->op == SLP_OP_ADD) ? base[y] : BASE_BAD;
                     break;
                 case SLP_OP_NEG:
                     fmpz_set(neg + r, pos + x);
                     fmpz_set(pos + r, neg + x);
-                    a = (base[x] == SLP_NONE) ? SLP_NONE : BASE_BAD;
+                    t = (base[x] == SLP_NONE) ? SLP_NONE : BASE_BAD;
                     break;
                 case SLP_OP_MUL: case SLP_OP_FMA:
-                    fmpz_mul(pos + r, pos + x, pos + y);
+                    /* (a constant as it is, if it is not in Montgomery's form) */
+                    fmpz_set(a, pos + x);
+                    fmpz_set(b, pos + y);
+                    if (x != y && _short(o, p, x))
+                        fmpz_set_ui(a, _plain_const(p, x)[0]);
+                    else if (x != y && _short(o, p, y))
+                        fmpz_set_ui(b, _plain_const(p, y)[0]);
+                    fmpz_mul(pos + r, a, b);
                     if (ins->op == SLP_OP_FMA)
                     {
-                        fmpz_set(neg + r, neg + u[2]);
-                        fmpz_add(pos + r, pos + r, pos + u[2]);
-                        a = base[u[2]];
+                        fmpz_zero(neg + r);
+                        _scale(o, neg + r, pos + r, _product_weight(o, p, x, y), w);
+                        fmpz_set(a, neg + u[2]);
+                        fmpz_set(b, pos + u[2]);
+                        _scale(o, a, b, _term(g, u[2]), w);
+                        fmpz_add(neg + r, neg + r, a);
+                        fmpz_add(pos + r, pos + r, b);
+                        t = base[u[2]];
                     }
                     break;
                 case SLP_OP_SQR:
@@ -1575,7 +1731,7 @@ _steps(slp_lower_mpn_struct * o, _prog_struct * g, const slp_words_struct * in)
                     fmpz_set_ui_array(n, o->top, o->k);
                     fmpz_mul(pos + r, pos + x, n);
             }
-            base[r] = (a == SLP_NONE) ? b : (b == SLP_NONE) ? a : BASE_BAD;
+            base[r] = (t == SLP_NONE) ? v : (v == SLP_NONE) ? t : BASE_BAD;
         }
     }
 
@@ -1589,6 +1745,8 @@ _steps(slp_lower_mpn_struct * o, _prog_struct * g, const slp_words_struct * in)
     _fmpz_vec_clear(neg, nr_vals);
     _fmpz_vec_clear(pos, nr_vals);
     fmpz_clear(n);
+    fmpz_clear(a);
+    fmpz_clear(b);
     return any;
 }
 
@@ -1642,11 +1800,13 @@ _choose(slp_lower_mpn_struct * o, slp_srcptr p)
         g->p = (f < nr_func) ? p->funcs->body[f] : p;
         nr_vals = FLINT_MAX(g->p->nr_vals, 1);
         g->late = _slp_arena_alloc(a, nr_vals);
+        g->weight = _slp_arena_alloc(a, nr_vals);
         g->barred = _slp_arena_alloc(a, nr_vals);
         g->step = _slp_arena_alloc(a, nr_vals * sizeof(slp_words_struct *));
         g->node = _slp_arena_alloc(a, nr_vals * sizeof(slong));
         memset(g->late, 0, nr_vals);
         memset(g->barred, 0, nr_vals);
+        memset(g->weight, 1, nr_vals);
 
         g->got = _slp_arena_alloc(a, nr_vals * sizeof(slp_words_struct));
         g->in = _slp_arena_alloc(a, FLINT_MAX(g->p->nr_args, 1) * sizeof(slp_words_struct));
@@ -1673,6 +1833,7 @@ _choose(slp_lower_mpn_struct * o, slp_srcptr p)
     do
     {
         _cut(o);
+        _weights(o);
         o->work = 0;
         for (f = 0; f <= nr_func; f++)
         {
@@ -1787,18 +1948,17 @@ _program(slp_lower_mpn_struct * o, slp_ptr q, const _prog_struct * g)
     o->p = p;
     o->cur = g;
     o->late = g->late;
+    o->weight = g->weight;
     o->step = g->step;
     o->ins = _slp_arena_alloc(a, FLINT_MAX(p->nr_ins, 1) * sizeof(uint32_t));
     o->map = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val));
     o->limb = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val *));
     o->plain = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_val *));
-    o->weight = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1));
     for (k = 0; k < p->nr_vals; k++)
     {
         o->map[k] = SLP_NONE;
         o->limb[k] = NULL;
         o->plain[k] = NULL;
-        o->weight[k] = 1;
     }
 
     o->wide = _slp_arena_alloc(a, FLINT_MAX(p->nr_vals, 1) * sizeof(slp_words_struct *));
@@ -1807,7 +1967,7 @@ _program(slp_lower_mpn_struct * o, slp_ptr q, const _prog_struct * g)
     if (status != SLP_SUCCESS)
         return status;
     _slp_words_init(&o->w, q, a);
-    for (k = 0; o->redc && k < p->nr_args; k++)
+    for (k = 0; o->redc && p->func == SLP_NONE && k < p->nr_args; k++)
     {
         slp_val v = p->args[k].idx;
 
@@ -1899,20 +2059,6 @@ _reduction(slp_lower_mpn_struct * o, slp_ptr q, _red_struct * R, int w)
     slp_return_n(o->q, x.limb, o->k);
 }
 
-/* Whether p may be lowered with SLP_MPN_REDC. */
-static int
-_has_redc(const slp_t p)
-{
-    slong ix;
-
-    if (!(MPN_MOD_CTX_MODULUS(p->ctx)[0] & 1) || (p->funcs != NULL && p->funcs->nr != 0))
-        return 0;
-    for (ix = 0; ix < p->nr_ins; ix++)
-        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN || p->ins[ix].op == SLP_OP_DO_BEGIN)
-            return 0;
-    return 1;
-}
-
 int
 _slp_lower_mpn_mod(slp_t q, const slp_t p, int flags, slp_arena_ptr a)
 {
@@ -1923,7 +2069,7 @@ _slp_lower_mpn_mod(slp_t q, const slp_t p, int flags, slp_arena_ptr a)
 
     FLINT_ASSERT(_slp_ctx_mpn_mod(p->ctx) != 0);
     FLINT_ASSERT(_slp_ctx_limb(q->ctx) == 64);
-    if ((flags & SLP_MPN_REDC) && !_has_redc(p))
+    if ((flags & SLP_MPN_REDC) && !(MPN_MOD_CTX_MODULUS(p->ctx)[0] & 1))
         return SLP_ERR_UNSUPPORTED;
 
     o.a = a;

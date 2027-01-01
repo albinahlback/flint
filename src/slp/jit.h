@@ -1632,8 +1632,8 @@ slong _slp_flow_cut(uint8_t * side, slp_flow_struct * f, slong s, slong t);
  *
  *   - SLP_MPN_CALLS: there may be functions for reductions, before those of p, which else keep their
  *     numbers;
- *   - SLP_MPN_REDC: residues are held in Montgomery's form, but not in memory or as arguments: only
- *     for odd n, and p without loops and functions.
+ *   - SLP_MPN_REDC: residues are held in Montgomery's form, but not in memory or as arguments of p
+ *     itself: only for odd n.
  *
  * Returns SLP_SUCCESS, or SLP_ERR_UNSUPPORTED for
  * what has no such form, with q then only good for being cleared or reset. */

@@ -466,66 +466,139 @@ _lower_zn(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struc
     return status;
 }
 
-/* Whether Montgomery's form may make p faster: what is loaded costs a product and a reduction, and
- * what is stored a reduction, while a product is not made faster by more than it takes. */
-static int
-_may_redc(const slp_t p)
+/* What the products of p, which runs times times, may gain by Montgomery's form, less what its loads and stores take
+ * for it (see _may_redc).  If runs is not NULL, adds to it how often each function is called. */
+static double
+_gain(double * runs, slp_srcptr p, double times, slp_arena_ptr a)
 {
-    slong gain = 0, ix, k;
+    double gain = 0;
+    double * stack = _slp_arena_alloc(a, (p->nr_ins + 1) * sizeof(double));
+    slong depth = 0, ix;
 
-    for (k = 0; k < p->nr_args; k++)
-        gain -= (!p->args[k].is_array && p->vals[p->args[k].idx].type == SLP_MAIN) ? 2 : 0;
+    stack[0] = times;
     for (ix = 0; ix < p->nr_ins; ix++)
     {
         slp_ins_srcptr ins = p->ins + ix;
         const uint32_t * s = (slp_ins_nr_slots(ins) <= 4) ? ins->in : p->ext + ins->in[0];
+        double x = 0;
 
-        if (ins->op == SLP_OP_STORE || ins->op == SLP_OP_STORE_IF)
-            gain -= (p->vals[s[0]].type == SLP_MAIN);
-        else if (ins->nr_out != 1 || p->vals[ins->out0].type != SLP_MAIN)
-            continue;
-        else if (ins->op == SLP_OP_LOAD || ins->op == SLP_OP_LOAD_IF)
-            gain -= 2;
-        else if (ins->op == SLP_OP_MUL || ins->op == SLP_OP_SQR || ins->op == SLP_OP_FMA)
-            gain += 2;
+        switch (ins->op)
+        {
+            case SLP_OP_LOOP_BEGIN:
+            case SLP_OP_DO_BEGIN:
+                x = SLP_TRIPS;
+                if (ins->op == SLP_OP_LOOP_BEGIN && p->vals[s[0]].kind == SLP_VAL_CONST)
+                    x = (double) FLINT_MAX((int64_t) p->cst64[p->vals[s[0]].aux], 0);
+                else if (ins->op == SLP_OP_LOOP_BEGIN && _slp_loop_expected(ins) != 0)
+                    x = _slp_loop_expected(ins);
+                stack[depth + 1] = stack[depth] * x;
+                depth++;
+                break;
+            case SLP_OP_LOOP_END: case SLP_OP_DO_END:
+                depth--;
+                break;
+            case SLP_OP_CALL:
+                if (runs != NULL)
+                    runs[s[ins->nr_in]] += stack[depth];
+                break;
+            case SLP_OP_STORE: case SLP_OP_STORE_IF:
+                gain -= (p->vals[s[0]].type == SLP_MAIN) * stack[depth];
+                break;
+            case SLP_OP_LOAD: case SLP_OP_LOAD_IF:
+                gain -= 2 * (p->vals[ins->out0].type == SLP_MAIN) * stack[depth];
+                break;
+            case SLP_OP_MUL: case SLP_OP_SQR: case SLP_OP_FMA:
+                gain += 2 * (p->vals[ins->out0].type == SLP_MAIN) * stack[depth];
+                break;
+            default:
+                break;
+        }
     }
+    return gain;
+}
+
+/* Sets runs to how often each function of p runs, and last p, once. */
+static void
+_runs_of(double * runs, slp_srcptr p, slp_arena_ptr a)
+{
+    slong nr = (p->funcs == NULL) ? 0 : p->funcs->nr, f;
+
+    for (f = 0; f < nr; f++)
+        runs[f] = 0;
+    runs[nr] = 1;
+    /* (a function calls only those before it) */
+    for (f = nr; f >= 0; f--)
+        if (runs[f] != 0)
+            _gain(runs, (f < nr) ? p->funcs->body[f] : p, runs[f], a);
+}
+
+/* Whether Montgomery's form may make p faster: what is loaded costs a product and a reduction, and
+ * what is stored a reduction, while a product is not made faster by more than it takes. */
+static int
+_may_redc(slp_compiler_t c, const slp_t p)
+{
+    slong nr = (p->funcs == NULL) ? 0 : p->funcs->nr, f, k;
+    double gain = 0;
+    double * runs;
+
+    _slp_arena_reset(&c->arena);
+    runs = _slp_arena_alloc(&c->arena, (nr + 1) * sizeof(double));
+    _runs_of(runs, p, &c->arena);
+    for (k = 0; k < p->nr_args; k++)
+        gain -= (!p->args[k].is_array && p->vals[p->args[k].idx].type == SLP_MAIN) ? 2 : 0;
+    for (f = 0; f <= nr; f++)
+        if (runs[f] != 0)
+            gain += _gain(NULL, (f < nr) ? p->funcs->body[f] : p, runs[f], &c->arena);
     return gain > 0;
 }
 
-/* Montgomery's form is taken if this times the time estimated for it is less, with n of k limbs.  The rows
- * of its reductions depend on each other, which takes more than estimated where they are long: of 100
- * programs on the M4 and on Golden Cove, with n of 2 to 8 limbs, the choice made with this takes 1 % longer
- * than the best on average, and never to take that form 7 to 8 %. */
-#define REDC(k) ((k) <= 4 ? 1.0 : 1.1)
+/* The estimated time of p with its functions, each as often as it runs. */
+static double
+_cost_all(slp_compiler_t c, const slp_t p, const slp_machine_struct * mach)
+{
+    slong nr = (p->funcs == NULL) ? 0 : p->funcs->nr, f;
+    double x;
+    double * runs;
+
+    _slp_arena_reset(&c->arena);
+    runs = _slp_arena_alloc(&c->arena, (nr + 1) * sizeof(double));
+    _runs_of(runs, p, &c->arena);
+    x = _slp_cost(p, mach, &c->arena);
+    for (f = 0; f < nr; f++)
+        if (runs[f] != 0)
+            x += runs[f] * _slp_cost(p->funcs->body[f], mach, &c->arena);
+    return x;
+}
+
+/* Montgomery's form is taken if this times the time estimated for it is less, with n of k limbs.  Each row of its
+ * reductions depends on the one before, and has two chains of carries: where there is one carry flag, these run one after
+ * the other, which takes more than estimated, and the more the longer they are.  Of 220 programs with n of 2 to 8
+ * limbs, the choice made with this takes less than 1 % longer than the best on average, on the M4 and on Golden Cove,
+ * and never to take that form 4 and 9 %.  (x86-64 without ADX and n of more limbs were not measured.) */
+static double
+_redc_margin(const slp_target_struct * t, slong k)
+{
+    return (t->arch == SLP_ARCH_X86_64 && (t->features & SLP_X86_ADX)) ? 1 : 1 + 0.025 * FLINT_MIN(k, 8);
+}
 
 /* c->work, over Z/nZ with n of several limbs, on limbs and optimised, and then split; with functions
- * for reductions if calls.  Residues are in Montgomery's form if that is estimated to take less time,
- * without such functions. */
+ * for reductions if calls.  Residues are in Montgomery's form if that is estimated to take less time. */
 static int
 _lower_words(slp_compiler_t c, const slp_backend_struct * B, const slp_target_struct * t, int calls)
 {
     int flags = calls ? SLP_MPN_CALLS : 0, status;
 
     FLINT_SWAP(slp_struct, c->zn, c->work);
-    if (_may_redc(&c->zn) && _lower_zn(c, B, t, SLP_MPN_REDC) == SLP_SUCCESS)
+    if (_may_redc(c, &c->zn) && _lower_zn(c, B, t, flags | SLP_MPN_REDC) == SLP_SUCCESS)
     {
         const slp_machine_struct * mach = _slp_compiler_machine(c, t);
         double x;
-        int redc;
 
-        _slp_arena_reset(&c->arena);
-        x = _slp_cost(&c->work, mach, &c->arena);
+        x = _cost_all(c, &c->work, mach);
         FLINT_SWAP(slp_struct, c->low, c->work);
-        status = _lower_zn(c, B, t, 0);
-        if (status == SLP_SUCCESS)
-        {
-            _slp_arena_reset(&c->arena);
-            redc = (REDC(_slp_ctx_mpn_mod(c->zn.ctx)) * x < _slp_cost(&c->work, mach, &c->arena));
-            if (calls)
-                status = _lower_zn(c, B, t, flags | (redc ? SLP_MPN_REDC : 0));
-            else if (redc)
-                FLINT_SWAP(slp_struct, c->low, c->work);
-        }
+        status = _lower_zn(c, B, t, flags);
+        if (status == SLP_SUCCESS && _redc_margin(t, _slp_ctx_mpn_mod(c->zn.ctx)) * x < _cost_all(c, &c->work, mach))
+            FLINT_SWAP(slp_struct, c->low, c->work);
     }
     else
         status = _lower_zn(c, B, t, flags);
@@ -1072,7 +1145,8 @@ slp_compile(slp_code_t f, slp_compiler_t c, const slp_t p, slp_opts_srcptr opts)
        expect) */
     if (_slp_has_op(p, SLP_OP_SEAM))
         return SLP_ERR_UNSUPPORTED;
-    if (_slp_has_op(p, SLP_OP_CALL))
+    /* (functions that are not called are left out by this too) */
+    if (p->funcs != NULL && p->funcs->nr != 0)
     {
         _check(p, NULL);
         if (opts != NULL && opts->calls == SLP_CALLS_ALWAYS

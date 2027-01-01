@@ -106,18 +106,6 @@ _mpn_fail(const slp_t p, const slp_t q, gr_ctx_t ctx, const char * what)
     flint_throw(FLINT_ERROR, "slp_lower_mpn: %s\n", what);
 }
 
-/* Whether p may be lowered with SLP_MPN_REDC. */
-static int
-_mpn_has_redc(const slp_t p)
-{
-    slong ix;
-
-    for (ix = 0; ix < p->nr_ins; ix++)
-        if (p->ins[ix].op == SLP_OP_LOOP_BEGIN || p->ins[ix].op == SLP_OP_DO_BEGIN)
-            return 0;
-    return (p->funcs == NULL || p->funcs->nr == 0) && (MPN_MOD_CTX_MODULUS(p->ctx)[0] & 1);
-}
-
 /* q and, where there is a JIT, f set to p lowered and compiled; whether there is a f.  *redc says whether
  * to do so in Montgomery's form, and is set to 0 if p has none. */
 static int
@@ -127,7 +115,7 @@ _mpn_lower(slp_t q, slp_code_t f, slp_compiler_t c, const slp_t p, slp_calls_t c
     slong where;
     int status, flags = (calls == SLP_CALLS_ALWAYS) ? SLP_MPN_CALLS : 0;
 
-    if (*redc && !_mpn_has_redc(p))
+    if (*redc && !(MPN_MOD_CTX_MODULUS(p->ctx)[0] & 1))
     {
         _slp_arena_reset(a);
         if (_slp_lower_mpn_mod(q, p, flags | SLP_MPN_REDC, a) != SLP_ERR_UNSUPPORTED)
@@ -557,16 +545,14 @@ _mpn_test_arguments(gr_ctx_t ctx, slp_t q, slp_arena_ptr a)
  * and a sum that a loop carries, given in the loop to another function as g (as it bars that
  * argument). */
 static void
-_mpn_test_ranges(flint_rand_t state, slp_compiler_t comp, slp_arena_ptr arena)
+_mpn_test_ranges(flint_rand_t state, slp_compiler_t comp, gr_ctx_t limb, slp_arena_ptr arena)
 {
-    gr_ctx_t limb;
     slong iter;
 
-    gr_ctx_init_limb(limb);
     for (iter = 0; iter < 40 * flint_test_multiplier(); iter++)
     {
         slong k = 2 + n_randint(state, 5), i, run;
-        ulong x[2 * MPN_MOD_MAX_LIMBS], r[3][5 * MPN_MOD_MAX_LIMBS];
+        ulong x[2 * MPN_MOD_MAX_LIMBS], r[3][7 * MPN_MOD_MAX_LIMBS];
         gr_ctx_t ctx;
         fmpz_t n;
         slp_t p, q;
@@ -574,15 +560,15 @@ _mpn_test_ranges(flint_rand_t state, slp_compiler_t comp, slp_arena_ptr arena)
         slp_code_t code;
         slp_arr rp, ap;
         slp_val z, a, b, u, v, w[3], c[2], t;
-        slp_func f, g[2];
+        slp_func f, g[4];
         slp_loop l;
-        int jit, calls, y, redc = 0;
+        int jit, calls, y, redc = n_randint(state, 2);
 
         fmpz_init(n);
         _mpn_modulus(n, state, k);
         GR_MUST_SUCCEED(gr_ctx_init_mpn_mod(ctx, n));
         slp_init(p, ctx);
-        for (i = 0; i < 2; i++)
+        for (i = 0; i < 4; i++)
         {
             g[i] = slp_func_new(p);
             h = slp_func_body(p, g[i]);
@@ -613,7 +599,7 @@ _mpn_test_ranges(flint_rand_t state, slp_compiler_t comp, slp_arena_ptr arena)
         slp_fit_length(p, 60, 60, 30);
         rp = slp_output(p, SLP_MAIN);
         ap = slp_input(p, SLP_MAIN);
-        slp_arr_len(p, rp, slp_const_z64(p, 5));
+        slp_arr_len(p, rp, slp_const_z64(p, 7));
         slp_arr_len(p, ap, slp_const_z64(p, 2));
         z = slp_const_z64(p, 0);
         a = slp_load(p, ap, z, 0);
@@ -645,6 +631,24 @@ _mpn_test_ranges(flint_rand_t state, slp_compiler_t comp, slp_arena_ptr arena)
         slp_loop_end(p, l, c, w);
         slp_store(p, rp, z, 2, slp_add(p, w[0], w[1]));
 
+        /* g(a b - 200 a, b^2) and g(a + a b, b^2), the latter sum by a loop: of a b and a, the latter may
+           be what takes another limb, in Montgomery's form */
+        slp_fit_length(p, 250, 250, 30);
+        u = slp_mul(p, a, b);
+        for (i = 0; i < 200; i++)
+            u = slp_sub(p, u, a);
+        w[0] = u;
+        w[1] = slp_sqr(p, b);
+        slp_call(p, &v, g[2], w);
+        slp_store(p, rp, z, 5, v);
+        w[0] = a;
+        w[1] = slp_sqr(p, b);
+        l = slp_loop_begin(p, slp_const_z64(p, 1), 0, 1, 1, w);
+        c[0] = slp_fma(p, a, b, slp_loop_carried(l, 0));
+        slp_loop_end(p, l, c, w);
+        slp_call(p, &v, g[3], w);
+        slp_store(p, rp, z, 6, v);
+
         slp_init(q, limb);
         slp_code_init(code);
         calls = n_randint(state, 2);
@@ -668,7 +672,7 @@ _mpn_test_ranges(flint_rand_t state, slp_compiler_t comp, slp_arena_ptr arena)
                     _mpn_fail(p, q, ctx, "slp_run of functions");
                 if (y == 2)
                     ((_mpn_boxed_fn) code->boxed)(NULL, args);
-                if (y > 0 && mpn_cmp(r[0], r[y], 5 * k) != 0)
+                if (y > 0 && mpn_cmp(r[0], r[y], 7 * k) != 0)
                     _mpn_fail(p, q, ctx, (y == 1) ? "ranges of functions, run" : "ranges of functions, compiled");
             }
         }
@@ -678,15 +682,14 @@ _mpn_test_ranges(flint_rand_t state, slp_compiler_t comp, slp_arena_ptr arena)
         gr_ctx_clear(ctx);
         fmpz_clear(n);
     }
-    gr_ctx_clear(limb);
 }
 
 /* Programs with functions whose arguments and results may be more limbs than a CALL can have,
  * called also in a loop. */
 static void
-_mpn_test_calls(flint_rand_t state, slp_compiler_t c)
+_mpn_test_calls(flint_rand_t state, slp_compiler_t c, gr_ctx_t limb)
 {
-    slong iter, nr_calls = 0, nr_run = 0;
+    slong iter, nr_calls = 0, nr_run = 0, nr_redc = 0;
     slp_code_t code;
 
     slp_code_init(code);
@@ -700,9 +703,10 @@ _mpn_test_calls(flint_rand_t state, slp_compiler_t c)
         slp_loop l;
         gr_ctx_t ctx;
         fmpz_t n;
-        slp_t p;
+        slp_t p, q;
+        slp_arena_struct a;
         ulong * x, * r[2];
-        int ok;
+        int ok, redc;
 
         fmpz_init(n);
         _mpn_modulus(n, state, k);
@@ -757,7 +761,22 @@ _mpn_test_calls(flint_rand_t state, slp_compiler_t c)
             _mpn_fail(p, NULL, ctx, "calls, not valid");
         memset(&o, 0, sizeof(o));
         o.calls = SLP_CALLS_ALWAYS;
-        ok = (slp_compile(code, c, p, &o) == SLP_SUCCESS);
+        /* in Montgomery's form, if all fits into calls then, or what slp_compile chooses */
+        redc = (n_randint(state, 2) && fmpz_is_odd(n));
+        if (redc)
+        {
+            slp_init(q, limb);
+            _slp_arena_init(&a);
+            redc = (_slp_lower_mpn_mod(q, p, SLP_MPN_REDC | SLP_MPN_CALLS, &a) == SLP_SUCCESS);
+            _slp_arena_clear(&a);
+            if (redc && slp_verify(NULL, q) != SLP_SUCCESS)
+                _mpn_fail(p, q, ctx, "calls, Montgomery's form not valid");
+            ok = (slp_compile(code, c, redc ? q : p, &o) == SLP_SUCCESS);
+            slp_clear(q);
+        }
+        else
+            ok = (slp_compile(code, c, p, &o) == SLP_SUCCESS);
+        nr_redc += redc;
         if (!ok && c->host.arch != SLP_ARCH_UNKNOWN)
             _mpn_fail(p, NULL, ctx, "calls, not compiled");
         nr_run += ok;
@@ -794,6 +813,8 @@ _mpn_test_calls(flint_rand_t state, slp_compiler_t c)
         gr_ctx_clear(ctx);
         fmpz_clear(n);
     }
+    if (nr_redc < 30 * flint_test_multiplier())
+        flint_throw(FLINT_ERROR, "slp_lower_mpn: only %wd programs with calls in Montgomery's form\n", nr_redc);
     if (2 * nr_calls < nr_run)
         flint_throw(FLINT_ERROR, "slp_lower_mpn: only %wd of %wd programs with calls\n", nr_calls, nr_run);
     if (flint_test_multiplier() > 20)
@@ -861,6 +882,43 @@ _mpn_test_powers(slp_t q, slp_compiler_t comp, slp_arena_ptr a)
     gr_ctx_clear(ctx);
 }
 
+/* r = a^2, with a function that is not called and returns too much for an instruction. */
+static void
+_mpn_test_uncalled(gr_ctx_t ctx, slp_compiler_t comp)
+{
+    slp_t p;
+    slp_ptr g;
+    slp_arr rp, ap;
+    slp_val z, x[100];
+    slp_code_t f;
+    slp_opts_struct o;
+    slong i;
+
+    slp_init(p, ctx);
+    g = slp_func_body(p, slp_func_new(p));
+    slp_fit_length(g, 10, 200, 100);
+    for (i = 0; i < 100; i++)
+        x[i] = slp_scalar(g, SLP_MAIN);
+    slp_return_n(g, x, 100);
+    slp_fit_length(p, 10, 10, 0);
+    rp = slp_output(p, SLP_MAIN);
+    ap = slp_input(p, SLP_MAIN);
+    slp_arr_len(p, rp, slp_const_z64(p, 1));
+    slp_arr_len(p, ap, slp_const_z64(p, 1));
+    z = slp_const_z64(p, 0);
+    slp_store(p, rp, z, 0, slp_sqr(p, slp_load(p, ap, z, 0)));
+    slp_code_init(f);
+    for (i = 0; i < 2; i++)
+    {
+        memset(&o, 0, sizeof(o));
+        o.calls = i ? SLP_CALLS_ALWAYS : SLP_CALLS_DEFAULT;
+        if (slp_compile(f, comp, p, &o) != SLP_SUCCESS && comp->host.arch != SLP_ARCH_UNKNOWN)
+            _mpn_fail(p, NULL, ctx, "a function that is not called");
+    }
+    slp_code_clear(f);
+    slp_clear(p);
+}
+
 /* _slp_lower_mpn_mod, and slp_compile over this ring. */
 TEST_FUNCTION_START(slp_lower_mpn, state)
 {
@@ -873,8 +931,8 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
     _slp_arena_init(&arena);
     slp_compiler_init(comp);
 
-    _mpn_test_calls(state, comp);
-    _mpn_test_ranges(state, comp, &arena);
+    _mpn_test_calls(state, comp, limb);
+    _mpn_test_ranges(state, comp, limb, &arena);
 
     /* each op, against gr, by slp_run */
     for (iter = 0; iter < 300 * flint_test_multiplier(); iter++)
@@ -1108,6 +1166,7 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         slp_clear(q);
         slp_init(q, limb);
         _mpn_test_powers(q, comp, &arena);
+        _mpn_test_uncalled(ctx, comp);
         slp_clear(q);
         if (c[0] > 4 * 16 + 2 * 30 || c[1] > 16 + 30)
             TEST_FUNCTION_FAIL("%wd and %wd products of limbs\n", c[0], c[1]);
@@ -1239,7 +1298,7 @@ TEST_FUNCTION_START(slp_lower_mpn, state)
         fmpz_clear(n);
     }
 
-    if (nr_redc < 100 * flint_test_multiplier())
+    if (nr_redc < 150 * flint_test_multiplier())
         TEST_FUNCTION_FAIL("%wd programs in Montgomery's form\n", nr_redc);
 
     slp_compiler_clear(comp);

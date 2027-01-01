@@ -593,8 +593,8 @@ others are to do.
 - **range**: in memory [0, n), *now*.  While computing, any range that is known,
   with a sign too, so that spare top bits of n are used where there are some, *now*.
   To do: values in memory below 2 n or 4 n, or in (-n, n), if the caller allows it.
-- **form**: x itself, or Montgomery's, x 2^(64 k) mod n, for odd n, only inside of programs without
-  loops and functions, where it is estimated to be faster, *now*.  To do: with loops and functions; as a
+- **form**: x itself, or Montgomery's, x 2^(64 k) mod n, for odd n, only inside of programs,
+  where it is estimated to be faster, *now*.  To do: as a
   layout of arrays.
 - **digits**: limbs of 64 bits, *now*.  To do: digits of 51 or 52 bits with room for
   carries, for products by IFMA and for vectors.
