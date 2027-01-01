@@ -1045,6 +1045,8 @@ _machine_code(slp_buf_ptr b, slp_compiler_t c, const slp_backend_struct * B, con
         B->peep(m, &c->arena);
     if (status == SLP_SUCCESS)
         status = _slp_regalloc(m, &c->arena);
+    if (status == SLP_SUCCESS && I != NULL)
+        _slp_share_slots(m, &c->arena);
     if (status == SLP_SUCCESS && self != NULL)
         status = _slp_iface_set(m, &c->arena);
     if (status == SLP_SUCCESS)

@@ -584,7 +584,10 @@ a64_emit_struct;
 static unsigned
 _slot(const a64_emit_struct * e, slong k)
 {
-    FLINT_ASSERT(k >= 0 && k < e->m->nr_slot);
+    FLINT_ASSERT(k >= 0 && k < e->m->nr_slot + e->m->nr_out);
+    /* (a word for the functions called: see _slp_share_slots) */
+    if (k >= e->m->nr_slot)
+        return 8 * (unsigned) (k - e->m->nr_slot);
     return 8 * (unsigned) (e->slot0 + k);
 }
 

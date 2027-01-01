@@ -1281,7 +1281,10 @@ _mask_lanes(x86_emit_struct * e, unsigned d, int single, int vec)
 static x86_mem
 _slot(const x86_emit_struct * e, slong k)
 {
-    FLINT_ASSERT(k >= 0 && k < e->m->nr_slot);
+    FLINT_ASSERT(k >= 0 && k < e->m->nr_slot + e->m->nr_out);
+    /* (a word for the functions called: see _slp_share_slots) */
+    if (k >= e->m->nr_slot)
+        return x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) (8 * (k - e->m->nr_slot)));
     return x86_addr(X86_RSP, X86_NOREG, 0, (int32_t) (8 * (e->m->nr_out + k)));
 }
 

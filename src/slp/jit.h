@@ -326,7 +326,9 @@ slp_machine_struct;
  *     never stored by the function (see SLP_MIR_IN_LOAD in spill.c).
  *   - A result is in the register that it was in at the end, if it is one of those
  *     that _slp_ifaces finds best to have there, or else in a word of the area.
- *     Words of results and of arguments are not shared.
+ *     Words of results and of arguments are not shared, and the function only writes those
+ *     of results, so that the caller may keep a value in that of an argument
+ *     (see _slp_share_slots).
  *   - No register is saved.  Those the function writes, and the functions that it
  *     calls, are in clobber, and are defs of the CALL, so that values live across it
  *     are in others, or in slots.
@@ -367,6 +369,11 @@ slp_iface_struct;
  * callers use the soonest after their calls (calls in loops counting for more), and of
  * those used as soon, the ones that the function makes last.  With memory from a. */
 slp_iface_struct * _slp_ifaces(const slp_t p, slong nr_reg, slp_arena_ptr a);
+
+/* Makes words for the functions called the slots of values that are passed in them, or returned, where
+ * that saves moves (share.c): slot m->nr_slot + w is word w.  m has registers.  Returns the number of
+ * instructions saved. */
+slong _slp_share_slots(slp_mir_ptr m, slp_arena_ptr a);
 
 /* What is executed of machine code (trace.c): its loops and calls, in order, where they are in
  * its bytes, and how many instructions it executes itself, loops as often as they run. */
